@@ -1049,14 +1049,16 @@ class Bot:
 
     # 房間
 
-    def save_rooms(self):
+    def save_rooms(self, *, chat_only_topics=None):
+        if chat_only_topics is None:
+            chat_only_topics = self.chat_only_topics
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
                 {
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
-                    "chat_only_topics": sorted(self.chat_only_topics),
+                    "chat_only_topics": sorted(chat_only_topics),
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1497,13 +1499,24 @@ class Bot:
         elif mode not in ("on", "off"):
             note = "chat_usage"
         else:
+            topics = self.chat_only_topics.copy()
             if mode == "on":
-                self.chat_only_topics.add(thread_id)
+                topics.add(thread_id)
                 note = "chat_enabled"
             else:
-                self.chat_only_topics.discard(thread_id)
+                topics.discard(thread_id)
                 note = "chat_disabled"
-            self.save_rooms()
+            try:
+                self.save_rooms(chat_only_topics=topics)
+            except OSError as error:
+                logging.warning(
+                    "Could not save chat-only topics for chat %s (%s)",
+                    self.chat_id,
+                    type(error).__name__,
+                )
+                note = "chat_save_failed"
+            else:
+                self.chat_only_topics = topics
         request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr(note)})
 
     def handle_message(self, message, command):
