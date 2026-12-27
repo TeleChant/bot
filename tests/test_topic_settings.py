@@ -95,17 +95,17 @@ class TopicSettingsTest(unittest.TestCase):
         )
 
     def click(self, action, *, chat=first_chat, thread=topic, user=admin):
-        if action.startswith("inherit:"):
-            field = action.removeprefix("inherit:")
-            settings = self.groups[chat].topic_overrides(thread)
-            action = f"{action}:{bot.topic_reset_token(settings, field)}"
+        control, _, value = action.partition(":")
+        field = value if control == "inherit" else bot.TOPIC_CONTROLS.get(control)
+        if field is not None:
+            action += ":" + self.groups[chat].topic_version(thread, field)
         self.update(chat, thread, user=user, callback=f"t:{chat:x}:{thread:x}:{action}")
 
     def input_prompt(self, field, user):
         self.click(f"ask:{field}", user=user)
         group = self.groups[self.first_chat]
         return next(
-            key for key, (_, owner, _) in group.topic_inputs.items() if owner == user
+            key for key, (_, owner, _, _) in group.topic_inputs.items() if owner == user
         )
 
     def test_overrides_inherit_per_field_and_stay_in_their_chat_and_topic(self):
@@ -302,6 +302,70 @@ class TopicSettingsTest(unittest.TestCase):
             self.requests.call_args.args[1]["text"], first.tr("topic_settings_changed")
         )
         self.jobs.assert_not_called()
+
+    def test_button_versions_reject_same_field_replays_and_keep_independent_changes(
+        self,
+    ):
+        chat_id = self.first_chat
+
+        def callback(page, action):
+            group = self.groups[chat_id]
+            fields = group.topic_settings_view(self.topic, page)
+            prefix = f"t:{chat_id:x}:{self.topic:x}:{action}:"
+            return next(
+                entry["callback_data"]
+                for row in fields["reply_markup"]["inline_keyboard"]
+                for entry in row
+                if entry["callback_data"].startswith(prefix)
+            )
+
+        first = self.groups[chat_id]
+        self.click("direct:off")
+        scale = callback("scale", "scale:3")
+        direct = callback("main", "direct:on")
+        self.update(chat_id, self.topic, callback=scale)
+        self.update(chat_id, self.topic, user=self.second_admin, callback=direct)
+        self.assertEqual(first.topic_overrides(self.topic)["scale"], 3.0)
+        self.assertTrue(first.topic_overrides(self.topic)["direct"])
+        self.click("direct:off")
+
+        models = {"choice": "a.safetensors", "other": "b.safetensors"}
+        with patch.object(bot, "checkpoints", return_value=models):
+            for page, field, old, new, expected in (
+                ("model", "ckpt_name", "model:choice", "model:other", "b.safetensors"),
+                ("sampler", "sampler_name", "sampler:heun", "sampler:euler", "euler"),
+                ("size", "resolution", "size:768x1152", "size:832x1216", [832, 1216]),
+                ("scale", "scale", "scale:3", "scale:4", 4.0),
+                ("main", "direct", "direct:on", "direct:off", False),
+            ):
+                with self.subTest(field=field):
+                    old_callback = callback(page, old)
+                    self.update(chat_id, self.topic, callback=old_callback)
+                    new_callback = callback(page, new)
+                    self.update(
+                        chat_id,
+                        self.topic,
+                        user=self.second_admin,
+                        callback=new_callback,
+                    )
+                    reopened = self.groups[chat_id] = self.open_group(chat_id)
+                    saved = reopened.rooms_file.read_bytes()
+                    self.update(chat_id, self.topic, callback=old_callback)
+                    self.assertEqual(
+                        reopened.topic_overrides(self.topic)[field], expected
+                    )
+                    self.assertEqual(reopened.rooms_file.read_bytes(), saved)
+                    fields = self.requests.call_args.args[1]
+                    self.assertIn(reopened.tr("topic_settings_changed"), fields["text"])
+                    self.assertIn("inline_keyboard", fields["reply_markup"])
+
+        old_inherit = callback("inherit", "inherit:scale")
+        self.click("inherit:all", user=self.second_admin)
+        self.click("scale:3", user=self.second_admin)
+        self.update(chat_id, self.topic, callback=old_inherit)
+        self.assertEqual(
+            self.groups[chat_id].topic_overrides(self.topic), {"scale": 3.0}
+        )
 
     def test_replays_keep_original_model_and_use_current_topic_negative(self):
         first = self.groups[self.first_chat]
