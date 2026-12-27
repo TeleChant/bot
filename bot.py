@@ -1862,6 +1862,8 @@ def handle_update(update, groups, create_group, api, username):
         )
         if separator and addressed.casefold() != username.casefold():
             return
+        if command == "/chat":
+            return
         if not chat.get("is_forum"):
             if command == "/start":
                 request_json(
@@ -1880,11 +1882,8 @@ def handle_update(update, groups, create_group, api, username):
                 return
             group = create_group(chat_id)
         chat_only = message.get("message_thread_id") in group.chat_only_topics
-        if command in ("/chat", "/chat_on", "/chat_off"):
-            if command == "/chat":
-                mode = parts[1].casefold() if len(parts) == 2 else "on"
-            else:
-                mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
+        if command in ("/chat_on", "/chat_off"):
+            mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
             if mode == "off" or not chat_only:
                 group.handle_chat_mode(message, mode)
             return False
