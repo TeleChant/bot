@@ -895,7 +895,7 @@ class TuningTest(unittest.TestCase):
             a.deadline, self.clock.return_value + topic_sessions.IDLE_WINDOW
         )
         self.assertEqual(b.deadline, initial_b)
-        for cmd in ("owl", "/chat_on", "/chat_off", "/topic_settings", "/tune"):
+        for cmd in ("owl", "/topic_settings", "/tune"):
             self.next_id += 1
             self.update(
                 message={
@@ -909,7 +909,12 @@ class TuningTest(unittest.TestCase):
                 "photo": [{"file_id": "photo"}],
             }
         )
-        for action in ("again:source.png", "hires:source.png", "tune:"):
+        for action in (
+            "again:source.png",
+            "hires:source.png",
+            "tune:",
+            f"s:{self.chat:x}:{a.workspace:x}:chat_mode:on:0",
+        ):
             forged = {
                 **mine,
                 "reply_markup": {"inline_keyboard": [[bot.button("Image", action)]]},
