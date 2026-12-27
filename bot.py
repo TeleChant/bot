@@ -16,7 +16,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from http.client import HTTPException
 from pathlib import Path
@@ -29,6 +29,13 @@ from zlib import crc32
 from dotenv import load_dotenv
 from PIL import Image
 
+from topic_sessions import (
+    TopicSession,
+    TopicSessions,
+    forum_message_link,
+    positive_id,
+    telegram_error,
+)
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
 from tune_graph import (
     FIELDS as TUNE_FIELDS,
@@ -148,10 +155,10 @@ TELEGRAM_TEXT_LIMIT = 4096
 BASE_PROMPT = "telecomfy_base_prompt"
 TUNE_PROMPT = "telecomfy_verified_prompt"
 TUNE_RESULT = "telecomfy_tuned"
-TUNE_TTL = 20 * 60
 TUNE_PROMPT_FIELDS = ("positive", "negative")
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
 TUNE_PAGED_FIELDS = (*TUNE_PROMPT_FIELDS, *TUNE_OPTION_FIELDS)
+TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
 
 
 def load_workflow(path=None):
@@ -1275,15 +1282,11 @@ def run_command_updates(api, updates, stopping):
 
 @dataclass
 class TuneDraft:
-    owner: int
-    thread: int
-    image_id: int
+    route: TopicSession
     image_name: str
     source: Source | None
     values: dict
     batch: bool
-    expires: float
-    panel_id: int | None = None
     revision: int = 0
     page: str = "main"
     option_page: int = 0
@@ -1300,49 +1303,74 @@ class TunePanels:
 
     def __init__(self, group):
         self.group = group
-        self.bot_id = None
         self.drafts = {}
-        self.opens = {}
+        self.opening_triggers = set()
         self.requests = deque()
         self.not_before = 0
+        self.draining = False
 
     def tr(self, key, **values):
         return self.group.tr(key, **values)
 
-    def request(self, method, fields, *, valid=None, success=None):
-        self.requests.append((method, fields, valid, success, 0))
+    def request(self, method, fields, *, valid=None, success=None, failure=None):
+        self.requests.append((method, fields, valid, success, failure, 0))
         self.pump()
 
     def pump(self):
-        while self.requests and time.monotonic() >= self.not_before:
-            method, fields, valid, success, attempt = self.requests.popleft()
-            if valid is not None and not valid():
-                continue
-            try:
-                response = request_json(f"{self.group.api}/{method}", fields, timeout=5)
-                result = response["result"]
-            except HTTPError as error:
-                if error.code == 429:
-                    try:
-                        delay = max(
-                            1, int(json.load(error)["parameters"]["retry_after"])
-                        )
-                    except (HTTPException, OSError, KeyError, TypeError, ValueError):
-                        delay = 5
-                    self.not_before = time.monotonic() + delay
-                    if attempt < 3:
-                        self.requests.appendleft(
-                            (method, fields, valid, success, attempt + 1)
-                        )
-                        continue
-                logging.warning("Telegram tune %s failed (HTTP %s)", method, error.code)
-            except (HTTPException, OSError, KeyError, TypeError, ValueError) as error:
-                logging.warning(
-                    "Telegram tune %s failed (%s)", method, type(error).__name__
+        if self.draining:
+            return
+        self.draining = True
+        try:
+            while self.requests and time.monotonic() >= self.not_before:
+                method, fields, valid, success, failure, attempt = (
+                    self.requests.popleft()
                 )
-            else:
-                if success is not None:
-                    success(result)
+                if valid is not None and not valid():
+                    if failure is not None:
+                        failure()
+                    continue
+                try:
+                    result = request_json(
+                        f"{self.group.api}/{method}", fields, timeout=5
+                    )["result"]
+                except HTTPError as error:
+                    with error:
+                        if error.code == 429:
+                            _, delay = telegram_error(error)
+                            self.not_before = time.monotonic() + delay
+                            if attempt < 3:
+                                self.requests.appendleft(
+                                    (
+                                        method,
+                                        fields,
+                                        valid,
+                                        success,
+                                        failure,
+                                        attempt + 1,
+                                    )
+                                )
+                                continue
+                        logging.warning(
+                            "Telegram tune %s failed (HTTP %s)", method, error.code
+                        )
+                except (
+                    HTTPException,
+                    OSError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ) as error:
+                    logging.warning(
+                        "Telegram tune %s failed (%s)", method, type(error).__name__
+                    )
+                else:
+                    if success is not None:
+                        success(result)
+                    continue
+                if failure is not None:
+                    failure()
+        finally:
+            self.draining = False
 
     def poll_timeout(self):
         if self.requests:
@@ -1350,21 +1378,19 @@ class TunePanels:
         return 25
 
     def prune(self):
-        now = time.monotonic()
         self.drafts = {
-            token: draft for token, draft in self.drafts.items() if draft.expires > now
-        }
-        self.opens = {
-            key: expires for key, expires in self.opens.items() if expires > now
+            token: draft
+            for token, draft in self.drafts.items()
+            if self.group.topic_sessions.usable(draft.route)
         }
 
     def current(self, token, revision):
         draft = self.drafts.get(token)
         return (
             draft is not None
-            and draft.expires > time.monotonic()
+            and self.group.topic_sessions.usable(draft.route)
             and draft.revision == revision
-            and self.group.is_generation_topic(draft.thread)
+            and self.group.is_generation_topic(draft.route.source)
         )
 
     def send(self, reply, key):
@@ -1379,15 +1405,15 @@ class TunePanels:
     def reply(self, draft):
         return {
             "chat_id": self.group.chat_id,
-            "message_thread_id": draft.thread,
-            "reply_parameters": {"message_id": draft.image_id},
+            "message_thread_id": draft.route.source,
+            "reply_parameters": {"message_id": draft.route.source_image},
         }
 
     def own_message(self, message):
         sender = message.get("from") or {}
         return (
-            self.bot_id is not None
-            and sender.get("id") == self.bot_id
+            self.group.bot_id is not None
+            and sender.get("id") == self.group.bot_id
             and not message.get("sender_chat")
             and not message.get("forward_origin")
         )
@@ -1439,9 +1465,16 @@ class TunePanels:
         ):
             self.send(reply, "tune_source")
             return
-        if request_key in self.opens:
+        trigger = ":".join(map(str, request_key))
+        registry = self.group.topic_sessions
+        image_id = source["message_id"]
+        if trigger in self.opening_triggers or any(
+            route.trigger == trigger for route in registry.sessions.values()
+        ):
             return
-        self.opens[request_key] = time.monotonic() + TUNE_TTL
+        if not forum_message_link(self.group.chat_id, thread, image_id):
+            self.send(reply, "tune_source")
+            return
         name, output_ref = self.toolbar(source)
         if not name or (path := output_file(name)) is None:
             self.send(reply, "image_missing")
@@ -1465,44 +1498,99 @@ class TunePanels:
         ):
             plan = None
 
-        image_id = source["message_id"]
-        self.drafts = {
-            token: draft
-            for token, draft in self.drafts.items()
-            if (draft.owner, draft.thread, draft.image_id) != (owner, thread, image_id)
-        }
         token = uuid4().hex[:16]
-        values = plan.values.copy() if plan is not None else dict.fromkeys(TUNE_FIELDS)
-        draft = TuneDraft(
-            owner,
+        self.opening_triggers.add(trigger)
+        draft = None
+
+        def fields(route):
+            nonlocal draft
+            values = (
+                plan.values.copy() if plan is not None else dict.fromkeys(TUNE_FIELDS)
+            )
+            draft = TuneDraft(
+                route, name, plan, values, plan is not None and plan.batch
+            )
+            return self.view(token, draft)
+
+        opening = registry.opening(
             thread,
-            image_id,
-            name,
-            plan,
-            values,
-            plan is not None and plan.batch,
-            time.monotonic() + TUNE_TTL,
+            owner,
+            self.group.bot_id,
+            fields,
+            source_image=image_id,
+            trigger=trigger,
         )
-        self.drafts[token] = draft
 
-        def delivered(result):
-            if type(message_id := result.get("message_id")) is int and message_id > 0:
-                draft.panel_id = message_id
+        def valid():
+            return (
+                self.group.is_generation_topic(thread) and output_file(name) is not None
+            )
 
-        self.request(
-            "sendMessage",
-            {**self.reply(draft), **self.view(token, draft)},
-            valid=lambda: self.current(token, 0),
-            success=delivered,
-        )
+        def failed():
+            opening.close()
+            self.opening_triggers.discard(trigger)
+            if self.group.is_generation_topic(thread):
+                self.send(reply, "tune_session_unavailable")
+
+        def advance(result=None):
+            try:
+                method, fields = opening.send(result)
+            except StopIteration as complete:
+                if complete.value is None:
+                    failed()
+                    return
+                self.opening_triggers.discard(trigger)
+                self.drafts[token] = draft
+                registry.opened(complete.value)
+            except (HTTPException, OSError, KeyError, TypeError, ValueError) as error:
+                logging.warning(
+                    "Could not open temporary tune Topic (%s)", type(error).__name__
+                )
+                failed()
+            else:
+                self.request(
+                    method,
+                    {"chat_id": self.group.chat_id, **fields},
+                    valid=valid,
+                    success=advance,
+                    failure=failed,
+                )
+
+        advance()
 
     def label(self, field):
         return self.tr("tune_" + field)
+
+    def display(self, field, value):
+        if value is None:
+            return self.tr("tune_unknown")
+        if value == "":
+            return self.tr("none")
+        if field == "seed" and value == "random":
+            return self.tr("tune_random")
+        if field == "size":
+            return " × ".join(map(str, value))
+        return str(value)
+
+    def parameter_text(self, values):
+        lines = []
+        for field in TUNE_FIELDS:
+            value = self.display(field, values.get(field))
+            preview = value[:100] + ("…" if len(value) > 100 else "")
+            lines.append(f"{self.label(field)}: {preview}")
+        return "\n".join(lines)
 
     def view(self, token, draft):
         def action(label, operation):
             return button(label, f"u:{token}:{draft.revision:x}:{operation}")
 
+        source_values = draft.source.values if draft.source is not None else {}
+        source_link = {
+            "text": self.tr("tune_origin_link"),
+            "url": forum_message_link(
+                self.group.chat_id, draft.route.source, draft.route.source_image
+            ),
+        }
         if draft.page == "seed":
             keyboard = [
                 [
@@ -1513,21 +1601,36 @@ class TunePanels:
             if draft.source is not None and draft.source.values["seed"] is not None:
                 keyboard.append([action(self.tr("tune_keep"), "keep")])
             text = self.label("seed")
-        elif draft.page in TUNE_PAGED_FIELDS:
-            text = self.label(draft.page)
-            if draft.page in TUNE_PROMPT_FIELDS:
-                value = draft.values[draft.page]
-                if value is None:
-                    value = self.tr("tune_unknown")
-                elif value == "":
-                    value = self.tr("none")
+        elif draft.page == "source":
+            text = (
+                self.tr("tune_origin_values")
+                + "\n\n"
+                + self.parameter_text(source_values)
+            )
+            keyboard = [[source_link]]
+            for field in TUNE_PROMPT_FIELDS:
+                if source_values.get(field):
+                    keyboard.append([action(self.label(field), f"menu:source:{field}")])
+            if draft.batch:
+                text += "\n\n" + self.tr("tune_batch")
+            if draft.source is not None and draft.source.hires:
+                text += "\n\n" + self.tr("tune_hires_stage")
+        elif draft.page in (*TUNE_PAGED_FIELDS, *TUNE_SOURCE_PROMPTS):
+            field = draft.page.removeprefix("source:")
+            text = self.label(field)
+            if field in TUNE_PROMPT_FIELDS:
+                original = draft.page in TUNE_SOURCE_PROMPTS
+                values = source_values if original else draft.values
+                value = self.display(field, values.get(field))
                 size = self.prompt_page_size
                 start = draft.option_page * size
                 pages = ceil(len(value) / size)
                 if pages > 1:
                     text += f" ({draft.option_page + 1}/{pages})"
                 text += "\n\n" + value[start : start + size]
-                keyboard = [[action(self.tr("tune_edit"), f"ask:{draft.page}")]]
+                keyboard = (
+                    [] if original else [[action(self.tr("tune_edit"), f"ask:{field}")]]
+                )
             else:
                 options = self.options(draft.page)
                 size = self.option_page_size
@@ -1545,7 +1648,7 @@ class TunePanels:
             if navigation:
                 keyboard.append(navigation)
         else:
-            text = self.tr("tune_title")
+            text = self.tr("tune_title") + "\n\n" + self.parameter_text(draft.values)
             entries = []
             for field in TUNE_FIELDS:
                 operation = (
@@ -1554,18 +1657,6 @@ class TunePanels:
                     else f"ask:{field}"
                 )
                 entries.append(action(self.label(field), operation))
-                value = draft.values[field]
-                if value == "random" and field == "seed":
-                    value = self.tr("tune_random")
-                elif value is None:
-                    value = self.tr("tune_unknown")
-                elif field == "size":
-                    value = " × ".join(map(str, value))
-                elif value == "":
-                    value = self.tr("none")
-                text += f"\n{self.label(field)}: {str(value)[:100]}" + (
-                    "…" if len(str(value)) > 100 else ""
-                )
             if draft.batch:
                 text += "\n\n" + self.tr("tune_batch")
             if draft.source is not None and draft.source.hires:
@@ -1575,6 +1666,9 @@ class TunePanels:
             elif any(draft.values[side] is None for side in ("positive", "negative")):
                 text += "\n\n" + self.tr("tune_prompt_unknown")
             keyboard = rows(entries, 2)
+            keyboard.insert(
+                0, [source_link, action(self.tr("tune_origin_values"), "menu:source")]
+            )
             keyboard.append([action(self.tr("tune_defaults"), "defaults")])
             keyboard.append(
                 [
@@ -1583,7 +1677,8 @@ class TunePanels:
                 ]
             )
             return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
-        keyboard.append([action(self.tr("back"), "menu:main")])
+        back = "menu:source" if draft.page in TUNE_SOURCE_PROMPTS else "menu:main"
+        keyboard.append([action(self.tr("back"), back)])
         return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
 
     def options(self, field):
@@ -1598,15 +1693,15 @@ class TunePanels:
             "editMessageText",
             {
                 "chat_id": self.group.chat_id,
-                "message_id": draft.panel_id,
+                "message_id": draft.route.panel,
                 **self.view(token, draft),
             },
             valid=lambda: self.current(token, revision),
         )
 
     def ask(self, token, draft, user, field):
-        name = html.escape(user.get("first_name") or str(draft.owner))
-        mention = f'<a href="tg://user?id={draft.owner}">{name}</a>'
+        name = html.escape(user.get("first_name") or str(draft.route.owner))
+        mention = f'<a href="tg://user?id={draft.route.owner}">{name}</a>'
         hint = self.tr("tune_hint_" + field)
         revision = draft.revision
 
@@ -1619,7 +1714,7 @@ class TunePanels:
             "sendMessage",
             {
                 "chat_id": self.group.chat_id,
-                "message_thread_id": draft.thread,
+                "message_thread_id": draft.route.workspace,
                 "text": f"{self.tr('tune_input')}\n{mention}\n{html.escape(hint)}",
                 "parse_mode": "HTML",
                 "reply_markup": {"force_reply": True, "selective": True},
@@ -1629,7 +1724,7 @@ class TunePanels:
         )
 
     def defaults(self, draft):
-        template = self.group.generation_workflow(draft.thread)
+        template = self.group.generation_workflow(draft.route.source)
         sampler = find_node(template, "KSampler")
         seed = get_widget(sampler, "seed")
         if get_widget(sampler, "control_after_generate") == "randomize":
@@ -1710,19 +1805,13 @@ class TunePanels:
         )
         return workflow
 
-    def close(self, token, draft, key):
-        del self.drafts[token]
-        self.request(
-            "editMessageText",
-            {
-                "chat_id": self.group.chat_id,
-                "message_id": draft.panel_id,
-                "text": self.tr(key),
-                "reply_markup": {"inline_keyboard": []},
-            },
-        )
+    def close(self, token, draft, *, submitted=False):
+        if self.group.topic_sessions.close(draft.route, submitted=submitted):
+            del self.drafts[token]
+            return True
+        return False
 
-    def callback(self, query, data):
+    def callback(self, query, data, session):
         self.prune()
         message = query["message"]
         user = query["from"]
@@ -1731,13 +1820,17 @@ class TunePanels:
         draft = self.drafts.get(token)
         if (
             draft is None
+            or draft.route is not session
             or draft.revision != self.parse_revision(revision)
-            or draft.owner != user.get("id")
-            or draft.panel_id != message["message_id"]
+            or draft.route.owner != user.get("id")
+            or draft.route.panel != message["message_id"]
             or not self.own_message(message)
             or target(message)
-            != {"chat_id": self.group.chat_id, "message_thread_id": draft.thread}
-            or not self.group.is_generation_topic(draft.thread)
+            != {
+                "chat_id": self.group.chat_id,
+                "message_thread_id": draft.route.workspace,
+            }
+            or not self.group.is_generation_topic(draft.route.source)
         ):
             self.answer(query, "tune_stale")
             return
@@ -1767,26 +1860,30 @@ class TunePanels:
             ):
                 self.answer(query, "workflow_failed")
                 return
+            if not self.close(token, draft, submitted=True):
+                self.answer(query, "tune_stale")
+                return
+            self.answer(query)
             self.group.queue_job(
                 self.reply(draft), self.group.render_and_reply, workflow
             )
-            self.close(token, draft, "tune_submitted")
-            self.answer(query)
             return
         if action == "cancel":
-            self.close(token, draft, "tune_cancelled")
-            self.answer(query)
+            self.answer(query, None if self.close(token, draft) else "tune_stale")
             return
 
+        draft = replace(draft, values=draft.values.copy())
         if action == "menu" and argument in (
             "main",
             "seed",
+            "source",
+            *TUNE_SOURCE_PROMPTS,
             *TUNE_PAGED_FIELDS,
         ):
             draft.page, draft.option_page = argument, 0
         elif (
             action == "page"
-            and draft.page in TUNE_PAGED_FIELDS
+            and draft.page in (*TUNE_PAGED_FIELDS, *TUNE_SOURCE_PROMPTS)
             and argument.isdecimal()
         ):
             draft.option_page = int(argument)
@@ -1825,8 +1922,12 @@ class TunePanels:
             self.answer(query, "tune_stale")
             return
 
+        if not self.group.topic_sessions.record_activity(draft.route):
+            self.answer(query, "tune_stale")
+            return
         draft.revision += 1
         draft.prompt_id = draft.field = None
+        self.drafts[token] = draft
         self.answer(query)
         self.edit(token, draft)
         if action == "ask":
@@ -1839,7 +1940,7 @@ class TunePanels:
         except ValueError:
             return None
 
-    def handle_input(self, message, text, reply):
+    def handle_input(self, message, text, reply, session=None):
         original = message.get("reply_to_message") or {}
         if not self.own_message(original):
             return False
@@ -1850,16 +1951,20 @@ class TunePanels:
                 continue
             sender = message.get("from") or {}
             if (
-                draft.owner != sender.get("id")
+                draft.route.owner != sender.get("id")
                 or message.get("sender_chat")
-                or message.get("message_thread_id") != draft.thread
-                or not self.group.is_generation_topic(draft.thread)
+                or draft.route is not session
+                or message.get("message_thread_id") != draft.route.workspace
+                or not self.group.is_generation_topic(draft.route.source)
             ):
                 self.send(reply, "tune_stale")
                 return True
             value = parse_input(draft.field, text)
             if value is None:
                 self.send(reply, "tune_hint_" + draft.field)
+                return True
+            if not self.group.topic_sessions.record_activity(draft.route):
+                self.send(reply, "tune_stale")
                 return True
             draft.values[draft.field] = value
             draft.prompt_id = draft.field = None
@@ -1900,6 +2005,14 @@ class Bot:
         self.topic_settings = saved.get("topic_settings") or {}
         self.topic_inputs = {}
         self.topic_panels = {}
+        self.bot_id = None
+        self.topic_sessions = TopicSessions(
+            api,
+            chat_id,
+            ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
+            lambda *args, **kwargs: request_json(*args, **kwargs),
+            self.tr,
+        )
         self.tuning = TunePanels(self)
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
@@ -2184,7 +2297,17 @@ class Bot:
         return (
             type(thread_id) is int
             and thread_id > 1
+            and self.topic_sessions.available
             and thread_id not in self.chat_only_topics
+            and thread_id not in self.topic_sessions.sessions
+            and all(room["thread"] != thread_id for room in self.rooms.values())
+        )
+
+    def is_unresolved_topic(self, thread_id):
+        return (
+            not self.topic_sessions.ready()
+            and type(thread_id) is int
+            and thread_id > 1
             and all(room["thread"] != thread_id for room in self.rooms.values())
         )
 
@@ -2230,7 +2353,7 @@ class Bot:
     def settings_view(self, page="main"):
         return settings_view(self.tr, self.generation_workflow(), page)
 
-    def topic_settings_view(self, thread_id, page="main"):
+    def topic_settings_view(self, thread_id, page="main", *, workspace=None):
         if page == "inherit":
             settings = self.topic_overrides(thread_id)
             keyboard = [
@@ -2274,13 +2397,19 @@ class Bot:
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
                 )
-        scope = f"t:{self.chat_id:x}:{thread_id:x}:"
+        if workspace is not None:
+            keyboard.append([button(self.tr("topic_session_close"), "close:")])
+            scope = f"s:{self.chat_id:x}:{workspace:x}:"
+        else:
+            scope = f"t:{self.chat_id:x}:{thread_id:x}:"
         for row in keyboard:
             for entry in row:
                 if (data := entry.get("callback_data")) is None:
                     continue
                 action, _, value = data.partition(":")
                 field = value if action == "inherit" else TOPIC_CONTROLS.get(action)
+                if workspace is not None and action == "ask":
+                    field = value if value == "negative" else NUMBERS[value][1]
                 if field is not None:
                     data += ":" + self.topic_version(thread_id, field)
                 entry["callback_data"] = scope + data
@@ -2326,6 +2455,24 @@ class Bot:
             )
             return
 
+        sender = message.get("from") or {}
+        user_id = sender.get("id")
+        if (
+            self.bot_id is not None
+            and not message.get("sender_chat")
+            and not sender.get("is_bot")
+            and positive_id(user_id)
+            and self.topic_sessions.open(
+                thread_id,
+                user_id,
+                message["message_id"],
+                self.bot_id,
+                lambda workspace: self.topic_settings_view(
+                    thread_id, workspace=workspace
+                ),
+            )
+        ):
+            return
         fields = self.topic_settings_view(thread_id)
         expires = time.monotonic() + TOPIC_PANEL_DELETE_WINDOW
         try:
@@ -2337,8 +2484,6 @@ class Bot:
             )
             return
 
-        sender = message.get("from") or {}
-        user_id = sender.get("id")
         if (
             message.get("sender_chat") is not None
             or sender.get("is_bot")
@@ -2374,10 +2519,7 @@ class Bot:
         label = TOPIC_FIELDS[field]
         return label if field in ("cfg", "steps") else self.tr(label)
 
-    def reply_topic_negative(self, message):
-        negative = self.get_default_negative(thread_id=message["message_thread_id"])
-        if len(negative) <= COPY_TEXT_LIMIT:
-            return
+    def reply_topic_negative(self, message, negative):
         reply = {
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
@@ -2428,27 +2570,70 @@ class Bot:
         self.topic_settings = topics
         return True
 
-    def handle_topic_callback(self, query, data):
+    def handle_topic_callback(self, query, data, session=None):
         message = query["message"]
-        thread_id = message.get("message_thread_id")
-        if not self.is_generation_topic(thread_id):
+        user = query["from"]
+        user_id = user.get("id")
+        if session is not None and (
+            session.owner != user_id
+            or session.panel != message["message_id"]
+            or not self.topic_sessions.usable(session)
+        ):
             return
-        scope = f"{self.chat_id:x}:{thread_id:x}:"
+        thread_id = (
+            session.source if session is not None else message.get("message_thread_id")
+        )
+        if type(thread_id) is not int:
+            return
+        workspace = session.workspace if session is not None else None
+        view_thread = thread_id if workspace is None else workspace
+        scope = f"{self.chat_id:x}:{view_thread:x}:"
         if not data.startswith(scope):
             return
         action, _, value = data.removeprefix(scope).partition(":")
-        user = query["from"]
-        user_id = user.get("id")
         page = "main"
         note = ""
+        if action == "close" and not value and session is not None:
+            if self.topic_sessions.close(session):
+                self.topic_inputs = {
+                    key: pending
+                    for key, pending in self.topic_inputs.items()
+                    if pending[4] != session.panel
+                }
+            return
+        if not self.is_generation_topic(thread_id):
+            return
+
+        def record_activity():
+            return session is None or self.topic_sessions.record_activity(session)
+
         if action == "menu":
+            menu, _, menu_page = value.partition(":")
+            if value not in (
+                "main",
+                "model",
+                "sampler",
+                "size",
+                "scale",
+                "inherit",
+                "negative",
+            ) and not (
+                menu == "sampler" and menu_page.isascii() and menu_page.isdecimal()
+            ):
+                return
+            if not record_activity():
+                return
             page = value
         elif action == "negative" and value == "show":
-            self.reply_topic_negative(message)
+            negative = self.get_default_negative(thread_id=thread_id)
+            if len(negative) > COPY_TEXT_LIMIT and record_activity():
+                self.reply_topic_negative(message, negative)
             return
         elif not self.is_admin(user_id):
             return
         elif action == "ask":
+            if session is not None:
+                value, _, version = value.rpartition(":")
             if value == "negative":
                 field, text = value, self.tr("topic_negative_edit")
             elif value in NUMBERS:
@@ -2461,6 +2646,10 @@ class Bot:
                     hint=hint,
                 )
             else:
+                return
+            if session is not None and version != self.topic_version(thread_id, field):
+                return
+            if not record_activity():
                 return
             if username := user.get("username"):
                 mention = html.escape(f"@{username}")
@@ -2487,6 +2676,7 @@ class Bot:
                 field,
                 self.topic_version(thread_id, field),
                 message["message_id"],
+                message["message_thread_id"],
             )
             return
         else:
@@ -2501,7 +2691,9 @@ class Bot:
                 if version != self.topic_version(thread_id, field):
                     if page == "main" and action == "inherit":
                         page = "inherit"
-                    fields = self.topic_settings_view(thread_id, page)
+                    fields = self.topic_settings_view(
+                        thread_id, page, workspace=workspace
+                    )
                     self.edit(
                         message["message_id"],
                         self.tr("topic_settings_changed") + "\n\n" + fields["text"],
@@ -2510,15 +2702,21 @@ class Bot:
                     return
             if action == "inherit":
                 if value == "all":
+                    if not settings:
+                        return
                     settings.clear()
                     field = None
                 else:
-                    settings.pop(value, None)
+                    if value not in settings:
+                        return
+                    settings.pop(value)
             elif action == "model":
                 if name := checkpoints().get(value):
                     settings[field] = name
                 else:
-                    fields = self.topic_settings_view(thread_id, "model")
+                    fields = self.topic_settings_view(
+                        thread_id, "model", workspace=workspace
+                    )
                     self.edit(
                         message["message_id"],
                         fields["text"],
@@ -2531,22 +2729,24 @@ class Bot:
                 settings[field] = float(value)
             elif action == "sampler":
                 settings[field] = value
-            elif action == "direct":
+            elif action == "direct" and value in ("on", "off"):
                 settings[field] = value == "on"
             elif action == "clear" and value == "negative":
                 settings[field] = ""
             else:
                 return
+            if not record_activity():
+                return
             if not self.save_topic_settings(thread_id, settings, field):
                 note = self.tr("settings_save_failed") + "\n\n"
-        fields = self.topic_settings_view(thread_id, page)
+        fields = self.topic_settings_view(thread_id, page, workspace=workspace)
         self.edit(
             message["message_id"],
             note + fields["text"],
             fields["reply_markup"]["inline_keyboard"],
         )
 
-    def handle_topic_input(self, message, text, reply):
+    def handle_topic_input(self, message, text, reply, session=None):
         original = message.get("reply_to_message", {})
         prompt_id = original.get("message_id")
         pending = self.topic_inputs.get(prompt_id)
@@ -2563,10 +2763,20 @@ class Bot:
                     {**reply, "text": self.tr("topic_settings_changed")},
                 )
             return bool(stale)
-        thread_id, user_id, field, version, panel_id = pending
+        thread_id, user_id, field, version, panel_id, destination = pending
         if (
             message.get("from", {}).get("id") != user_id
-            or message.get("message_thread_id") != thread_id
+            or message.get("message_thread_id") != destination
+            or (
+                session is not None
+                and (
+                    session.source != thread_id
+                    or session.owner != user_id
+                    or session.panel != panel_id
+                    or message.get("sender_chat")
+                    or not self.topic_sessions.usable(session)
+                )
+            )
             or not self.is_generation_topic(thread_id)
             or not self.is_message_admin(message)
         ):
@@ -2603,15 +2813,28 @@ class Bot:
                     f"{self.api}/sendMessage", {**reply, "text": self.tr("bad_number")}
                 )
                 return True
+        if session is not None and not self.topic_sessions.record_activity(session):
+            return True
         settings = {**self.topic_overrides(thread_id), field: value}
         if self.save_topic_settings(thread_id, settings, field):
             self.topic_inputs.pop(prompt_id)
-            if field == "negative":
-                card = self.topic_settings_view(thread_id, "negative")
+            if field == "negative" or session is not None:
+                page = "negative" if field == "negative" else "main"
+                card = self.topic_settings_view(
+                    thread_id,
+                    page,
+                    workspace=session.workspace if session is not None else None,
+                )
                 self.edit(
                     panel_id, card["text"], card["reply_markup"]["inline_keyboard"]
                 )
-                fields = {"text": self.tr("topic_negative_saved")}
+                fields = {
+                    "text": self.tr(
+                        "topic_negative_saved"
+                        if field == "negative"
+                        else "topic_session_saved"
+                    )
+                }
             else:
                 fields = self.topic_settings_view(thread_id)
         else:
@@ -3185,18 +3408,22 @@ class Bot:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
-        if present and action in ("tune", "u"):
-            if action == "u":
-                self.tuning.callback(query, value)
-            else:
-                self.tuning.answer(query)
-                reply = {
-                    **target(message),
-                    "reply_parameters": {"message_id": message["message_id"]},
-                }
-                self.tuning.open(
-                    message, query["from"], reply, ("callback", query["id"])
-                )
+        session = self.topic_sessions.sessions.get(message.get("message_thread_id"))
+        if (
+            present
+            and session is not None
+            and session.source_image is not None
+            and action == "u"
+        ):
+            self.tuning.callback(query, value, session)
+            return
+        if present and session is None and action == "tune":
+            self.tuning.answer(query)
+            reply = {
+                **target(message),
+                "reply_parameters": {"message_id": message["message_id"]},
+            }
+            self.tuning.open(message, query["from"], reply, ("callback", query["id"]))
             return
         try:
             request_json(
@@ -3205,6 +3432,10 @@ class Bot:
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
         if not present:
+            return
+        if session is not None:
+            if action == "s" and session.source_image is None:
+                self.handle_topic_callback(query, value, session)
             return
         if action == "t":
             self.handle_topic_callback(query, value)
@@ -3482,7 +3713,27 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
             group = create_group(chat_id)
         if not group.initialized and command != "/start":
             return
-        chat_only = message.get("message_thread_id") in group.chat_only_topics
+        group.bot_id = bot_id
+        thread_id = message.get("message_thread_id")
+        if group.is_unresolved_topic(thread_id):
+            if command == "/topic_settings":
+                request_json(
+                    f"{api}/sendMessage",
+                    {**target(message), "text": group.tr("topic_session_unavailable")},
+                )
+            return False
+        if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
+            if text and not command and group.topic_sessions.usable(session):
+                reply = {
+                    **target(message),
+                    "reply_parameters": {"message_id": message["message_id"]},
+                }
+                if session.source_image is None:
+                    group.handle_topic_input(message, text, reply, session)
+                else:
+                    group.tuning.handle_input(message, text, reply, session)
+            return False
+        chat_only = thread_id in group.chat_only_topics
         if command in ("/chat_on", "/chat_off"):
             mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
             if mode == "off" or not chat_only:
@@ -3490,7 +3741,6 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
             return False
         if chat_only:
             return
-        group.tuning.bot_id = bot_id
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
@@ -3502,11 +3752,17 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
             group = groups.get(message["chat"]["id"])
             if group is None or not group.initialized:
                 return
-            if message.get("message_thread_id") in group.chat_only_topics or (
+            group.bot_id = bot_id
+            thread_id = message.get("message_thread_id")
+            if group.is_unresolved_topic(thread_id):
+                return False
+            if thread_id in group.topic_sessions.sessions:
+                group.handle_callback(query)
+                return False
+            if thread_id in group.chat_only_topics or (
                 message.get("date") == 0 and group.chat_only_topics
             ):
                 return
-            group.tuning.bot_id = bot_id
             group.handle_callback(query)
             return True
 
@@ -3570,6 +3826,10 @@ def main():
             logging.info("Bot stopped")
             return
         try:
+            if online:
+                for group in groups.values():
+                    group.topic_sessions.tick()
+                    group.tuning.prune()
             idle.check()
             if online:
                 for group in groups.values():
@@ -3599,7 +3859,13 @@ def main():
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
             poll_timeout = min(
-                (group.tuning.poll_timeout() for group in groups.values()), default=25
+                (
+                    min(
+                        group.tuning.poll_timeout(), group.topic_sessions.poll_timeout()
+                    )
+                    for group in groups.values()
+                ),
+                default=25,
             )
             updates = request_json(
                 f"{api}/getUpdates",
