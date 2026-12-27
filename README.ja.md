@@ -6,7 +6,7 @@ Telegram からローカルの ComfyUI で画像を生成できます。トピ�
 
 - チェックポイント、サンプラー、ステップ数、CFG、解像度、拡大倍率を Telegram から変更できます。
 - ジョブのキャンセル、別シードでの追加生成、元の PNG の取得に対応しています。
-- トピックを有効にした Telegram グループで使えます。操作できるのは指定したアカウントだけです。
+- トピックを有効にした Telegram グループに Bot を追加すると、そのグループのメンバーが使えます。
 
 ## クイックスタート
 
@@ -19,13 +19,15 @@ uv export --locked --no-dev --no-emit-project | uv pip install --python "$(comma
 cp .env.example .env
 ```
 
-`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークン、`TELEGRAM_USER_ID` に自分の Telegram ユーザー ID（数値）を設定します。
+`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークンを設定します。
 
 ```sh
 python bot.py
 ```
 
-Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。指定したアカウントから General に `/start@YourBotUsername` を送信し、言語を選びます。`/settings` でインストール済みのチェックポイントを指定してから、グループにトピックを作成し、プロンプトを送信してください。
+Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。General に `/start@YourBotUsername` を送信し、言語を選びます。`/settings` でインストール済みのチェックポイントを指定してから、グループにトピックを作成し、プロンプトを送信してください。
+
+`/start` はグループごとに一度だけ実行すれば十分です。操作用トピックはグループごとに作られます。言語は `/settings` で変更できます。ワークフロー、生成キュー、ComfyUI の起動・停止はすべてのグループで共有されます。
 
 ## ワークフロー
 

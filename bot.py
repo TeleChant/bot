@@ -926,25 +926,50 @@ def target(message):
     return place
 
 
+def group_rooms_file(chat_id):
+    return ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
+
+
+def set_commands(api, language=DEFAULT_LANGUAGE, chat_id=None):
+    scope = {"type": "all_group_chats"}
+    if chat_id is not None:
+        scope = {"type": "chat", "chat_id": chat_id}
+    request_json(
+        f"{api}/setMyCommands",
+        {
+            "scope": scope,
+            "commands": [
+                {
+                    "command": command,
+                    "description": translate(language, f"{command}_command"),
+                }
+                for command in ("start", "settings", "help")
+            ],
+        },
+    )
+
+
 class Bot:
-    def __init__(self, api, user_id, idle):
+    def __init__(self, api, chat_id, idle, renderer):
         self.api = api
-        self.user_id = user_id
+        self.chat_id = chat_id
         self.idle = idle
         self.asking = None  # settings 房間正在等使用者輸入的數字欄位
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
-        self.renderer = ThreadPoolExecutor(1)  # 生圖與開機依序執行，期間仍能操作選單
+        self.renderer = renderer
         self.status_lock = threading.Lock()
         self.status_text = None
+        self.rooms_file = group_rooms_file(chat_id)
         saved = (
-            json.loads(ROOMS_FILE.read_text(encoding="utf-8"))
-            if ROOMS_FILE.exists()
+            json.loads(self.rooms_file.read_text(encoding="utf-8"))
+            if self.rooms_file.exists()
             else {}
         )
-        chat_id = saved.get("chat_id")
-        self.chat_id = chat_id if chat_id is not None and chat_id < 0 else None
-        self.rooms = saved.get("rooms", {}) if self.chat_id is not None else {}
+        self.rooms = saved.get("rooms", {})
+        self.initialized = saved.get(
+            "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
+        )
         self.language = saved.get("language", DEFAULT_LANGUAGE)
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
@@ -952,40 +977,24 @@ class Bot:
     def tr(self, key, **values):
         return translate(self.language, key, **values)
 
-    def set_commands(self):
-        request_json(
-            f"{self.api}/setMyCommands",
-            {
-                "scope": {"type": "all_group_chats"},
-                "commands": [
-                    {"command": command, "description": self.tr(f"{command}_command")}
-                    for command in ("start", "settings", "help")
-                ],
-            },
-        )
-
-    def allowed(self, user, chat):
-        return (
-            user.get("id") == self.user_id
-            and chat.get("is_forum")
-            and chat["id"] == self.chat_id
-        )
-
     # 房間
 
     def save_rooms(self):
-        ROOMS_FILE.write_text(
+        temporary = self.rooms_file.with_suffix(".tmp")
+        temporary.write_text(
             json.dumps(
                 {
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
                     "language": self.language,
+                    "initialized": self.initialized,
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
         )
+        temporary.replace(self.rooms_file)
 
     def open_rooms(self):
         for name, show in (
@@ -994,7 +1003,11 @@ class Bot:
             (NEGATIVE, self.show_negative),
             (TAGGER, self.show_threshold),
         ):
-            if name in self.rooms or (name == TAGGER and TAG_WORKFLOW is None):
+            if name == TAGGER and TAG_WORKFLOW is None:
+                continue
+            if name in self.rooms:
+                if name == STATUS and not self.rooms[STATUS].get("panel"):
+                    self.show_status()
                 continue
             if name == STATUS:
                 self.rooms[STATUS] = {"thread": None}  # 群組的 General，訊息不帶話題 ID
@@ -1002,32 +1015,6 @@ class Bot:
                 self.create_room(name)
             show()
             self.unpin(name)
-
-    def move_here(self, message):
-        """把房間搬到傳了 /start 的群組。"""
-        chat = message["chat"]
-        reply = {
-            **target(message),
-            "reply_parameters": {"message_id": message["message_id"]},
-        }
-        previous = self.chat_id, self.rooms
-        self.chat_id, self.rooms, self.asking = chat["id"], {}, None
-        try:
-            self.open_rooms()
-        except HTTPError as error:
-            self.chat_id, self.rooms = previous
-            self.save_rooms()
-            if error.code not in (400, 403):
-                raise
-            request_json(
-                f"{self.api}/sendMessage",
-                {
-                    **reply,
-                    "text": self.tr("topic_permission"),
-                },
-            )
-            return
-        logging.info("Moved control topics to %s", chat["type"])
 
     def create_room(self, name):
         topic = request_json(
@@ -1151,9 +1138,9 @@ class Bot:
             },
         )
 
-    def ask(self, name, problem=""):
+    def ask(self, name, user_id, problem=""):
         _, _, low, high, hint = NUMBERS[name]
-        self.asking = name
+        self.asking = name, user_id
         self.send_room(
             SETTINGS,
             {
@@ -1175,18 +1162,21 @@ class Bot:
             },
         )
 
-    def handle_settings(self, text):
-        name, self.asking = self.asking, None
-        if name is None:
+    def handle_settings(self, text, user_id):
+        if self.asking is None:
             self.show_settings()
             return
+        name, requester = self.asking
+        if requester != user_id:
+            return
+        self.asking = None
         widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
         except ValueError:
             value = None
         if value is None or not low <= value <= high:
-            self.ask(name, self.tr("bad_number"))
+            self.ask(name, user_id, self.tr("bad_number"))
             return
         workflow = load_workflow()
         set_widget(find_node(workflow, "KSampler"), widget, value)
@@ -1425,36 +1415,21 @@ class Bot:
             else None
         )
 
-    def handle_message(self, message):
-        chat = message["chat"]
-        if (
-            chat["type"] not in ("group", "supergroup")
-            or message.get("from", {}).get("id") != self.user_id
-        ):
-            return
+    def handle_message(self, message, command):
+        user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
         if not (text or image):
             return
-        command = (
-            text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else ""
-        )
         reply = {
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
         }
-        if not chat.get("is_forum"):
-            if command == "/start":
-                request_json(
-                    f"{self.api}/sendMessage",
-                    {**reply, "text": self.tr("enable_topics")},
-                )
+        if command == "/start" and self.initialized:
+            request_json(
+                f"{self.api}/sendMessage",
+                {**reply, "text": self.tr("already_started")},
+            )
             return
-        if chat["id"] != self.chat_id:
-            if command != "/start":
-                return
-            self.move_here(message)
-            if chat["id"] != self.chat_id:
-                return
         room = self.room_of(message)
         if room == SETTINGS:
             self.remember(message["message_id"])
@@ -1477,7 +1452,18 @@ class Bot:
             elif command:
                 fields = {"text": self.tr("help")}
                 if command == "/start":
-                    self.open_rooms()
+                    try:
+                        self.open_rooms()
+                    except HTTPError as error:
+                        if error.code not in (400, 403):
+                            raise
+                        request_json(
+                            f"{self.api}/sendMessage",
+                            {**reply, "text": self.tr("topic_permission")},
+                        )
+                        return
+                    self.initialized = True
+                    self.save_rooms()
                     heading, keyboard = self.language_view()
                     fields = {
                         "text": heading,
@@ -1499,7 +1485,7 @@ class Bot:
                 if room == SETTINGS:
                     self.remember(sent["message_id"])
             elif room == SETTINGS:
-                self.handle_settings(text)
+                self.handle_settings(text, user_id)
             elif room == NEGATIVE:
                 self.handle_negative(text)
             elif room == TAGGER and TAG_WORKFLOW is not None:
@@ -1522,24 +1508,28 @@ class Bot:
             )
 
     def handle_callback(self, query):
-        message = query.get("message")
-        if not message or not self.allowed(query["from"], message["chat"]):
-            return
+        message = query["message"]
+        data = query.get("data", "")
         try:
             request_json(
                 f"{self.api}/answerCallbackQuery", {"callback_query_id": query["id"]}
             )
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
+        keyboard = message.get("reply_markup", {}).get("inline_keyboard", [])
+        if not any(
+            button.get("callback_data") == data for row in keyboard for button in row
+        ):
+            return
         if self.room_of(message) == SETTINGS:
             self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
-        action, _, value = query.get("data", "").partition(":")
+        action, _, value = data.partition(":")
         if action in ("original", "again", "again4", "hires"):
             self.handle_image(action, message, output_file(value))
         elif action == "cancel":
             self.cancel(message["message_id"])
         elif action == "ask" and value in NUMBERS:
-            self.ask(value)
+            self.ask(value, query["from"]["id"])
         elif action == "negative":
             self.show_negative()
         elif action == "threshold" and TAG_WORKFLOW is not None and value in THRESHOLDS:
@@ -1567,7 +1557,7 @@ class Bot:
             )
             if changed:
                 try:
-                    self.set_commands()
+                    set_commands(self.api, self.language, self.chat_id)
                 except OSError as error:
                     logging.warning(
                         "Could not update Telegram commands (%s)", type(error).__name__
@@ -1613,17 +1603,61 @@ class Bot:
             )
 
 
+def handle_update(update, groups, create_group, api, username):
+    if "message" in update:
+        message = update["message"]
+        chat = message["chat"]
+        if chat["type"] not in ("group", "supergroup"):
+            return
+        text = message.get("text", "").strip()
+        command, _, addressed = (
+            text.split(maxsplit=1)[0].partition("@")
+            if text.startswith("/")
+            else ("", "", "")
+        )
+        if addressed and addressed.casefold() != username.casefold():
+            return
+        if not chat.get("is_forum"):
+            if command == "/start":
+                request_json(
+                    f"{api}/sendMessage",
+                    {
+                        **target(message),
+                        "reply_parameters": {"message_id": message["message_id"]},
+                        "text": translate(DEFAULT_LANGUAGE, "enable_topics"),
+                    },
+                )
+            return
+        chat_id = chat["id"]
+        group = groups.get(chat_id)
+        if group is None:
+            if command != "/start":
+                return
+            group = create_group(chat_id)
+        group.handle_message(message, command)
+        if group.rooms:
+            groups[chat_id] = group
+        return True
+    elif "callback_query" in update:
+        query = update["callback_query"]
+        message = query.get("message")
+        if message and message["chat"].get("is_forum"):
+            group = groups.get(message["chat"]["id"])
+            if group is not None:
+                group.handle_callback(query)
+                return True
+
+
 def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
-        user_id = int(os.environ["TELEGRAM_USER_ID"])
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
     except (KeyError, ValueError):
         raise SystemExit(
-            "Set TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID and COMFY_IDLE_MINUTES in .env."
+            "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
     if not os.environ.get("COMFYUI_DIR") or not (COMFY_DIR / "main.py").is_file():
         raise SystemExit("Set COMFYUI_DIR in .env to your ComfyUI checkout.")
@@ -1636,7 +1670,23 @@ def main():
     if TAG_WORKFLOW is not None and not TAG_WORKFLOW.is_file():
         raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
     api = f"https://api.telegram.org/bot{token}"
-    bot = Bot(api, user_id, idle)
+    renderer = ThreadPoolExecutor(1)
+
+    def create_group(chat_id):
+        return Bot(api, chat_id, idle, renderer)
+
+    if ROOMS_FILE.exists():
+        chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
+        if (
+            isinstance(chat_id, int)
+            and chat_id < 0
+            and not group_rooms_file(chat_id).exists()
+        ):
+            ROOMS_FILE.rename(group_rooms_file(chat_id))
+    groups = {}
+    for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
+        chat_id = int(path.stem.removeprefix("rooms."))
+        groups[chat_id] = create_group(chat_id)
     offset = 0
     online = False
     stopping = threading.Event()
@@ -1644,7 +1694,7 @@ def main():
     while True:
         if stopping.is_set():
             logging.info("Shutting down with %s jobs remaining", idle.pending())
-            bot.renderer.shutdown(wait=True)
+            renderer.shutdown(wait=True)
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
                 request_json(
                     f"{api}/getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -1654,7 +1704,13 @@ def main():
         try:
             idle.check()
             if online:
-                bot.refresh_status()
+                for group in groups.values():
+                    try:
+                        group.refresh_status()
+                    except OSError as error:
+                        logging.warning(
+                            "Could not refresh group status (%s)", type(error).__name__
+                        )
         except (OSError, RuntimeError, ValueError) as error:
             logging.error("Could not check ComfyUI or update status: %s", error)
         try:
@@ -1662,7 +1718,7 @@ def main():
                 profile = request_json(f"{api}/getMe", {})["result"]
                 if request_json(f"{api}/getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
-                bot.set_commands()
+                set_commands(api)
                 request_json(f"{api}/deleteMyCommands", {})
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
@@ -1691,10 +1747,10 @@ def main():
             continue
         for update in updates:
             try:
-                if "message" in update:
-                    bot.handle_message(update["message"])
-                elif "callback_query" in update:
-                    bot.handle_callback(update["callback_query"])
+                if handle_update(
+                    update, groups, create_group, api, profile["username"]
+                ):
+                    idle.extend()
             except HTTPError as error:
                 logging.error("Could not reply on Telegram (HTTP %s)", error.code)
             except (KeyError, IndexError, OSError, TypeError, ValueError) as error:
@@ -1702,7 +1758,6 @@ def main():
                     "Could not handle Telegram update (%s)", type(error).__name__
                 )
             offset = update["update_id"] + 1
-            idle.extend()
 
 
 if __name__ == "__main__":

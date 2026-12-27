@@ -6,7 +6,7 @@ Run your local ComfyUI image workflow from Telegram. Send a prompt in a topic, f
 
 - Change the checkpoint, sampler, steps, CFG, resolution, and upscale factor from Telegram.
 - Cancel a job, generate more variations, or download the original PNG.
-- Use a Telegram group with Topics enabled. One authorized account controls the bot.
+- Members of any group with Topics enabled can use the bot once it has been added to that group.
 
 ## Quick start
 
@@ -19,13 +19,15 @@ uv export --locked --no-dev --no-emit-project | uv pip install --python "$(comma
 cp .env.example .env
 ```
 
-In `.env`, set `COMFYUI_DIR` to the absolute path to your ComfyUI checkout, `TELEGRAM_BOT_TOKEN` to your bot token, and `TELEGRAM_USER_ID` to your numeric Telegram user ID.
+In `.env`, set `COMFYUI_DIR` to the absolute path to your ComfyUI checkout and `TELEGRAM_BOT_TOKEN` to your bot token.
 
 ```sh
 python bot.py
 ```
 
-Enable Topics in your group and add the bot as an admin with permission to manage topics. In General, send `/start@YourBotUsername` from the authorized account and pick a language. Use `/settings` to select your installed checkpoint. Create a topic in the group and send a prompt there.
+Enable Topics in your group and add the bot as an admin with permission to manage topics. In General, send `/start@YourBotUsername` and pick a language. Use `/settings` to select your installed checkpoint. Create a topic in the group and send a prompt there.
+
+`/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics. All groups share the configured workflow, generation queue, and ComfyUI power controls.
 
 ## Workflows
 

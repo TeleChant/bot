@@ -8,5 +8,7 @@ __pycache__/
 *.log
 *.pid
 rooms.json
+rooms.*.json
+rooms.*.tmp
 *.local.json
 .DS_Store

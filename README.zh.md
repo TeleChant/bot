@@ -6,7 +6,7 @@
 
 - 直接在 Telegram 調整模型、取樣器、步數、CFG、解析度與放大倍率。
 - 可取消工作、再生幾張變化圖，或下載原尺寸 PNG。
-- 在啟用話題的 Telegram 群組使用。只有指定的帳號能操作 Bot。
+- 將 Bot 加入啟用話題的 Telegram 群組後，群組成員都能使用。
 
 ## 快速開始
 
@@ -19,13 +19,15 @@ uv export --locked --no-dev --no-emit-project | uv pip install --python "$(comma
 cp .env.example .env
 ```
 
-在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）、`TELEGRAM_BOT_TOKEN`（Bot token）和 `TELEGRAM_USER_ID`（你的 Telegram 數字帳號 ID）。
+在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）和 `TELEGRAM_BOT_TOKEN`（Bot token）。
 
 ```sh
 python bot.py
 ```
 
-在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。用指定帳號在 General 傳送 `/start@YourBotUsername` 並選擇語言。用 `/settings` 選擇已安裝的模型，再建立一個群組話題並傳送提示詞。
+在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。在 General 傳送 `/start@YourBotUsername` 並選擇語言。用 `/settings` 選擇已安裝的模型，再建立一個群組話題並傳送提示詞。
+
+`/start` 每個群組只需執行一次。各群組有自己的控制話題，用 `/settings` 即可變更語言。所有群組共用設定中的工作流、生成佇列和 ComfyUI 開關。
 
 ## 工作流
 
