@@ -37,7 +37,23 @@ Telegram グループでトピックを有効にし、Bot を管理者にして�
 
 TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。起動オプションは `COMFY_LAUNCH_ARGS` で指定できます。返信画像は Telegram に送信されます。
 
-`COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。画像タグ付けはオプションで、対応する `WDTagger` ノードと `COMFY_TAG_WORKFLOW` に指定したワークフローが必要です。
+`COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。
+
+### 画像からテキスト
+
+[画像からテキストに変換するワークフロー](examples/image-to-text.json)は同梱の WDTagger ノードを使います。ComfyUI の Python 環境を有効にして、TeleComfy のディレクトリで実行してください。
+
+```sh
+COMFYUI_DIR=/path/to/ComfyUI
+uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
+ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
+mkdir -p "$COMFYUI_DIR/models/wd_tagger"
+cp examples/image-to-text.json tagger.local.json
+```
+
+[SmilingWolf の WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）から `model.safetensors` と `selected_tags.csv` をダウンロードし、`ComfyUI/models/wd_tagger/` にそれぞれ `wd-eva02-large-tagger-v3.safetensors` と `wd-eva02-large-tagger-v3.csv` として保存します。
+
+ComfyUI を再起動してノードを読み込み、ワークフローを開いて画像を選びます。Telegram で使う場合は `.env` の `COMFY_TAG_WORKFLOW` に `tagger.local.json` の絶対パスを指定して TeleComfy を再起動します。既存グループでは `/settings` で `wd tagger` トピックを作り、画像を送るとタグが返ります。
 
 ## 開発
 

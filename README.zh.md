@@ -37,7 +37,23 @@ python bot.py
 
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。Bot 可啟動已停止的 ComfyUI，也可在閒置時關閉由 CLI 管理的執行個體。啟動參數可用 `COMFY_LAUNCH_ARGS` 設定。Bot 回覆的圖片會傳到 Telegram。
 
-將 `COMFY_UPSCALE_MODEL` 設為已安裝的放大模型檔名，即可啟用高清重繪按鈕。圖片標籤為選用功能，需要相容的 `WDTagger` 節點，以及透過 `COMFY_TAG_WORKFLOW` 指定的工作流。
+將 `COMFY_UPSCALE_MODEL` 設為已安裝的放大模型檔名，即可啟用高清重繪按鈕。
+
+### 圖片轉文字
+
+[圖片轉文字工作流](examples/image-to-text.json)搭配隨專案提供的 WDTagger 節點。請啟用 ComfyUI 的 Python 環境，並在 TeleComfy 目錄執行下列指令。
+
+```sh
+COMFYUI_DIR=/path/to/ComfyUI
+uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
+ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
+mkdir -p "$COMFYUI_DIR/models/wd_tagger"
+cp examples/image-to-text.json tagger.local.json
+```
+
+從 [SmilingWolf 的 WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）下載 `model.safetensors` 和 `selected_tags.csv`。將兩個檔案放進 `ComfyUI/models/wd_tagger/`，分別命名為 `wd-eva02-large-tagger-v3.safetensors` 和 `wd-eva02-large-tagger-v3.csv`。
+
+重新啟動 ComfyUI 載入節點，就能開啟工作流並選擇圖片。若要從 Telegram 使用，把 `.env` 的 `COMFY_TAG_WORKFLOW` 設為 `tagger.local.json` 的絕對路徑，再重新啟動 TeleComfy。既有群組可用 `/settings` 建立 `wd tagger` 話題，然後傳圖片取得標籤。
 
 ## 開發
 

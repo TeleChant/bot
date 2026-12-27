@@ -475,7 +475,7 @@ def get_threshold():
 
 
 def describe(data, progress):
-    """圖片轉提示詞，節點在 custom_nodes/wd_tagger。"""
+    """Generate image tags using the optional WDTagger node."""
     with tempfile.NamedTemporaryFile(
         dir=INPUT, prefix="telegram-", suffix=".png"
     ) as file:
@@ -1451,7 +1451,11 @@ class Bot:
                     self.queue_job(reply, self.describe_and_reply, image)
             elif command:
                 fields = {"text": self.tr("help")}
-                if command == "/start":
+                if command == "/start" or (
+                    command == "/settings"
+                    and TAG_WORKFLOW is not None
+                    and TAGGER not in self.rooms
+                ):
                     try:
                         self.open_rooms()
                     except HTTPError as error:
@@ -1462,6 +1466,7 @@ class Bot:
                             {**reply, "text": self.tr("topic_permission")},
                         )
                         return
+                if command == "/start":
                     self.initialized = True
                     self.save_rooms()
                     heading, keyboard = self.language_view()

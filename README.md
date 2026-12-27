@@ -37,7 +37,23 @@ Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the examp
 
 TeleComfy uses [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) to run the workflow on the local ComfyUI server at `127.0.0.1:8188`. It can start a stopped server and stop a CLI-managed server after the configured idle period. Use `COMFY_LAUNCH_ARGS` to set launch options. Telegram receives the images the bot sends.
 
-Set `COMFY_UPSCALE_MODEL` to an installed upscaler filename for the high-resolution redraw button. Image tagging is optional and requires a compatible `WDTagger` node and a saved workflow specified by `COMFY_TAG_WORKFLOW`.
+Set `COMFY_UPSCALE_MODEL` to an installed upscaler filename for the high-resolution redraw button.
+
+### Image to text
+
+Use the [image-to-text workflow](examples/image-to-text.json) with the included WDTagger custom node. Run these commands from the TeleComfy checkout with the ComfyUI Python environment active.
+
+```sh
+COMFYUI_DIR=/path/to/ComfyUI
+uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
+ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
+mkdir -p "$COMFYUI_DIR/models/wd_tagger"
+cp examples/image-to-text.json tagger.local.json
+```
+
+Download `model.safetensors` and `selected_tags.csv` from [SmilingWolf’s WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main) (Apache 2.0). Save them in `ComfyUI/models/wd_tagger/` as `wd-eva02-large-tagger-v3.safetensors` and `wd-eva02-large-tagger-v3.csv`, respectively.
+
+Restart ComfyUI to load the node. In ComfyUI, open the workflow and choose an image. For Telegram, set `COMFY_TAG_WORKFLOW` in `.env` to the absolute path of `tagger.local.json` and restart TeleComfy. Use `/settings` to create the `wd tagger` topic in an existing group, then send an image there to get its tags.
 
 ## Development
 
