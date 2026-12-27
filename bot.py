@@ -538,7 +538,9 @@ def apply_forced_prompts(workflow, forced_prompts):
             for sampler in samplers:
                 node = prompt_node(workflow, side, sampler)
                 nodes[str(node["id"])] = node
-            base = workflow.setdefault("extra", {}).setdefault(BASE_PROMPT, {})
+            if workflow.get("extra") is None:
+                workflow["extra"] = {}
+            base = workflow["extra"].setdefault(BASE_PROMPT, {})
             for node_id, node in nodes.items():
                 text = get_widget(node, "text")
                 base[node_id] = text
