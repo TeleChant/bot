@@ -242,6 +242,69 @@ class GroupNegativeTest(unittest.TestCase):
             new.generation_settings["size"], bot.workflow_size(bot.load_workflow())
         )
 
+    def test_start_retries_activation_after_defaults_fail_to_save(self):
+        chat_id = -104
+        replace = Path.replace
+
+        def fail_activation(temporary, target):
+            pending = json.loads(temporary.read_text(encoding="utf-8"))
+            if pending["generation_settings"]:
+                raise PermissionError("Could not save defaults")
+            return replace(temporary, target)
+
+        with patch.object(Path, "replace", fail_activation):
+            self.update(chat_id, self.image_topic, text="/start")
+
+        group = self.groups[chat_id]
+        self.assertFalse(group.initialized)
+        self.assertEqual(group.generation_settings, {})
+        saved = self.open_group(chat_id)
+        self.assertFalse(saved.initialized)
+        self.assertEqual(saved.generation_settings, {})
+        rooms = {name: room["thread"] for name, room in saved.rooms.items()}
+        self.assertIn(bot.SETTINGS, rooms)
+        self.assertIn(bot.NEGATIVE, rooms)
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], group.tr("settings_save_failed")
+        )
+        self.jobs.reset_mock()
+        self.update(chat_id, self.image_topic, text="prompt before initialization")
+        self.update(chat_id, rooms[bot.SETTINGS], callback="sampler:heun")
+        self.jobs.assert_not_called()
+        self.assertEqual(self.open_group(chat_id).generation_settings, {})
+
+        self.groups[chat_id] = saved
+        self.update(chat_id, self.image_topic, text="/start")
+        activated = self.open_group(chat_id)
+        self.assertTrue(activated.initialized)
+        self.assertEqual(activated.default_negative, "shared baseline")
+        self.assertEqual(activated.generation_settings["tag_threshold"], 0.35)
+        self.assertEqual(
+            {name: room["thread"] for name, room in activated.rooms.items()}, rooms
+        )
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], group.tr("choose_language")
+        )
+        source = bot.load_workflow()
+        bot.set_widget(bot.prompt_node(source, "negative"), "text", "edited template")
+        bot.set_widget(bot.find_node(source, "KSampler"), "steps", 99)
+        self.template.write_text(json.dumps(source), encoding="utf-8")
+        self.groups[chat_id] = activated = self.open_group(chat_id)
+        activated.initialize_generation_settings()
+        self.update(chat_id, self.image_topic, text="prompt after initialization")
+        _, _, workflow = self.jobs.call_args.args
+        for sampler in (
+            bot.find_node(workflow, "KSampler"),
+            bot.hires_node(workflow, bot.HIRES_SAMPLER),
+        ):
+            prompt = bot.prompt_node(workflow, "negative", sampler)
+            self.assertEqual(bot.get_widget(prompt, "text"), "shared baseline")
+        self.assertEqual(
+            bot.get_widget(bot.find_node(workflow, "KSampler"), "steps"),
+            activated.generation_settings["steps"],
+        )
+        self.assertNotEqual(activated.generation_settings["steps"], 99)
+
     def test_upgrade_keeps_effective_named_model_when_tagger_cannot_be_read(self):
         first = self.groups[-101]
         workflow = bot.load_workflow()

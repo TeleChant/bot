@@ -1230,6 +1230,7 @@ class Bot:
         forced_prompts=None,
         default_negative=None,
         generation_settings=None,
+        initialized=None,
     ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
@@ -1239,6 +1240,8 @@ class Bot:
             default_negative = self.default_negative
         if generation_settings is None:
             generation_settings = self.generation_settings
+        if initialized is None:
+            initialized = self.initialized
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -1250,7 +1253,7 @@ class Bot:
                     "default_negative": default_negative,
                     "generation_settings": generation_settings,
                     "language": self.language,
-                    "initialized": self.initialized,
+                    "initialized": initialized,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1386,7 +1389,7 @@ class Bot:
 
     # settings 房間
 
-    def initialize_generation_settings(self):
+    def initialize_generation_settings(self, *, activate=False):
         settings = self.generation_settings.copy()
         negative = self.default_negative
         try:
@@ -1419,11 +1422,16 @@ class Bot:
                         type(error).__name__,
                     )
             if (
-                settings == self.generation_settings
+                not activate
+                and settings == self.generation_settings
                 and negative == self.default_negative
             ):
-                return
-            self.save_rooms(generation_settings=settings, default_negative=negative)
+                return True
+            self.save_rooms(
+                generation_settings=settings,
+                default_negative=negative,
+                initialized=True if activate else None,
+            )
         except (
             OSError,
             KeyError,
@@ -1437,9 +1445,12 @@ class Bot:
                 self.chat_id,
                 type(error).__name__,
             )
-            return
+            return False
         self.generation_settings = settings
         self.default_negative = negative
+        if activate:
+            self.initialized = True
+        return True
 
     def generation_workflow(self):
         workflow = load_workflow()
@@ -1937,9 +1948,12 @@ class Bot:
                         )
                         return
                 if command == "/start":
-                    self.initialized = True
-                    self.save_rooms()
-                    self.initialize_generation_settings()
+                    if not self.initialize_generation_settings(activate=True):
+                        request_json(
+                            f"{self.api}/sendMessage",
+                            {**reply, "text": self.tr("settings_save_failed")},
+                        )
+                        return
                     heading, keyboard = self.language_view()
                     fields = {
                         "text": heading,
@@ -2272,6 +2286,8 @@ def handle_update(update, groups, create_group, api, username):
             if command != "/start":
                 return
             group = create_group(chat_id)
+        if not group.initialized and command != "/start":
+            return
         chat_only = message.get("message_thread_id") in group.chat_only_topics
         if command in ("/chat_on", "/chat_off"):
             mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
@@ -2289,7 +2305,7 @@ def handle_update(update, groups, create_group, api, username):
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
-            if group is None:
+            if group is None or not group.initialized:
                 return
             if message.get("message_thread_id") in group.chat_only_topics or (
                 message.get("date") == 0 and group.chat_only_topics
