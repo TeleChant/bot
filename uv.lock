@@ -1811,7 +1811,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "comfy-cli", specifier = ">=1.18.0" },
+    { name = "comfy-cli", specifier = ">=1.33.0" },
     { name = "pillow", specifier = ">=10" },
     { name = "python-dotenv", specifier = ">=1" },
 ]
