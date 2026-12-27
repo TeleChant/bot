@@ -10,6 +10,7 @@
   "chat_custom_topic": "Use /chat in a custom topic.",
   "chat_enabled": "Chat-only mode is on. The bot only responds to /chat off from a group administrator.",
   "chat_disabled": "Chat-only mode is off. Send prompts or images here to use the bot again.",
+  "chat_save_failed": "Could not save chat-only mode. The current mode is unchanged.",
   "chat_usage": "Use /chat to enable chat-only mode or /chat off to disable it.",
   "help_command": "Show help",
   "help": "Send a prompt in a topic you created and the bot replies there with the generated images. Send an image to get its prompt.\nButtons below photos let you generate more, upscale, or get the original. You can cancel from the progress message.\n\n/settings opens model, sampler, resolution, image count, and language settings.\nbot status (General) shows ComfyUI status and power controls.\nnegative edits the negative prompt. wd tagger adjusts the tagging threshold.",
