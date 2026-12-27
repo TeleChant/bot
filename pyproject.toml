@@ -1,0 +1,18 @@
+[project]
+name = "telecomfy"
+version = "0.1.0"
+description = "Run local ComfyUI image workflows from Telegram."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "comfy-cli>=1.18.0",
+    "pillow>=10",
+    "python-dotenv>=1",
+]
+
+[dependency-groups]
+dev = [
+    "black>=26.10.1,<27",
+    "pre-commit>=4",
+]

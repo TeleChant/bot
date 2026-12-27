@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 
-
 DEFAULT_LANGUAGE = "en"
 LOCALES_DIR = Path(__file__).with_name("locales")
 CATALOGS = {

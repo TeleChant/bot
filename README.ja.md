@@ -10,16 +10,16 @@ Telegram からローカルの ComfyUI で画像を生成できます。トピ�
 
 ## クイックスタート
 
-動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、`models/checkpoints/` に配置した対応チェックポイント、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
+動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、`models/checkpoints/` に配置した対応チェックポイント、[uv](https://docs.astral.sh/uv/getting-started/installation/)、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-python -m pip install -r requirements.txt
+uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
 cp .env.example .env
 ```
 
-pip の入っていない uv 環境では、環境を有効にした状態で `uv pip install -r requirements.txt` を実行してください。`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークン、`TELEGRAM_USER_ID` に自分の Telegram ユーザー ID（数値）を設定します。
+`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークン、`TELEGRAM_USER_ID` に自分の Telegram ユーザー ID（数値）を設定します。
 
 ```sh
 python bot.py
@@ -34,6 +34,15 @@ Telegram グループでトピックを有効にし、Bot を管理者にして�
 TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。起動オプションは `COMFY_LAUNCH_ARGS` で指定できます。返信画像は Telegram に送信されます。
 
 `COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。画像タグ付けはオプションで、対応する `WDTagger` ノードと `COMFY_TAG_WORKFLOW` に指定したワークフローが必要です。
+
+## 開発
+
+```sh
+uv run --locked pre-commit install
+uv run --locked pre-commit run --all-files
+```
+
+フックは `uv.lock` で固定されたバージョンの Black を使って Python ファイルを整形します。
 
 ## ライセンス
 

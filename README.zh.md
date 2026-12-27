@@ -10,16 +10,16 @@
 
 ## 快速開始
 
-準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、放在 `models/checkpoints/` 的相容模型，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
+準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、放在 `models/checkpoints/` 的相容模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-python -m pip install -r requirements.txt
+uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
 cp .env.example .env
 ```
 
-若 uv 環境未安裝 pip，啟用環境後可改用 `uv pip install -r requirements.txt`。在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）、`TELEGRAM_BOT_TOKEN`（Bot token）和 `TELEGRAM_USER_ID`（你的 Telegram 數字帳號 ID）。
+在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）、`TELEGRAM_BOT_TOKEN`（Bot token）和 `TELEGRAM_USER_ID`（你的 Telegram 數字帳號 ID）。
 
 ```sh
 python bot.py
@@ -34,6 +34,15 @@ python bot.py
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。Bot 可啟動已停止的 ComfyUI，也可在閒置時關閉由 CLI 管理的執行個體。啟動參數可用 `COMFY_LAUNCH_ARGS` 設定。Bot 回覆的圖片會傳到 Telegram。
 
 將 `COMFY_UPSCALE_MODEL` 設為已安裝的放大模型檔名，即可啟用高清重繪按鈕。圖片標籤為選用功能，需要相容的 `WDTagger` 節點，以及透過 `COMFY_TAG_WORKFLOW` 指定的工作流。
+
+## 開發
+
+```sh
+uv run --locked pre-commit install
+uv run --locked pre-commit run --all-files
+```
+
+Hook 會使用 `uv.lock` 鎖定的 Black 版本格式化 Python 檔案。
 
 ## 授權
 
