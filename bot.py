@@ -1288,6 +1288,7 @@ class TuneDraft:
     values: dict
     batch: bool
     revision: int = 0
+    issued_revision: int = 0
     page: str = "main"
     option_page: int = 0
     template: dict | None = None
@@ -1304,6 +1305,7 @@ class TunePanels:
     def __init__(self, group):
         self.group = group
         self.drafts = {}
+        self.pending_edits = {}
         self.opening_triggers = set()
         self.requests = deque()
         self.not_before = 0
@@ -1382,6 +1384,11 @@ class TunePanels:
             token: draft
             for token, draft in self.drafts.items()
             if self.group.topic_sessions.usable(draft.route)
+        }
+        self.pending_edits = {
+            token: draft
+            for token, draft in self.pending_edits.items()
+            if token in self.drafts
         }
 
     def current(self, token, revision):
@@ -1687,16 +1694,52 @@ class TunePanels:
         names, _ = all_samplers()
         return {f"{crc32(name.encode()):08x}": name for name in names}
 
-    def edit(self, token, draft):
-        revision = draft.revision
+    def panel_edit(self, token, draft):
+        return {
+            "chat_id": self.group.chat_id,
+            "message_id": draft.route.panel,
+            **self.view(token, draft),
+        }
+
+    def restore_panel(self, token, draft):
+        fields = self.panel_edit(token, draft)
+        fields["text"] = self.tr("tune_panel_retry") + "\n\n" + fields["text"]
         self.request(
             "editMessageText",
-            {
-                "chat_id": self.group.chat_id,
-                "message_id": draft.route.panel,
-                **self.view(token, draft),
-            },
-            valid=lambda: self.current(token, revision),
+            fields,
+            valid=lambda: self.current(token, draft.revision)
+            and token not in self.pending_edits,
+        )
+
+    def publish(self, token, candidate, *, on_success=None):
+        visible = self.drafts[token]
+        visible.issued_revision += 1
+        candidate.revision = candidate.issued_revision = visible.issued_revision
+        fields = self.panel_edit(token, candidate)
+        self.pending_edits[token] = candidate
+
+        def pending():
+            return self.pending_edits.get(token) is candidate and self.current(
+                token, visible.revision
+            )
+
+        def failed():
+            if self.pending_edits.get(token) is candidate:
+                del self.pending_edits[token]
+                if self.current(token, visible.revision):
+                    self.restore_panel(token, visible)
+
+        def delivered(result):
+            if not result or not pending():
+                failed()
+                return
+            del self.pending_edits[token]
+            self.drafts[token] = candidate
+            if on_success is not None:
+                on_success()
+
+        self.request(
+            "editMessageText", fields, valid=pending, success=delivered, failure=failed
         )
 
     def ask(self, token, draft, user, field):
@@ -1719,7 +1762,8 @@ class TunePanels:
                 "parse_mode": "HTML",
                 "reply_markup": {"force_reply": True, "selective": True},
             },
-            valid=lambda: self.current(token, revision),
+            valid=lambda: self.current(token, revision)
+            and token not in self.pending_edits,
             success=delivered,
         )
 
@@ -1821,7 +1865,6 @@ class TunePanels:
         if (
             draft is None
             or draft.route is not session
-            or draft.revision != self.parse_revision(revision)
             or draft.route.owner != user.get("id")
             or draft.route.panel != message["message_id"]
             or not self.own_message(message)
@@ -1833,6 +1876,15 @@ class TunePanels:
             or not self.group.is_generation_topic(draft.route.source)
         ):
             self.answer(query, "tune_stale")
+            return
+        version = self.parse_revision(revision)
+        if token in self.pending_edits:
+            self.answer(query, "tune_panel_retry")
+            return
+        if version != draft.revision:
+            self.answer(query, "tune_stale")
+            if version is not None and version > draft.revision:
+                self.restore_panel(token, draft)
             return
 
         action, _, argument = operation.partition(":")
@@ -1925,13 +1977,17 @@ class TunePanels:
         if not self.group.topic_sessions.record_activity(draft.route):
             self.answer(query, "tune_stale")
             return
-        draft.revision += 1
         draft.prompt_id = draft.field = None
-        self.drafts[token] = draft
         self.answer(query)
-        self.edit(token, draft)
-        if action == "ask":
-            self.ask(token, draft, user, argument)
+        self.publish(
+            token,
+            draft,
+            on_success=(
+                (lambda: self.ask(token, draft, user, argument))
+                if action == "ask"
+                else None
+            ),
+        )
 
     @staticmethod
     def parse_revision(text):
@@ -1959,6 +2015,9 @@ class TunePanels:
             ):
                 self.send(reply, "tune_stale")
                 return True
+            if token in self.pending_edits:
+                self.send(reply, "tune_panel_retry")
+                return True
             value = parse_input(draft.field, text)
             if value is None:
                 self.send(reply, "tune_hint_" + draft.field)
@@ -1966,11 +2025,14 @@ class TunePanels:
             if not self.group.topic_sessions.record_activity(draft.route):
                 self.send(reply, "tune_stale")
                 return True
-            draft.values[draft.field] = value
-            draft.prompt_id = draft.field = None
-            draft.page = "main"
-            draft.revision += 1
-            self.edit(token, draft)
+            candidate = replace(
+                draft,
+                values={**draft.values, draft.field: value},
+                prompt_id=None,
+                field=None,
+                page="main",
+            )
+            self.publish(token, candidate)
             return True
         heading = original.get("text", "").partition("\n")[0]
         if any(heading == translate(language, "tune_input") for language in LANGUAGES):

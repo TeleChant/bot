@@ -83,6 +83,8 @@ class TuningTest(unittest.TestCase):
         self.next_thread = {self.chat: 300, self.other_chat: 300}
         self.fail_send = False
         self.fail_entry = False
+        self.edit_errors = []
+        self.unconfirmed_panel = None
         self.deliveries, self.messages = [], {}
         self.panels = []
         self.deletions, self.deleted_topics = [], []
@@ -144,13 +146,24 @@ class TuningTest(unittest.TestCase):
                 self.panels.append(message)
             return {"result": {"message_id": self.next_id}}
         if action == "editMessageText":
+            error = self.edit_errors.pop(0) if self.edit_errors else None
+            if error is not None and not error[1]:
+                raise self.edit_error(url, error[0])
             original = self.messages[args["message_id"]]
             self.messages[args["message_id"]] = {
                 **original,
                 "text": args["text"],
                 "reply_markup": args["reply_markup"],
             }
+            if error is not None:
+                self.unconfirmed_panel = self.messages[args["message_id"]]
+                raise self.edit_error(url, error[0])
         return {"result": True}
+
+    @staticmethod
+    def edit_error(url, code):
+        payload = json.dumps({"parameters": {"retry_after": 60}}).encode()
+        return HTTPError(url, code, "edit failed", {}, io.BytesIO(payload))
 
     def message(self, chat, thread, msg_id, user):
         return {
@@ -604,6 +617,83 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(registry.sessions[workspace].state, "waiting")
         self.assertEqual(self.deliveries[-1]["message_thread_id"], self.topic)
         self.assertEqual(self.deleted_topics, [])
+
+    def test_failed_menu_edit_leaves_the_visible_panel_usable(self):
+        self.write_png("source.png", graph())
+        self.button(self.source("source.png"), "tune:")
+        panel = self.panels[-1]
+        panel_id = panel["message_id"]
+        self.edit_errors = [(502, False)]
+        self.press(panel_id, "menu:seed")
+        self.assertIn(
+            self.groups[self.chat].tr("tune_panel_retry"),
+            self.messages[panel_id]["text"],
+        )
+        self.assertEqual(self.messages[panel_id]["reply_markup"], panel["reply_markup"])
+        self.button(panel, ":cancel")
+        session = self.groups[self.chat].topic_sessions.sessions[
+            panel["message_thread_id"]
+        ]
+        self.assertEqual(session.state, "closing")
+        self.jobs.assert_not_called()
+
+    def test_failed_input_edit_cannot_submit_unconfirmed_values_or_reuse_revision(self):
+        self.write_png("source.png", graph())
+        self.button(self.source("source.png"), "tune:")
+        panel_id = self.panels[-1]["message_id"]
+        self.press(panel_id, "ask:steps")
+        prompt = self.deliveries[-1]
+        original = self.messages[panel_id]
+        self.edit_errors = [
+            (502, True)
+        ]  # the server showed the edit but its response failed
+        self.reply(prompt, "41")
+        uncertain = self.unconfirmed_panel
+        self.assertIn("Steps: 41", uncertain["text"])
+        self.assertIn("Steps: 25", self.messages[panel_id]["text"])
+        self.assertEqual(
+            original["reply_markup"], self.messages[panel_id]["reply_markup"]
+        )
+        self.button(uncertain, ":submit")
+        self.jobs.assert_not_called()
+        self.reply(prompt, "42")
+        self.assertIn("Steps: 42", self.messages[panel_id]["text"])
+        self.button(uncertain, ":submit")
+        self.button(original, ":submit")
+        self.jobs.assert_not_called()
+        visible = self.messages[panel_id]
+        self.button(visible, ":submit")
+        self.button(visible, ":submit")
+        self.assertEqual(self.jobs.call_count, 1)
+        self.assertEqual(self.jobs.call_args.args[2]["6"]["inputs"]["steps"], 42)
+
+    def test_exhausted_429_edits_restore_previous_panel_without_submitting_hidden_values(
+        self,
+    ):
+        self.write_png("source.png", graph())
+        self.button(self.source("source.png"), "tune:")
+        panel_id = self.panels[-1]["message_id"]
+        self.press(panel_id, "ask:steps")
+        old_panel = self.messages[panel_id]
+        self.edit_errors = [(429, False)] * 4
+        self.reply(self.deliveries[-1], "41")
+        tuning = self.groups[self.chat].tuning
+        self.button(old_panel, ":submit")
+        self.jobs.assert_not_called()
+        for _ in range(4):
+            self.now.return_value += 60
+            self.clock.return_value += 60
+            tuning.pump()
+        self.assertEqual(self.edit_errors, [])
+        self.assertEqual(tuning.pending_edits, {})
+        self.assertEqual(
+            self.messages[panel_id]["reply_markup"], old_panel["reply_markup"]
+        )
+        self.assertIn("Steps: 25", self.messages[panel_id]["text"])
+        self.button(old_panel, ":submit")
+        self.button(old_panel, ":submit")
+        self.assertEqual(self.jobs.call_count, 1)
+        self.assertEqual(self.jobs.call_args.args[2]["6"]["inputs"]["steps"], 25)
 
     def test_source_card_stays_original_and_cleanup_never_targets_photo_or_command(
         self,

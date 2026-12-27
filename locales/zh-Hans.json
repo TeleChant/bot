@@ -139,6 +139,7 @@
   "tune_source": "请在原生图话题回复本 Bot 生成的图片。",
   "tune_selected_missing": "此任务所需的来源原图已不存在。",
   "tune_input": "微调输入",
+  "tune_panel_retry": "面板尚未更新，请稍后重试。",
   "tune_stale": "此操作已过期或属于其他用户。",
   "tune_incomplete": "请先填写未知字段再生成。",
   "tune_submitted": "已提交至队列。",

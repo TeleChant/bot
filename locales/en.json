@@ -139,6 +139,7 @@
   "tune_source": "Reply to a local image from this bot in its original generation topic.",
   "tune_selected_missing": "The source image needed for this job is missing.",
   "tune_input": "Tune input",
+  "tune_panel_retry": "The panel update is pending or failed. Try again shortly.",
   "tune_stale": "This control is expired or belongs to someone else.",
   "tune_incomplete": "Fill the unknown fields before generating.",
   "tune_submitted": "Submitted to the queue.",
