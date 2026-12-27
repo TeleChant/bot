@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -104,6 +104,7 @@ HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
 # IDs used by workflows with a direct high-resolution pass.
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
+COMMAND_RETRY_DELAYS = (1, 3, 10)
 
 
 def load_workflow(path=None):
@@ -954,24 +955,39 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
 
 
 def run_command_updates(api, updates, stopping):
+    pending = {}
     while not stopping.is_set():
-        update = updates.get()
-        if update is None:
+        next_scope = min(pending, key=lambda scope: pending[scope][0], default=None)
+        timeout = None
+        if next_scope is not None:
+            timeout = max(0, pending[next_scope][0] - time.monotonic())
+        try:
+            update = updates.get(timeout=timeout)
+        except Empty:
+            scope = next_scope
+            _, attempt, method, fields = pending.pop(scope)
+        else:
+            if update is None:
+                return
+            method, fields = update
+            target_scope = fields.get("scope", {})
+            scope = target_scope.get("type", "default"), target_scope.get("chat_id")
+            # 新設定取代同一範圍尚未重試的舊設定。
+            pending.pop(scope, None)
+            attempt = 0
+
+        if stopping.is_set():
             return
-        method, fields = update
-        while not stopping.is_set():
-            try:
-                request_json(f"{api}/{method}", fields, timeout=5)
-                break
-            except HTTPError as error:
-                with error:
-                    if error.code != 429:
-                        logging.warning(
-                            "Telegram %s failed (HTTP %s)", method, error.code
-                        )
-                        break
+        retry_after = 0
+        try:
+            request_json(f"{api}/{method}", fields, timeout=5)
+        except HTTPError as error:
+            with error:
+                failure = f"HTTP {error.code}"
+                retryable = error.code in (408, 429) or 500 <= error.code < 600
+                if error.code == 429:
                     try:
-                        delay = max(
+                        retry_after = max(
                             1, int(json.load(error)["parameters"]["retry_after"])
                         )
                     except (
@@ -982,14 +998,29 @@ def run_command_updates(api, updates, stopping):
                         TypeError,
                         ValueError,
                     ):
-                        delay = 5
-                logging.warning(
-                    "Telegram %s rate limited. Retrying in %s seconds.", method, delay
-                )
-                stopping.wait(delay)
-            except (HTTPException, OSError, ValueError) as error:
-                logging.warning("Telegram %s failed (%s)", method, type(error).__name__)
-                break
+                        retry_after = 5
+        except (HTTPException, OSError, ValueError) as error:
+            failure = type(error).__name__
+            retryable = isinstance(
+                error, (HTTPException, OSError, json.JSONDecodeError)
+            )
+        else:
+            continue
+
+        if retryable and attempt < len(COMMAND_RETRY_DELAYS):
+            delay = max(retry_after, COMMAND_RETRY_DELAYS[attempt])
+            pending[scope] = time.monotonic() + delay, attempt + 1, method, fields
+            logging.warning(
+                "Telegram %s for scope %s failed (%s). Retrying in %s seconds.",
+                method,
+                scope,
+                failure,
+                delay,
+            )
+        else:
+            logging.warning(
+                "Telegram %s for scope %s failed (%s)", method, scope, failure
+            )
 
 
 class Bot:
