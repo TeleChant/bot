@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -438,14 +439,16 @@ def history_result(prompt_id, history):
             detail.get("exception_type"),
         )
         raise ComfyError("generation_failed")
+    outputs = [
+        (str(OUTPUT / image["subfolder"] / image["filename"]), node_id)
+        for node_id, node in history["outputs"].items()
+        for image in node.get("images", [])
+        if image["type"] == "output"
+    ]
     return {
         "prompt_id": prompt_id,
-        "outputs": [
-            str(OUTPUT / image["subfolder"] / image["filename"])
-            for node in history["outputs"].values()
-            for image in node.get("images", [])
-            if image["type"] == "output"
-        ],
+        "outputs": [path for path, _ in outputs],
+        "output_nodes": dict(outputs),
     }
 
 
@@ -500,16 +503,26 @@ def run_workflow(workflow, progress):
     return envelope["data"]
 
 
-def render(workflow, progress):
+def render(workflow, progress, *, show_seed):
     result = run_workflow(workflow, progress)
     outputs = result["outputs"]
+    output_nodes = result.get("output_nodes", {})
+    prompt_id = result.get("prompt_id")
     if any(output.startswith(("http://", "https://")) for output in outputs):
-        prompt_id = result["prompt_id"]
         history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
-        outputs = history_result(prompt_id, history[prompt_id])["outputs"]
+        saved = history_result(prompt_id, history[prompt_id])
+        outputs, output_nodes = saved["outputs"], saved["output_nodes"]
+    elif outputs and show_seed and prompt_id and not output_nodes:
+        try:
+            history = request_json(
+                f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}", timeout=5
+            )
+            output_nodes = history_result(prompt_id, history[prompt_id])["output_nodes"]
+        except (ComfyError, HTTPException, OSError, KeyError, TypeError, ValueError):
+            pass  # PNG 有唯一輸出來源時仍可辨識 Seed。
     if not outputs:
         raise ComfyError("generation_failed")
-    return [Path(output) for output in outputs]
+    return [Path(output) for output in outputs], output_nodes
 
 
 def get_threshold():
@@ -561,6 +574,49 @@ def load_graph(path):
 
 def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
+
+
+def output_seeds(graph, output_node):
+    roots = [output_node] if output_node in graph else graph_nodes(graph, "SaveImage")
+    results = set()
+    for root in roots:
+        pending = [root]
+        seen = set()
+        seeds = set()
+        batch = False
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            node = graph[key]
+            inputs = node["inputs"]
+            if node["class_type"] == "KSampler":
+                seed = inputs.get("seed")
+                if type(seed) is not int or not 0 <= seed < 2**64:
+                    return (), False
+                seeds.add(seed)
+            elif node["class_type"] == "EmptyLatentImage":
+                count = inputs.get("batch_size", 1)
+                batch |= type(count) is int and count > 1
+            if node["class_type"] == "ComfySwitchNode":
+                switch = inputs.get("switch")
+                if type(switch) is not bool:
+                    return (), False
+                links = [inputs.get("on_true" if switch else "on_false")]
+            else:
+                links = inputs.values()
+            pending.extend(
+                link[0]
+                for link in links
+                if isinstance(link, list)
+                and len(link) == 2
+                and isinstance(link[0], str)
+                and type(link[1]) is int
+                and link[0] in graph
+            )
+        results.add((tuple(sorted(seeds)), batch))
+    return results.pop() if len(results) == 1 else ((), False)
 
 
 def apply_group_prompts(workflow, default_negative, forced_prompts):
@@ -709,9 +765,10 @@ def upload(api, method, fields, kind, filename, data):
     boundary = uuid4().hex
     parts = []
     for key, value in fields.items():
+        encoded = value if isinstance(value, str) else json.dumps(value)
         parts.append(
             f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
-            f"{json.dumps(value)}\r\n".encode()
+            f"{encoded}\r\n".encode()
         )
     parts.append(
         f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
@@ -739,7 +796,7 @@ def upload(api, method, fields, kind, filename, data):
             time.sleep(delay)
 
 
-def send_photo(api, reply, path, tr):
+def send_photo(api, reply, path, tr, *, show_seed=True, output_node=None):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     with Image.open(path) as image:
         image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
@@ -750,11 +807,36 @@ def send_photo(api, reply, path, tr):
         [button(tr("again"), f"again:{name}"), button(tr("again4"), f"again4:{name}")],
         [],
     ]
-    graph = load_graph(path)
-    if (HIRES_MODEL or str(HIRES_SWITCH) in graph) and not is_hires(graph):
+    try:
+        graph = load_graph(path)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        graph = {}
+    if graph and (HIRES_MODEL or str(HIRES_SWITCH) in graph) and not is_hires(graph):
         keyboard[1].append(button(tr("hires"), f"hires:{name}"))
     keyboard[1].append(button(tr("original"), f"original:{name}"))
+    if not graph:
+        keyboard = [keyboard[1]]
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
+    seeds, batch = (), False
+    if show_seed:
+        try:
+            seeds, batch = output_seeds(graph, output_node)
+        except (KeyError, TypeError):
+            pass
+    if seeds:
+        values = list(map(str, seeds))
+        caption = tr("seed_caption", value=", ".join(values))
+        fields["caption"] = f"{caption} {tr('seed_batch')}" if batch else caption
+        for value in values:
+            text = tr("copy_seed")
+            keyboard.append(
+                [
+                    {
+                        "text": f"{text} {value}" if len(values) > 1 else text,
+                        "copy_text": {"text": value},
+                    }
+                ]
+            )
     return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg.getvalue())
 
 
@@ -969,7 +1051,7 @@ def sampler_view(tr, current, page):
     return text, [*keyboard, turn] if turn else keyboard
 
 
-def settings_view(tr, workflow, page="main"):
+def settings_view(tr, workflow, page="main", *, show_seed=True):
     page, _, number = page.partition(":")
     sampler = find_node(workflow, "KSampler")
     current = get_widget(sampler, "sampler_name")
@@ -1049,6 +1131,12 @@ def settings_view(tr, workflow, page="main"):
                 if switch
                 else []
             ),
+            [
+                button(
+                    f"{tr('seed_display')}: {tr('on' if show_seed else 'off')}",
+                    f"seed:{'off' if show_seed else 'on'}",
+                )
+            ],
             [button(f"🌐 {tr('language')}", "menu:language")],
         ]
     return text, [*keyboard, back]
@@ -1487,7 +1575,12 @@ class Bot:
         return True
 
     def settings_view(self, page="main"):
-        return settings_view(self.tr, self.generation_workflow(), page)
+        return settings_view(
+            self.tr,
+            self.generation_workflow(),
+            page,
+            show_seed=self.generation_settings.get("show_seed", True),
+        )
 
     def language_view(self, from_settings=False):
         prefix = "lang:settings:" if from_settings else "lang:"
@@ -1708,7 +1801,11 @@ class Bot:
         template = workflow if "nodes" in workflow else None
         negative = tidy_prompt(self.get_default_negative(template))
         apply_group_prompts(workflow, negative, self.forced_prompts)
-        self.queue_job(reply, self.render_and_reply, workflow)
+        job = partial(
+            self.render_and_reply,
+            show_seed=self.generation_settings.get("show_seed", True),
+        )
+        self.queue_job(reply, job, workflow)
 
     def queue_job(self, reply, job, argument):
         waiting = self.idle.pending()
@@ -1761,14 +1858,21 @@ class Bot:
                 getattr(error, "code", type(error).__name__),
             )
 
-    def render_and_reply(self, reply, workflow, progress):
+    def render_and_reply(self, reply, workflow, progress, *, show_seed=True):
         def work():
-            paths = render(workflow, progress)
+            paths, output_nodes = render(workflow, progress, show_seed=show_seed)
             progress.show(self.tr("uploading"), final=True)
             sent = 0
             for path in paths:
                 try:
-                    send_photo(self.api, reply, path, self.tr)
+                    send_photo(
+                        self.api,
+                        reply,
+                        path,
+                        self.tr,
+                        show_seed=show_seed,
+                        output_node=output_nodes.get(str(path)),
+                    )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
                         "Telegram photo delivery failed (%s)",
@@ -2022,6 +2126,7 @@ class Bot:
             "size",
             "scale",
             "direct",
+            "seed",
             "threshold",
         ) or (action == "power" and value in ("on", "off"))
         if changes_settings and not self.is_admin(query["from"].get("id")):
@@ -2066,7 +2171,7 @@ class Bot:
                 self.refresh_commands()
         elif action == "menu" and value == "language":
             self.edit(message["message_id"], *self.language_view(from_settings=True))
-        elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
+        elif action in ("menu", "model", "sampler", "size", "scale", "direct", "seed"):
             if action != "menu":
                 self.asking = None
                 if action == "model":
@@ -2079,6 +2184,8 @@ class Bot:
                     changes = {"sampler_name": value}
                 elif action == "direct":
                     changes = {"direct": value == "on"}
+                elif action == "seed":
+                    changes = {"show_seed": value == "on"}
                 else:
                     workflow = self.generation_workflow()
                     if action == "size":

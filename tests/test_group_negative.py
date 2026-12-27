@@ -439,6 +439,36 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertEqual(reloaded.forced_prompts, {"negative": "force a"})
         self.assertEqual(self.template.read_bytes(), self.template_bytes)
 
+    def test_seed_display_defaults_on_and_is_saved_per_group(self):
+        first, second = self.groups.values()
+        for group in (first, second):
+            _, keyboard = group.settings_view()
+            self.assertIn(
+                "seed:off",
+                [button["callback_data"] for row in keyboard for button in row],
+            )
+        untouched = second.rooms_file.read_bytes()
+        self.update(first.chat_id, self.settings_topic, callback="seed:off", user=9)
+        self.assertNotIn("show_seed", first.generation_settings)
+        self.update(first.chat_id, self.settings_topic, callback="seed:off")
+        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
+        self.assertIs(first.generation_settings["show_seed"], False)
+        self.assertEqual(second.rooms_file.read_bytes(), untouched)
+        for group, expected in ((first, False), (second, True)):
+            with patch.object(bot.random, "randrange", return_value=123):
+                self.update(group.chat_id, self.image_topic, text="a cat")
+            reply, job, workflow = self.jobs.call_args.args
+            self.assertEqual(job.keywords["show_seed"], expected)
+            self.assertEqual(reply["chat_id"], group.chat_id)
+            self.assertEqual(reply["message_thread_id"], self.image_topic)
+            self.assertEqual(
+                bot.get_widget(bot.find_node(workflow, "KSampler"), "seed"), 123
+            )
+        self.update(first.chat_id, self.settings_topic, callback="seed:on")
+        self.assertIs(
+            self.open_group(first.chat_id).generation_settings["show_seed"], True
+        )
+
     def test_tagging_uses_threshold_snapshot_from_the_request_group(self):
         first, second = self.groups.values()
         first.initialize_generation_settings()
