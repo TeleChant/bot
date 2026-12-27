@@ -80,7 +80,7 @@ Give the bot the **Delete Messages** administrator permission if you want it to 
 
 ## Content filter
 
-Group administrators can open **Content filter** from `/settings`. Add literal words or phrases using the [example list](examples/content-filter.txt) as a starting point, then enable the filter. Groups start with filtering off and maintain separate lists. New jobs use the list and the group's WDTagger threshold at the time they are queued.
+In the group's `settings` topic, administrators can select **Content filter** on the settings panel. To refresh the panel, send a regular text message in that topic. Add literal words or phrases using the [example list](examples/content-filter.txt) as a starting point, then enable the filter. Groups start with filtering off and maintain separate lists. New jobs use the list and the group's WDTagger threshold at the time they are queued.
 
 The filter checks positive inputs to supported image-generation workflows before generation, then checks WDTagger results for each image. If any check matches a blocked term, fails, or cannot verify the output, the bot sends no images from that job. Filtering requires the optional WDTagger setup above.
 
