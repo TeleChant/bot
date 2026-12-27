@@ -6,11 +6,21 @@ Run your local ComfyUI image workflow from Telegram. Send a prompt in a topic, f
 
 - Change the checkpoint, sampler, steps, CFG, resolution, and upscale factor from Telegram.
 - Cancel a job, generate more variations, or download the original PNG.
-- Members of any group with Topics enabled can use the bot once it has been added to that group.
+- Use the bot in Telegram groups with Topics enabled.
 
 ## Quick start
 
 You need a working [ComfyUI](https://github.com/Comfy-Org/ComfyUI) checkout, a compatible checkpoint and upscale model, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a bot token from [BotFather](https://t.me/BotFather). These commands use a macOS or Linux shell. Activate the Python environment you use for ComfyUI first.
+
+### Access and local GPU use
+
+Members who can use the bot can submit jobs to your local ComfyUI, consuming GPU time and sharing the queue. Add the bot only to groups you trust.
+
+In the [BotFather Mini App](https://t.me/BotFather), select your bot, open **Access**, turn on **Restrict bot usage**, and add the intended accounts under **Allowed users**. Telegram manages this setting separately from TeleComfy's group owner and administrator permissions. TeleComfy does not maintain a per-user allowlist for image generation. Before relying on the Telegram setting in groups, use a separate test bot and check both group prompts and image buttons with an allowed account and an account outside the list.
+
+Follow applicable laws when deploying the bot and when generating or sharing images.
+
+### Install and run
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
@@ -29,7 +39,7 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
-Only group owners and administrators can change their group's generation settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
+Only group owners and administrators can change their group's generation settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. Group members who can use the bot can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
 Group owners and administrators can choose `/chat_on` from the Telegram command menu in a custom topic to make it chat-only. In that mode, the bot only handles `/chat_off` from an owner or administrator. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot is upgraded or restarted.
 
