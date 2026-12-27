@@ -29,6 +29,8 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics. All groups share the configured workflow, generation queue, and ComfyUI power controls.
 
+Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
+
 ## Workflows
 
 On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.
