@@ -649,10 +649,14 @@ def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
 
 
-def apply_group_prompts(workflow, default_negative, forced_prompts, *, record_base=()):
+def apply_group_prompts(
+    workflow, default_negative, forced_prompts, *, record_base=(), verified_positive=()
+):
     for side in ("positive", "negative"):
         forced = forced_prompts.get(side)
-        if side == "positive" and not forced and side not in record_base:
+        if side == "positive" and not (
+            forced or side in record_base or verified_positive
+        ):
             continue
         if "nodes" in workflow:
             samplers = [find_node(workflow, "KSampler")]
@@ -680,6 +684,11 @@ def apply_group_prompts(workflow, default_negative, forced_prompts, *, record_ba
                 for key in graph_nodes(workflow, "KSampler")
             }
             for key in prompt_ids:
+                verified = side in record_base or (
+                    side == "positive" and key in verified_positive
+                )
+                if side == "positive" and not (forced or verified):
+                    continue
                 node = workflow[key]
                 if node["class_type"] != "CLIPTextEncode":
                     raise ValueError(
@@ -688,11 +697,11 @@ def apply_group_prompts(workflow, default_negative, forced_prompts, *, record_ba
                 text = (
                     default_negative if side == "negative" else node["inputs"]["text"]
                 )
-                if forced or side in record_base:
+                if forced or verified:
                     metadata = node.get("_meta") or {}
                     if forced:
                         metadata[BASE_PROMPT] = text
-                    if side in record_base:
+                    if verified:
                         metadata[TUNE_PROMPT] = text
                     node["_meta"] = metadata
                 node["inputs"]["text"] = ", ".join(filter(None, (text, forced)))
@@ -3122,7 +3131,15 @@ class Bot:
 
     # 其他房間：生圖
 
-    def queue_render(self, reply, workflow, *, fresh_prompt=False, negative=None):
+    def queue_render(
+        self,
+        reply,
+        workflow,
+        *,
+        fresh_prompt=False,
+        negative=None,
+        verified_positive=(),
+    ):
         template = workflow if "nodes" in workflow else None
         if negative is None:
             negative = tidy_prompt(
@@ -3131,7 +3148,13 @@ class Bot:
                 )
             )
         proven = ("positive", "negative") if fresh_prompt else ("negative",)
-        apply_group_prompts(workflow, negative, self.forced_prompts, record_base=proven)
+        apply_group_prompts(
+            workflow,
+            negative,
+            self.forced_prompts,
+            record_base=proven,
+            verified_positive=verified_positive,
+        )
         self.queue_job(reply, self.render_and_reply, workflow)
 
     def queue_job(self, reply, job, argument):
@@ -3170,10 +3193,6 @@ class Bot:
             ).start()
         else:
             graph, verified, tuned = load_graph_with_base(path)
-            fresh_prompt = all(
-                graph[key]["inputs"]["positive"][0] in verified
-                for key in graph_nodes(graph, "KSampler")
-            )
             if action == "hires":
                 if HIRES_MODEL or str(HIRES_SWITCH) in graph:
                     negatives = (
@@ -3187,13 +3206,13 @@ class Bot:
                     self.queue_render(
                         reply,
                         add_hires(graph, path),
-                        fresh_prompt=fresh_prompt,
                         negative=negatives.pop() if len(negatives) == 1 else None,
+                        verified_positive=verified,
                     )
             else:
                 for _ in range(4 if action == "again4" else 1):
                     self.queue_render(
-                        reply, reroll(deepcopy(graph)), fresh_prompt=fresh_prompt
+                        reply, reroll(deepcopy(graph)), verified_positive=verified
                     )
 
     def reply_original(self, reply, path):

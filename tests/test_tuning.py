@@ -356,6 +356,79 @@ class TuningTest(unittest.TestCase):
             "current-negative",
         )
 
+    def test_rerender_keeps_only_verified_positive_per_sampler(self):
+        group = self.groups[self.chat]
+        for forced in (
+            {},
+            {"positive": "current-force", "negative": "current-negative"},
+        ):
+            group.forced_prompts = forced
+            original = graph(count=3)
+            original["5"]["_meta"] = {bot.TUNE_PROMPT: "cat"}
+            with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+                original = bot.add_hires(original, self.root / "selected.png")
+            original["13"] = node("CLIPTextEncode", text="unknown-high", clip=["4", 1])
+            original["105"]["inputs"]["positive"] = ["13", 0]
+            original["108"] = node(
+                "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
+            )
+            original["11"]["inputs"]["image"] = ["108", 0]
+            self.write_png("selected.png", original, proven=False)
+            for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
+                with self.subTest(forced=bool(forced), action=action):
+                    self.jobs.reset_mock()
+                    group.handle_image(
+                        action, self.source("selected.png"), self.root / "selected.png"
+                    )
+                    self.assertEqual(self.jobs.call_count, count)
+                    for call in self.jobs.call_args_list:
+                        reply, _, queued = call.args
+                        self.assertEqual(reply["chat_id"], self.chat)
+                        self.assertEqual(reply["message_thread_id"], self.topic)
+                        self.assertEqual(
+                            reply["reply_parameters"]["message_id"], self.source_id
+                        )
+                        self.assertEqual(queued["5"]["_meta"][bot.TUNE_PROMPT], "cat")
+                        self.assertEqual(
+                            queued["5"]["inputs"]["text"],
+                            "cat, current-force" if forced else "cat",
+                        )
+                        self.assertNotIn(bot.TUNE_PROMPT, queued["13"].get("_meta", {}))
+                        if action == "hires":
+                            selection = queued[queued["102"]["inputs"]["image"][0]]
+                            self.assertEqual(
+                                selection["inputs"]["image"], "selected.png [output]"
+                            )
+                        else:
+                            self.assertEqual(queued["10"]["inputs"]["batch_size"], 1)
+                    self.write_png("rerender.png", queued, proven=False)
+                    self.button(
+                        self.source("rerender.png", ref=("12", 0, 1)), "tune:12:0:1"
+                    )
+                    panel = self.panels[-1]["text"]
+                    self.assertNotIn("unknown-high", panel)
+                    self.assertNotIn("current-force", panel)
+                    if action == "hires":
+                        self.assertIn(group.tr("tune_prompt_unknown"), panel)
+                    else:
+                        self.assertIn("cat", panel)
+
+    def test_rerender_does_not_promote_legacy_positive(self):
+        group = self.groups[self.chat]
+        for marker in ({}, {bot.BASE_PROMPT: "legacy base"}):
+            original = graph()
+            original["5"]["_meta"] = marker
+            self.write_png("old.png", original, proven=False)
+            group.handle_image("again", self.source("old.png"), self.root / "old.png")
+            rerender = self.jobs.call_args.args[2]
+            self.assertNotIn(bot.TUNE_PROMPT, rerender["5"]["_meta"])
+            self.write_png("rerender.png", rerender, proven=False)
+            self.button(self.source("rerender.png"), "tune:")
+            panel = self.panels[-1]["text"]
+            self.assertIn(group.tr("tune_prompt_unknown"), panel)
+            for unsafe in ("old-force", "current-force", "legacy base"):
+                self.assertNotIn(unsafe, panel)
+
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())
         for source in (
