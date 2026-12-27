@@ -600,30 +600,6 @@ class TemporaryTopicTest(unittest.TestCase):
         group.topic_sessions.tick()
         self.assertIn(session.workspace, group.topic_sessions.sessions)
 
-    def test_first_valid_click_uses_arrival_time_before_callback_answer(self):
-        accepted = self.start()
-        expired = self.start(user=self.bob)
-        real_request = self.request
-
-        def slow_answer(url, fields=None, **kwargs):
-            if url.endswith("/answerCallbackQuery"):
-                self.clock.return_value += 2
-            return real_request(url, fields, **kwargs)
-
-        self.network.side_effect = slow_answer
-        self.clock.return_value = accepted.deadline - 1
-        self.button(accepted, "menu:negative")
-        self.assertEqual(self.clock.return_value, accepted.deadline + 1)
-        self.assertEqual(accepted.state, "active")
-        self.clock.return_value = expired.deadline
-        self.button(expired, "menu:negative", user=self.bob)
-        self.assertEqual(expired.state, "waiting")
-        self.groups[self.chat].topic_sessions.tick()
-        self.assertEqual(
-            self.deletes("deleteForumTopic"),
-            [{"chat_id": self.chat, "message_thread_id": expired.workspace}],
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

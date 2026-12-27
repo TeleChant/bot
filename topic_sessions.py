@@ -274,14 +274,14 @@ class TopicSessions:
                 self.close(previous)
         return True
 
-    def usable(self, session, received_at=None):
-        now = time.time() if received_at is None else received_at
+    def usable(self, session):
+        now = time.time()
         return session.state == "active" or (
             session.state == "waiting" and session.deadline > now
         )
 
-    def begin(self, session, received_at=None):
-        if not self.usable(session, received_at):
+    def begin(self, session):
+        if not self.usable(session):
             return False
         if session.state == "waiting":
             session.state = "active"
@@ -291,8 +291,8 @@ class TopicSessions:
             self.tick_session(session, time.time())
         return True
 
-    def close(self, session, received_at=None):
-        if not self.usable(session, received_at):
+    def close(self, session):
+        if not self.usable(session):
             return False
         previous = session.state
         session.state = "returning"

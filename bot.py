@@ -1780,14 +1780,14 @@ class Bot:
         self.topic_settings = topics
         return True
 
-    def handle_topic_callback(self, query, data, session=None, received_at=None):
+    def handle_topic_callback(self, query, data, session=None):
         message = query["message"]
         user = query["from"]
         user_id = user.get("id")
         if session is not None and (
             session.owner != user_id
             or session.panel != message["message_id"]
-            or not self.topic_sessions.usable(session, received_at)
+            or not self.topic_sessions.usable(session)
         ):
             return
         thread_id = (
@@ -1804,7 +1804,7 @@ class Bot:
         page = "main"
         note = ""
         if action == "close" and session is not None:
-            if self.topic_sessions.close(session, received_at):
+            if self.topic_sessions.close(session):
                 self.topic_inputs = {
                     key: pending
                     for key, pending in self.topic_inputs.items()
@@ -1815,7 +1815,7 @@ class Bot:
             return
 
         def started():
-            return session is None or self.topic_sessions.begin(session, received_at)
+            return session is None or self.topic_sessions.begin(session)
 
         if action == "menu":
             if not started():
@@ -2553,8 +2553,7 @@ class Bot:
                 f"{self.api}/sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
 
-    def handle_callback(self, query, received_at=None):
-        received_at = time.time() if received_at is None else received_at
+    def handle_callback(self, query):
         message = query["message"]
         data = query.get("data", "")
         try:
@@ -2572,7 +2571,7 @@ class Bot:
         session = self.topic_sessions.sessions.get(message.get("message_thread_id"))
         if session is not None:
             if action == "s":
-                self.handle_topic_callback(query, value, session, received_at)
+                self.handle_topic_callback(query, value, session)
             return
         if action == "t":
             self.handle_topic_callback(query, value)
@@ -2816,10 +2815,7 @@ class PrivatePromptSettings:
         return True
 
 
-def handle_update(
-    update, groups, create_group, api, username, bot_id=None, received_at=None
-):
-    received_at = time.time() if received_at is None else received_at
+def handle_update(update, groups, create_group, api, username, bot_id=None):
     if "message" in update:
         message = update["message"]
         chat = message["chat"]
@@ -2863,11 +2859,7 @@ def handle_update(
                 )
             return False
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
-            if (
-                text
-                and not command
-                and group.topic_sessions.usable(session, received_at)
-            ):
+            if text and not command and group.topic_sessions.usable(session):
                 reply = {
                     **target(message),
                     "reply_parameters": {"message_id": message["message_id"]},
@@ -2897,13 +2889,13 @@ def handle_update(
             if group.is_unresolved_topic(thread_id):
                 return False
             if thread_id in group.topic_sessions.sessions:
-                group.handle_callback(query, received_at)
+                group.handle_callback(query)
                 return False
             if thread_id in group.chat_only_topics or (
                 message.get("date") == 0 and group.chat_only_topics
             ):
                 return
-            group.handle_callback(query, received_at)
+            group.handle_callback(query)
             return True
 
 
@@ -3011,7 +3003,6 @@ def main():
                 },
                 timeout=35,
             )["result"]
-            received_at = time.time()
         except HTTPError as error:
             if error.code in (401, 404, 409):
                 raise SystemExit(
@@ -3035,7 +3026,6 @@ def main():
                     api,
                     profile["username"],
                     profile["id"],
-                    received_at,
                 ):
                     idle.extend()
             except HTTPError as error:
