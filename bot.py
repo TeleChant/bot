@@ -965,19 +965,23 @@ def run_command_updates(api, updates, stopping):
             update = updates.get(timeout=timeout)
         except Empty:
             scope = next_scope
-            _, attempt, method, fields = pending.pop(scope)
+            _, attempt, update = pending.pop(scope)
+            if update is None:
+                continue
         else:
             if update is None:
                 return
-            method, fields = update
-            target_scope = fields.get("scope", {})
+            target_scope = update[1].get("scope", {})
             scope = target_scope.get("type", "default"), target_scope.get("chat_id")
-            # 新設定取代同一範圍尚未重試的舊設定。
-            pending.pop(scope, None)
+            if scope in pending:
+                deadline, attempt, _ = pending[scope]
+                pending[scope] = deadline, attempt, update
+                continue
             attempt = 0
 
         if stopping.is_set():
             return
+        method, fields = update
         retry_after = 0
         try:
             request_json(f"{api}/{method}", fields, timeout=5)
@@ -1009,7 +1013,7 @@ def run_command_updates(api, updates, stopping):
 
         if retryable and attempt < len(COMMAND_RETRY_DELAYS):
             delay = max(retry_after, COMMAND_RETRY_DELAYS[attempt])
-            pending[scope] = time.monotonic() + delay, attempt + 1, method, fields
+            pending[scope] = time.monotonic() + delay, attempt + 1, update
             logging.warning(
                 "Telegram %s for scope %s failed (%s). Retrying in %s seconds.",
                 method,
@@ -1021,6 +1025,9 @@ def run_command_updates(api, updates, stopping):
             logging.warning(
                 "Telegram %s for scope %s failed (%s)", method, scope, failure
             )
+            if retry_after:
+                # 重試已用完，仍須等 Telegram 的限流期限後才能發送新設定。
+                pending[scope] = time.monotonic() + retry_after, 0, None
 
 
 class Bot:
