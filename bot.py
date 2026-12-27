@@ -1620,6 +1620,8 @@ class Bot:
                     continue
                 action, _, value = data.partition(":")
                 field = value if action == "inherit" else TOPIC_CONTROLS.get(action)
+                if workspace is not None and action == "ask":
+                    field = value if value == "negative" else NUMBERS[value][1]
                 if field is not None:
                     data += ":" + self.topic_version(thread_id, field)
                 entry["callback_data"] = scope + data
@@ -1803,7 +1805,7 @@ class Bot:
         action, _, value = data.removeprefix(scope).partition(":")
         page = "main"
         note = ""
-        if action == "close" and session is not None:
+        if action == "close" and not value and session is not None:
             if self.topic_sessions.close(session):
                 self.topic_inputs = {
                     key: pending
@@ -1814,21 +1816,36 @@ class Bot:
         if not self.is_generation_topic(thread_id):
             return
 
-        def started():
-            return session is None or self.topic_sessions.begin(session)
+        def record_activity():
+            return session is None or self.topic_sessions.record_activity(session)
 
         if action == "menu":
-            if not started():
+            menu, _, menu_page = value.partition(":")
+            if value not in (
+                "main",
+                "model",
+                "sampler",
+                "size",
+                "scale",
+                "inherit",
+                "negative",
+            ) and not (
+                menu == "sampler" and menu_page.isascii() and menu_page.isdecimal()
+            ):
+                return
+            if not record_activity():
                 return
             page = value
         elif action == "negative" and value == "show":
             negative = self.get_default_negative(thread_id=thread_id)
-            if len(negative) > COPY_TEXT_LIMIT and started():
+            if len(negative) > COPY_TEXT_LIMIT and record_activity():
                 self.reply_topic_negative(message, negative)
             return
         elif not self.is_admin(user_id):
             return
         elif action == "ask":
+            if session is not None:
+                value, _, version = value.rpartition(":")
             if value == "negative":
                 field, text = value, self.tr("topic_negative_edit")
             elif value in NUMBERS:
@@ -1842,7 +1859,9 @@ class Bot:
                 )
             else:
                 return
-            if not started():
+            if session is not None and version != self.topic_version(thread_id, field):
+                return
+            if not record_activity():
                 return
             if username := user.get("username"):
                 mention = html.escape(f"@{username}")
@@ -1895,10 +1914,14 @@ class Bot:
                     return
             if action == "inherit":
                 if value == "all":
+                    if not settings:
+                        return
                     settings.clear()
                     field = None
                 else:
-                    settings.pop(value, None)
+                    if value not in settings:
+                        return
+                    settings.pop(value)
             elif action == "model":
                 if name := checkpoints().get(value):
                     settings[field] = name
@@ -1918,13 +1941,13 @@ class Bot:
                 settings[field] = float(value)
             elif action == "sampler":
                 settings[field] = value
-            elif action == "direct":
+            elif action == "direct" and value in ("on", "off"):
                 settings[field] = value == "on"
             elif action == "clear" and value == "negative":
                 settings[field] = ""
             else:
                 return
-            if not started():
+            if not record_activity():
                 return
             if not self.save_topic_settings(thread_id, settings, field):
                 note = self.tr("settings_save_failed") + "\n\n"
@@ -2002,6 +2025,8 @@ class Bot:
                     f"{self.api}/sendMessage", {**reply, "text": self.tr("bad_number")}
                 )
                 return True
+        if session is not None and not self.topic_sessions.record_activity(session):
+            return True
         settings = {**self.topic_overrides(thread_id), field: value}
         if self.save_topic_settings(thread_id, settings, field):
             self.topic_inputs.pop(prompt_id)

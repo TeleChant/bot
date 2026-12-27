@@ -203,8 +203,12 @@ class TemporaryTopicTest(unittest.TestCase):
 
         self.button(session, "menu:negative", user=self.bob)
         self.assertEqual(session.state, "waiting")
+        self.clock.return_value += 120
         self.button(session, "menu:negative")
         self.assertEqual(session.state, "active")
+        self.assertEqual(
+            session.deadline, self.clock.return_value + topic_sessions.IDLE_WINDOW
+        )
         self.assertEqual(
             self.deletes()[-1], {"chat_id": self.chat, "message_id": original_entry}
         )
@@ -212,7 +216,7 @@ class TemporaryTopicTest(unittest.TestCase):
         self.assertIn("ordinary negative", fields["text"])
         self.assertNotIn("private group negative", str(fields))
         self.assertIn("copy_text", str(fields))
-        self.clock.return_value += 301
+        self.clock.return_value += topic_sessions.IDLE_WINDOW - 1
         self.groups[self.chat].topic_sessions.tick()
         self.assertEqual(self.deletes("deleteForumTopic"), [])
 
@@ -221,6 +225,7 @@ class TemporaryTopicTest(unittest.TestCase):
         use = self.start(user=self.bob)
         self.button(use, "menu:negative", user=self.bob)
         self.clock.return_value += 299
+        self.button(use, "menu:main", user=self.bob)
         self.groups[self.chat].topic_sessions.tick()
         self.assertEqual(self.deletes("deleteForumTopic"), [])
         self.clock.return_value += 1
@@ -234,6 +239,7 @@ class TemporaryTopicTest(unittest.TestCase):
         self.assertEqual(use.state, "active")
         self.say("queued on a deleted Topic", thread=opened.workspace)
 
+        self.button(use, "menu:negative", user=self.bob)
         stale = self.messages[self.chat, use.panel]
         self.button(use, "close:", user=self.bob)
         self.assertEqual(use.state, "closing")
@@ -437,6 +443,8 @@ class TemporaryTopicTest(unittest.TestCase):
         self.assertEqual(
             self.deletes(), [{"chat_id": self.chat, "message_id": waiting.command}]
         )
+        self.button(active, "menu:main", user=self.bob)
+        self.button(active, "menu:negative", user=self.bob)
         self.failures["deleteForumTopic"] = [self.error(502)]
         self.clock.return_value += 240
         registry.tick()
@@ -599,6 +607,94 @@ class TemporaryTopicTest(unittest.TestCase):
         self.clock.return_value += topic_sessions.RETRY_DELAY
         group.topic_sessions.tick()
         self.assertIn(session.workspace, group.topic_sessions.sessions)
+
+    def test_valid_settings_activity_renews_only_its_own_idle_deadline(self):
+        alice = self.start()
+        bob = self.start(user=self.bob)
+        self.button(alice, "menu:negative")
+        self.button(bob, "menu:negative", user=self.bob)
+        bob_deadline = bob.deadline
+        stale = self.messages[self.chat, alice.panel]
+
+        self.clock.return_value += 60
+        self.button(alice, "clear:negative:")
+        renewed = self.clock.return_value + topic_sessions.IDLE_WINDOW
+        self.assertEqual(alice.deadline, renewed)
+        self.assertEqual(bob.deadline, bob_deadline)
+
+        self.clock.return_value += 40
+        self.button(alice, "clear:negative:", panel=stale)
+        self.button(alice, "ask:negative", panel=stale)
+        self.button(alice, "ask:negative", user=self.bob)
+        bad_menu = f"s:{self.chat:x}:{alice.workspace:x}:menu:nonexistent"
+        panel = {
+            **self.messages[self.chat, alice.panel],
+            "reply_markup": {"inline_keyboard": [[{"callback_data": bad_menu}]]},
+        }
+        self.button(alice, "menu:nonexistent", panel=panel)
+        self.say("ordinary text", thread=alice.workspace)
+        self.assertEqual(alice.deadline, renewed)
+        self.assertEqual(bob.deadline, bob_deadline)
+        self.jobs.assert_not_called()
+
+        self.button(alice, "menu:main")
+        self.button(alice, "ask:Steps")
+        prompt = self.next_message
+        renewed = alice.deadline
+        self.clock.return_value += 30
+        self.say("151", thread=alice.workspace, prompt=prompt)
+        self.say("42", thread=alice.workspace, user=self.bob, prompt=prompt)
+        self.say("42", thread=self.source, prompt=prompt)
+        self.assertEqual(alice.deadline, renewed)
+        self.say("42", thread=alice.workspace, prompt=prompt)
+        renewed = self.clock.return_value + topic_sessions.IDLE_WINDOW
+        self.assertEqual(alice.deadline, renewed)
+        self.assertEqual(bob.deadline, bob_deadline)
+
+        self.clock.return_value = bob_deadline
+        self.groups[self.chat] = self.open_group(self.chat)
+        group = self.groups[self.chat]
+        registry = group.topic_sessions
+        registry.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic"),
+            [{"chat_id": self.chat, "message_thread_id": bob.workspace}],
+        )
+        self.assertEqual(registry.sessions[alice.workspace].deadline, renewed)
+        before = group.rooms_file.read_bytes()
+        self.clock.return_value = renewed
+        self.button(alice, "direct:on:")
+        registry.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic")[-1]["message_thread_id"], alice.workspace
+        )
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertEqual(
+            group.topic_overrides(self.source), {"negative": "", "steps": 42}
+        )
+
+    def test_idle_expiration_during_input_authorization_prevents_write(self):
+        session = self.start()
+        self.button(session, "ask:Steps")
+        prompt = self.next_message
+        group = self.groups[self.chat]
+        before = group.rooms_file.read_bytes()
+        deadline = session.deadline
+        self.clock.return_value = deadline - 1
+        original_request = self.request
+
+        def slow_authorization(url, fields=None, **kwargs):
+            if url.endswith("/getChatMember"):
+                self.clock.return_value += 2
+            return original_request(url, fields, **kwargs)
+
+        self.network.side_effect = slow_authorization
+        self.say("38", thread=session.workspace, prompt=prompt)
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertEqual(session.deadline, deadline)
+        group.topic_sessions.tick()
+        self.assertTrue(session.workspace_deleted)
+        self.jobs.assert_not_called()
 
 
 if __name__ == "__main__":

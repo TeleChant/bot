@@ -11,10 +11,12 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 START_WINDOW = 5 * 60
+IDLE_WINDOW = 5 * 60
 RETURN_WINDOW = 30
 RETRY_DELAY = 30
 UPDATE_WINDOW = 24 * 60 * 60
 STATES = {"opening", "waiting", "active", "returning", "closing", "deleting"}
+DEADLINE_STATES = ("waiting", "active", "closing")
 SEND_ERRORS = (HTTPException, OSError, KeyError, TypeError, ValueError)
 
 
@@ -275,20 +277,21 @@ class TopicSessions:
         return True
 
     def usable(self, session):
-        now = time.time()
-        return session.state == "active" or (
-            session.state == "waiting" and session.deadline > now
-        )
+        return session.state in ("waiting", "active") and session.deadline > time.time()
 
-    def begin(self, session):
-        if not self.usable(session):
+    def record_activity(self, session):
+        now = time.time()
+        if session.state not in ("waiting", "active") or session.deadline <= now:
             return False
-        if session.state == "waiting":
-            session.state = "active"
-            if not self.save():
-                session.state = "waiting"
-                return False
+        previous_state, previous_deadline = session.state, session.deadline
+        session.state = "active"
+        session.deadline = now + IDLE_WINDOW
+        if not self.save():
+            session.state, session.deadline = previous_state, previous_deadline
+            return False
+        if previous_state == "waiting":
             self.tick_session(session, time.time())
+            return self.usable(session)
         return True
 
     def close(self, session):
@@ -363,7 +366,7 @@ class TopicSessions:
 
     def tick_session(self, session, now):
         changed = False
-        if session.state in ("waiting", "closing") and now >= session.deadline:
+        if session.state in DEADLINE_STATES and now >= session.deadline:
             session.state = "deleting"
             changed = True
         if session.command_pending and now >= session.command_retry:
@@ -446,7 +449,7 @@ class TopicSessions:
         for session in self.sessions.values():
             if session.command_pending:
                 deadlines.append(session.command_retry)
-            if session.state in ("waiting", "closing"):
+            if session.state in DEADLINE_STATES:
                 deadlines.append(session.deadline)
             if session.state == "returning":
                 deadlines.append(session.return_retry)
