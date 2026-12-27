@@ -1,0 +1,495 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
+from urllib.error import HTTPError
+from unittest.mock import patch
+
+from PIL import Image, PngImagePlugin
+
+import bot
+from tune_graph import MAX_SEED
+
+
+def node(kind, **inputs):
+    return {"class_type": kind, "inputs": inputs}
+
+
+def graph(seed=21, count=1):
+    return {
+        "4": node("CheckpointLoaderSimple", ckpt_name="source.safetensors"),
+        "5": node("CLIPTextEncode", text="cat, old-force", clip=["4", 1]),
+        "7": node("CLIPTextEncode", text="blur, old-negative", clip=["4", 1]),
+        "6": node(
+            "KSampler",
+            model=["4", 0],
+            positive=["5", 0],
+            negative=["7", 0],
+            latent_image=["10", 0],
+            seed=seed,
+            steps=25,
+            cfg=5.5,
+            sampler_name="euler",
+        ),
+        "8": node("VAEDecode", samples=["6", 0], vae=["4", 2]),
+        "10": node("EmptyLatentImage", width=512, height=640, batch_size=count),
+        "11": node("ImageScale", image=["8", 0], width=1024, height=1280),
+        "12": node("SaveImage", images=["11", 0], filename_prefix="test"),
+    }
+
+
+class TuningTest(unittest.TestCase):
+    api = "https://telegram.test/bot"
+    bot_id = 999
+    chat = -101
+    other_chat = -102
+    topic = 45
+    other_topic = 46
+    alice, bob = 51, 52
+    source_id = 37
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        workflow = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(bot, "OUTPUT", self.root))
+        stack.enter_context(
+            patch.object(
+                bot, "checkpoints", return_value={"ab123456": "preferred.safetensors"}
+            )
+        )
+        stack.enter_context(
+            patch.object(bot, "all_samplers", return_value=(["euler", "heun"], True))
+        )
+        self.requests = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.now = stack.enter_context(
+            patch.object(bot.time, "monotonic", return_value=5000)
+        )
+        self.next_id, self.next_query = 100, 0
+        self.fail_send = False
+        self.deliveries, self.messages = [], {}
+        self.groups = {
+            chat: self.make_group(chat) for chat in (self.chat, self.other_chat)
+        }
+
+    def make_group(self, chat):
+        group = bot.Bot(self.api, chat, None, None, SimpleQueue())
+        group.initialized = True
+        group.default_negative = "group-negative"
+        group.forced_prompts = {
+            "positive": "current-force",
+            "negative": "current-negative",
+        }
+        group.save_rooms()
+        return group
+
+    def request(self, url, args=None, **kwargs):
+        action = url.rpartition("/")[2]
+        if action == "sendMessage":
+            if self.fail_send:
+                self.fail_send = False
+                data = json.dumps({"parameters": {"retry_after": 60}}).encode()
+                raise HTTPError(url, 429, "", {}, io.BytesIO(data))
+            self.next_id += 1
+            message = self.message(
+                args["chat_id"], args["message_thread_id"], self.next_id, self.bot_id
+            )
+            message["text"] = args["text"]
+            if "reply_markup" in args:
+                message["reply_markup"] = args["reply_markup"]
+            self.messages[self.next_id] = message
+            self.deliveries.append(message)
+            return {"result": {"message_id": self.next_id}}
+        if action == "editMessageText":
+            original = self.messages[args["message_id"]]
+            self.messages[args["message_id"]] = {
+                **original,
+                "text": args["text"],
+                "reply_markup": args["reply_markup"],
+            }
+        return {"result": True}
+
+    def message(self, chat, thread, msg_id, user):
+        return {
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "message_id": msg_id,
+            "message_thread_id": thread,
+            "from": {"id": user, "first_name": "Name"},
+        }
+
+    def update(self, **event):
+        bot.handle_update(
+            event, self.groups, self.make_group, self.api, "TestBot", self.bot_id
+        )
+
+    def write_png(self, name, workflow, proven=True):
+        info = PngImagePlugin.PngInfo()
+        if workflow is not None:
+            if proven:
+                for key, entry in workflow.items():
+                    if entry["class_type"] == "CLIPTextEncode":
+                        entry["_meta"] = {
+                            bot.TUNE_PROMPT: entry["inputs"]["text"].split(", old")[0],
+                        }
+            info.add_text("prompt", json.dumps(workflow))
+        Image.new("RGB", (8, 8)).save(self.root / name, pnginfo=info)
+
+    def source(
+        self, name, *, chat=chat, thread=topic, ref=None, sender=bot_id, native=True
+    ):
+        message = self.message(chat, thread, self.source_id, sender)
+        message["photo"] = [{"file_id": "preview"}]
+        toolbar = [[bot.button("Original", f"original:{name}")]]
+        if native:
+            toolbar.append(
+                [bot.button("Tune", "tune:" + ":".join(map(str, ref or ())))]
+            )
+        message["reply_markup"] = {"inline_keyboard": toolbar}
+        return message
+
+    def button(self, message, operation, *, user=alice, query_id=None):
+        if query_id is None:
+            self.next_query += 1
+            query_id = str(self.next_query)
+        data = next(
+            entry["callback_data"]
+            for row in message["reply_markup"]["inline_keyboard"]
+            for entry in row
+            if entry["callback_data"].endswith(operation)
+        )
+        self.update(
+            callback_query={
+                "id": query_id,
+                "message": message,
+                "from": {"id": user, "first_name": "Name"},
+                "data": data,
+            }
+        )
+
+    def press(self, panel, action, *, user=alice):
+        self.button(self.messages[panel], ":" + action, user=user)
+
+    def reply(self, quoted, text, *, user=alice, chat=chat, thread=topic):
+        self.next_id += 1
+        message = self.message(chat, thread, self.next_id, user)
+        self.update(message={**message, "text": text, "reply_to_message": quoted})
+
+    def enter(self, panel, field, text, *, user=alice):
+        if field in ("positive", "negative"):
+            self.press(panel, "menu:" + field, user=user)
+        self.press(panel, "ask:" + field, user=user)
+        self.reply(self.deliveries[-1], text, user=user)
+
+    def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
+        self.write_png("source.png", graph(count=3))
+        group = self.groups[self.chat]
+        group.save_topic_settings(
+            self.topic, {"steps": 49, "negative": "topic-negative"}
+        )
+        original_rooms = group.rooms_file.read_bytes()
+        original_png = (self.root / "source.png").read_bytes()
+        source = self.source("source.png", ref=("12", 1, 3))
+        self.button(source, "tune:12:1:3", query_id="open-a")
+        a = self.deliveries[-1]["message_id"]
+        self.button(source, "tune:12:1:3", query_id="open-a")
+        self.assertEqual(len(self.deliveries), 1)
+        self.button(source, "tune:12:1:3", user=self.bob)
+        b = self.deliveries[-1]["message_id"]
+        for panel in (a, b):
+            text = self.messages[panel]["text"]
+            self.assertIn("Steps: 25", text)
+            self.assertIn("Seed: 21", text)
+            self.assertIn(group.tr("tune_batch"), text)
+            self.assertNotIn("force", text)
+        self.press(a, "menu:seed")
+        self.press(a, "ask:seed")
+        a_prompt = self.deliveries[-1]
+        self.press(b, "menu:ckpt_name", user=self.bob)
+        self.press(b, "pick:ab123456", user=self.bob)
+        self.reply(a_prompt, "99", user=self.bob)  # cannot complete A's edit
+        self.reply(a_prompt, str(MAX_SEED))
+        stale_b = self.messages[b]
+        self.press(b, "submit", user=self.alice)
+        self.jobs.assert_not_called()
+        self.press(b, "submit", user=self.bob)
+        self.button(stale_b, ":submit", user=self.bob)
+        self.press(a, "submit")
+        self.assertEqual(self.jobs.call_count, 2)
+        submitted_b, submitted_a = [call.args[2] for call in self.jobs.call_args_list]
+        self.assertEqual(submitted_a["6"]["inputs"]["seed"], MAX_SEED)
+        self.assertEqual(submitted_b["6"]["inputs"]["seed"], 21)
+        self.assertEqual(submitted_a["4"]["inputs"]["ckpt_name"], "source.safetensors")
+        self.assertEqual(
+            submitted_b["4"]["inputs"]["ckpt_name"], "preferred.safetensors"
+        )
+        for call in self.jobs.call_args_list:
+            reply, _, workflow = call.args
+            self.assertEqual(
+                reply,
+                {
+                    "chat_id": self.chat,
+                    "message_thread_id": self.topic,
+                    "reply_parameters": {"message_id": self.source_id},
+                },
+            )
+            self.assertEqual(workflow["10"]["inputs"]["batch_size"], 1)
+            self.assertEqual(workflow["5"]["inputs"]["text"], "cat, current-force")
+            self.assertEqual(workflow["7"]["inputs"]["text"], "blur, current-negative")
+        self.assertEqual(group.rooms_file.read_bytes(), original_rooms)
+        self.assertEqual((self.root / "source.png").read_bytes(), original_png)
+
+    def test_expired_cross_topic_cross_group_and_cancelled_controls(self):
+        self.write_png("source.png", graph())
+        self.button(self.source("source.png"), "tune:")
+        a = self.deliveries[-1]
+        for chat, thread in (
+            (self.other_chat, self.topic),
+            (self.chat, self.other_topic),
+        ):
+            self.button(
+                {**a, **self.message(chat, thread, a["message_id"], self.bot_id)},
+                ":submit",
+            )
+        self.button(self.source("source.png"), "tune:", user=self.bob)
+        b = self.deliveries[-1]
+        self.button(a, ":cancel")
+        self.button(a, ":submit")
+        self.button(b, ":submit", user=self.bob)
+        self.assertEqual(self.jobs.call_count, 1)
+        self.button(self.source("source.png"), "tune:")
+        self.now.return_value += bot.TUNE_TTL
+        self.button(self.deliveries[-1], ":submit")
+        self.assertEqual(self.jobs.call_count, 1)
+
+    def test_old_photo_unverified_prompts_and_no_metadata_defaults(self):
+        group = self.groups[self.chat]
+        old = graph()
+        old["5"]["_meta"] = {bot.BASE_PROMPT: "ambiguous old prompt"}
+        self.write_png("old.png", old, proven=False)
+        self.reply(self.source("old.png", native=False), "/tune")
+        old_panel = self.deliveries[-1]["message_id"]
+        panel = self.messages[old_panel]["text"]
+        self.assertIn("Seed: 21", panel)
+        self.assertIn(group.tr("tune_prompt_unknown"), panel)
+        for unsafe in ("old-force", "old-negative", "ambiguous old prompt"):
+            self.assertNotIn(unsafe, panel)
+        self.press(old_panel, "submit")
+        self.jobs.assert_not_called()
+        self.write_png("blank.png", None)
+        group.save_topic_settings(
+            self.topic, {"steps": 31, "negative": "topic-negative"}
+        )
+        self.reply(self.source("blank.png", native=False), "/tune@TestBot")
+        panel_id = self.deliveries[-1]["message_id"]
+        self.press(panel_id, "defaults")
+        self.assertIn("Steps: 31", self.messages[panel_id]["text"])
+        self.assertNotIn("topic-negative", self.messages[panel_id]["text"])
+        self.enter(panel_id, "positive", "new cat")
+        self.enter(panel_id, "negative", "-")
+        self.press(panel_id, "submit")
+        reply, _, workflow = self.jobs.call_args.args
+        self.assertEqual(reply["reply_parameters"]["message_id"], self.source_id)
+        self.assertEqual(
+            bot.get_widget(bot.prompt_node(workflow, "positive"), "text"),
+            "new cat, current-force",
+        )
+        self.assertEqual(
+            bot.get_widget(bot.prompt_node(workflow, "negative"), "text"),
+            "current-negative",
+        )
+
+    def test_old_photo_reply_requires_own_bot_and_same_topic(self):
+        self.write_png("source.png", graph())
+        for source in (
+            self.source("source.png", sender=77),
+            self.source("source.png", thread=self.other_topic),
+            self.source("source.png", chat=self.other_chat),
+        ):
+            self.reply(source, "/tune")
+            self.assertEqual(
+                self.deliveries[-1]["text"], self.groups[self.chat].tr("tune_source")
+            )
+        self.reply(self.source("gone.png", native=False), "/tune")
+        self.assertEqual(
+            self.deliveries[-1]["text"], self.groups[self.chat].tr("image_missing")
+        )
+
+    def test_selected_hires_keeps_source_and_edits_only_active_stage(self):
+        original = graph(count=4)
+        self.write_png("selected.png", original)
+        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+            hires = bot.add_hires(original, self.root / "selected.png")
+        hires["105"]["inputs"]["seed"] = 42
+        self.write_png("hires.png", hires)
+        self.button(self.source("hires.png", ref=("12", 0, 1)), "tune:12:0:1")
+        panel = self.deliveries[-1]["message_id"]
+        self.assertIn("Seed: 42", self.messages[panel]["text"])
+        self.assertIn(
+            self.groups[self.chat].tr("tune_hires_stage"), self.messages[panel]["text"]
+        )
+        self.enter(panel, "size", "768 × 1024")
+        self.press(panel, "submit")
+        workflow = self.jobs.call_args.args[2]
+        self.assertEqual(bot.graph_nodes(workflow, "KSampler"), ["105"])
+        self.assertEqual(workflow["103"]["inputs"]["width"], 768)
+        self.assertEqual(workflow["103"]["inputs"]["height"], 1024)
+        selection = workflow[workflow["102"]["inputs"]["image"][0]]
+        self.assertEqual(selection["inputs"]["image"], "selected.png [output]")
+        (self.root / "selected.png").unlink()
+        self.button(self.source("hires.png"), "tune:")
+        self.assertEqual(
+            self.deliveries[-1]["text"],
+            self.groups[self.chat].tr("tune_selected_missing"),
+        )
+        self.assertEqual(self.jobs.call_count, 1)
+
+    def test_combined_batch_uses_history_index_and_single_output(self):
+        left, right = graph(seed=17, count=2), graph(seed=92, count=3)
+        for key, entry in right.items():
+            for field, value in entry["inputs"].items():
+                if isinstance(value, list):
+                    entry["inputs"][field] = [str(int(value[0]) + 20), value[1]]
+            left[str(int(key) + 20)] = entry
+        del left["32"]
+        left["55"] = node("ImageBatch", image1=["11", 0], image2=["31", 0])
+        left["12"]["inputs"]["images"] = ["55", 0]
+        self.write_png("right.png", left)
+        image_list = [
+            {"filename": name, "subfolder": "", "type": "output"}
+            for name in (
+                "left1.png",
+                "left2.png",
+                "right.png",
+                "right1.png",
+                "right2.png",
+            )
+        ]
+        history = bot.history_result(
+            "test",
+            {
+                "status": {"status_str": "success"},
+                "outputs": {"12": {"images": image_list}},
+            },
+        )
+        ref = history["output_refs"][str(self.root / "right.png")]
+        self.assertEqual(ref, ("12", 2, 5))
+        self.button(self.source("right.png", ref=ref), "tune:12:2:5")
+        panel = self.deliveries[-1]["message_id"]
+        self.assertIn("Seed: 92", self.messages[panel]["text"])
+        self.press(panel, "submit")
+        workflow = self.jobs.call_args.args[2]
+        self.assertEqual(bot.graph_nodes(workflow, "SaveImage"), ["12"])
+        self.assertEqual(bot.graph_nodes(workflow, "KSampler"), ["26"])
+        self.assertEqual(workflow["30"]["inputs"]["batch_size"], 1)
+        self.assertNotIn("55", workflow)
+
+    def test_rendered_photo_keyboard_opens_exact_output_with_canvas_provenance(self):
+        actual = graph(seed=313)
+        plan = bot.build_workflow(bot.load_workflow(), "owl")
+        bot.apply_group_prompts(
+            plan,
+            "soft focus",
+            {"positive": "opaque force"},
+            record_base=("positive", "negative"),
+        )
+        self.assertNotIn(bot.TUNE_PROMPT, bot.load_workflow().get("extra", {}))
+        actual["5"]["inputs"]["text"] = "owl, opaque force"
+        actual["7"]["inputs"]["text"] = "soft focus"
+        mapped_base = {
+            "5": bot.get_widget(bot.prompt_node(plan, "positive"), "text").split(
+                ", opaque"
+            )[0],
+            "7": "soft focus",
+        }
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(actual))
+        info.add_text("workflow", json.dumps({"extra": {bot.TUNE_PROMPT: mapped_base}}))
+        path = self.root / "canvas.png"
+        Image.new("RGB", (8, 8)).save(path, pnginfo=info)
+        with (
+            patch.object(bot, "upload") as upload,
+            patch.object(bot, "HIRES_MODEL", "scale.pth"),
+        ):
+            bot.send_photo(
+                self.api,
+                {"chat_id": self.chat, "message_thread_id": self.topic},
+                path,
+                self.groups[self.chat].tr,
+                ("12", 0, 1),
+            )
+        args = upload.call_args.args
+        self.assertEqual(args[1], "sendPhoto")
+        keyboard = args[2]["reply_markup"]
+        self.assertEqual(
+            {
+                entry["callback_data"].split(":")[0]
+                for row in keyboard["inline_keyboard"]
+                for entry in row
+            },
+            {"again", "again4", "hires", "original", "tune"},
+        )
+        source = self.source("canvas.png")
+        source["reply_markup"] = keyboard
+        self.button(source, "tune:12:0:1")
+        card = self.deliveries[-1]["text"]
+        for value in ("313", "owl", "soft focus"):
+            self.assertIn(value, card)
+        self.assertNotIn("opaque force", card)
+
+    def test_retry_after_and_seed_boundaries(self):
+        self.write_png("source.png", graph())
+        self.fail_send = True
+        self.button(self.source("source.png"), "tune:")
+        tuning = self.groups[self.chat].tuning
+        self.assertEqual(tuning.poll_timeout(), 60)
+        self.assertEqual(self.deliveries, [])
+        self.now.return_value += 59
+        tuning.pump()
+        self.assertEqual(self.deliveries, [])
+        self.now.return_value += 1
+        tuning.pump()
+        panel = self.deliveries[-1]["message_id"]
+        self.press(panel, "menu:seed")
+        self.press(panel, "ask:seed")
+        prompt = self.deliveries[-1]
+        for invalid in ("-1", str(MAX_SEED + 1)):
+            self.reply(prompt, invalid)
+            self.assertIn(str(MAX_SEED), self.deliveries[-1]["text"])
+        self.reply(prompt, "0")
+        self.press(panel, "submit")
+        self.assertEqual(self.jobs.call_args.args[2]["6"]["inputs"]["seed"], 0)
+
+    def test_long_prompt_pages_use_one_message_and_preserve_the_full_value(self):
+        workflow = graph()
+        expected = "畫" * 1800 + "光" * 1800 + "山" * 700
+        workflow["5"]["inputs"]["text"] = expected
+        self.write_png("long.png", workflow)
+        self.button(self.source("long.png"), "tune:")
+        panel = self.deliveries[-1]["message_id"]
+        self.press(panel, "menu:positive")
+        pieces = [self.messages[panel]["text"].partition("\n\n")[2]]
+        for page in (1, 2):
+            self.press(panel, f"page:{page}")
+            pieces.append(self.messages[panel]["text"].partition("\n\n")[2])
+        self.assertEqual("".join(pieces), expected)
+        self.assertEqual(len(self.deliveries), 1)
+        self.press(panel, "menu:main")
+        self.press(panel, "submit")
+        self.assertEqual(
+            self.jobs.call_args.args[2]["5"]["inputs"]["text"],
+            expected + ", current-force",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
