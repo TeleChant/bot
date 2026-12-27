@@ -2553,7 +2553,13 @@ class Bot:
         return settings_view(self.tr, self.generation_workflow(), page)
 
     def topic_settings_view(self, thread_id, page="main", *, workspace=None):
-        if page == "inherit":
+        chat_only = thread_id in self.chat_only_topics
+        mode = self.tr("on" if chat_only else "off")
+        heading = f"{self.tr('topic_settings')}\n{self.tr('topic_chat_mode')}: {mode}"
+        if chat_only:
+            text = heading
+            keyboard = [[button(self.tr("topic_chat_disable"), "chat_mode:off")]]
+        elif page == "inherit":
             settings = self.topic_overrides(thread_id)
             keyboard = [
                 [
@@ -2589,23 +2595,10 @@ class Bot:
             ]
             keyboard = [row for row in keyboard if row]
             if page == "main":
-                chat_only = thread_id in self.chat_only_topics
-                mode = self.tr("on" if chat_only else "off")
-                text = (
-                    f"{self.tr('topic_settings')}\n{self.tr('topic_chat_mode')}: {mode}"
-                )
+                text = heading
                 keyboard.extend(
                     (
-                        [
-                            button(
-                                self.tr(
-                                    "topic_chat_disable"
-                                    if chat_only
-                                    else "topic_chat_enable"
-                                ),
-                                f"chat_mode:{'off' if chat_only else 'on'}",
-                            )
-                        ],
+                        [button(self.tr("topic_chat_enable"), "chat_mode:on")],
                         [button(self.tr("topic_negative"), "menu:negative")],
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
@@ -2627,6 +2620,10 @@ class Bot:
                     data += ":" + self.topic_version(thread_id, field)
                 entry["callback_data"] = scope + data
         return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+
+    def refresh_topic_settings_panel(self, message_id, thread_id, *, workspace=None):
+        fields = self.topic_settings_view(thread_id, workspace=workspace)
+        self.edit(message_id, fields["text"], fields["reply_markup"]["inline_keyboard"])
 
     def topic_negative_view(self, thread_id):
         custom = "negative" in self.topic_overrides(thread_id)
@@ -2837,15 +2834,21 @@ class Bot:
                     if pending.panel != session.panel
                 }
             return
+        if not self.is_settings_topic(thread_id):
+            return
+        chat_only = thread_id in self.chat_only_topics
+        if chat_only:
+            if not self.is_admin(user_id):
+                return
+            if action != "chat_mode":
+                self.refresh_topic_settings_panel(
+                    message["message_id"], thread_id, workspace=workspace
+                )
+                return
         if any(
             pending.panel == message["message_id"] and pending.updating
             for pending in self.topic_inputs.values()
         ):
-            return
-        if not self.is_settings_topic(thread_id):
-            return
-        chat_only = thread_id in self.chat_only_topics
-        if chat_only and not self.is_admin(user_id):
             return
 
         def record_activity():
@@ -3041,6 +3044,14 @@ class Bot:
                 {**reply, "text": self.tr("topic_input_denied")},
             )
             return True
+        if thread_id in self.chat_only_topics:
+            self.topic_inputs.pop(prompt_id)
+            self.refresh_topic_settings_panel(
+                pending.panel,
+                thread_id,
+                workspace=session.workspace if session is not None else None,
+            )
+            return True
         if pending.version != self.topic_version(thread_id, field):
             self.topic_inputs.pop(prompt_id)
             request_json(
@@ -3101,8 +3112,9 @@ class Bot:
                 "negative" if field == "negative" else "main",
                 workspace=session.workspace if session is not None else None,
             )
-            note = self.input_confirmation(self.topic_field_label(field), value)
-            card["text"] = note + "\n\n" + card["text"]
+            if thread_id not in self.chat_only_topics:
+                note = self.input_confirmation(self.topic_field_label(field), value)
+                card["text"] = note + "\n\n" + card["text"]
             return {"chat_id": self.chat_id, "message_id": pending.panel, **card}
 
         def failed():

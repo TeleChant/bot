@@ -462,6 +462,7 @@ class TemporaryTopicTest(unittest.TestCase):
 
     def test_saved_chat_only_topic_reopens_settings_and_restores_generation(self):
         group = self.groups[self.chat]
+        group.save_topic_settings(self.source, {"negative": "kept value", "cfg": 7.0})
         group.chat_only_topics.add(self.source)
         group.save_rooms()
         self.assertEqual(group.topic_version(self.source, "chat_mode"), "0")
@@ -476,13 +477,33 @@ class TemporaryTopicTest(unittest.TestCase):
         session = self.start(command="/topic_settings@TheBot")
         panel = self.messages[self.chat, session.panel]
         self.assertIn(f"{group.tr('topic_chat_mode')}: {group.tr('on')}", panel["text"])
+        self.assertEqual(
+            [
+                entry["callback_data"].split(":", 3)[3]
+                for row in panel["reply_markup"]["inline_keyboard"]
+                for entry in row
+            ],
+            ["chat_mode:off:0", "close:"],
+        )
         self.button(session, "chat_mode:off:", user=self.bob)
         self.assertEqual(group.chat_only_topics, {self.source})
+        self.button(session, "chat_mode:off:")
+        self.assertEqual(group.chat_only_topics, set())
+        self.assertNotIn(session.workspace, group.chat_only_topics)
+        self.assertIn(
+            f"{group.tr('topic_chat_mode')}: {group.tr('off')}",
+            self.messages[self.chat, session.panel]["text"],
+        )
+        self.assertEqual(
+            group.topic_overrides(self.source), {"negative": "kept value", "cfg": 7.0}
+        )
         self.button(session, "menu:negative")
         self.button(session, "ask:negative")
         prompt = self.next_message
         reply = self.say("-", thread=session.workspace, prompt=prompt)
-        self.assertEqual(group.topic_overrides(self.source), {"negative": ""})
+        self.assertEqual(
+            group.topic_overrides(self.source), {"negative": "", "cfg": 7.0}
+        )
         self.assertEqual(group.topic_overrides(session.workspace), {})
         self.assertEqual(self.groups[self.other_chat].topic_overrides(self.source), {})
         self.assertTrue(
@@ -495,14 +516,6 @@ class TemporaryTopicTest(unittest.TestCase):
             [{"chat_id": self.chat, "message_ids": [prompt, reply]}],
         )
         self.jobs.assert_not_called()
-        self.button(session, "menu:main")
-        self.button(session, "chat_mode:off:")
-        self.assertEqual(group.chat_only_topics, set())
-        self.assertNotIn(session.workspace, group.chat_only_topics)
-        self.assertIn(
-            f"{group.tr('topic_chat_mode')}: {group.tr('off')}",
-            self.messages[self.chat, session.panel]["text"],
-        )
         self.groups[self.chat] = self.open_group(self.chat)
         self.assertEqual(self.groups[self.chat].chat_only_topics, set())
         self.say("owl after reopening")
@@ -565,6 +578,7 @@ class TemporaryTopicTest(unittest.TestCase):
     def test_chat_only_admin_can_use_legal_in_place_fallback(self):
         first = self.groups[self.chat]
         first.chat_only_topics.add(self.source)
+        first.save_topic_settings(self.source, {"cfg": 8.0})
         first.save_rooms()
         self.delete = False
         self.say("/topic_settings")
@@ -573,8 +587,8 @@ class TemporaryTopicTest(unittest.TestCase):
             self.messages[self.chat, panel_id]["message_thread_id"], self.source
         )
 
-        def click(action):
-            panel = self.messages[self.chat, panel_id]
+        def click(action, user=self.alice, panel=None):
+            panel = panel or self.messages[self.chat, panel_id]
             data = next(
                 entry["callback_data"]
                 for row in panel["reply_markup"]["inline_keyboard"]
@@ -584,16 +598,29 @@ class TemporaryTopicTest(unittest.TestCase):
             self.update(
                 callback_query={
                     "id": "fallback",
-                    "from": {"id": self.alice},
+                    "from": {"id": user},
                     "message": panel,
                     "data": data,
                 }
             )
 
+        keyboard = self.messages[self.chat, panel_id]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(
+            [
+                [entry["callback_data"].split(":", 3)[3] for entry in row]
+                for row in keyboard
+            ],
+            [["chat_mode:off:0"]],
+        )
+        click(":chat_mode:off:", user=self.member)
+        self.assertEqual(first.chat_only_topics, {self.source})
+        click(":chat_mode:off:")
+        self.assertEqual(first.chat_only_topics, set())
+        self.assertEqual(first.topic_overrides(self.source), {"cfg": 8.0})
         click(":ask:CFG:")
         prompt = self.next_message
         self.say("11", user=self.bob, prompt=prompt)
-        self.assertEqual(first.topic_overrides(self.source), {})
+        self.assertEqual(first.topic_overrides(self.source), {"cfg": 8.0})
         self.assertEqual(self.deletes("deleteMessages"), [])
         reply = self.say("6", prompt=prompt)
         self.assertEqual(first.topic_overrides(self.source), {"cfg": 6.0})
@@ -609,9 +636,74 @@ class TemporaryTopicTest(unittest.TestCase):
         )
         self.say("19", prompt=prompt)
         self.assertEqual(first.topic_overrides(self.source), {"cfg": 6.0})
+        click(":ask:CFG:")
+        stale_prompt = self.next_message
+        stale_panel = self.messages[self.chat, panel_id]
+        click(":chat_mode:on:")
+        click(":ask:CFG:", panel=stale_panel)
+        self.assertEqual(self.next_message, stale_prompt)
+        self.say("19", prompt=stale_prompt)
         self.assertEqual(first.chat_only_topics, {self.source})
-        click(":chat_mode:off:")
-        self.assertEqual(first.chat_only_topics, set())
+        self.assertEqual(first.topic_overrides(self.source), {"cfg": 6.0})
+        self.assertEqual(len(self.deletes("deleteMessages")), 1)
+        keyboard = self.messages[self.chat, panel_id]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(
+            [
+                [entry["callback_data"].split(":", 3)[3] for entry in row]
+                for row in keyboard
+            ],
+            [["chat_mode:off:2"]],
+        )
+        self.jobs.assert_not_called()
+
+    def test_chat_mode_redirects_stale_generation_controls_from_another_admin(self):
+        group = self.groups[self.chat]
+        kept = {"cfg": 8.0, "negative": "kept negative"}
+        group.save_topic_settings(self.source, kept)
+        alice = self.start()
+        bob = self.start(user=self.bob)
+        other = self.start(chat=self.other_chat)
+        main = self.messages[self.chat, bob.panel]
+        self.button(bob, "ask:CFG:", user=self.bob)
+        prompt = self.next_message
+        self.button(bob, "menu:negative", user=self.bob)
+        negative = self.messages[self.chat, bob.panel]
+        self.button(bob, "menu:inherit", user=self.bob, panel=main)
+        inherit = self.messages[self.chat, bob.panel]
+        self.button(alice, "chat_mode:on:")
+        simple = group.topic_settings_view(self.source, workspace=alice.workspace)
+        self.assertEqual(
+            self.messages[self.chat, alice.panel]["reply_markup"],
+            simple["reply_markup"],
+        )
+
+        saved = group.rooms_file.read_bytes()
+        for old, action in (
+            (main, "ask:CFG:"),
+            (negative, "clear:negative:"),
+            (inherit, "inherit:all:"),
+        ):
+            self.button(bob, action, user=self.bob, panel=old)
+            self.assertEqual(
+                self.messages[self.chat, bob.panel]["reply_markup"],
+                group.topic_settings_view(self.source, workspace=bob.workspace)[
+                    "reply_markup"
+                ],
+            )
+        self.say("3", thread=bob.workspace, user=self.bob, prompt=prompt)
+        self.assertEqual(group.rooms_file.read_bytes(), saved)
+        self.assertEqual(group.topic_overrides(self.source), kept)
+        self.assertEqual(self.deletes("deleteMessages"), [])
+        self.assertNotIn(self.source, self.groups[self.other_chat].chat_only_topics)
+        self.assertIn(
+            "menu:negative",
+            str(self.messages[self.other_chat, other.panel]["reply_markup"]),
+        )
+        self.button(bob, "chat_mode:off:", user=self.bob)
+        self.assertIn(
+            "menu:negative", str(self.messages[self.chat, bob.panel]["reply_markup"])
+        )
+        self.assertEqual(group.topic_overrides(self.source), kept)
         self.jobs.assert_not_called()
 
     def test_workspace_routes_only_its_setting_controls(self):
