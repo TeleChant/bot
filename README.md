@@ -41,7 +41,7 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 Only group owners and administrators can change their group's generation settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. Group members who can use the bot can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
-Group owners and administrators can choose `/chat_on` from the Telegram command menu in a custom topic to make it chat-only. In that mode, the bot only handles `/chat_off` from an owner or administrator. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot is upgraded or restarted.
+Group owners and administrators can toggle **Chat-only mode** in the temporary settings panel opened by `/topic_settings` in a topic they created. A chat-only topic still accepts `/topic_settings` from those administrators. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot is upgraded or restarted.
 
 Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
 

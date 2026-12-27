@@ -160,7 +160,7 @@ class TopicSettingsTest(unittest.TestCase):
             self.assertEqual(fields["scope"], scope)
             self.assertEqual(
                 [entry["command"] for entry in fields["commands"]],
-                ["start", "topic_settings", "chat_on", "chat_off", "help"],
+                ["start", "topic_settings", "help"],
             )
 
         self.update(self.first_chat, self.topic, text="/settings@TeleComfyBot")

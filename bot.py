@@ -118,6 +118,7 @@ TOPIC_CONTROLS = {
     "scale": "scale",
     "direct": "direct",
     "clear": "negative",
+    "chat_mode": "chat_mode",
 }
 SAMPLERS = [
     "euler",
@@ -1203,8 +1204,6 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
                     for command in (
                         "start",
                         "topic_settings",
-                        "chat_on",
-                        "chat_off",
                         "help",
                     )
                 ],
@@ -2405,7 +2404,7 @@ class Bot:
         return True
 
     def topic_overrides(self, thread_id):
-        if self.is_generation_topic(thread_id):
+        if self.is_settings_topic(thread_id):
             return self.topic_settings.get(str(thread_id), {}).get("values", {})
         return {}
 
@@ -2413,14 +2412,18 @@ class Bot:
         versions = self.topic_settings.get(str(thread_id), {}).get("versions", {})
         return str(versions.get(field, 0))
 
-    def is_generation_topic(self, thread_id):
+    def is_settings_topic(self, thread_id):
         return (
             type(thread_id) is int
             and thread_id > 1
             and self.topic_sessions.available
-            and thread_id not in self.chat_only_topics
             and thread_id not in self.topic_sessions.sessions
             and all(room["thread"] != thread_id for room in self.rooms.values())
+        )
+
+    def is_generation_topic(self, thread_id):
+        return (
+            self.is_settings_topic(thread_id) and thread_id not in self.chat_only_topics
         )
 
     def is_unresolved_topic(self, thread_id):
@@ -2510,9 +2513,23 @@ class Bot:
             ]
             keyboard = [row for row in keyboard if row]
             if page == "main":
-                text = self.tr("topic_settings")
+                chat_only = thread_id in self.chat_only_topics
+                mode = self.tr("on" if chat_only else "off")
+                text = (
+                    f"{self.tr('topic_settings')}\n{self.tr('topic_chat_mode')}: {mode}"
+                )
                 keyboard.extend(
                     (
+                        [
+                            button(
+                                self.tr(
+                                    "topic_chat_disable"
+                                    if chat_only
+                                    else "topic_chat_enable"
+                                ),
+                                f"chat_mode:{'off' if chat_only else 'on'}",
+                            )
+                        ],
                         [button(self.tr("topic_negative"), "menu:negative")],
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
@@ -2568,7 +2585,7 @@ class Bot:
 
     def show_topic_settings(self, message, reply):
         thread_id = message.get("message_thread_id")
-        if not self.is_generation_topic(thread_id):
+        if not self.is_settings_topic(thread_id):
             request_json(
                 f"{self.api}/sendMessage",
                 {**reply, "text": self.tr("topic_settings_custom_only")},
@@ -2679,19 +2696,28 @@ class Bot:
                 getattr(error, "code", type(error).__name__),
             )
 
-    def save_topic_settings(self, thread_id, settings, field=None):
+    def save_topic_settings(self, thread_id, settings, field=None, *, chat_mode=None):
         topics = self.topic_settings.copy()
         key = str(thread_id)
         versions = topics.get(key, {}).get("versions", {}).copy()
-        revision = versions.get("all", 0) + 1
-        if field is None:
-            versions.update(dict.fromkeys(TOPIC_FIELDS, revision))
+        modes = None
+        if chat_mode is None:
+            revision = versions.get("all", 0) + 1
+            if field is None:
+                versions.update(dict.fromkeys(TOPIC_FIELDS, revision))
+            else:
+                versions[field] = revision
+            versions["all"] = revision
         else:
-            versions[field] = revision
-        versions["all"] = revision
+            versions["chat_mode"] = versions.get("chat_mode", 0) + 1
+            modes = self.chat_only_topics.copy()
+            if chat_mode:
+                modes.add(thread_id)
+            else:
+                modes.discard(thread_id)
         topics[key] = {"values": settings, "versions": versions}
         try:
-            self.save_rooms(topic_settings=topics)
+            self.save_rooms(topic_settings=topics, chat_only_topics=modes)
         except OSError as error:
             logging.warning(
                 "Could not save topic settings for chat %s (%s)",
@@ -2700,6 +2726,8 @@ class Bot:
             )
             return False
         self.topic_settings = topics
+        if modes is not None:
+            self.chat_only_topics = modes
         return True
 
     def handle_topic_callback(self, query, data, session=None):
@@ -2738,7 +2766,10 @@ class Bot:
             for pending in self.topic_inputs.values()
         ):
             return
-        if not self.is_generation_topic(thread_id):
+        if not self.is_settings_topic(thread_id):
+            return
+        chat_only = thread_id in self.chat_only_topics
+        if chat_only and not self.is_admin(user_id):
             return
 
         def record_activity():
@@ -2766,7 +2797,7 @@ class Bot:
             if len(negative) > COPY_TEXT_LIMIT and record_activity():
                 self.reply_topic_negative(message, negative)
             return
-        elif not self.is_admin(user_id):
+        elif not chat_only and not self.is_admin(user_id):
             return
         elif action == "ask":
             value, separator, version = value.partition(":")
@@ -2819,10 +2850,11 @@ class Bot:
             return
         else:
             settings = self.topic_overrides(thread_id).copy()
+            chat_mode = None
             if action in TOPIC_CONTROLS or action == "inherit":
                 value, _, version = value.rpartition(":")
                 field = value if action == "inherit" else TOPIC_CONTROLS[action]
-                if field != "all" and field not in TOPIC_FIELDS:
+                if action == "inherit" and field != "all" and field not in TOPIC_FIELDS:
                     return
                 if field == "negative":
                     page = "negative"
@@ -2871,12 +2903,21 @@ class Bot:
                 settings[field] = value == "on"
             elif action == "clear" and value == "negative":
                 settings[field] = ""
+            elif action == "chat_mode" and value in ("on", "off"):
+                chat_mode = value == "on"
+                if chat_mode == chat_only:
+                    return
             else:
                 return
             if not record_activity():
                 return
-            if not self.save_topic_settings(thread_id, settings, field):
-                note = self.tr("settings_save_failed") + "\n\n"
+            if not self.save_topic_settings(
+                thread_id, settings, field, chat_mode=chat_mode
+            ):
+                error = (
+                    "settings_save_failed" if chat_mode is None else "chat_save_failed"
+                )
+                note = self.tr(error) + "\n\n"
         fields = self.topic_settings_view(thread_id, page, workspace=workspace)
         self.edit(
             message["message_id"],
@@ -2916,7 +2957,7 @@ class Bot:
                     or not self.topic_sessions.usable(session)
                 )
             )
-            or not self.is_generation_topic(thread_id)
+            or not self.is_settings_topic(thread_id)
             or not self.is_message_admin(message)
         ):
             request_json(
@@ -2974,7 +3015,7 @@ class Bot:
             return (
                 self.topic_inputs.get(prompt_id) is pending
                 and pending.version == self.topic_version(thread_id, field)
-                and self.is_generation_topic(thread_id)
+                and self.is_settings_topic(thread_id)
                 and (session is None or self.topic_sessions.usable(session))
             )
 
@@ -3398,42 +3439,6 @@ class Bot:
             document["file_id"]
             if document.get("mime_type", "").startswith("image/")
             else None
-        )
-
-    def handle_chat_mode(self, message, mode):
-        if not self.is_message_admin(message):
-            return
-        thread_id = message.get("message_thread_id")
-        if thread_id in (None, 1) or self.room_of(message) is not None:
-            note = "chat_custom_topic"
-        elif mode not in ("on", "off"):
-            note = "chat_usage"
-        else:
-            topics = self.chat_only_topics.copy()
-            if mode == "on":
-                topics.add(thread_id)
-                note = "chat_enabled"
-            else:
-                topics.discard(thread_id)
-                note = "chat_disabled"
-            try:
-                self.save_rooms(chat_only_topics=topics)
-            except OSError as error:
-                logging.warning(
-                    "Could not save chat-only topics for chat %s (%s)",
-                    self.chat_id,
-                    type(error).__name__,
-                )
-                note = "chat_save_failed"
-            else:
-                self.chat_only_topics = topics
-        request_json(
-            f"{self.api}/sendMessage",
-            {
-                **target(message),
-                "reply_parameters": {"message_id": message["message_id"]},
-                "text": self.tr(note),
-            },
         )
 
     def handle_message(self, message, command):
@@ -3920,14 +3925,28 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
                 else:
                     group.tuning.handle_input(message, text, reply, session)
             return False
-        chat_only = thread_id in group.chat_only_topics
-        if command in ("/chat_on", "/chat_off"):
-            mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
-            if mode == "off" or not chat_only:
-                group.handle_chat_mode(message, mode)
+        if thread_id in group.chat_only_topics:
+            reply = {
+                **target(message),
+                "reply_parameters": {"message_id": message["message_id"]},
+            }
+            if command == "/topic_settings" and group.is_message_admin(message):
+                group.show_topic_settings(message, reply)
+            elif (
+                text
+                and not command
+                and (
+                    (
+                        pending := group.topic_inputs.get(
+                            (message.get("reply_to_message") or {}).get("message_id")
+                        )
+                    )
+                    is not None
+                    and pending.owner == message.get("from", {}).get("id")
+                )
+            ):
+                group.handle_topic_input(message, text, reply)
             return False
-        if chat_only:
-            return
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
@@ -3946,9 +3965,11 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
             if thread_id in group.topic_sessions.sessions:
                 group.handle_callback(query)
                 return False
-            if thread_id in group.chat_only_topics or (
-                message.get("date") == 0 and group.chat_only_topics
-            ):
+            if message.get("date") == 0 and group.chat_only_topics:
+                return
+            if thread_id in group.chat_only_topics and not query.get(
+                "data", ""
+            ).startswith("t:"):
                 return
             group.handle_callback(query)
             return True

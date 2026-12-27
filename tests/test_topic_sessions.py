@@ -460,7 +460,161 @@ class TemporaryTopicTest(unittest.TestCase):
         self.button(session, "close:", user=self.member)
         self.assertEqual(session.state, "closing")
 
-    def test_workspace_routes_neither_generation_tagging_nor_chat_commands(self):
+    def test_saved_chat_only_topic_reopens_settings_and_restores_generation(self):
+        group = self.groups[self.chat]
+        group.chat_only_topics.add(self.source)
+        group.save_rooms()
+        self.assertEqual(group.topic_version(self.source, "chat_mode"), "0")
+        self.groups[self.chat] = group = self.open_group(self.chat)
+        self.assertEqual(group.chat_only_topics, {self.source})
+
+        self.say("owl while chat-only")
+        self.say("/topic_settings@TheBot", user=self.member)
+        self.assertEqual(group.topic_sessions.sessions, {})
+        self.jobs.assert_not_called()
+
+        session = self.start(command="/topic_settings@TheBot")
+        panel = self.messages[self.chat, session.panel]
+        self.assertIn(f"{group.tr('topic_chat_mode')}: {group.tr('on')}", panel["text"])
+        self.button(session, "chat_mode:off:", user=self.bob)
+        self.assertEqual(group.chat_only_topics, {self.source})
+        self.button(session, "menu:negative")
+        self.button(session, "ask:negative")
+        prompt = self.next_message
+        reply = self.say("-", thread=session.workspace, prompt=prompt)
+        self.assertEqual(group.topic_overrides(self.source), {"negative": ""})
+        self.assertEqual(group.topic_overrides(session.workspace), {})
+        self.assertEqual(self.groups[self.other_chat].topic_overrides(self.source), {})
+        self.assertTrue(
+            self.messages[self.chat, session.panel]["text"].startswith(
+                group.input_confirmation(group.topic_field_label("negative"), "")
+            )
+        )
+        self.assertEqual(
+            self.deletes("deleteMessages"),
+            [{"chat_id": self.chat, "message_ids": [prompt, reply]}],
+        )
+        self.jobs.assert_not_called()
+        self.button(session, "menu:main")
+        self.button(session, "chat_mode:off:")
+        self.assertEqual(group.chat_only_topics, set())
+        self.assertNotIn(session.workspace, group.chat_only_topics)
+        self.assertIn(
+            f"{group.tr('topic_chat_mode')}: {group.tr('off')}",
+            self.messages[self.chat, session.panel]["text"],
+        )
+        self.groups[self.chat] = self.open_group(self.chat)
+        self.assertEqual(self.groups[self.chat].chat_only_topics, set())
+        self.say("owl after reopening")
+        self.jobs.assert_called_once()
+        self.assertEqual(self.jobs.call_args.args[0]["message_thread_id"], self.source)
+
+    def test_chat_mode_save_is_atomic_and_stale_panels_do_not_override_it(self):
+        first = self.groups[self.chat]
+        first.save_topic_settings(self.source, {"negative": "keep this"})
+        alice = self.start()
+        bob = self.start(user=self.bob)
+        other = self.start(chat=self.other_chat)
+        member = self.start(user=self.member)
+        self.button(member, "chat_mode:on:", user=self.member)
+        self.assertEqual(first.chat_only_topics, set())
+        stale = self.messages[self.chat, alice.panel]
+        foreign = {
+            **stale,
+            **self.make_message(
+                self.other_chat, other.workspace, self.bot_id, other.panel
+            ),
+        }
+        self.button(alice, "chat_mode:on:", chat=self.other_chat, panel=foreign)
+        self.assertEqual(self.groups[self.other_chat].chat_only_topics, set())
+        self.button(alice, "chat_mode:on:")
+        self.assertEqual(first.chat_only_topics, {self.source})
+        self.assertEqual(first.topic_overrides(self.source), {"negative": "keep this"})
+        self.button(bob, "chat_mode:on:", user=self.bob)
+        self.assertIn(
+            first.tr("topic_settings_changed"),
+            self.messages[self.chat, bob.panel]["text"],
+        )
+
+        before = first.rooms_file.read_bytes()
+        previous = first.topic_version(self.source, "chat_mode")
+        replace = Path.replace
+
+        def fail_rooms(path, destination):
+            if destination == first.rooms_file:
+                raise PermissionError("rooms write blocked")
+            return replace(path, destination)
+
+        with patch.object(Path, "replace", fail_rooms):
+            self.button(bob, "chat_mode:off:", user=self.bob)
+        self.assertEqual(first.rooms_file.read_bytes(), before)
+        self.assertEqual(first.chat_only_topics, {self.source})
+        self.assertEqual(first.topic_version(self.source, "chat_mode"), previous)
+        self.assertIn(
+            first.tr("chat_save_failed"), self.messages[self.chat, bob.panel]["text"]
+        )
+        self.button(bob, "chat_mode:off:", user=self.bob)
+        self.groups[self.chat] = first = self.open_group(self.chat)
+        self.button(alice, "chat_mode:on:", panel=stale)
+        self.assertEqual(first.chat_only_topics, set())
+        self.assertEqual(first.topic_version(self.source, "chat_mode"), "2")
+        self.assertEqual(first.topic_overrides(self.source), {"negative": "keep this"})
+        self.assertEqual(self.groups[self.other_chat].chat_only_topics, set())
+        self.jobs.assert_not_called()
+
+    def test_chat_only_admin_can_use_legal_in_place_fallback(self):
+        first = self.groups[self.chat]
+        first.chat_only_topics.add(self.source)
+        first.save_rooms()
+        self.delete = False
+        self.say("/topic_settings")
+        panel_id = self.next_message
+        self.assertEqual(
+            self.messages[self.chat, panel_id]["message_thread_id"], self.source
+        )
+
+        def click(action):
+            panel = self.messages[self.chat, panel_id]
+            data = next(
+                entry["callback_data"]
+                for row in panel["reply_markup"]["inline_keyboard"]
+                for entry in row
+                if action in entry.get("callback_data", "")
+            )
+            self.update(
+                callback_query={
+                    "id": "fallback",
+                    "from": {"id": self.alice},
+                    "message": panel,
+                    "data": data,
+                }
+            )
+
+        click(":ask:CFG:")
+        prompt = self.next_message
+        self.say("11", user=self.bob, prompt=prompt)
+        self.assertEqual(first.topic_overrides(self.source), {})
+        self.assertEqual(self.deletes("deleteMessages"), [])
+        reply = self.say("6", prompt=prompt)
+        self.assertEqual(first.topic_overrides(self.source), {"cfg": 6.0})
+        self.assertEqual(self.groups[self.other_chat].topic_overrides(self.source), {})
+        self.assertTrue(
+            self.messages[self.chat, panel_id]["text"].startswith(
+                first.input_confirmation("CFG", 6.0)
+            )
+        )
+        self.assertEqual(
+            self.deletes("deleteMessages"),
+            [{"chat_id": self.chat, "message_ids": [prompt, reply]}],
+        )
+        self.say("19", prompt=prompt)
+        self.assertEqual(first.topic_overrides(self.source), {"cfg": 6.0})
+        self.assertEqual(first.chat_only_topics, {self.source})
+        click(":chat_mode:off:")
+        self.assertEqual(first.chat_only_topics, set())
+        self.jobs.assert_not_called()
+
+    def test_workspace_routes_only_its_setting_controls(self):
         group = self.groups[self.chat]
         group.chat_only_topics.add(self.other_source)
         group.save_rooms()
@@ -470,14 +624,9 @@ class TemporaryTopicTest(unittest.TestCase):
         with (
             patch.object(bot, "TAG_WORKFLOW", bot.WORKFLOW),
             patch.object(group, "handle_image") as image_action,
-            patch.object(
-                group, "handle_chat_mode", wraps=group.handle_chat_mode
-            ) as chat_mode,
         ):
             for text in (
                 "a cat",
-                "/chat_on@TheBot",
-                "/chat_off",
                 "/topic_settings",
                 "/start",
             ):
@@ -506,7 +655,20 @@ class TemporaryTopicTest(unittest.TestCase):
                     }
                 )
             image_action.assert_not_called()
-            chat_mode.assert_not_called()
+            data = f"t:{self.chat:x}:{session.workspace:x}:chat_mode:on:0"
+            self.update(
+                callback_query={
+                    "id": "mode",
+                    "from": {"id": self.alice},
+                    "data": data,
+                    "message": {
+                        **photo,
+                        "reply_markup": {
+                            "inline_keyboard": [[{"callback_data": data}]]
+                        },
+                    },
+                }
+            )
         self.jobs.assert_not_called()
         self.assertEqual(group.chat_only_topics, {self.other_source})
         self.assertEqual(group.rooms_file.read_bytes(), original)
@@ -714,13 +876,9 @@ class TemporaryTopicTest(unittest.TestCase):
         ):
             self.groups[self.chat] = self.open_group(self.chat)
             group = self.groups[self.chat]
-            with (
-                patch.object(group, "handle_image") as image_action,
-                patch.object(group, "handle_chat_mode") as chat_mode,
-            ):
+            with patch.object(group, "handle_image") as image_action:
                 for thread in (session.workspace, self.source):
-                    for text in ("owl", "/chat_on", "/chat_off"):
-                        self.say(text, thread=thread)
+                    self.say("owl", thread=thread)
                     photo = self.make_message(self.chat, thread, self.alice, 701)
                     self.update(message={**photo, "photo": [{"file_id": "image"}]})
                     self.update(
@@ -739,7 +897,6 @@ class TemporaryTopicTest(unittest.TestCase):
                         }
                     )
                 image_action.assert_not_called()
-                chat_mode.assert_not_called()
             self.jobs.assert_not_called()
             self.say("other group can still render", chat=self.other_chat)
             self.assertEqual(self.jobs.call_args.args[0]["chat_id"], self.other_chat)
