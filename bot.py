@@ -1,0 +1,1284 @@
+import html
+import io
+import json
+import logging
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+from zlib import crc32
+
+from dotenv import load_dotenv
+from PIL import Image
+
+from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+
+
+DIRECTORY = Path(__file__).resolve().parent
+load_dotenv(DIRECTORY / ".env")
+COMFY_DIR = Path(os.environ.get("COMFYUI_DIR", ".")).expanduser().resolve()
+WORKFLOW = Path(os.environ.get("COMFY_WORKFLOW") or DIRECTORY / "workflow.local.json").expanduser()
+TAG_WORKFLOW = Path(os.environ["COMFY_TAG_WORKFLOW"]).expanduser() if os.environ.get("COMFY_TAG_WORKFLOW") else None
+ROOMS_FILE = DIRECTORY / "rooms.json"
+SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
+OUTPUT = COMFY_DIR / "output"
+INPUT = COMFY_DIR / "input"
+CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
+COMFY_CLI = Path(sys.executable).with_name("comfy")
+if not COMFY_CLI.is_file():
+    COMFY_CLI = shutil.which("comfy")
+COMFY_HOST = "127.0.0.1"
+COMFY_PORT = "8188"
+TIMEOUT = 1800
+COMFY_ARGS = ["--listen", COMFY_HOST, "--preview-method", "auto"]
+
+# 各節點 widgets_values 的欄位順序
+WIDGETS = {
+    "WDTagger": ["threshold"],
+    "CheckpointLoaderSimple": ["ckpt_name"],
+    "CLIPTextEncode": ["text"],
+    "KSampler": ["seed", "control_after_generate", "steps", "cfg", "sampler_name", "scheduler", "denoise"],
+    "EmptyLatentImage": ["width", "height", "batch_size"],
+    "ImageScale": ["upscale_method", "width", "height", "crop"],
+    "ComfySwitchNode": ["switch"],
+}
+NUMBERS = {  # 名稱：(欄位, 型別, 下限, 上限, 建議)
+    "Steps": ("steps", int, 1, 150, "20–40"),
+    "CFG": ("cfg", float, 1, 30, "4–8"),
+}
+SAMPLERS = [
+    "euler", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_sde", "dpmpp_3m_sde",
+    "dpmpp_2s_ancestral", "dpm_2_ancestral", "heun", "ddim", "uni_pc", "lcm",
+]
+PAGE_SIZE = 12
+SIZES = {
+    "portrait": ["832x1216", "768x1152", "768x1344", "1024x1536"],
+    "square": ["1024x1024"],
+    "landscape": ["1216x832", "1152x768", "1344x768", "1536x1024"],
+}
+THRESHOLDS = ["0.15", "0.25", "0.35", "0.45", "0.55", "0.7"]
+SCALES = ["1", "1.5", "2", "3", "4"]
+
+# 高清重繪：放大後用低強度重畫補細節，再用放大模型輸出成重繪尺寸的 2 倍
+HIRES_SCALE, HIRES_DENOISE = 1.5, 0.4
+HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
+# IDs used by workflows with a direct high-resolution pass.
+HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
+RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
+
+
+def load_workflow(path=None):
+    return json.loads((path or WORKFLOW).read_text(encoding="utf-8"))
+
+
+def save_workflow(workflow, path=None):
+    sync_hires(workflow)
+    path = path or WORKFLOW
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def find_node(workflow, name):
+    nodes = [node for node in workflow["nodes"] if node["type"] == name and node["id"] not in HIRES_NODES]
+    if len(nodes) != 1:
+        raise ValueError(f"工作流應該只有一個 {name} 節點")
+    return nodes[0]
+
+
+def get_widget(node, name):
+    return node["widgets_values"][WIDGETS[node["type"]].index(name)]
+
+
+def set_widget(node, name, value):
+    """新版 ComfyUI 同時存 widgets_values 與 widgets_values_named，網頁讀後者，兩份都要改。"""
+    node["widgets_values"][WIDGETS[node["type"]].index(name)] = value
+    if "widgets_values_named" in node:
+        node["widgets_values_named"][name] = value
+
+
+def hires_node(workflow, node_id):
+    """工作流沒有直出高清那組節點時回傳 None。"""
+    return next((node for node in workflow["nodes"] if node["id"] == node_id), None)
+
+
+def hires_size(width, height):
+    return [round(side * HIRES_SCALE / 8) * 8 for side in (width, height)]
+
+
+def hires_steps(steps):
+    return max(12, steps // 2)
+
+
+def sync_hires(workflow):
+    """直出高清的重繪沿用主要的生圖設定。"""
+    if not hires_node(workflow, HIRES_SWITCH):
+        return
+    sampler, second = find_node(workflow, "KSampler"), hires_node(workflow, HIRES_SAMPLER)
+    for name in ("seed", "cfg", "sampler_name", "scheduler"):
+        set_widget(second, name, get_widget(sampler, name))
+    set_widget(second, "steps", hires_steps(get_widget(sampler, "steps")))
+    latent = find_node(workflow, "EmptyLatentImage")
+    for name, value in zip(("width", "height"), hires_size(get_widget(latent, "width"), get_widget(latent, "height"))):
+        set_widget(hires_node(workflow, HIRES_RESIZE), name, value)
+
+
+def prompt_node(workflow, side):
+    """找出接到 KSampler 的 positive 或 negative 的 CLIP 節點。"""
+    nodes = {node["id"]: node for node in workflow["nodes"]}
+    links = {link[0]: link[1] for link in workflow["links"]}
+    slot = next(slot for slot in find_node(workflow, "KSampler")["inputs"] if slot["name"] == side)
+    node = nodes[links[slot["link"]]]
+    if node["type"] != "CLIPTextEncode":
+        raise ValueError(f"The KSampler {side} input must come from CLIPTextEncode")
+    return node
+
+
+def tidy_prompt(text):
+    """整理成 "aaa, bbb, ccc"：小寫，換行與全形逗號當成逗號，去掉多餘的空白與逗號。"""
+    text = re.sub(r"([(\[])\s+|\s+(?=[)\]])", r"\1", text.lower())
+    tags = (" ".join(tag.split()) for tag in re.split(r"[,，、\r\n]", text))
+    return ", ".join(tag for tag in tags if tag)
+
+
+def build_workflow(text):
+    workflow = load_workflow()
+    set_widget(prompt_node(workflow, "positive"), "text", tidy_prompt(text))
+    negative = prompt_node(workflow, "negative")  # 網頁也能改負向詞，送出前再整理一次
+    set_widget(negative, "text", tidy_prompt(get_widget(negative, "text")))
+    sampler = find_node(workflow, "KSampler")
+    # comfy CLI 會照存檔的 seed 執行，不會自己套用 randomize
+    if get_widget(sampler, "control_after_generate") == "randomize":
+        set_widget(sampler, "seed", random.randrange(2**64))
+    sync_hires(workflow)
+    return workflow
+
+
+def get_scale(workflow):
+    width = get_widget(find_node(workflow, "EmptyLatentImage"), "width")
+    return get_widget(find_node(workflow, "ImageScale"), "width") / width
+
+
+def set_size(workflow, width, height, scale):
+    latent, upscale = find_node(workflow, "EmptyLatentImage"), find_node(workflow, "ImageScale")
+    set_widget(latent, "width", width)
+    set_widget(latent, "height", height)
+    set_widget(upscale, "width", round(width * scale))
+    set_widget(upscale, "height", round(height * scale))
+
+
+def request_json(url, fields=None, timeout=30):
+    data = json.dumps(fields).encode() if fields is not None else None
+    request = Request(url, data, {"Content-Type": "application/json"})
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+class ComfyError(RuntimeError):
+    """The exception message is a translation key."""
+
+
+def comfy(*args, timeout=120, progress=None):
+    """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
+    last = ""
+    env = {key: value for key, value in os.environ.items() if key != "TELEGRAM_BOT_TOKEN"}
+    env["PATH"] = os.pathsep.join((str(Path(COMFY_CLI).parent), env.get("PATH", os.defpath)))
+    with subprocess.Popen(
+        [COMFY_CLI, "--skip-prompt", "--here", *args],
+        cwd=COMFY_DIR, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env,
+    ) as process:
+        timer = threading.Timer(timeout, process.kill)
+        timer.start()
+        if progress:
+            progress.process = process
+        for line in process.stdout:
+            last = line
+            if progress:
+                progress.on_event(json.loads(line))
+        process.wait()
+        expired = timer.finished.is_set()
+        timer.cancel()
+        if expired:
+            logging.error("comfy CLI 逾時：%s", args[:2])
+            raise ComfyError("cli_timeout")
+        if not last:
+            logging.error("comfy CLI 沒有輸出（結束碼 %s）", process.returncode)
+            raise ComfyError("cli_failed")
+    return json.loads(last)
+
+
+def comfy_queue():
+    """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
+    try:
+        queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
+    except URLError:
+        return None
+    return bool(queue["queue_running"] or queue["queue_pending"])
+
+
+def post_comfy(path, fields):
+    request = Request(
+        f"http://{COMFY_HOST}:{COMFY_PORT}/{path}", json.dumps(fields).encode(), {"Content-Type": "application/json"},
+    )
+    try:
+        urlopen(request, timeout=10).close()
+    except OSError as error:
+        logging.warning("ComfyUI /%s 失敗（%s）", path, type(error).__name__)
+
+
+def ensure_comfy():
+    if comfy_queue() is not None:
+        return
+    logging.info("啟動 ComfyUI")
+    envelope = comfy("--json", "launch", "--background", "--", *COMFY_ARGS, "--port", COMFY_PORT, timeout=300)
+    if not envelope["ok"]:
+        logging.error("ComfyUI 啟動失敗：%s", envelope["error"])
+        raise ComfyError("boot_failed")
+
+
+def stop_comfy():
+    """使用者按關機：先停背景啟動的，不是的話就停 8188 上的 ComfyUI（例如在終端機開的）。"""
+    envelope = comfy("--json", "stop")
+    if comfy_queue() is not None:
+        envelope = comfy("--json", "stop", "--port", COMFY_PORT)
+    if comfy_queue() is not None:
+        logging.error("ComfyUI 關閉失敗：%s", envelope)
+        raise ComfyError("stop_failed")
+    logging.info("已關閉 ComfyUI")
+
+
+class IdleTimer:
+    """閒置過久就關閉 ComfyUI；只會關掉由 comfy CLI 在背景啟動的那一個。"""
+
+    def __init__(self, minutes):
+        self.seconds = minutes * 60
+        self.jobs = []
+        self.extend()
+
+    def extend(self):
+        self.deadline = time.monotonic() + self.seconds
+
+    def pending(self):
+        self.jobs = [job for job in self.jobs if not job.done()]
+        return len(self.jobs)
+
+    def check(self):
+        if self.deadline is None:
+            return
+        # 只有確定佇列是空的才算閒置；有工作（含網頁送出的）、沒開或沒回應都重新計時
+        if self.pending() or comfy_queue() is not False:
+            self.extend()
+        elif time.monotonic() >= self.deadline:
+            self.deadline = None
+            envelope = comfy("--json", "stop")
+            if envelope["ok"]:
+                logging.info("ComfyUI 閒置過久，已關閉")
+            else:
+                logging.info("沒有可關閉的 ComfyUI：%s", envelope["error"]["message"])
+
+
+class Cancelled(Exception):
+    pass
+
+
+def watch_history(progress, stop, finished):
+    """comfy CLI 只靠 websocket 的一則通知判斷完成。只要有一個客戶端（例如被瀏覽器凍結的分頁）
+    不讀資料，ComfyUI 的通知就會全部塞住，CLI 會空等到逾時，所以另外查工作紀錄。"""
+    while not stop.wait(3):
+        if not progress.prompt_id:
+            continue
+        try:
+            history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{progress.prompt_id}", timeout=5)
+        except (OSError, ValueError):
+            continue
+        if progress.prompt_id in history:
+            if stop.wait(5):  # 通知正常時 CLI 會自己結束
+                return
+            logging.warning("ComfyUI 已完成但 comfy CLI 沒收到通知，改用工作紀錄的結果")
+            finished.update(history[progress.prompt_id])
+            progress.process.terminate()
+            return
+
+
+def history_result(prompt_id, history):
+    """把工作紀錄整理成與 comfy CLI 相同的結果。"""
+    if history["status"]["status_str"] != "success":
+        detail = next((data for kind, data in history["status"]["messages"] if kind == "execution_error"), {})
+        # 事件的 current_inputs 與錯誤訊息可能帶有提示詞，只記節點與錯誤類型
+        logging.error("ComfyUI 工作失敗（%s：%s）", detail.get("node_type"), detail.get("exception_type"))
+        raise ComfyError("generation_failed")
+    return {"prompt_id": prompt_id, "outputs": [
+        str(OUTPUT / image["subfolder"] / image["filename"])
+        for node in history["outputs"].values() for image in node.get("images", []) if image["type"] == "output"
+    ]}
+
+
+def run_workflow(workflow, progress):
+    progress.check()
+    if comfy_queue() is None:
+        progress.show(progress.tr("booting"))
+    ensure_comfy()
+    progress.check()
+    progress.show(progress.tr("preparing"))
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "workflow.json"
+        path.write_text(json.dumps(workflow), encoding="utf-8")
+        stop, finished = threading.Event(), {}
+        watcher = threading.Thread(target=watch_history, args=(progress, stop, finished), daemon=True)
+        watcher.start()
+        try:
+            envelope = comfy(
+                "run", "--workflow", path, "--wait", "--json", "--where", "local",
+                "--host", COMFY_HOST, "--port", COMFY_PORT, "--timeout", str(TIMEOUT),
+                timeout=TIMEOUT, progress=progress,
+            )
+        except (RuntimeError, ValueError):
+            if not finished:
+                raise
+        finally:
+            stop.set()
+            watcher.join()
+            # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
+            post_comfy("free", {"unload_models": True, "free_memory": True})
+            progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
+    if finished:
+        return history_result(progress.prompt_id, finished)
+    if not envelope["ok"]:
+        error = envelope["error"]
+        logging.error("comfy CLI 失敗（%s）", error["code"])  # 錯誤訊息可能帶有提示詞
+        raise ComfyError("generation_failed")
+    return envelope["data"]
+
+
+def render(workflow, progress):
+    result = run_workflow(workflow, progress)
+    output = result["outputs"][0]
+    if output.startswith(("http://", "https://")):
+        prompt_id = result["prompt_id"]
+        history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
+        output = history_result(prompt_id, history[prompt_id])["outputs"][0]
+    return Path(output)
+
+
+def get_threshold():
+    return get_widget(find_node(load_workflow(TAG_WORKFLOW), "WDTagger"), "threshold")
+
+
+def describe(data, progress):
+    """圖片轉提示詞，節點在 custom_nodes/wd_tagger。"""
+    with tempfile.NamedTemporaryFile(dir=INPUT, prefix="telegram-", suffix=".png") as file:
+        file.write(data)
+        file.flush()
+        result = run_workflow({
+            "1": {"class_type": "LoadImage", "inputs": {"image": Path(file.name).name}},
+            "2": {"class_type": "WDTagger", "inputs": {"image": ["1", 0], "threshold": get_threshold()}},
+            "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
+        }, progress)
+    prompt_id = result["prompt_id"]
+    history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
+    return history[prompt_id]["outputs"]["3"]["text"][0]
+
+
+def load_graph(path):
+    """ComfyUI 把生圖時的完整設定存在 PNG 裡，用它重生同一張。"""
+    with Image.open(path) as image:
+        return json.loads(image.info["prompt"])
+
+
+def graph_nodes(graph, name):
+    return [key for key, node in graph.items() if node["class_type"] == name]
+
+
+def reroll(graph):
+    seed = random.randrange(2**64)
+    for key in graph_nodes(graph, "KSampler"):
+        graph[key]["inputs"]["seed"] = seed
+    return graph
+
+
+def is_hires(graph):
+    if str(HIRES_SWITCH) in graph:
+        return graph[str(HIRES_SWITCH)]["inputs"]["switch"]
+    return len(graph_nodes(graph, "KSampler")) > 1
+
+
+def add_hires(graph):
+    """同一個 seed 先重現原構圖，再放大重繪。"""
+    if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
+        graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
+        size = graph[str(HIRES_RESIZE)]["inputs"]
+        [scale] = [key for key in graph_nodes(graph, "ImageScale") if key != str(HIRES_RESIZE)]
+        graph[scale]["inputs"].update(width=size["width"] * 2, height=size["height"] * 2)
+        return graph
+    [sampler], [decode], [scale], [latent] = (
+        graph_nodes(graph, name) for name in ("KSampler", "VAEDecode", "ImageScale", "EmptyLatentImage")
+    )
+    size = graph[latent]["inputs"]
+    width, height = hires_size(size["width"], size["height"])
+    vae, settings = graph[decode]["inputs"]["vae"], graph[sampler]["inputs"]
+
+    def add(key, name, **inputs):
+        graph[key] = {"class_type": name, "inputs": inputs}
+        return [key, 0]
+
+    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL)
+    image = add("102", "ImageUpscaleWithModel", upscale_model=model, image=[decode, 0])
+    image = add("103", "ImageScale", image=image, upscale_method="lanczos", width=width, height=height, crop="disabled")
+    samples = add("104", "VAEEncode", pixels=image, vae=vae)
+    samples = add("105", "KSampler", **{
+        **settings, "latent_image": samples, "denoise": HIRES_DENOISE, "steps": hires_steps(settings["steps"]),
+    })
+    image = add("106", "VAEDecode", samples=samples, vae=vae)
+    image = add("107", "ImageUpscaleWithModel", upscale_model=model, image=image)
+    graph[scale]["inputs"].update(image=image, width=width * 2, height=height * 2)
+    return graph
+
+
+def upload(api, method, fields, kind, filename, data):
+    boundary = uuid4().hex
+    parts = []
+    for key, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{json.dumps(value)}\r\n".encode()
+        )
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n".encode()
+    )
+    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
+    request = Request(
+        f"{api}/{method}", b"".join(parts),
+        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urlopen(request, timeout=300) as response:
+                return json.load(response)
+        except OSError as error:
+            code = getattr(error, "code", None)  # 只有 HTTPError 有 code，斷線沒有
+            if delay is None or (code and code != 429 and code < 500):
+                raise
+            logging.warning("傳圖失敗（%s），%s 秒後重試", code or type(error).__name__, delay)
+            time.sleep(delay)
+
+
+def send_photo(api, reply, path, tr):
+    """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
+    with Image.open(path) as image:
+        image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+        jpeg = io.BytesIO()
+        image.convert("RGB").save(jpeg, format="JPEG", quality=95, subsampling=0)
+    name = path.relative_to(OUTPUT)
+    keyboard = [[button(tr("again"), f"again:{name}"), button(tr("again4"), f"again4:{name}")], []]
+    graph = load_graph(path)
+    if (HIRES_MODEL or str(HIRES_SWITCH) in graph) and not is_hires(graph):
+        keyboard[1].append(button(tr("hires"), f"hires:{name}"))
+    keyboard[1].append(button(tr("original"), f"original:{name}"))
+    fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
+    return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg.getvalue())
+
+
+def download(api, file_id):
+    path = request_json(f"{api}/getFile", {"file_id": file_id})["result"]["file_path"]
+    with urlopen(f"{api.replace('/bot', '/file/bot', 1)}/{path}", timeout=60) as response:
+        return response.read()
+
+
+def output_file(name):
+    path = (OUTPUT / name).resolve()
+    return path if path.is_relative_to(OUTPUT) and path.is_file() else None
+
+
+def strip_metadata(png):
+    """只留下顯示圖片需要的區塊，去掉提示詞與工作流；像素資料原封不動。"""
+    keep = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"cHRM", b"iCCP", b"pHYs"}
+    parts, position = [png[:8]], 8
+    while position < len(png):
+        end = position + 12 + int.from_bytes(png[position:position + 4], "big")
+        if png[position + 4:position + 8] in keep:
+            parts.append(png[position:end])
+        position = end
+    return b"".join(parts)
+
+
+def send_original(api, reply, path):
+    # sendPhoto 會壓縮，用 sendDocument 傳原尺寸檔案（上限 50 MB）
+    upload(api, "sendDocument", reply, "document", path.name, strip_metadata(path.read_bytes()))
+
+
+class Progress:
+    """用編輯訊息的方式顯示生圖進度；群組不支援 Telegram 的串流草稿。"""
+
+    INTERVAL = 5
+
+    def __init__(self, api, reply, text, tr):
+        self.api = api
+        self.tr = tr
+        self.chat_id = reply["chat_id"]
+        self.message_id = None
+        self.shown = text
+        self.edited = time.monotonic()
+        self.sampling = None  # （節點, 開始時間, 開始步數）
+        self.samplers = 0
+        self.executing = None  # 正在執行的節點類型，progress 事件本身不帶
+        self.cancelled = False
+        self.process = None
+        self.prompt_id = None
+        sent = self.call("sendMessage", {
+            **reply, "text": text, "disable_notification": True, "reply_markup": self.keyboard(),
+        })
+        if sent:
+            self.message_id = sent["message_id"]
+
+    def call(self, method, fields):
+        try:
+            return request_json(f"{self.api}/{method}", {"chat_id": self.chat_id, **fields})["result"]
+        except (OSError, ValueError) as error:  # 進度顯示失敗不能影響生圖
+            logging.warning("更新進度失敗（%s）", getattr(error, "code", type(error).__name__))
+
+    def keyboard(self):
+        return {"inline_keyboard": [[button(self.tr("cancel"), "cancel:")]]}
+
+    def check(self):
+        if self.cancelled:
+            raise Cancelled
+
+    def cancel(self):
+        self.cancelled = True
+        if self.prompt_id:
+            self.stop_prompt()
+        if self.process:
+            self.process.terminate()
+
+    def stop_prompt(self):
+        """只停這一個工作，不影響網頁介面送出的其他工作。"""
+        post_comfy("queue", {"delete": [self.prompt_id]})
+        post_comfy("interrupt", {"prompt_id": self.prompt_id})
+
+    def show(self, text, final=False):
+        if self.message_id and text != self.shown:
+            markup = {} if final else {"reply_markup": self.keyboard()}
+            self.call("editMessageText", {"message_id": self.message_id, "text": text, **markup})
+            self.shown, self.edited = text, time.monotonic()
+
+    def on_event(self, event):
+        now = time.monotonic()
+        if event.get("type") == "queued":
+            self.prompt_id = event["prompt_id"]
+            if self.cancelled:  # 取消時還沒拿到工作 ID
+                self.stop_prompt()
+            return
+        if event.get("type") == "executing":
+            self.executing = event.get("class_type")
+        if event.get("type") == "progress" and self.executing == "KSampler" and event.get("total"):
+            done, total = event["completed"], event["total"]
+            if self.sampling is None or self.sampling[0] != event["node"]:
+                self.sampling = event["node"], now, done
+                self.samplers += 1
+            _, started, first = self.sampling
+            filled = 10 * done // total
+            title = self.tr("generating" if self.samplers == 1 else "upscaling")
+            text = f"{title} {'▓' * filled}{'░' * (10 - filled)} {100 * done // total}%({done}/{total})"
+            if done > first:
+                seconds = round((now - started) / (done - first) * (total - done))
+                text += "\n" + self.tr("remaining", seconds=seconds)
+        elif event.get("type") == "executing" and self.executing != "KSampler":
+            text = self.tr("loading" if self.sampling is None else "saving")
+        else:
+            return
+        if now - self.edited >= self.INTERVAL:
+            self.show(text)
+
+    def close(self):
+        if self.message_id:
+            self.call("deleteMessage", {"message_id": self.message_id})
+
+
+def rows(buttons, width):
+    return [buttons[i:i + width] for i in range(0, len(buttons), width)]
+
+
+def button(text, data, selected=False):
+    return {"text": f"✅ {text}" if selected else text, "callback_data": data}
+
+
+def checkpoints():
+    """代號：模型檔名。按鈕資料上限 64 bytes，檔名可能太長，所以用代號。"""
+    names = sorted(
+        str(path.relative_to(CHECKPOINTS)) for path in CHECKPOINTS.rglob("*")
+        if path.suffix in (".safetensors", ".ckpt") and not path.name.startswith(".")
+    )
+    return {f"{crc32(name.encode()):08x}": name for name in names}
+
+
+def all_samplers():
+    """常用的排前面，其餘照 ComfyUI 的順序；ComfyUI 沒開時只有常用的。"""
+    try:
+        info = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/KSampler", timeout=5)
+        names = info["KSampler"]["input"]["required"]["sampler_name"][0]
+    except (OSError, KeyError, ValueError):
+        return SAMPLERS, False
+    return [n for n in SAMPLERS if n in names] + [n for n in names if n not in SAMPLERS], True
+
+
+def sampler_view(tr, current, page):
+    names, complete = all_samplers()
+    if current not in names:
+        names = [current, *names]
+    if page is None:  # 剛打開時停在目前選的那一頁
+        page = names.index(current) // PAGE_SIZE
+    pages = -(-len(names) // PAGE_SIZE)
+    page = min(max(page, 0), pages - 1)
+    shown = names[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    text = tr("sampler_page", page=page + 1, pages=pages) + "\n" + tr("current", value=current)
+    if not complete:
+        text += "\n" + tr("sampler_offline")
+    turn = []
+    if page > 0:
+        turn.append(button(tr("previous"), f"menu:sampler:{page - 1}"))
+    if page < pages - 1:
+        turn.append(button(tr("next"), f"menu:sampler:{page + 1}"))
+    keyboard = rows([button(n, f"sampler:{n}", n == current) for n in shown], 2)
+    return text, [*keyboard, turn] if turn else keyboard
+
+
+def settings_view(tr, page="main"):
+    page, _, number = page.partition(":")
+    workflow = load_workflow()
+    sampler = find_node(workflow, "KSampler")
+    current = get_widget(sampler, "sampler_name")
+    width, height = find_node(workflow, "EmptyLatentImage")["widgets_values"][:2]
+    scale = get_scale(workflow)
+    model = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
+    back = [button(tr("back"), "menu:main")]
+    if page == "sampler":
+        text, keyboard = sampler_view(tr, current, int(number) if number else None)
+    elif page == "model":
+        text = tr("pick_model")
+        keyboard = [[button(Path(n).stem, f"model:{key}", n == model)] for key, n in checkpoints().items()]
+    elif page == "size":
+        text = tr("pick_size")
+        keyboard = []
+        for label, sizes in SIZES.items():
+            keyboard += rows([
+                button(f"{tr(label)} {size.replace('x', '×')}", f"size:{size}", size == f"{width}x{height}")
+                for size in sizes
+            ], 2)
+    elif page == "scale":
+        text = tr("pick_scale")
+        keyboard = [
+            [button(f"{n}× → {round(width * float(n))}×{round(height * float(n))}", f"scale:{n}", float(n) == scale)]
+            for n in SCALES
+        ]
+    else:
+        text = tr("settings")
+        switch = hires_node(workflow, HIRES_SWITCH)
+        direct = switch and get_widget(switch, "switch")
+        return text, [
+            [button(f"{tr('model')}: {Path(model).stem}", "menu:model")],
+            [button(f"CFG：{get_widget(sampler, 'cfg'):g}", "ask:CFG"), button(f"Steps：{get_widget(sampler, 'steps')}", "ask:Steps")],
+            [button(f"{tr('sampler')}: {current}", "menu:sampler")],
+            [button(f"{tr('size')}: {width}×{height}", "menu:size")],
+            [button(f"{tr('scale')}: {scale:g}× → {round(width * scale)}×{round(height * scale)}", "menu:scale")],
+            *([[button(f"{tr('direct')}: {tr('on' if direct else 'off')}", f"direct:{'off' if direct else 'on'}")]] if switch else []),
+            [button(f"🌐 {tr('language')}", "menu:language")],
+        ]
+    return text, [*keyboard, back]
+
+
+def target(message):
+    """回到訊息所在的房間（話題）。"""
+    place = {"chat_id": message["chat"]["id"]}
+    if "message_thread_id" in message:
+        place["message_thread_id"] = message["message_thread_id"]
+    return place
+
+
+class Bot:
+    def __init__(self, api, user_id, idle):
+        self.api = api
+        self.user_id = user_id
+        self.idle = idle
+        self.asking = None  # settings 房間正在等使用者輸入的數字欄位
+        self.booting = False
+        self.running = {}  # 進度訊息 ID：（Future, Progress）
+        self.renderer = ThreadPoolExecutor(1)  # 生圖與開機依序執行，期間仍能操作選單
+        self.status_lock = threading.Lock()
+        self.status_text = None
+        saved = json.loads(ROOMS_FILE.read_text(encoding="utf-8")) if ROOMS_FILE.exists() else {}
+        self.chat_id = saved.get("chat_id", user_id)  # 房間所在的私訊或群組
+        self.rooms = saved.get("rooms", {})
+        self.language = saved.get("language", DEFAULT_LANGUAGE)
+        if self.language not in LANGUAGES:
+            self.language = DEFAULT_LANGUAGE
+
+    def tr(self, key, **values):
+        return translate(self.language, key, **values)
+
+    def set_commands(self):
+        request_json(f"{self.api}/setMyCommands", {
+            "commands": [
+                {"command": command, "description": self.tr(f"{command}_command")}
+                for command in ("start", "settings", "help")
+            ],
+        })
+
+    def allowed(self, user, chat):
+        return user.get("id") == self.user_id and chat["id"] == self.chat_id
+
+    # 房間
+
+    def save_rooms(self):
+        ROOMS_FILE.write_text(
+            json.dumps({"chat_id": self.chat_id, "rooms": self.rooms, "language": self.language},
+                       ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+
+    def open_rooms(self):
+        for name, show in ((SETTINGS, self.show_settings), (STATUS, self.show_status), (NEGATIVE, self.show_negative),
+                           (TAGGER, self.show_threshold)):
+            if name in self.rooms or (name == TAGGER and TAG_WORKFLOW is None):
+                continue
+            if name == STATUS and self.chat_id != self.user_id:
+                self.rooms[STATUS] = {"thread": None}  # 群組的 General，訊息不帶話題 ID
+            else:
+                self.create_room(name)
+            show()
+            self.unpin(name)
+
+    def move_here(self, message):
+        """在私訊或開了話題的群組傳 /start，就把房間搬到那裡。"""
+        chat = message["chat"]
+        reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
+        if chat["type"] != "private" and not chat.get("is_forum"):
+            request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("enable_topics")})
+            return
+        previous = self.chat_id, self.rooms
+        self.chat_id, self.rooms, self.asking = chat["id"], {}, None
+        try:
+            self.open_rooms()
+        except HTTPError as error:
+            self.chat_id, self.rooms = previous
+            self.save_rooms()
+            if error.code not in (400, 403):
+                raise
+            request_json(f"{self.api}/sendMessage", {
+                **reply, "text": self.tr("topic_permission"),
+            })
+            return
+        logging.info("房間已搬到 %s", chat["type"])
+
+    def create_room(self, name):
+        topic = request_json(f"{self.api}/createForumTopic", {"chat_id": self.chat_id, "name": name})["result"]
+        self.rooms[name] = {"thread": topic["message_thread_id"]}
+        self.save_rooms()
+
+    def send_room(self, name, fields):
+        def send():
+            place = {"chat_id": self.chat_id}
+            if self.rooms[name]["thread"]:
+                place["message_thread_id"] = self.rooms[name]["thread"]
+            return request_json(f"{self.api}/sendMessage", {**place, **fields})["result"]
+        try:
+            sent = send()
+        except HTTPError as error:
+            if error.code != 400 or "thread not found" not in error.read().decode(errors="replace").lower():
+                raise
+            self.create_room(name)  # 房間被刪掉了，重建
+            sent = send()
+            self.unpin(name)
+        if name == SETTINGS:
+            self.clear_settings()
+            self.remember(sent["message_id"])
+        return sent
+
+    def unpin(self, name):
+        """新房間的選單不要留在釘選列。"""
+        thread = self.rooms[name]["thread"]
+        if not thread:
+            return
+        try:
+            request_json(f"{self.api}/unpinAllForumTopicMessages", {
+                "chat_id": self.chat_id, "message_thread_id": thread,
+            })
+        except OSError as error:  # 沒有釘選權限時不影響使用
+            logging.warning("取消釘選失敗（%s）", getattr(error, "code", type(error).__name__))
+
+    def remember(self, message_id):
+        """記下 settings 房間的訊息，下次傳新選單時刪掉。"""
+        messages = self.rooms[SETTINGS].setdefault("messages", [])
+        if message_id not in messages:
+            messages.append(message_id)
+            self.save_rooms()
+
+    def clear_settings(self):
+        messages = self.rooms[SETTINGS].get("messages", [])
+        try:
+            while messages:
+                request_json(f"{self.api}/deleteMessages", {"chat_id": self.chat_id, "message_ids": messages[:100]})
+                del messages[:100]
+        except OSError as error:  # 刪不掉不影響設定，留到下次再刪
+            logging.warning("清除 settings 舊訊息失敗（%s）", getattr(error, "code", type(error).__name__))
+            del messages[:-300]
+
+    def room_of(self, message):
+        thread = message.get("message_thread_id")
+        return next((name for name, room in self.rooms.items() if room["thread"] == thread), None)
+
+    def edit(self, message_id, text, keyboard):
+        try:
+            request_json(f"{self.api}/editMessageText", {
+                "chat_id": self.chat_id, "message_id": message_id, "text": text,
+                "reply_markup": {"inline_keyboard": keyboard},
+            })
+        except HTTPError as error:
+            if error.code != 400:  # 內容沒變或訊息已刪除時 Telegram 回 400
+                raise
+
+    # settings 房間
+
+    def language_view(self, from_settings=False):
+        prefix = "lang:settings:" if from_settings else "lang:"
+        keyboard = rows([
+            button(name, f"{prefix}{code}", code == self.language)
+            for code, name in LANGUAGES.items()
+        ], 2)
+        if from_settings:
+            keyboard.append([button(self.tr("back"), "menu:main")])
+        return self.tr("choose_language"), keyboard
+
+    def show_settings(self, note=""):
+        text, keyboard = settings_view(self.tr)
+        self.send_room(SETTINGS, {"text": f"{note}\n\n{text}".strip(), "reply_markup": {"inline_keyboard": keyboard}})
+
+    def ask(self, name, problem=""):
+        _, _, low, high, hint = NUMBERS[name]
+        self.asking = name
+        self.send_room(SETTINGS, {
+            "text": "\n".join(filter(None, (problem, self.tr("ask_number", name=name, low=low, high=high, hint=hint)))),
+            "reply_markup": {"force_reply": True, "input_field_placeholder": f"{low}–{high}"},
+        })
+
+    def handle_settings(self, text):
+        name, self.asking = self.asking, None
+        if name is None:
+            self.show_settings()
+            return
+        widget, kind, low, high, _ = NUMBERS[name]
+        try:
+            value = kind(text)
+        except ValueError:
+            value = None
+        if value is None or not low <= value <= high:
+            self.ask(name, self.tr("bad_number"))
+            return
+        workflow = load_workflow()
+        set_widget(find_node(workflow, "KSampler"), widget, value)
+        save_workflow(workflow)
+        self.show_settings(self.tr("number_saved", name=name, value=value))
+
+    # negative 房間
+
+    def show_negative(self, title="negative"):
+        text = get_widget(prompt_node(load_workflow(), "negative"), "text")
+        self.send_room(NEGATIVE, {
+            "parse_mode": "HTML",
+            "text": f"{self.tr(title)} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('none')}</code>\n\n"
+            f"{self.tr('negative_edit')}",
+            "reply_markup": {"inline_keyboard": [[button(self.tr("negative_show"), "negative:show")]]},
+        })
+
+    def handle_negative(self, text):
+        workflow = load_workflow()
+        set_widget(prompt_node(workflow, "negative"), "text", tidy_prompt(text))
+        save_workflow(workflow)
+        self.show_negative("negative_saved")
+
+    # wd tagger 房間
+
+    def threshold_view(self, note="threshold"):
+        current = get_threshold()
+        text = (
+            f"{self.tr(note)}\n{self.tr('current', value=f'{current:g}')}\n\n{self.tr('threshold_help')}"
+        )
+        buttons = [button(value, f"threshold:{value}", float(value) == current) for value in THRESHOLDS]
+        return text, rows(buttons, 3)
+
+    def show_threshold(self, *note):
+        text, keyboard = self.threshold_view(*note)
+        self.send_room(TAGGER, {"text": text, "reply_markup": {"inline_keyboard": keyboard}})
+
+    def set_threshold(self, value):
+        workflow = load_workflow(TAG_WORKFLOW)
+        set_widget(find_node(workflow, "WDTagger"), "threshold", value)
+        save_workflow(workflow, TAG_WORKFLOW)
+
+    def handle_threshold(self, text):
+        try:
+            value = float(text)
+        except ValueError:
+            value = None
+        if value is None or not 0.05 <= value <= 1:
+            self.show_threshold("threshold_range")
+            return
+        self.set_threshold(value)
+        self.show_threshold("threshold_saved")
+
+    # bot status 房間
+
+    def status_view(self):
+        queue, jobs = comfy_queue(), self.idle.pending()
+        if queue is None:
+            text = self.tr("booting" if self.booting or jobs else "offline")
+        elif queue or jobs:
+            text = self.tr("busy", jobs=jobs)
+        elif self.idle.deadline is None:
+            text = self.tr("external")
+        else:
+            closing = time.localtime(time.time() + self.idle.deadline - time.monotonic())
+            text = self.tr("idle", time=time.strftime("%H:%M", closing))
+        return text, [[button(self.tr("power_on"), "power:on"), button(self.tr("power_off"), "power:off")],
+                      [button(self.tr("refresh"), "power:refresh")]]
+
+    def show_status(self):
+        with self.status_lock:
+            text, keyboard = self.status_view()
+            sent = self.send_room(STATUS, {"text": text, "reply_markup": {"inline_keyboard": keyboard}})
+            self.rooms[STATUS]["panel"] = sent["message_id"]
+            self.save_rooms()
+            self.status_text = text
+
+    def refresh_status(self):
+        """狀態有變才改寫看板，不另外發訊息。"""
+        with self.status_lock:
+            panel = self.rooms.get(STATUS, {}).get("panel")
+            text, keyboard = self.status_view()
+            if panel and text != self.status_text:
+                self.edit(panel, text, keyboard)
+                self.status_text = text
+
+    def boot(self):
+        try:
+            ensure_comfy()
+        except ComfyError as error:
+            self.send_room(STATUS, {"text": self.tr(str(error))})
+        except Exception as error:  # 執行緒內的例外不記錄就會消失
+            logging.error("開機失敗（%s）：%s", type(error).__name__, error)
+        finally:
+            self.booting = False
+
+    def handle_power(self, value):
+        if value == "on" and comfy_queue() is None and not self.booting:
+            self.booting = True
+            self.idle.jobs.append(self.renderer.submit(self.boot))
+        elif value == "off":
+            if self.idle.pending() or comfy_queue():
+                self.send_room(STATUS, {"text": self.tr("stop_busy")})
+            elif comfy_queue() is not None:
+                try:
+                    stop_comfy()
+                except ComfyError as error:
+                    self.send_room(STATUS, {"text": self.tr(str(error))})
+        self.status_text = None
+        self.refresh_status()
+
+    # 其他房間：生圖
+
+    def queue_render(self, reply, workflow):
+        self.queue_job(reply, self.render_and_reply, workflow)
+
+    def queue_job(self, reply, job, argument):
+        waiting = self.idle.pending()
+        text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
+        progress = Progress(self.api, reply, text, self.tr)
+        future = self.renderer.submit(job, reply, argument, progress)
+        self.idle.jobs.append(future)
+        self.running = {key: item for key, item in self.running.items() if not item[0].done()}
+        self.running[progress.message_id] = future, progress
+
+    def cancel(self, message_id):
+        future, progress = self.running.get(message_id, (None, None))
+        if future is None or future.done():
+            self.edit(message_id, self.tr("finished"), [])
+        elif future.cancel():  # 還在排隊
+            progress.show(self.tr("cancelled"), final=True)
+        else:
+            progress.cancel()
+
+    def handle_image(self, action, message, path):
+        reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
+        if path is None:
+            request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("image_missing")})
+        elif action == "original":
+            # 傳檔會重試等待，放到背景才不會卡住其他按鈕
+            threading.Thread(target=self.reply_original, args=(reply, path), daemon=True).start()
+        elif action == "hires":
+            graph = load_graph(path)
+            if HIRES_MODEL or str(HIRES_SWITCH) in graph:
+                self.queue_render(reply, add_hires(graph))
+        else:
+            for _ in range(4 if action == "again4" else 1):
+                self.queue_render(reply, reroll(load_graph(path)))
+
+    def reply_original(self, reply, path):
+        try:
+            send_original(self.api, reply, path)
+        except OSError as error:
+            logging.error("傳原圖失敗（%s）", getattr(error, "code", type(error).__name__))
+
+    def render_and_reply(self, reply, workflow, progress):
+        def work():
+            path = render(workflow, progress)
+            progress.show(self.tr("uploading"), final=True)
+            send_photo(self.api, reply, path, self.tr)
+        self.finish(work, reply, progress)
+
+    def describe_and_reply(self, reply, file_id, progress):
+        def work():
+            text = describe(download(self.api, file_id), progress)
+            request_json(f"{self.api}/sendMessage", {
+                **reply, "parse_mode": "HTML",
+                "text": f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>",
+            })
+        self.finish(work, reply, progress)
+
+    def finish(self, work, reply, progress):
+        try:
+            work()
+            progress.close()
+            logging.info("已回覆 Telegram 訊息 %s", reply["reply_parameters"]["message_id"])
+        except Cancelled:
+            progress.show(self.tr("cancelled"), final=True)
+        except ComfyError as error:
+            progress.show(f"❌ {self.tr(str(error))}", final=True)
+        except HTTPError as error:
+            logging.error("Telegram 傳輸失敗（HTTP %s）", error.code)
+            progress.show(self.tr("telegram_failed"), final=True)
+        except Exception as error:  # 執行緒內的例外不記錄就會消失
+            logging.error("工作失敗（%s）", type(error).__name__)
+            progress.show(self.tr("job_failed"), final=True)
+
+    @staticmethod
+    def image_id(message):
+        if message.get("photo"):
+            return message["photo"][-1]["file_id"]  # 最後一個是最大的
+        document = message.get("document", {})
+        return document["file_id"] if document.get("mime_type", "").startswith("image/") else None
+
+    def handle_message(self, message):
+        text, image = message.get("text", "").strip(), self.image_id(message)
+        if message.get("from", {}).get("id") != self.user_id or not (text or image):
+            return
+        command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else ""
+        if message["chat"]["id"] != self.chat_id:
+            if command != "/start":
+                return
+            self.move_here(message)
+            if message["chat"]["id"] != self.chat_id:
+                return
+        reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
+        room = self.room_of(message)
+        if room == SETTINGS:
+            self.remember(message["message_id"])
+        try:
+            if image:
+                if TAG_WORKFLOW is None:
+                    request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("tagger_disabled")})
+                elif room == SETTINGS:
+                    self.show_settings(self.tr("image_topic"))
+                elif room not in (None, TAGGER):
+                    request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("image_topic")})
+                else:
+                    self.queue_job(reply, self.describe_and_reply, image)
+            elif command:
+                fields = {"text": self.tr("help")}
+                if command == "/start":
+                    self.open_rooms()
+                    heading, keyboard = self.language_view()
+                    fields = {"text": heading, "reply_markup": {"inline_keyboard": keyboard}}
+                elif command == "/settings":
+                    self.asking = None
+                    if room == SETTINGS:
+                        self.show_settings()
+                        return
+                    heading, keyboard = settings_view(self.tr)
+                    fields = {"text": heading, "reply_markup": {"inline_keyboard": keyboard}}
+                sent = request_json(f"{self.api}/sendMessage", {**reply, **fields})["result"]
+                if room == SETTINGS:
+                    self.remember(sent["message_id"])
+            elif room == SETTINGS:
+                self.handle_settings(text)
+            elif room == NEGATIVE:
+                self.handle_negative(text)
+            elif room == TAGGER and TAG_WORKFLOW is not None:
+                self.handle_threshold(text)
+            elif room == STATUS:
+                self.show_status()
+            else:
+                self.queue_render(reply, build_workflow(text))
+        except (FileNotFoundError, KeyError, IndexError, StopIteration, TypeError, ValueError) as error:
+            logging.error("處理訊息失敗（%s）", type(error).__name__)
+            request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("workflow_failed")})
+
+    def handle_callback(self, query):
+        message = query.get("message")
+        if not message or not self.allowed(query["from"], message["chat"]):
+            return
+        try:
+            request_json(f"{self.api}/answerCallbackQuery", {"callback_query_id": query["id"]})
+        except HTTPError:
+            pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
+        if self.room_of(message) == SETTINGS:
+            self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
+        action, _, value = query.get("data", "").partition(":")
+        if action in ("original", "again", "again4", "hires"):
+            self.handle_image(action, message, output_file(value))
+        elif action == "cancel":
+            self.cancel(message["message_id"])
+        elif action == "ask" and value in NUMBERS:
+            self.ask(value)
+        elif action == "negative":
+            self.show_negative()
+        elif action == "threshold" and TAG_WORKFLOW is not None and value in THRESHOLDS:
+            self.set_threshold(float(value))
+            self.edit(message["message_id"], *self.threshold_view())
+        elif action == "power":
+            self.handle_power(value)
+        elif action == "lang":
+            settings = value.startswith("settings:")
+            language = value.removeprefix("settings:")
+            if language not in LANGUAGES:
+                return
+            changed = language != self.language
+            self.language = language
+            self.save_rooms()
+            if settings:
+                heading, keyboard = settings_view(self.tr)
+            else:
+                _, keyboard = self.language_view()
+                heading = self.tr("help")
+            self.edit(message["message_id"], self.tr("language_saved") + "\n\n" + heading, keyboard)
+            if changed:
+                try:
+                    self.set_commands()
+                except OSError as error:
+                    logging.warning("更新 Telegram 指令失敗（%s）", type(error).__name__)
+        elif action == "menu" and value == "language":
+            self.asking = None
+            self.edit(message["message_id"], *self.language_view(from_settings=True))
+        elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
+            self.asking = None
+            if action != "menu":
+                workflow = load_workflow()
+                if action == "model":
+                    name = checkpoints().get(value)
+                    if name is None:  # 選單開著時檔案被刪掉
+                        self.edit(message["message_id"], *settings_view(self.tr, "model"))
+                        return
+                    set_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name", name)
+                elif action == "sampler":
+                    set_widget(find_node(workflow, "KSampler"), "sampler_name", value)
+                elif action == "direct":
+                    set_widget(hires_node(workflow, HIRES_SWITCH), "switch", value == "on")
+                elif action == "size":
+                    width, height = map(int, value.split("x"))
+                    set_size(workflow, width, height, get_scale(workflow))
+                else:
+                    latent = find_node(workflow, "EmptyLatentImage")
+                    set_size(workflow, get_widget(latent, "width"), get_widget(latent, "height"), float(value))
+                save_workflow(workflow)
+            self.edit(message["message_id"], *settings_view(self.tr, value if action == "menu" else "main"))
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        token = os.environ["TELEGRAM_BOT_TOKEN"]
+        user_id = int(os.environ["TELEGRAM_USER_ID"])
+        idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
+    except (KeyError, ValueError):
+        raise SystemExit("Set TELEGRAM_BOT_TOKEN, TELEGRAM_USER_ID and COMFY_IDLE_MINUTES in .env.") from None
+    if not os.environ.get("COMFYUI_DIR") or not (COMFY_DIR / "main.py").is_file():
+        raise SystemExit("Set COMFYUI_DIR in .env to your ComfyUI checkout.")
+    if not COMFY_CLI:
+        raise SystemExit("Install comfy-cli in the active Python environment.")
+    if not WORKFLOW.is_file():
+        if os.environ.get("COMFY_WORKFLOW"):
+            raise SystemExit("COMFY_WORKFLOW does not point to an existing workflow.")
+        shutil.copyfile(DIRECTORY / "examples" / "text-to-image.json", WORKFLOW)
+    if TAG_WORKFLOW is not None and not TAG_WORKFLOW.is_file():
+        raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
+    api = f"https://api.telegram.org/bot{token}"
+    bot = Bot(api, user_id, idle)
+    offset = 0
+    online = False
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())  # 重啟時先做完排隊的工作
+    while True:
+        if stopping.is_set():
+            logging.info("準備結束，還有 %s 個工作", idle.pending())
+            bot.renderer.shutdown(wait=True)
+            if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
+                request_json(f"{api}/getUpdates", {"offset": offset, "timeout": 0, "limit": 1})
+            logging.info("Bot 已結束")
+            return
+        try:
+            idle.check()
+            if online:
+                bot.refresh_status()
+        except (OSError, RuntimeError, ValueError) as error:
+            logging.error("檢查 ComfyUI 或更新狀態失敗：%s", error)
+        try:
+            if not online:
+                profile = request_json(f"{api}/getMe", {})["result"]
+                if request_json(f"{api}/getWebhookInfo", {})["result"]["url"]:
+                    raise SystemExit("Remove the Telegram webhook to use long polling.")
+                logging.info("Bot @%s 已連線", profile["username"])
+                if not (profile.get("has_topics_enabled") and profile.get("allows_users_to_create_topics")):
+                    request_json(f"{api}/setMySettings", {
+                        "has_topics_enabled": True, "allows_users_to_create_topics": True,
+                    })
+                bot.set_commands()
+                online = True
+            updates = request_json(
+                f"{api}/getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
+                timeout=35,
+            )["result"]
+        except HTTPError as error:
+            if error.code in (401, 404, 409):
+                raise SystemExit(f"Telegram HTTP {error.code}. Check the bot token and stop other instances.") from None
+            logging.warning("Telegram HTTP %s，稍後重試", error.code)
+            time.sleep(5)
+            continue
+        except (OSError, ValueError) as error:
+            logging.warning("Telegram 連線失敗（%s），稍後重試", type(error).__name__)
+            time.sleep(5)
+            continue
+        for update in updates:
+            try:
+                if "message" in update:
+                    bot.handle_message(update["message"])
+                elif "callback_query" in update:
+                    bot.handle_callback(update["callback_query"])
+            except HTTPError as error:
+                logging.error("Telegram 回覆失敗（HTTP %s）", error.code)
+            except (KeyError, IndexError, OSError, TypeError, ValueError) as error:
+                logging.error("處理更新失敗（%s）", type(error).__name__)
+            offset = update["update_id"] + 1
+            idle.extend()
+
+
+if __name__ == "__main__":
+    main()

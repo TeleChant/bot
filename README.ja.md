@@ -1,0 +1,40 @@
+# TeleComfy
+
+[English](README.md) · [繁體中文](README.zh.md) · **日本語**
+
+Telegram からローカルの ComfyUI で画像を生成できます。トピックにプロンプトを送ると進捗が表示され、生成画像が元のメッセージへの返信として届きます。
+
+- チェックポイント、サンプラー、ステップ数、CFG、解像度、拡大倍率を Telegram から変更できます。
+- ジョブのキャンセル、別シードでの追加生成、元の PNG の取得に対応しています。
+- 個別チャットやトピックを有効にしたグループで使えます。操作できるのは指定した Telegram アカウントだけです。
+
+## クイックスタート
+
+動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、`models/checkpoints/` に配置した対応チェックポイント、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
+
+```sh
+git clone https://github.com/e2ne0/TeleComfy.git
+cd TeleComfy
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
+
+pip の入っていない uv 環境では、環境を有効にした状態で `uv pip install -r requirements.txt` を実行してください。`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークン、`TELEGRAM_USER_ID` に自分の Telegram ユーザー ID（数値）を設定します。
+
+```sh
+python bot.py
+```
+
+Telegram で `/start` を送信して言語を選び、`/settings` でインストール済みのチェックポイントを指定します。Bot とのチャットでトピックを作り、そのトピックにプロンプトを送信してください。グループで使う場合はトピックを有効にして Bot にトピック管理権限を付与し、グループ内で `/start` を送信します。
+
+## ワークフロー
+
+初回起動時に[サンプルワークフロー](examples/text-to-image.json)が `workflow.local.json` にコピーされます。初期解像度は 1024 × 1024 です。`COMFY_WORKFLOW` には編集可能な ComfyUI ワークフロー JSON を指定できます。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。Telegram での設定変更は指定したワークフローファイルに保存されます。
+
+TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。返信画像は Telegram に送信されます。
+
+`COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。画像タグ付けはオプションで、対応する `WDTagger` ノードと `COMFY_TAG_WORKFLOW` に指定したワークフローが必要です。
+
+## ライセンス
+
+[MIT ライセンス](LICENSE)を採用しています。ComfyUI、サードパーティーのノード、モデルの重みにはそれぞれのライセンスが適用されます。
