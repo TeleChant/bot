@@ -529,8 +529,13 @@ def reroll(graph):
         if image["class_type"] == "LoadImage" and image["inputs"]["image"].endswith(
             " [output]"
         ):
-            [decode] = [key for key in graph_nodes(graph, "VAEDecode") if key != "106"]
-            inputs["image"] = [decode, 0]
+            if str(HIRES_SWITCH) in graph:
+                inputs["image"] = graph[str(HIRES_SWITCH)]["inputs"]["on_false"]
+            else:
+                [decode] = [
+                    key for key in graph_nodes(graph, "VAEDecode") if key != "106"
+                ]
+                inputs["image"] = [decode, 0]
             del graph[source]
     return graph
 
