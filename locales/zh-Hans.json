@@ -12,7 +12,7 @@
   "chat_disabled": "已关闭纯聊天模式。可以再次发送提示词和图片。",
   "chat_usage": "使用 /chat 开启纯聊天模式，或用 /chat off 关闭。",
   "help_command": "显示使用说明",
-  "help": "在自己创建的话题中发送提示词，Bot 会在同一话题回复图片。发送图片可获取提示词。\n照片下方可再生成、高清重绘或获取原图。用进度消息上的按钮可取消任务。\n\n/settings 可调整模型、采样器、分辨率和语言。\nbot status（General）显示 ComfyUI 状态并提供启停按钮。\nnegative 可编辑负面提示词，wd tagger 可调整标签阈值。",
+  "help": "在自己创建的话题中发送提示词，Bot 会在同一话题回复所有生成的图片。发送图片可获取提示词。\n照片下方可再生成、高清重绘或获取原图。用进度消息上的按钮可取消任务。\n\n/settings 可调整模型、采样器、分辨率、生成张数和语言。\nbot status（General）显示 ComfyUI 状态并提供启停按钮。\nnegative 可编辑负面提示词，wd tagger 可调整标签阈值。",
   "back": "« 返回",
   "previous": "◀ 上一页",
   "next": "下一页 ▶",
@@ -21,6 +21,7 @@
   "sampler_offline": "ComfyUI 已停止，目前只显示常用采样器。",
   "pick_model": "选择模型。切换后的第一张图需要加载模型，可能较慢。",
   "pick_size": "选择 Empty Latent Image 的分辨率，放大倍率保持原设置。",
+  "batch_size": "每次生成张数",
   "pick_scale": "选择 Upscale Image 的放大倍率。",
   "portrait": "竖版",
   "square": "正方形",
@@ -84,6 +85,7 @@
   "stop_failed": "ComfyUI 停止失败，请查看 Bot 日志。",
   "generation_failed": "ComfyUI 生成失败，请查看 Bot 日志。",
   "telegram_failed": "❌ Telegram 发送失败。已生成的图片在 output/。",
+  "telegram_partial": "已发送 {sent}／{total} 张图片。其余图片在 output/。",
   "job_failed": "❌ 处理或发送失败，请查看 Bot 日志。",
   "workflow_failed": "无法加载或修改工作流，请查看 Bot 日志。"
 }

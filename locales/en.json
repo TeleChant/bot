@@ -12,7 +12,7 @@
   "chat_disabled": "Chat-only mode is off. Send prompts or images here to use the bot again.",
   "chat_usage": "Use /chat to enable chat-only mode or /chat off to disable it.",
   "help_command": "Show help",
-  "help": "Send a prompt in a topic you created and the bot replies there with an image. Send an image to get its prompt.\nButtons below photos let you generate more, upscale, or get the original. You can cancel from the progress message.\n\n/settings opens model, sampler, resolution, and language settings.\nbot status (General) shows ComfyUI status and power controls.\nnegative edits the negative prompt. wd tagger adjusts the tagging threshold.",
+  "help": "Send a prompt in a topic you created and the bot replies there with the generated images. Send an image to get its prompt.\nButtons below photos let you generate more, upscale, or get the original. You can cancel from the progress message.\n\n/settings opens model, sampler, resolution, image count, and language settings.\nbot status (General) shows ComfyUI status and power controls.\nnegative edits the negative prompt. wd tagger adjusts the tagging threshold.",
   "back": "« Back",
   "previous": "◀ Previous",
   "next": "Next ▶",
@@ -21,6 +21,7 @@
   "sampler_offline": "ComfyUI is stopped, so only common samplers are shown.",
   "pick_model": "Choose a model. The first image may take longer while the model loads.",
   "pick_size": "Choose an Empty Latent Image resolution. The upscale factor stays the same.",
+  "batch_size": "Images per generation",
   "pick_scale": "Choose an upscale factor for Upscale Image.",
   "portrait": "Portrait",
   "square": "Square",
@@ -84,6 +85,7 @@
   "stop_failed": "ComfyUI failed to stop. Check the bot log.",
   "generation_failed": "ComfyUI generation failed. Check the bot log.",
   "telegram_failed": "❌ Telegram delivery failed. Any generated image is in output/.",
+  "telegram_partial": "Sent {sent} of {total} images. The other images are in output/.",
   "job_failed": "❌ Processing or delivery failed. Check the bot log.",
   "workflow_failed": "Couldn't load or change the workflow. Check the bot log."
 }

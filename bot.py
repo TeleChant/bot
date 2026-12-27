@@ -71,9 +71,10 @@ WIDGETS = {
     "ImageScale": ["upscale_method", "width", "height", "crop"],
     "ComfySwitchNode": ["switch"],
 }
-NUMBERS = {  # 名稱：(欄位, 型別, 下限, 上限, 建議)
-    "Steps": ("steps", int, 1, 150, "20–40"),
-    "CFG": ("cfg", float, 1, 30, "4–8"),
+NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
+    "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
+    "CFG": ("KSampler", "cfg", float, 1, 30, "4–8"),
+    "batch_size": ("EmptyLatentImage", "batch_size", int, 1, 4096, "1–4"),
 }
 SAMPLERS = [
     "euler",
@@ -464,12 +465,14 @@ def run_workflow(workflow, progress):
 
 def render(workflow, progress):
     result = run_workflow(workflow, progress)
-    output = result["outputs"][0]
-    if output.startswith(("http://", "https://")):
+    outputs = result["outputs"]
+    if any(output.startswith(("http://", "https://")) for output in outputs):
         prompt_id = result["prompt_id"]
         history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
-        output = history_result(prompt_id, history[prompt_id])["outputs"][0]
-    return Path(output)
+        outputs = history_result(prompt_id, history[prompt_id])["outputs"]
+    if not outputs:
+        raise ComfyError("generation_failed")
+    return [Path(output) for output in outputs]
 
 
 def get_threshold():
@@ -516,6 +519,24 @@ def reroll(graph):
     seed = random.randrange(2**64)
     for key in graph_nodes(graph, "KSampler"):
         graph[key]["inputs"]["seed"] = seed
+    # 再來 1 張／4 張的按鈕以單張為一個工作。
+    for key in graph_nodes(graph, "EmptyLatentImage"):
+        graph[key]["inputs"]["batch_size"] = 1
+    if is_hires(graph) and "102" in graph:
+        inputs = graph["102"]["inputs"]
+        source, _ = inputs["image"]
+        image = graph[source]
+        if image["class_type"] == "LoadImage" and image["inputs"]["image"].endswith(
+            " [output]"
+        ):
+            if str(HIRES_SWITCH) in graph:
+                inputs["image"] = graph[str(HIRES_SWITCH)]["inputs"]["on_false"]
+            else:
+                [decode] = [
+                    key for key in graph_nodes(graph, "VAEDecode") if key != "106"
+                ]
+                inputs["image"] = [decode, 0]
+            del graph[source]
     return graph
 
 
@@ -525,10 +546,23 @@ def is_hires(graph):
     return len(graph_nodes(graph, "KSampler")) > 1
 
 
-def add_hires(graph):
-    """同一個 seed 先重現原構圖，再放大重繪。"""
+def add_hires(graph, path):
+    """從單張的 seed 或批次中選取的原圖開始重繪。"""
+    [latent] = graph_nodes(graph, "EmptyLatentImage")
+    size = graph[latent]["inputs"]
+    if size.get("batch_size", 1) > 1:
+        source = str(max(int(key) for key in (*graph, "108") if key.isdecimal()) + 1)
+        graph[source] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": f"{path.relative_to(OUTPUT).as_posix()} [output]"},
+        }
+        selected = [source, 0]
+    else:
+        selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
+        if selected is not None:
+            graph["102"]["inputs"]["image"] = selected
         size = graph[str(HIRES_RESIZE)]["inputs"]
         [scale] = [
             key for key in graph_nodes(graph, "ImageScale") if key != str(HIRES_RESIZE)
@@ -537,11 +571,9 @@ def add_hires(graph):
             width=size["width"] * 2, height=size["height"] * 2
         )
         return graph
-    [sampler], [decode], [scale], [latent] = (
-        graph_nodes(graph, name)
-        for name in ("KSampler", "VAEDecode", "ImageScale", "EmptyLatentImage")
+    [sampler], [decode], [scale] = (
+        graph_nodes(graph, name) for name in ("KSampler", "VAEDecode", "ImageScale")
     )
-    size = graph[latent]["inputs"]
     width, height = hires_size(size["width"], size["height"])
     vae, settings = graph[decode]["inputs"]["vae"], graph[sampler]["inputs"]
 
@@ -550,7 +582,12 @@ def add_hires(graph):
         return [key, 0]
 
     model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL)
-    image = add("102", "ImageUpscaleWithModel", upscale_model=model, image=[decode, 0])
+    image = add(
+        "102",
+        "ImageUpscaleWithModel",
+        upscale_model=model,
+        image=selected or [decode, 0],
+    )
     image = add(
         "103",
         "ImageScale",
@@ -846,7 +883,8 @@ def settings_view(tr, page="main"):
     workflow = load_workflow()
     sampler = find_node(workflow, "KSampler")
     current = get_widget(sampler, "sampler_name")
-    width, height = find_node(workflow, "EmptyLatentImage")["widgets_values"][:2]
+    latent = find_node(workflow, "EmptyLatentImage")
+    width, height = latent["widgets_values"][:2]
     scale = get_scale(workflow)
     model = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
     back = [button(tr("back"), "menu:main")]
@@ -897,6 +935,12 @@ def settings_view(tr, page="main"):
             ],
             [button(f"{tr('sampler')}: {current}", "menu:sampler")],
             [button(f"{tr('size')}: {width}×{height}", "menu:size")],
+            [
+                button(
+                    f"{tr('batch_size')}: {get_widget(latent, 'batch_size')}",
+                    "ask:batch_size",
+                )
+            ],
             [
                 button(
                     f"{tr('scale')}: {scale:g}× → {round(width * scale)}×{round(height * scale)}",
@@ -1210,7 +1254,8 @@ class Bot:
         )
 
     def ask(self, name, user_id, problem=""):
-        _, _, low, high, hint = NUMBERS[name]
+        _, _, _, low, high, hint = NUMBERS[name]
+        label = self.tr("batch_size") if name == "batch_size" else name
         self.asking = name, user_id
         self.send_room(
             SETTINGS,
@@ -1221,7 +1266,7 @@ class Bot:
                         (
                             problem,
                             self.tr(
-                                "ask_number", name=name, low=low, high=high, hint=hint
+                                "ask_number", name=label, low=low, high=high, hint=hint
                             ),
                         ),
                     )
@@ -1241,7 +1286,7 @@ class Bot:
         if requester != user_id:
             return
         self.asking = None
-        widget, kind, low, high, _ = NUMBERS[name]
+        node, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
         except ValueError:
@@ -1250,9 +1295,10 @@ class Bot:
             self.ask(name, user_id, self.tr("bad_number"))
             return
         workflow = load_workflow()
-        set_widget(find_node(workflow, "KSampler"), widget, value)
+        set_widget(find_node(workflow, node), widget, value)
         save_workflow(workflow)
-        self.show_settings(self.tr("number_saved", name=name, value=value))
+        label = self.tr("batch_size") if name == "batch_size" else name
+        self.show_settings(self.tr("number_saved", name=label, value=value))
 
     # negative 房間
 
@@ -1420,7 +1466,7 @@ class Bot:
         elif action == "hires":
             graph = load_graph(path)
             if HIRES_MODEL or str(HIRES_SWITCH) in graph:
-                self.queue_render(reply, add_hires(graph))
+                self.queue_render(reply, add_hires(graph, path))
         else:
             for _ in range(4 if action == "again4" else 1):
                 self.queue_render(reply, reroll(load_graph(path)))
@@ -1436,9 +1482,23 @@ class Bot:
 
     def render_and_reply(self, reply, workflow, progress):
         def work():
-            path = render(workflow, progress)
+            paths = render(workflow, progress)
             progress.show(self.tr("uploading"), final=True)
-            send_photo(self.api, reply, path, self.tr)
+            sent = 0
+            for path in paths:
+                try:
+                    send_photo(self.api, reply, path, self.tr)
+                except (HTTPException, OSError, ValueError) as error:
+                    logging.error(
+                        "Telegram photo delivery failed (%s)",
+                        getattr(error, "code", type(error).__name__),
+                    )
+                else:
+                    sent += 1
+            if sent == 0:
+                return self.tr("telegram_failed")
+            if sent < len(paths):
+                return self.tr("telegram_partial", sent=sent, total=len(paths))
 
         self.finish(work, reply, progress)
 
@@ -1458,7 +1518,10 @@ class Bot:
 
     def finish(self, work, reply, progress):
         try:
-            work()
+            notice = work()
+            if notice:
+                progress.show(notice, final=True)
+                return
             progress.close()
             logging.info(
                 "Replied to Telegram message %s",
