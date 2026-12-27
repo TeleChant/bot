@@ -55,7 +55,9 @@ cp examples/image-to-text.json tagger.local.json
 
 Download `model.safetensors` and `selected_tags.csv` from [SmilingWolf’s WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main) (Apache 2.0). Save them in `ComfyUI/models/wd_tagger/` as `wd-eva02-large-tagger-v3.safetensors` and `wd-eva02-large-tagger-v3.csv`, respectively.
 
-Restart ComfyUI to load the node. In ComfyUI, open the workflow and choose an image. For Telegram, set `COMFY_TAG_WORKFLOW` in `.env` to the absolute path of `tagger.local.json` and restart TeleComfy. Use `/settings` to create the `wd tagger` topic in an existing group, then send an image there to get its tags.
+Restart ComfyUI to load the node. In ComfyUI, open the workflow and choose an image. For Telegram, set `COMFY_TAG_WORKFLOW` in `.env` to the absolute path of `tagger.local.json` and restart TeleComfy. In an existing group, use `/settings` to create the `wd tagger` topic. Send images there or to a topic you created to get their tags.
+
+Give the bot the **Delete Messages** administrator permission if you want it to remove photos and image files posted in the `settings` topic. The bot handles these images without a reply.
 
 ## Development
 

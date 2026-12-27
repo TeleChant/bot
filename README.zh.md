@@ -55,7 +55,9 @@ cp examples/image-to-text.json tagger.local.json
 
 從 [SmilingWolf 的 WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）下載 `model.safetensors` 和 `selected_tags.csv`。將兩個檔案放進 `ComfyUI/models/wd_tagger/`，分別命名為 `wd-eva02-large-tagger-v3.safetensors` 和 `wd-eva02-large-tagger-v3.csv`。
 
-重新啟動 ComfyUI 載入節點，就能開啟工作流並選擇圖片。若要從 Telegram 使用，把 `.env` 的 `COMFY_TAG_WORKFLOW` 設為 `tagger.local.json` 的絕對路徑，再重新啟動 TeleComfy。既有群組可用 `/settings` 建立 `wd tagger` 話題，然後傳圖片取得標籤。
+重新啟動 ComfyUI 載入節點，就能開啟工作流並選擇圖片。若要從 Telegram 使用，把 `.env` 的 `COMFY_TAG_WORKFLOW` 設為 `tagger.local.json` 的絕對路徑，再重新啟動 TeleComfy。既有群組可用 `/settings` 建立 `wd tagger` 話題。將圖片傳到該話題或自建話題，即可取得標籤。
+
+授予 Bot **刪除訊息**的管理員權限後，它會自動刪除傳到 `settings` 話題的照片和圖片檔。Bot 不會另外回覆。
 
 ## 開發
 

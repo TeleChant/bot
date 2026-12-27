@@ -1448,6 +1448,18 @@ class Bot:
             )
             return
         room = self.room_of(message)
+        if room == SETTINGS and image:
+            try:
+                request_json(
+                    f"{self.api}/deleteMessage",
+                    {"chat_id": self.chat_id, "message_id": message["message_id"]},
+                    timeout=5,
+                )
+            except OSError as error:
+                logging.warning(
+                    "Could not delete image in settings (%s)", type(error).__name__
+                )
+            return
         writing_settings = (
             not image
             and not command
@@ -1476,8 +1488,6 @@ class Bot:
                         f"{self.api}/sendMessage",
                         {**reply, "text": self.tr("tagger_disabled")},
                     )
-                elif room == SETTINGS:
-                    self.show_settings(self.tr("image_topic"))
                 elif room not in (None, TAGGER):
                     request_json(
                         f"{self.api}/sendMessage",
