@@ -12,4 +12,8 @@ LANGUAGES = {code: catalog["language_name"] for code, catalog in CATALOGS.items(
 
 
 def translate(language, key, **values):
-    return CATALOGS[language][key].format(**values)
+    english = CATALOGS[DEFAULT_LANGUAGE]
+    message = CATALOGS.get(language, english).get(key)
+    if message is None:
+        message = english[key]
+    return message.format(**values)
