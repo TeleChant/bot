@@ -106,6 +106,7 @@ HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
 COMMAND_RETRY_DELAYS = (1, 3, 10)
+BASE_PROMPT = "telecomfy_base_prompt"
 
 
 def load_workflow(path=None):
@@ -173,15 +174,13 @@ def sync_hires(workflow):
         set_widget(hires_node(workflow, HIRES_RESIZE), name, value)
 
 
-def prompt_node(workflow, side):
+def prompt_node(workflow, side, sampler=None):
     """找出接到 KSampler 的 positive 或 negative 的 CLIP 節點。"""
     nodes = {node["id"]: node for node in workflow["nodes"]}
     links = {link[0]: link[1] for link in workflow["links"]}
-    slot = next(
-        slot
-        for slot in find_node(workflow, "KSampler")["inputs"]
-        if slot["name"] == side
-    )
+    if sampler is None:
+        sampler = find_node(workflow, "KSampler")
+    slot = next(slot for slot in sampler["inputs"] if slot["name"] == side)
     node = nodes[links[slot["link"]]]
     if node["type"] != "CLIPTextEncode":
         raise ValueError(f"The KSampler {side} input must come from CLIPTextEncode")
@@ -507,13 +506,61 @@ def describe(data, progress):
 
 
 def load_graph(path):
-    """ComfyUI 把生圖時的完整設定存在 PNG 裡，用它重生同一張。"""
+    """讀取 PNG 的工作設定，還原附加群組提示詞之前的文字。"""
     with Image.open(path) as image:
-        return json.loads(image.info["prompt"])
+        graph = json.loads(image.info["prompt"])
+        canvas = image.info.get("workflow", "")
+        if BASE_PROMPT in canvas:
+            base = (json.loads(canvas).get("extra") or {}).get(BASE_PROMPT, {})
+            for node_id, text in base.items():
+                if node_id in graph:
+                    graph[node_id]["inputs"]["text"] = text
+    for node in graph.values():
+        metadata = node.get("_meta") or {}
+        if BASE_PROMPT in metadata:
+            node["inputs"]["text"] = metadata.pop(BASE_PROMPT)
+    return graph
 
 
 def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
+
+
+def apply_forced_prompts(workflow, forced_prompts):
+    for side, forced in forced_prompts.items():
+        if not forced:
+            continue
+        if "nodes" in workflow:
+            samplers = [find_node(workflow, "KSampler")]
+            if second := hires_node(workflow, HIRES_SAMPLER):
+                samplers.append(second)
+            nodes = {}
+            for sampler in samplers:
+                node = prompt_node(workflow, side, sampler)
+                nodes[str(node["id"])] = node
+            if workflow.get("extra") is None:
+                workflow["extra"] = {}
+            base = workflow["extra"].setdefault(BASE_PROMPT, {})
+            for node_id, node in nodes.items():
+                text = get_widget(node, "text")
+                base[node_id] = text
+                set_widget(node, "text", ", ".join(filter(None, (text, forced))))
+        else:
+            prompt_ids = {
+                workflow[key]["inputs"][side][0]
+                for key in graph_nodes(workflow, "KSampler")
+            }
+            for key in prompt_ids:
+                node = workflow[key]
+                if node["class_type"] != "CLIPTextEncode":
+                    raise ValueError(
+                        f"The KSampler {side} input must come from CLIPTextEncode"
+                    )
+                text = node["inputs"]["text"]
+                metadata = node.get("_meta") or {}
+                metadata[BASE_PROMPT] = text
+                node["_meta"] = metadata
+                node["inputs"]["text"] = ", ".join(filter(None, (text, forced)))
 
 
 def reroll(graph):
@@ -1094,6 +1141,7 @@ class Bot:
         )
         self.rooms = saved.get("rooms", {})
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
+        self.forced_prompts = saved.get("forced_prompts", {})
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1131,9 +1179,11 @@ class Bot:
 
     # 房間
 
-    def save_rooms(self, *, chat_only_topics=None):
+    def save_rooms(self, *, chat_only_topics=None, forced_prompts=None):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
+        if forced_prompts is None:
+            forced_prompts = self.forced_prompts
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -1141,6 +1191,7 @@ class Bot:
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
                     "chat_only_topics": sorted(chat_only_topics),
+                    "forced_prompts": forced_prompts,
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1467,6 +1518,7 @@ class Bot:
     # 其他房間：生圖
 
     def queue_render(self, reply, workflow):
+        apply_forced_prompts(workflow, self.forced_prompts)
         self.queue_job(reply, self.render_and_reply, workflow)
 
     def queue_job(self, reply, job, argument):
@@ -1849,6 +1901,157 @@ class Bot:
             )
 
 
+class PrivatePromptSettings:
+    def __init__(self, api, groups):
+        self.api = api
+        self.groups = groups
+        self.pending = {}
+
+    def send(self, user_id, text, reply_markup=None):
+        fields = {"chat_id": user_id, "text": text}
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        return request_json(f"{self.api}/sendMessage", fields)["result"]
+
+    def authorized_group(self, chat_id, user_id):
+        group = self.groups.get(chat_id)
+        if group is None or not group.initialized:
+            return
+        try:
+            if group.is_admin(user_id):
+                return group
+        except (HTTPException, KeyError, TypeError, ValueError):
+            logging.warning(
+                "Could not verify prompt settings access to chat %s", chat_id
+            )
+
+    def show_groups(self, user_id):
+        self.pending.pop(user_id, None)
+        keyboard = []
+        for chat_id in self.groups:
+            group = self.authorized_group(chat_id, user_id)
+            if group is None:
+                continue
+            try:
+                chat = request_json(
+                    f"{self.api}/getChat", {"chat_id": chat_id}, timeout=5
+                )
+                title = chat["result"]["title"]
+            except (HTTPException, KeyError, OSError, TypeError, ValueError):
+                title = str(chat_id)
+            label = f"{title} ({chat_id})" if title != str(chat_id) else title
+            keyboard.append([button(label, f"force:group:{chat_id}")])
+        if keyboard:
+            self.send(
+                user_id,
+                translate(DEFAULT_LANGUAGE, "forced_groups"),
+                {
+                    "inline_keyboard": keyboard,
+                },
+            )
+        else:
+            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_no_groups"))
+
+    def show_group(self, user_id, group, notice=None):
+        text = group.tr("forced_group", chat_id=group.chat_id)
+        if notice:
+            text = f"{group.tr(notice)}\n\n{text}"
+        keyboard = [
+            [button(group.tr(f"forced_{side}"), f"force:{side}:{group.chat_id}")]
+            for side in ("positive", "negative")
+        ]
+        keyboard.append([button(group.tr("back"), "force:groups")])
+        self.send(user_id, text, {"inline_keyboard": keyboard})
+
+    def handle_callback(self, user_id, query):
+        data = query.get("data", "")
+        if not data.startswith("force:"):
+            return
+        try:
+            request_json(
+                f"{self.api}/answerCallbackQuery", {"callback_query_id": query["id"]}
+            )
+        except HTTPError:
+            pass
+        if data == "force:groups":
+            self.show_groups(user_id)
+            return
+        action, _, chat = data.removeprefix("force:").partition(":")
+        if (
+            action not in ("group", "positive", "negative")
+            or not chat.removeprefix("-").isdecimal()
+        ):
+            return
+        self.pending.pop(user_id, None)
+        group = self.authorized_group(int(chat), user_id)
+        if group is None:
+            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
+            return
+        if action == "group":
+            self.show_group(user_id, group)
+            return
+        text = group.forced_prompts.get(action) or group.tr("none")
+        for start in range(0, len(text), 2000):
+            self.send(user_id, text[start : start + 2000])
+        instructions = group.tr(f"forced_{action}_edit")
+        prompt = self.send(
+            user_id,
+            f"{group.tr('forced_group', chat_id=group.chat_id)}\n\n{instructions}",
+            {"force_reply": True},
+        )
+        self.pending[user_id] = group.chat_id, action, prompt["message_id"]
+
+    def handle_message(self, user_id, message):
+        text = message.get("text", "").strip()
+        if text in ("/start", "/settings"):
+            self.show_groups(user_id)
+            return
+        pending = self.pending.get(user_id)
+        if not text or pending is None:
+            return
+        chat_id, side, prompt_id = pending
+        if message.get("reply_to_message", {}).get("message_id") != prompt_id:
+            return
+        group = self.authorized_group(chat_id, user_id)
+        if group is None:
+            self.pending.pop(user_id, None)
+            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
+            return
+        prompts = {
+            **group.forced_prompts,
+            side: "" if text == "-" else tidy_prompt(text),
+        }
+        try:
+            group.save_rooms(forced_prompts=prompts)
+        except OSError as error:
+            logging.warning(
+                "Could not save forced prompts for chat %s (%s)",
+                chat_id,
+                type(error).__name__,
+            )
+            self.send(user_id, group.tr("forced_save_failed"))
+            return
+        group.forced_prompts = prompts
+        self.pending.pop(user_id, None)
+        self.show_group(user_id, group, "forced_saved")
+
+    def handle_update(self, update):
+        query = update.get("callback_query")
+        message = query.get("message") if query else update.get("message")
+        if not message or message["chat"]["type"] != "private":
+            return False
+        if message.get("message_thread_id") is not None:
+            return True
+        sender = query if query else message
+        user_id = sender.get("from", {}).get("id")
+        if user_id is not None and user_id == message["chat"]["id"]:
+            if query:
+                self.handle_callback(user_id, query)
+            else:
+                self.handle_message(user_id, message)
+        return True
+
+
 def handle_update(update, groups, create_group, api, username):
     if "message" in update:
         message = update["message"]
@@ -1948,6 +2151,7 @@ def main():
     for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
         chat_id = int(path.stem.removeprefix("rooms."))
         groups[chat_id] = create_group(chat_id)
+    private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
     stopping = threading.Event()
@@ -2016,7 +2220,7 @@ def main():
             continue
         for update in updates:
             try:
-                if handle_update(
+                if not private_prompts.handle_update(update) and handle_update(
                     update, groups, create_group, api, profile["username"]
                 ):
                     idle.extend()

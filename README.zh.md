@@ -37,6 +37,8 @@ python bot.py
 
 ## 工作流
 
+群組擁有者和管理員可在 Bot 私訊傳送 `/start`，選擇群組後設定強制正向或負向提示詞。回覆編輯訊息即可儲存，回覆 `-` 可清空。這些詞會附加到該群組的一般生圖、再生和高清重繪。Bot 傳到群組的預覽圖和原圖都不附提示詞中繼資料。
+
 首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。
 
 透過 `COMFY_WORKFLOW` 可指定其他可編輯的 ComfyUI 工作流 JSON。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。在 Telegram 調整的設定會儲存到指定的工作流。
