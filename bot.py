@@ -113,6 +113,15 @@ HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 1
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
 COMMAND_RETRY_DELAYS = (1, 3, 10)
 BASE_PROMPT = "telecomfy_base_prompt"
+IMAGE_BATCH_INPUTS = {
+    "SaveImage": "images",
+    "VAEDecode": "samples",
+    "VAEEncode": "pixels",
+    "KSampler": "latent_image",
+    "ImageScale": "image",
+    "ImageScaleBy": "image",
+    "ImageUpscaleWithModel": "image",
+}
 
 
 def load_workflow(path=None):
@@ -440,15 +449,19 @@ def history_result(prompt_id, history):
         )
         raise ComfyError("generation_failed")
     outputs = [
-        (str(OUTPUT / image["subfolder"] / image["filename"]), node_id)
+        (
+            str(OUTPUT / image["subfolder"] / image["filename"]),
+            (node_id, index, len(images)),
+        )
         for node_id, node in history["outputs"].items()
-        for image in node.get("images", [])
+        if (images := node.get("images"))
+        for index, image in enumerate(images)
         if image["type"] == "output"
     ]
     return {
         "prompt_id": prompt_id,
         "outputs": [path for path, _ in outputs],
-        "output_nodes": dict(outputs),
+        "output_refs": dict(outputs),
     }
 
 
@@ -506,23 +519,23 @@ def run_workflow(workflow, progress):
 def render(workflow, progress, *, show_seed):
     result = run_workflow(workflow, progress)
     outputs = result["outputs"]
-    output_nodes = result.get("output_nodes", {})
+    output_refs = result.get("output_refs", {})
     prompt_id = result.get("prompt_id")
     if any(output.startswith(("http://", "https://")) for output in outputs):
         history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
         saved = history_result(prompt_id, history[prompt_id])
-        outputs, output_nodes = saved["outputs"], saved["output_nodes"]
-    elif outputs and show_seed and prompt_id and not output_nodes:
+        outputs, output_refs = saved["outputs"], saved["output_refs"]
+    elif outputs and show_seed and prompt_id and not output_refs:
         try:
             history = request_json(
                 f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}", timeout=5
             )
-            output_nodes = history_result(prompt_id, history[prompt_id])["output_nodes"]
+            output_refs = history_result(prompt_id, history[prompt_id])["output_refs"]
         except (ComfyError, HTTPException, OSError, KeyError, TypeError, ValueError):
             pass  # PNG 有唯一輸出來源時仍可辨識 Seed。
     if not outputs:
         raise ComfyError("generation_failed")
-    return [Path(output) for output in outputs], output_nodes
+    return [Path(output) for output in outputs], output_refs
 
 
 def get_threshold():
@@ -576,46 +589,83 @@ def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
 
 
-def output_seeds(graph, output_node):
-    roots = [output_node] if output_node in graph else graph_nodes(graph, "SaveImage")
-    results = set()
-    for root in roots:
-        pending = [root]
-        seen = set()
-        seeds = set()
-        batch = False
-        while pending:
-            key = pending.pop()
-            if key in seen:
-                continue
-            seen.add(key)
-            node = graph[key]
-            inputs = node["inputs"]
-            if node["class_type"] == "KSampler":
-                seed = inputs.get("seed")
-                if type(seed) is not int or not 0 <= seed < 2**64:
-                    return (), False
-                seeds.add(seed)
-            elif node["class_type"] == "EmptyLatentImage":
-                count = inputs.get("batch_size", 1)
-                batch |= type(count) is int and count > 1
-            if node["class_type"] == "ComfySwitchNode":
-                switch = inputs.get("switch")
-                if type(switch) is not bool:
-                    return (), False
-                links = [inputs.get("on_true" if switch else "on_false")]
+def image_link(node, name):
+    value = node["inputs"].get(name)
+    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+        return value[0]
+
+
+def image_batch_source(node):
+    kind = node["class_type"]
+    if kind == "ComfySwitchNode":
+        switch = node["inputs"].get("switch")
+        if type(switch) is bool:
+            return image_link(node, "on_true" if switch else "on_false")
+    elif kind in IMAGE_BATCH_INPUTS:
+        return image_link(node, IMAGE_BATCH_INPUTS[kind])
+
+
+def image_batch_count(graph, key):
+    node = graph.get(key)
+    if node is None:
+        return
+    if node["class_type"] == "EmptyLatentImage":
+        count = node["inputs"].get("batch_size", 1)
+        return count if type(count) is int and count > 0 else None
+    if node["class_type"] == "ImageBatch":
+        first = image_batch_count(graph, image_link(node, "image1"))
+        second = image_batch_count(graph, image_link(node, "image2"))
+        return first + second if first is not None and second is not None else None
+    if source := image_batch_source(node):
+        return image_batch_count(graph, source)
+
+
+def trace_image_seeds(graph, key, index, count):
+    seen = set()
+    seeds = set()
+    batch = False
+    while key in graph and key not in seen:
+        seen.add(key)
+        node = graph[key]
+        kind = node["class_type"]
+        if kind in ("EmptyLatentImage", "LoadImage"):
+            if kind == "EmptyLatentImage":
+                count = image_batch_count(graph, key)
+            return tuple(sorted(seeds)), batch or (count is not None and count > 1)
+        if kind == "KSampler":
+            seed = node["inputs"].get("seed")
+            if type(seed) is not int or not 0 <= seed < 2**64:
+                break
+            seeds.add(seed)
+            batch |= count is not None and count > 1
+        if kind == "ImageBatch":
+            if index is None:
+                break
+            first, second = image_link(node, "image1"), image_link(node, "image2")
+            first_count = image_batch_count(graph, first)
+            if first_count is None and count is not None:
+                second_count = image_batch_count(graph, second)
+                if second_count is not None and count > second_count:
+                    first_count = count - second_count
+            if first_count is None:
+                break
+            if index < first_count:
+                key, count = first, first_count
             else:
-                links = inputs.values()
-            pending.extend(
-                link[0]
-                for link in links
-                if isinstance(link, list)
-                and len(link) == 2
-                and isinstance(link[0], str)
-                and type(link[1]) is int
-                and link[0] in graph
-            )
-        results.add((tuple(sorted(seeds)), batch))
+                key, index = second, index - first_count
+                count = count - first_count if count is not None else None
+        else:
+            key = image_batch_source(node)
+    return (), False
+
+
+def output_seeds(graph, output_ref):
+    if output_ref is not None and output_ref[0] in graph:
+        return trace_image_seeds(graph, *output_ref)
+    results = {
+        trace_image_seeds(graph, root, None, None)
+        for root in graph_nodes(graph, "SaveImage")
+    }
     return results.pop() if len(results) == 1 else ((), False)
 
 
@@ -796,7 +846,7 @@ def upload(api, method, fields, kind, filename, data):
             time.sleep(delay)
 
 
-def send_photo(api, reply, path, tr, *, show_seed=True, output_node=None):
+def send_photo(api, reply, path, tr, *, show_seed=True, output_ref=None):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     with Image.open(path) as image:
         image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
@@ -820,13 +870,15 @@ def send_photo(api, reply, path, tr, *, show_seed=True, output_node=None):
     seeds, batch = (), False
     if show_seed:
         try:
-            seeds, batch = output_seeds(graph, output_node)
-        except (KeyError, TypeError):
+            seeds, batch = output_seeds(graph, output_ref)
+        except (KeyError, RecursionError, TypeError):
             pass
     if seeds:
         values = list(map(str, seeds))
         caption = tr("seed_caption", value=", ".join(values))
-        fields["caption"] = f"{caption} {tr('seed_batch')}" if batch else caption
+        fields["caption"] = (
+            f"{caption} {tr('seed_batch')}" if batch and len(values) == 1 else caption
+        )
         for value in values:
             text = tr("copy_seed")
             keyboard.append(
@@ -1860,7 +1912,7 @@ class Bot:
 
     def render_and_reply(self, reply, workflow, progress, *, show_seed=True):
         def work():
-            paths, output_nodes = render(workflow, progress, show_seed=show_seed)
+            paths, output_refs = render(workflow, progress, show_seed=show_seed)
             progress.show(self.tr("uploading"), final=True)
             sent = 0
             for path in paths:
@@ -1871,7 +1923,7 @@ class Bot:
                         path,
                         self.tr,
                         show_seed=show_seed,
-                        output_node=output_nodes.get(str(path)),
+                        output_ref=output_refs.get(str(path)),
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(

@@ -105,7 +105,8 @@ class SeedDisplayTest(unittest.TestCase):
         graph.update(
             {
                 "6": node("LoadImage", image="selected.png [output]"),
-                "7": node("KSampler", seed=71, pixels=["6", 0]),
+                "11": node("VAEEncode", pixels=["6", 0]),
+                "7": node("KSampler", seed=71, latent_image=["11", 0]),
                 "8": node("VAEDecode", samples=["7", 0]),
                 "108": node(
                     "ComfySwitchNode", switch=True, on_false=["3", 0], on_true=["8", 0]
@@ -123,7 +124,7 @@ class SeedDisplayTest(unittest.TestCase):
             [item.get("callback_data") for row in keyboard for item in row],
         )
 
-        graph["7"]["inputs"]["pixels"] = ["3", 0]
+        graph["11"]["inputs"]["pixels"] = ["3", 0]
         path = self.png("direct-hires.png", graph)
         bot.send_photo("api", self.reply, path, self.tr)
         self.assertEqual(self.copies(self.fields()), ["42", "71"])
@@ -164,6 +165,53 @@ class SeedDisplayTest(unittest.TestCase):
             for key, value in self.reply.items():
                 self.assertEqual(fields[key], value)
         progress.close.assert_called_once()
+
+    def test_single_save_node_resolves_each_image_batch_member(self):
+        graph = self.graph(71)
+        graph.update(
+            {
+                "4": node("KSampler", seed=19, latent_image=["1", 0]),
+                "5": node("VAEDecode", samples=["4", 0]),
+                "6": node("LoadImage", image="existing.png"),
+                "7": node("ImageBatch", image1=["3", 0], image2=["6", 0]),
+                "9": node("SaveImage", images=["7", 0]),
+            }
+        )
+        for inputs, expected in (
+            ({"image1": ["3", 0], "image2": ["6", 0]}, (["71"], [])),
+            ({"image1": ["6", 0], "image2": ["3", 0]}, ([], ["71"])),
+            ({"image1": ["3", 0], "image2": ["5", 0]}, (["71"], ["19"])),
+        ):
+            with self.subTest(inputs=inputs):
+                graph["7"]["inputs"] = inputs
+                paths = [self.png(f"combined-{index}.png", graph) for index in range(2)]
+                history = {
+                    "status": {"status_str": "success"},
+                    "outputs": {
+                        "9": {
+                            "images": [
+                                {
+                                    "filename": path.name,
+                                    "subfolder": "",
+                                    "type": "output",
+                                }
+                                for path in paths
+                            ],
+                        }
+                    },
+                }
+                refs = bot.history_result("job", history)["output_refs"]
+                for path, seeds in zip(paths, expected):
+                    bot.send_photo(
+                        "api", self.reply, path, self.tr, output_ref=refs[str(path)]
+                    )
+                    self.assertEqual(self.copies(self.fields()), seeds)
+                    if seeds:
+                        self.assertEqual(self.fields()["caption"], f"Seed: {seeds[0]}")
+                    else:
+                        self.assertNotIn("caption", self.fields())
+                bot.send_photo("api", self.reply, paths[0], self.tr)
+                self.assertNotIn("caption", self.fields())
 
     def test_multipart_caption_is_plain_text(self):
         with patch.object(bot, "urlopen") as open_url:
