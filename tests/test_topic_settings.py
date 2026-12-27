@@ -122,7 +122,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.click(f"ask:{field}", user=user)
         group = self.groups[self.first_chat]
         return next(
-            key for key, (_, owner, *_) in group.topic_inputs.items() if owner == user
+            key for key, pending in group.topic_inputs.items() if pending.owner == user
         )
 
     def press_topic_button(self, chat, thread, fields, action, *, user=admin):
@@ -274,11 +274,16 @@ class TopicSettingsTest(unittest.TestCase):
         prompt = next(iter(first.topic_inputs))
         before = self.requests.call_count
         self.update(chat, thread, text="blur", prompt=prompt)
-        edit, confirmation = self.requests.call_args_list[before:][-2:]
+        edit, cleanup = self.requests.call_args_list[before:][-2:]
         self.assertTrue(edit.args[0].endswith("/editMessageText"))
         self.assertEqual(edit.args[1]["message_id"], inherited["message_id"])
         self.assertIn(first.tr("topic_negative_custom"), edit.args[1]["text"])
-        self.assertNotIn("reply_markup", confirmation.args[1])
+        self.assertIn(
+            first.input_confirmation(first.topic_field_label("negative"), "blur"),
+            edit.args[1]["text"],
+        )
+        self.assertTrue(cleanup.args[0].endswith("/deleteMessages"))
+        self.assertEqual(cleanup.args[1], {"chat_id": chat, "message_ids": [prompt, 7]})
 
         updated = self.press_topic_button(chat, thread, inherited, "clear:negative")
         self.assertIn(first.tr("topic_settings_changed"), updated["text"])
