@@ -32,6 +32,8 @@
   "topic_settings": "话题默认设置",
   "topic_settings_custom_only": "请在可生成图片的自建话题中打开话题默认设置。",
   "topic_negative": "话题负向提示词",
+  "topic_negative_copy": "复制负向提示词",
+  "topic_negative_full": "查看完整负向提示词",
   "topic_input_title": "编辑话题默认设置",
   "topic_negative_edit": "回复新的负向提示词，或回复 - 明确清空。",
   "topic_settings_changed": "话题设置已变更，请打开设置后重试。",

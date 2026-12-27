@@ -32,6 +32,8 @@
   "topic_settings": "話題預設設定",
   "topic_settings_custom_only": "請在可生圖的自建話題開啟話題預設。",
   "topic_negative": "話題負向提示詞",
+  "topic_negative_copy": "複製負向提示詞",
+  "topic_negative_full": "查看完整負向提示詞",
   "topic_input_title": "編輯話題預設",
   "topic_negative_edit": "回覆新的負向提示詞，或回覆 - 明確清空。",
   "topic_settings_changed": "話題設定已變更，請開啟設定後重試。",

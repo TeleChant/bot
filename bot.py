@@ -130,6 +130,8 @@ HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 1
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
 COMMAND_RETRY_DELAYS = (1, 3, 10)
 TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
+COPY_TEXT_LIMIT = 256
+TELEGRAM_TEXT_LIMIT = 4096
 BASE_PROMPT = "telecomfy_base_prompt"
 
 
@@ -1587,10 +1589,24 @@ class Bot:
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
                 )
+                if 0 < len(negative) <= COPY_TEXT_LIMIT:
+                    keyboard.append(
+                        [
+                            {
+                                "text": self.tr("topic_negative_copy"),
+                                "copy_text": {"text": negative},
+                            }
+                        ]
+                    )
+                elif negative:
+                    keyboard.append(
+                        [button(self.tr("topic_negative_full"), "negative:show")]
+                    )
         scope = f"t:{self.chat_id:x}:{thread_id:x}:"
         for row in keyboard:
             for entry in row:
-                data = entry["callback_data"]
+                if (data := entry.get("callback_data")) is None:
+                    continue
                 action, _, value = data.partition(":")
                 field = value if action == "inherit" else TOPIC_CONTROLS.get(action)
                 if field is not None:
@@ -1655,6 +1671,37 @@ class Bot:
         label = TOPIC_FIELDS[field]
         return label if field in ("cfg", "steps") else self.tr(label)
 
+    def reply_topic_negative(self, message):
+        negative = self.get_default_negative(thread_id=message["message_thread_id"])
+        if len(negative) <= COPY_TEXT_LIMIT:
+            return
+        reply = {
+            **target(message),
+            "reply_parameters": {"message_id": message["message_id"]},
+        }
+        if len(negative) <= TELEGRAM_TEXT_LIMIT:
+            request_json(f"{self.api}/sendMessage", {**reply, "text": negative})
+            return
+        threading.Thread(
+            target=self.send_topic_negative_file, args=(reply, negative), daemon=True
+        ).start()
+
+    def send_topic_negative_file(self, reply, negative):
+        try:
+            upload(
+                self.api,
+                "sendDocument",
+                reply,
+                "document",
+                "negative-prompt.txt",
+                negative.encode("utf-8"),
+            )
+        except (HTTPException, OSError, ValueError) as error:
+            logging.warning(
+                "Could not send Topic negative prompt file (%s)",
+                getattr(error, "code", type(error).__name__),
+            )
+
     def save_topic_settings(self, thread_id, settings, field=None):
         topics = self.topic_settings.copy()
         key = str(thread_id)
@@ -1693,6 +1740,9 @@ class Bot:
         note = ""
         if action == "menu":
             page = value
+        elif action == "negative" and value == "show":
+            self.reply_topic_negative(message)
+            return
         elif not self.is_admin(user_id):
             return
         elif action == "ask":

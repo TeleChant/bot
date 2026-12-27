@@ -71,6 +71,7 @@ class TopicSettingsTest(unittest.TestCase):
         user=admin,
         text="",
         callback=None,
+        keyboard=None,
         prompt=None,
         sender_chat=None,
     ):
@@ -94,7 +95,9 @@ class TopicSettingsTest(unittest.TestCase):
             event = {"message": message}
         else:
             message["reply_markup"] = {
-                "inline_keyboard": [[{"callback_data": callback}]]
+                "inline_keyboard": (
+                    [[{"callback_data": callback}]] if keyboard is None else keyboard
+                )
             }
             event = {
                 "callback_query": {
@@ -223,6 +226,131 @@ class TopicSettingsTest(unittest.TestCase):
             self.update(self.first_chat, self.topic, text="/topic_settings")
         self.requests.assert_called_once()
         self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
+
+    def test_copy_button_uses_current_topic_negative_only(self):
+        first, second = self.groups.values()
+
+        def copy_values(chat, thread):
+            self.update(chat, thread, user=self.member, text="/topic_settings")
+            fields = next(
+                call.args[1]
+                for call in reversed(self.requests.call_args_list)
+                if call.args[0].endswith("/sendMessage")
+            )
+            self.assertNotIn("private", str(fields))
+            copied = []
+            for row in fields["reply_markup"]["inline_keyboard"]:
+                for entry in row:
+                    if "copy_text" in entry:
+                        self.assertEqual(set(entry), {"text", "copy_text"})
+                        copied.append(entry["copy_text"]["text"])
+            return copied
+
+        first.save_topic_settings(self.topic, {"negative": "細" * 255 + "🎨"})
+        self.assertEqual(copy_values(first.chat_id, self.topic), ["細" * 255 + "🎨"])
+        self.assertEqual(copy_values(first.chat_id, self.other_topic), ["default a"])
+        self.assertEqual(copy_values(second.chat_id, self.topic), ["default b"])
+        first.save_topic_settings(self.topic, {"negative": "細"})
+        self.assertEqual(copy_values(first.chat_id, self.topic), ["細"])
+
+        first.save_topic_settings(self.topic, {"negative": ""})
+        self.requests.reset_mock()
+        self.update(first.chat_id, self.topic, user=self.admin, text="/topic_settings")
+        fields = self.requests.call_args.args[1]
+        self.assertNotIn("copy_text", str(fields))
+        self.assertNotIn(":negative:show", str(fields))
+        self.assertNotIn("default a", str(fields))
+
+    def test_full_negative_callback_uses_real_panel_scope_and_falls_back_to_file(self):
+        first, second = self.groups.values()
+        first.save_topic_settings(self.topic, {"negative": "甲" * 4096 + "🎨"})
+        for length in (257, 4096):
+            with self.subTest(length=length):
+                negative = "<>&" + "乙" * (length - 3)
+                second.save_topic_settings(self.topic, {"negative": negative})
+                fields = second.topic_settings_view(self.topic)
+                keyboard = fields["reply_markup"]["inline_keyboard"]
+                callback = next(
+                    entry["callback_data"]
+                    for row in keyboard
+                    for entry in row
+                    if entry.get("callback_data", "").endswith(":negative:show")
+                )
+                self.assertNotIn("copy_text", str(keyboard))
+                self.update(
+                    second.chat_id,
+                    self.topic,
+                    user=self.member,
+                    callback=callback,
+                    keyboard=keyboard,
+                )
+                self.assertEqual(
+                    self.requests.call_args.args,
+                    (
+                        self.api + "/sendMessage",
+                        {
+                            "chat_id": second.chat_id,
+                            "message_thread_id": self.topic,
+                            "reply_parameters": {"message_id": 7},
+                            "text": negative,
+                        },
+                    ),
+                )
+
+        for chat, thread, markup in (
+            (first.chat_id, self.topic, keyboard),
+            (second.chat_id, self.other_topic, keyboard),
+            (
+                second.chat_id,
+                self.topic,
+                [[{"text": "Native", "copy_text": {"text": "text"}}]],
+            ),
+        ):
+            with self.subTest(chat=chat, thread=thread):
+                self.requests.reset_mock()
+                self.update(
+                    chat, thread, user=self.member, callback=callback, keyboard=markup
+                )
+                self.requests.assert_called_once()
+                self.assertTrue(
+                    self.requests.call_args.args[0].endswith("/answerCallbackQuery")
+                )
+
+        keyboard = first.topic_settings_view(self.topic)["reply_markup"][
+            "inline_keyboard"
+        ]
+        callback = next(
+            entry["callback_data"]
+            for row in keyboard
+            for entry in row
+            if entry.get("callback_data", "").endswith(":negative:show")
+        )
+        with (
+            patch.object(bot, "upload") as upload,
+            patch.object(bot.threading, "Thread") as thread,
+        ):
+            self.update(
+                first.chat_id,
+                self.topic,
+                user=self.member,
+                callback=callback,
+                keyboard=keyboard,
+            )
+            thread.return_value.start.assert_called_once()
+            worker = thread.call_args.kwargs
+            worker["target"](*worker["args"])
+        upload.assert_called_once_with(
+            self.api,
+            "sendDocument",
+            {
+                "chat_id": first.chat_id,
+                "message_thread_id": self.topic,
+                "reply_parameters": {"message_id": 7},
+            },
+            "document",
+            "negative-prompt.txt",
+            ("甲" * 4096 + "🎨").encode("utf-8"),
+        )
 
     def test_overrides_inherit_per_field_and_stay_in_their_chat_and_topic(self):
         first, second = self.groups.values()

@@ -32,6 +32,8 @@
   "topic_settings": "Topic defaults",
   "topic_settings_custom_only": "Open topic defaults in a topic created for image generation.",
   "topic_negative": "Topic negative prompt",
+  "topic_negative_copy": "Copy negative prompt",
+  "topic_negative_full": "Show full negative prompt",
   "topic_input_title": "Edit topic default",
   "topic_negative_edit": "Reply with a new negative prompt, or with - to use an empty value.",
   "topic_settings_changed": "Topic settings changed. Open the settings and try again.",
