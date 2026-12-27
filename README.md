@@ -35,6 +35,8 @@ Group owners and administrators can choose `/chat_on` from the Telegram command 
 
 Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
 
+Open `/topic_settings` in a topic used for generation to see its defaults. Group administrators can change individual fields or restore inheritance from the group. Enter `-` for the topic negative prompt to use an empty value. Group forced prompts still apply.
+
 ## Workflows
 
 Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts are appended to new generations, rerolls, and hires jobs in that group. Both photos and original images sent to the group omit prompt metadata.
