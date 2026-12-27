@@ -946,6 +946,7 @@ def set_commands(api, language=DEFAULT_LANGUAGE, chat_id=None):
                 for command in ("start", "settings", "chat", "help")
             ],
         },
+        timeout=5,
     )
 
 
@@ -977,6 +978,14 @@ class Bot:
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
+
+    def refresh_commands(self):
+        try:
+            set_commands(self.api, self.language, self.chat_id)
+        except OSError as error:
+            logging.warning(
+                "Could not update Telegram commands (%s)", type(error).__name__
+            )
 
     def is_admin(self, user_id):
         if user_id is None:
@@ -1645,12 +1654,7 @@ class Bot:
                 keyboard,
             )
             if changed:
-                try:
-                    set_commands(self.api, self.language, self.chat_id)
-                except OSError as error:
-                    logging.warning(
-                        "Could not update Telegram commands (%s)", type(error).__name__
-                    )
+                self.refresh_commands()
         elif action == "menu" and value == "language":
             self.edit(message["message_id"], *self.language_view(from_settings=True))
         elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
@@ -1699,10 +1703,10 @@ def handle_update(update, groups, create_group, api, username):
             return
         text = message.get("text", "").strip()
         parts = text.split(maxsplit=1)
-        command, _, addressed = (
+        command, separator, addressed = (
             parts[0].partition("@") if text.startswith("/") else ("", "", "")
         )
-        if addressed and addressed.casefold() != username.casefold():
+        if separator and addressed.casefold() != username.casefold():
             return
         if not chat.get("is_forum"):
             if command == "/start":
@@ -1733,12 +1737,14 @@ def handle_update(update, groups, create_group, api, username):
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
-            if (
-                group is not None
-                and message.get("message_thread_id") not in group.chat_only_topics
+            if group is None:
+                return
+            if message.get("message_thread_id") in group.chat_only_topics or (
+                message.get("date") == 0 and group.chat_only_topics
             ):
-                group.handle_callback(query)
-                return True
+                return
+            group.handle_callback(query)
+            return True
 
 
 def main():
@@ -1813,6 +1819,8 @@ def main():
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
                 set_commands(api)
                 request_json(f"{api}/deleteMyCommands", {})
+                for group in groups.values():
+                    group.refresh_commands()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
             updates = request_json(
