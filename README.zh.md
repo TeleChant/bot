@@ -6,11 +6,21 @@
 
 - 直接在 Telegram 調整模型、取樣器、步數、CFG、解析度與放大倍率。
 - 可取消工作、再生幾張變化圖，或下載原尺寸 PNG。
-- 將 Bot 加入啟用話題的 Telegram 群組後，群組成員都能使用。
+- 可在啟用話題的 Telegram 群組使用 Bot。
 
 ## 快速開始
 
 準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、相容的生圖模型和放大模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
+
+### 存取權限與本機 GPU 使用
+
+可使用 Bot 的群組成員都能把工作送到你的本機 ComfyUI，使用 GPU 並共用佇列。請只將 Bot 加入你信任的群組。
+
+在 [BotFather Mini App](https://t.me/BotFather) 選擇你的 Bot，開啟 **Access**，啟用 **Restrict bot usage**，再從 **Allowed users** 加入可使用的帳號。這項設定由 Telegram 管理，與 TeleComfy 的群組擁有者及管理員權限分開。TeleComfy 本身沒有逐人設定生圖允許名單。要在群組使用這項限制前，請用獨立測試 Bot，分別以名單內、外的帳號測試群組提示詞和圖片按鈕。
+
+部署 Bot、生成或分享圖片時，請遵守適用的法律。
+
+### 安裝與執行
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
@@ -29,7 +39,7 @@ python bot.py
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
-只有群組擁有者和管理員可以修改所屬群組的生圖設定、負向提示詞、圖片標籤門檻，或使用 ComfyUI 的手動開關按鈕。其他成員的修改會被直接略過。所有群組成員都能查看設定和生圖，生圖工作會在需要時自動啟動 ComfyUI。
+只有群組擁有者和管理員可以修改所屬群組的生圖設定、負向提示詞、圖片標籤門檻，或使用 ComfyUI 的手動開關按鈕。其他成員的修改會被直接略過。可使用 Bot 的群組成員都能查看設定和生圖，生圖工作會在需要時自動啟動 ComfyUI。
 
 群組擁有者和管理員可在自建話題從 Telegram 指令選單點選 `/chat_on` 開啟純聊天模式，再點選 `/chat_off` 關閉。純聊天模式下，Bot 只處理群組擁有者或管理員的 `/chat_off`。關閉後可恢復生圖和圖片標籤。已儲存的話題模式會在升級或重啟後保留。
 
