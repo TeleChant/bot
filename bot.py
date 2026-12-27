@@ -991,7 +991,7 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
                         "command": command,
                         "description": translate(language, f"{command}_command"),
                     }
-                    for command in ("start", "settings", "chat", "help")
+                    for command in ("start", "settings", "chat_on", "chat_off", "help")
                 ],
             },
         )
@@ -1589,12 +1589,10 @@ class Bot:
             else None
         )
 
-    def handle_chat_mode(self, message, text, reply):
+    def handle_chat_mode(self, message, mode):
         if not self.is_message_admin(message):
             return
         thread_id = message.get("message_thread_id")
-        parts = text.split(maxsplit=1)
-        mode = parts[1].casefold() if len(parts) == 2 else "on"
         if thread_id in (None, 1) or self.room_of(message) is not None:
             note = "chat_custom_topic"
         elif mode not in ("on", "off"):
@@ -1618,7 +1616,14 @@ class Bot:
                 note = "chat_save_failed"
             else:
                 self.chat_only_topics = topics
-        request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr(note)})
+        request_json(
+            f"{self.api}/sendMessage",
+            {
+                **target(message),
+                "reply_parameters": {"message_id": message["message_id"]},
+                "text": self.tr(note),
+            },
+        )
 
     def handle_message(self, message, command):
         user_id = message.get("from", {}).get("id")
@@ -1629,9 +1634,6 @@ class Bot:
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
         }
-        if command == "/chat":
-            self.handle_chat_mode(message, text, reply)
-            return
         if command == "/start" and self.initialized:
             request_json(
                 f"{self.api}/sendMessage",
@@ -1860,6 +1862,8 @@ def handle_update(update, groups, create_group, api, username):
         )
         if separator and addressed.casefold() != username.casefold():
             return
+        if command == "/chat":
+            return
         if not chat.get("is_forum"):
             if command == "/start":
                 request_json(
@@ -1877,13 +1881,18 @@ def handle_update(update, groups, create_group, api, username):
             if command != "/start":
                 return
             group = create_group(chat_id)
-        if message.get("message_thread_id") in group.chat_only_topics:
-            if command != "/chat" or len(parts) != 2 or parts[1].casefold() != "off":
-                return
+        chat_only = message.get("message_thread_id") in group.chat_only_topics
+        if command in ("/chat_on", "/chat_off"):
+            mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
+            if mode == "off" or not chat_only:
+                group.handle_chat_mode(message, mode)
+            return False
+        if chat_only:
+            return
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
-        return command != "/chat"
+        return True
     elif "callback_query" in update:
         query = update["callback_query"]
         message = query.get("message")
