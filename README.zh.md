@@ -33,6 +33,8 @@ python bot.py
 
 群組擁有者和管理員可在自建話題傳送 `/chat`，將該話題設為純聊天。在純聊天模式下，Bot 只會處理群組擁有者或管理員的 `/chat off`，其餘訊息、指令和按鈕一律忽略。關閉後即可恢復生圖和圖片標籤。
 
+切換前已提交的工作會繼續執行並回傳結果。純聊天期間，這些訊息上的按鈕按下後也不會有任何回應。
+
 ## 工作流
 
 首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。
