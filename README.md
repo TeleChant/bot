@@ -29,7 +29,7 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics. All groups share the configured workflow, generation queue, and ComfyUI power controls.
 
-Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or start and stop ComfyUI. Changes from other members are silently ignored. All members can generate images and view settings.
+Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
 ## Workflows
 
