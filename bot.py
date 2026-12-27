@@ -71,9 +71,10 @@ WIDGETS = {
     "ImageScale": ["upscale_method", "width", "height", "crop"],
     "ComfySwitchNode": ["switch"],
 }
-NUMBERS = {  # 名稱：(欄位, 型別, 下限, 上限, 建議)
-    "Steps": ("steps", int, 1, 150, "20–40"),
-    "CFG": ("cfg", float, 1, 30, "4–8"),
+NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
+    "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
+    "CFG": ("KSampler", "cfg", float, 1, 30, "4–8"),
+    "batch_size": ("EmptyLatentImage", "batch_size", int, 1, 4096, "1–4"),
 }
 SAMPLERS = [
     "euler",
@@ -464,12 +465,14 @@ def run_workflow(workflow, progress):
 
 def render(workflow, progress):
     result = run_workflow(workflow, progress)
-    output = result["outputs"][0]
-    if output.startswith(("http://", "https://")):
+    outputs = result["outputs"]
+    if any(output.startswith(("http://", "https://")) for output in outputs):
         prompt_id = result["prompt_id"]
         history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
-        output = history_result(prompt_id, history[prompt_id])["outputs"][0]
-    return Path(output)
+        outputs = history_result(prompt_id, history[prompt_id])["outputs"]
+    if not outputs:
+        raise ComfyError("generation_failed")
+    return [Path(output) for output in outputs]
 
 
 def get_threshold():
@@ -516,6 +519,9 @@ def reroll(graph):
     seed = random.randrange(2**64)
     for key in graph_nodes(graph, "KSampler"):
         graph[key]["inputs"]["seed"] = seed
+    # 再來 1 張／4 張的按鈕以單張為一個工作。
+    for key in graph_nodes(graph, "EmptyLatentImage"):
+        graph[key]["inputs"]["batch_size"] = 1
     return graph
 
 
@@ -846,7 +852,8 @@ def settings_view(tr, page="main"):
     workflow = load_workflow()
     sampler = find_node(workflow, "KSampler")
     current = get_widget(sampler, "sampler_name")
-    width, height = find_node(workflow, "EmptyLatentImage")["widgets_values"][:2]
+    latent = find_node(workflow, "EmptyLatentImage")
+    width, height = latent["widgets_values"][:2]
     scale = get_scale(workflow)
     model = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
     back = [button(tr("back"), "menu:main")]
@@ -897,6 +904,12 @@ def settings_view(tr, page="main"):
             ],
             [button(f"{tr('sampler')}: {current}", "menu:sampler")],
             [button(f"{tr('size')}: {width}×{height}", "menu:size")],
+            [
+                button(
+                    f"{tr('batch_size')}: {get_widget(latent, 'batch_size')}",
+                    "ask:batch_size",
+                )
+            ],
             [
                 button(
                     f"{tr('scale')}: {scale:g}× → {round(width * scale)}×{round(height * scale)}",
@@ -1210,7 +1223,8 @@ class Bot:
         )
 
     def ask(self, name, user_id, problem=""):
-        _, _, low, high, hint = NUMBERS[name]
+        _, _, _, low, high, hint = NUMBERS[name]
+        label = self.tr("batch_size") if name == "batch_size" else name
         self.asking = name, user_id
         self.send_room(
             SETTINGS,
@@ -1221,7 +1235,7 @@ class Bot:
                         (
                             problem,
                             self.tr(
-                                "ask_number", name=name, low=low, high=high, hint=hint
+                                "ask_number", name=label, low=low, high=high, hint=hint
                             ),
                         ),
                     )
@@ -1241,7 +1255,7 @@ class Bot:
         if requester != user_id:
             return
         self.asking = None
-        widget, kind, low, high, _ = NUMBERS[name]
+        node, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
         except ValueError:
@@ -1250,9 +1264,10 @@ class Bot:
             self.ask(name, user_id, self.tr("bad_number"))
             return
         workflow = load_workflow()
-        set_widget(find_node(workflow, "KSampler"), widget, value)
+        set_widget(find_node(workflow, node), widget, value)
         save_workflow(workflow)
-        self.show_settings(self.tr("number_saved", name=name, value=value))
+        label = self.tr("batch_size") if name == "batch_size" else name
+        self.show_settings(self.tr("number_saved", name=label, value=value))
 
     # negative 房間
 
@@ -1436,9 +1451,10 @@ class Bot:
 
     def render_and_reply(self, reply, workflow, progress):
         def work():
-            path = render(workflow, progress)
+            paths = render(workflow, progress)
             progress.show(self.tr("uploading"), final=True)
-            send_photo(self.api, reply, path, self.tr)
+            for path in paths:
+                send_photo(self.api, reply, path, self.tr)
 
         self.finish(work, reply, progress)
 
