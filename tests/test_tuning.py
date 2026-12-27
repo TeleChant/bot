@@ -88,6 +88,7 @@ class TuningTest(unittest.TestCase):
         self.deliveries, self.messages = [], {}
         self.panels = []
         self.deletions, self.deleted_topics = [], []
+        self.input_cleanups = []
         self.groups = {
             chat: self.make_group(chat) for chat in (self.chat, self.other_chat)
         }
@@ -119,6 +120,8 @@ class TuningTest(unittest.TestCase):
             return {"result": {"message_thread_id": self.next_thread[chat]}}
         if action == "deleteMessage":
             self.deletions.append(args.copy())
+        if action == "deleteMessages":
+            self.input_cleanups.append(args.copy())
         if action == "deleteForumTopic":
             self.deleted_topics.append(args.copy())
         if action == "sendMessage":
@@ -721,6 +724,7 @@ class TuningTest(unittest.TestCase):
             (502, True)
         ]  # the server showed the edit but its response failed
         self.reply(prompt, "41")
+        self.assertEqual(self.input_cleanups, [])
         uncertain = self.unconfirmed_panel
         self.assertIn("Steps: 41", uncertain["text"])
         self.assertIn("Steps: 25", self.messages[panel_id]["text"])
@@ -729,7 +733,11 @@ class TuningTest(unittest.TestCase):
         )
         self.button(uncertain, ":submit")
         self.jobs.assert_not_called()
-        self.reply(prompt, "42")
+        reply = self.reply(prompt, "42")
+        self.assertEqual(
+            self.input_cleanups,
+            [{"chat_id": self.chat, "message_ids": [prompt["message_id"], reply]}],
+        )
         self.assertIn("Steps: 42", self.messages[panel_id]["text"])
         self.button(uncertain, ":submit")
         self.button(original, ":submit")
@@ -739,6 +747,44 @@ class TuningTest(unittest.TestCase):
         self.button(visible, ":submit")
         self.assertEqual(self.jobs.call_count, 1)
         self.assertEqual(self.jobs.call_args.args[2]["6"]["inputs"]["steps"], 42)
+
+    def test_input_confirmations_and_cleanup_are_scoped_to_accepted_replies(self):
+        self.write_png("source.png", graph())
+        group = self.groups[self.chat]
+        self.button(self.source("source.png"), "tune:")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "ask:cfg")
+        prompt = self.deliveries[-1]
+        self.reply(prompt, "6", user=self.bob)
+        self.assertEqual(self.input_cleanups, [])
+        for field, value in (
+            ("cfg", "6"),
+            ("cfg", "6"),
+            ("positive", "new subject"),
+            ("negative", "-"),
+        ):
+            if self.input_cleanups:
+                if field in ("positive", "negative"):
+                    self.press(panel, "menu:" + field)
+                self.press(panel, "ask:" + field)
+                prompt = self.deliveries[-1]
+            deliveries = len(self.deliveries)
+            reply = self.reply(prompt, value)
+            self.assertEqual(len(self.deliveries), deliveries)
+            note = group.input_confirmation(
+                group.tuning.label(field), "" if value == "-" else value
+            )
+            self.assertTrue(self.messages[panel]["text"].startswith(note + "\n"))
+            self.assertNotIn(
+                "new subject", self.messages[panel]["text"].splitlines()[0]
+            )
+            self.assertEqual(
+                self.input_cleanups[-1],
+                {"chat_id": self.chat, "message_ids": [prompt["message_id"], reply]},
+            )
+        self.reply(prompt, "irrelevant")
+        self.assertEqual(len(self.input_cleanups), 4)
+        self.jobs.assert_not_called()
 
     def test_exhausted_429_edits_restore_previous_panel_without_submitting_hidden_values(
         self,
@@ -759,6 +805,7 @@ class TuningTest(unittest.TestCase):
             tuning.pump()
         self.assertEqual(self.edit_errors, [])
         self.assertEqual(tuning.pending_edits, {})
+        self.assertEqual(self.input_cleanups, [])
         self.assertEqual(
             self.messages[panel_id]["reply_markup"], old_panel["reply_markup"]
         )

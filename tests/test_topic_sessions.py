@@ -174,6 +174,148 @@ class TemporaryTopicTest(unittest.TestCase):
             self.api, code, description, {}, io.BytesIO(json.dumps(body).encode())
         )
 
+    def test_input_confirmation_and_cleanup_in_each_owners_original_panel(self):
+        group = self.groups[self.chat]
+        a = self.start()
+        b = self.start(user=self.bob)
+        self.button(a, "ask:CFG")
+        a_prompt = self.next_message
+        self.button(b, "menu:negative", user=self.bob)
+        self.button(b, "ask:negative", user=self.bob)
+        b_prompt = self.next_message
+        self.say("6", thread=a.workspace, user=self.bob, prompt=a_prompt)
+        self.assertEqual(self.deletes("deleteMessages"), [])
+        self.assertEqual(group.topic_overrides(self.source), {})
+        a_reply = self.say("6", thread=a.workspace, prompt=a_prompt)
+        b_reply = self.say("-", thread=b.workspace, user=self.bob, prompt=b_prompt)
+        self.assertEqual(
+            group.topic_overrides(self.source), {"cfg": 6.0, "negative": ""}
+        )
+        for session, prompt, reply, field, value in (
+            (a, a_prompt, a_reply, "cfg", 6.0),
+            (b, b_prompt, b_reply, "negative", ""),
+        ):
+            panel = self.messages[self.chat, session.panel]
+            self.assertTrue(
+                panel["text"].startswith(
+                    group.input_confirmation(group.topic_field_label(field), value)
+                )
+            )
+            self.assertEqual(group.topic_overrides(session.workspace), {})
+            self.assertIn(
+                {"chat_id": self.chat, "message_ids": [prompt, reply]},
+                self.deletes("deleteMessages"),
+            )
+        before = len(self.events)
+        self.button(a, "ask:CFG")
+        a_prompt = self.next_message
+        self.failures["deleteMessages"] = [self.error(502)]
+        a_reply = self.say("6", thread=a.workspace, prompt=a_prompt)
+        self.assertEqual(
+            [method for method, _ in self.events[before:]][-2:],
+            ["editMessageText", "deleteMessages"],
+        )
+        self.assertTrue(
+            self.messages[self.chat, a.panel]["text"].startswith(
+                group.input_confirmation("CFG", 6.0) + "\n"
+            )
+        )
+        version = group.topic_version(self.source, "cfg")
+        self.say("3", thread=a.workspace, prompt=a_prompt)
+        self.assertEqual(group.topic_version(self.source, "cfg"), version)
+        self.assertEqual(group.topic_overrides(self.source)["cfg"], 6.0)
+        self.assertEqual(
+            self.deletes("deleteMessages")[-1]["message_ids"], [a_prompt, a_reply]
+        )
+        self.jobs.assert_not_called()
+
+    def test_topic_input_retries_publication_without_saving_twice(self):
+        group = self.groups[self.chat]
+        session = self.start()
+        self.button(session, "ask:CFG")
+        prompt = self.next_message
+        old_panel = self.messages[self.chat, session.panel]
+        with patch.object(group.topic_sessions, "record_activity", return_value=False):
+            self.say("6", thread=session.workspace, prompt=prompt)
+        self.assertEqual(self.events[-1][1]["text"], group.tr("topic_input_retry"))
+        with patch.object(group, "save_rooms", side_effect=PermissionError):
+            self.say("6", thread=session.workspace, prompt=prompt)
+        self.assertEqual(self.events[-1][1]["text"], group.tr("settings_save_failed"))
+        self.assertEqual(group.topic_overrides(self.source), {})
+
+        self.failures["editMessageText"] = [
+            self.error(502),
+            self.error(400, "Bad Request: message to edit not found"),
+        ]
+        self.say("6", thread=session.workspace, prompt=prompt)
+        self.assertEqual(group.topic_overrides(self.source)["cfg"], 6.0)
+        self.assertEqual(
+            self.events[-1][1]["text"], group.tr("topic_input_panel_retry")
+        )
+        self.assertEqual(self.messages[self.chat, session.panel], old_panel)
+        self.assertEqual(self.deletes("deleteMessages"), [])
+        version = group.topic_version(self.source, "cfg")
+        self.say("4", thread=session.workspace, prompt=prompt)
+        self.assertEqual(group.topic_overrides(self.source)["cfg"], 6.0)
+        reply = self.say("6", thread=session.workspace, prompt=prompt)
+        self.assertEqual(group.topic_version(self.source, "cfg"), version)
+        self.assertEqual(
+            self.deletes("deleteMessages"),
+            [{"chat_id": self.chat, "message_ids": [prompt, reply]}],
+        )
+        self.jobs.assert_not_called()
+
+    def test_topic_input_429_does_not_replay_old_field_after_other_admin_saves(self):
+        group = self.groups[self.chat]
+        a = self.start()
+        self.button(a, "ask:CFG")
+        a_prompt = self.next_message
+        self.failures["editMessageText"] = [self.error(429, retry=60)]
+        with patch.object(bot.time, "monotonic", return_value=100) as now:
+            self.say("6", thread=a.workspace, prompt=a_prompt)
+            self.assertEqual(self.deletes("deleteMessages"), [])
+            b = self.start(user=self.bob)
+            self.button(b, "ask:CFG", user=self.bob)
+            b_prompt = self.next_message
+            b_reply = self.say("7", thread=b.workspace, user=self.bob, prompt=b_prompt)
+            self.assertEqual(group.topic_overrides(self.source)["cfg"], 7.0)
+            self.assertEqual(self.deletes("deleteMessages"), [])
+            now.return_value += 60
+            group.tuning.pump()
+        self.assertEqual(
+            self.deletes("deleteMessages"),
+            [{"chat_id": self.chat, "message_ids": [b_prompt, b_reply]}],
+        )
+        self.assertEqual(group.topic_overrides(self.source)["cfg"], 7.0)
+        self.jobs.assert_not_called()
+
+    def test_gateway_retry_confirms_an_edit_telegram_already_applied(self):
+        group = self.groups[self.chat]
+        session = self.start()
+        self.button(session, "ask:CFG")
+        prompt = self.next_message
+        edits = []
+
+        def ambiguous_edit(url, fields=None, **kwargs):
+            if url.endswith("/editMessageText"):
+                edits.append(fields)
+                if len(edits) == 1:
+                    self.request(url, fields, **kwargs)
+                    raise self.error(502)
+                self.assertEqual(edits[0], fields)
+                raise self.error(400, "Bad Request: message is not modified")
+            return self.request(url, fields, **kwargs)
+
+        with patch.object(self.network, "side_effect", ambiguous_edit):
+            reply = self.say("6", thread=session.workspace, prompt=prompt)
+        self.assertEqual(len(edits), 2)
+        self.assertEqual(group.topic_overrides(self.source)["cfg"], 6.0)
+        self.assertEqual(
+            self.deletes("deleteMessages"),
+            [{"chat_id": self.chat, "message_ids": [prompt, reply]}],
+        )
+        self.jobs.assert_not_called()
+
     def test_addressed_open_orders_deliveries_and_first_valid_action(self):
         self.say("/topic_settings@OtherBot")
         self.assertEqual(self.events, [])

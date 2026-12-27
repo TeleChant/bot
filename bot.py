@@ -1305,6 +1305,18 @@ class TuneDraft:
     field: str | None = None
 
 
+@dataclass
+class TopicInput:
+    source: int
+    owner: int
+    field: str
+    version: str
+    panel: int
+    destination: int
+    saved: bool = False
+    updating: bool = False
+
+
 class TunePanels:
     """Owns per-user drafts and rate-limited panel requests on the polling thread."""
 
@@ -1323,8 +1335,19 @@ class TunePanels:
     def tr(self, key, **values):
         return self.group.tr(key, **values)
 
-    def request(self, method, fields, *, valid=None, success=None, failure=None):
-        self.requests.append((method, fields, valid, success, failure, 0))
+    def request(
+        self,
+        method,
+        fields,
+        *,
+        valid=None,
+        success=None,
+        failure=None,
+        retry_gateway=False,
+    ):
+        self.requests.append(
+            (method, fields, valid, success, failure, retry_gateway, 0)
+        )
         self.pump()
 
     def pump(self):
@@ -1333,7 +1356,7 @@ class TunePanels:
         self.draining = True
         try:
             while self.requests and time.monotonic() >= self.not_before:
-                method, fields, valid, success, failure, attempt = (
+                method, fields, valid, success, failure, retry_gateway, attempt = (
                     self.requests.popleft()
                 )
                 if valid is not None and not valid():
@@ -1342,25 +1365,41 @@ class TunePanels:
                     continue
                 try:
                     result = request_json(
-                        f"{self.group.api}/{method}", fields, timeout=5
+                        f"{self.group.api}/{method}",
+                        fields() if callable(fields) else fields,
+                        timeout=5,
                     )["result"]
                 except HTTPError as error:
                     with error:
-                        if error.code == 429:
+                        if method == "editMessageText" and error.code == 400:
+                            description, _ = telegram_error(error)
+                            if description.startswith(
+                                "bad request: message is not modified"
+                            ):
+                                if success is not None:
+                                    success(True)
+                                continue
+                        limited = error.code == 429
+                        if limited:
                             _, delay = telegram_error(error)
                             self.not_before = time.monotonic() + delay
-                            if attempt < 3:
-                                self.requests.appendleft(
-                                    (
-                                        method,
-                                        fields,
-                                        valid,
-                                        success,
-                                        failure,
-                                        attempt + 1,
-                                    )
+                        if (limited and attempt < 3) or (
+                            retry_gateway
+                            and attempt == 0
+                            and error.code in (502, 503, 504)
+                        ):
+                            self.requests.appendleft(
+                                (
+                                    method,
+                                    fields,
+                                    valid,
+                                    success,
+                                    failure,
+                                    retry_gateway,
+                                    attempt + 1,
                                 )
-                                continue
+                            )
+                            continue
                         logging.warning(
                             "Telegram tune %s failed (HTTP %s)", method, error.code
                         )
@@ -1720,11 +1759,13 @@ class TunePanels:
             and token not in self.pending_edits,
         )
 
-    def publish(self, token, candidate, *, on_success=None):
+    def publish(self, token, candidate, *, note="", on_success=None, on_failure=None):
         visible = self.drafts[token]
         visible.issued_revision += 1
         candidate.revision = candidate.issued_revision = visible.issued_revision
         fields = self.panel_edit(token, candidate)
+        if note:
+            fields["text"] = note + "\n\n" + fields["text"]
         self.pending_edits[token] = candidate
 
         def pending():
@@ -1737,6 +1778,8 @@ class TunePanels:
                 del self.pending_edits[token]
                 if self.current(token, visible.revision):
                     self.restore_panel(token, visible)
+                    if on_failure is not None:
+                        on_failure()
 
         def delivered(result):
             if not result or not pending():
@@ -2041,7 +2084,13 @@ class TunePanels:
                 field=None,
                 page="main",
             )
-            self.publish(token, candidate)
+            self.publish(
+                token,
+                candidate,
+                note=self.group.input_confirmation(self.label(draft.field), value),
+                on_success=lambda: self.group.clean_input(prompt_id, message),
+                on_failure=lambda: self.send(reply, "tune_panel_retry"),
+            )
             return True
         heading = original.get("text", "").partition("\n")[0]
         if any(heading == translate(language, "tune_input") for language in LANGUAGES):
@@ -2479,7 +2528,7 @@ class Bot:
                     continue
                 action, _, value = data.partition(":")
                 field = value if action == "inherit" else TOPIC_CONTROLS.get(action)
-                if workspace is not None and action == "ask":
+                if action == "ask":
                     field = value if value == "negative" else NUMBERS[value][1]
                 if field is not None:
                     data += ":" + self.topic_version(thread_id, field)
@@ -2590,6 +2639,18 @@ class Bot:
         label = TOPIC_FIELDS[field]
         return label if field in ("cfg", "steps") else self.tr(label)
 
+    def input_confirmation(self, name, value):
+        return self.tr("input_cleared" if value == "" else "input_updated", name=name)
+
+    def clean_input(self, prompt_id, message):
+        self.tuning.request(
+            "deleteMessages",
+            {
+                "chat_id": self.chat_id,
+                "message_ids": [prompt_id, message["message_id"]],
+            },
+        )
+
     def reply_topic_negative(self, message, negative):
         reply = {
             **target(message),
@@ -2669,8 +2730,13 @@ class Bot:
                 self.topic_inputs = {
                     key: pending
                     for key, pending in self.topic_inputs.items()
-                    if pending[4] != session.panel
+                    if pending.panel != session.panel
                 }
+            return
+        if any(
+            pending.panel == message["message_id"] and pending.updating
+            for pending in self.topic_inputs.values()
+        ):
             return
         if not self.is_generation_topic(thread_id):
             return
@@ -2703,8 +2769,7 @@ class Bot:
         elif not self.is_admin(user_id):
             return
         elif action == "ask":
-            if session is not None:
-                value, _, version = value.rpartition(":")
+            value, separator, version = value.partition(":")
             if value == "negative":
                 field, text = value, self.tr("topic_negative_edit")
             elif value in NUMBERS:
@@ -2718,7 +2783,9 @@ class Bot:
                 )
             else:
                 return
-            if session is not None and version != self.topic_version(thread_id, field):
+            if (session is not None or separator) and version != self.topic_version(
+                thread_id, field
+            ):
                 return
             if not record_activity():
                 return
@@ -2739,9 +2806,9 @@ class Bot:
             self.topic_inputs = {
                 key: pending
                 for key, pending in self.topic_inputs.items()
-                if pending[:2] != (thread_id, user_id)
+                if (pending.source, pending.owner) != (thread_id, user_id)
             }
-            self.topic_inputs[result["message_id"]] = (
+            self.topic_inputs[result["message_id"]] = TopicInput(
                 thread_id,
                 user_id,
                 field,
@@ -2834,17 +2901,18 @@ class Bot:
                     {**reply, "text": self.tr("topic_settings_changed")},
                 )
             return bool(stale)
-        thread_id, user_id, field, version, panel_id, destination = pending
+        thread_id, user_id, field = pending.source, pending.owner, pending.field
         if (
             message.get("from", {}).get("id") != user_id
-            or message.get("message_thread_id") != destination
+            or message.get("message_thread_id") != pending.destination
+            or message.get("sender_chat")
+            or (self.bot_id is not None and not self.tuning.own_message(original))
             or (
                 session is not None
                 and (
                     session.source != thread_id
                     or session.owner != user_id
-                    or session.panel != panel_id
-                    or message.get("sender_chat")
+                    or session.panel != pending.panel
                     or not self.topic_sessions.usable(session)
                 )
             )
@@ -2856,12 +2924,15 @@ class Bot:
                 {**reply, "text": self.tr("topic_input_denied")},
             )
             return True
-        if version != self.topic_version(thread_id, field):
+        if pending.version != self.topic_version(thread_id, field):
             self.topic_inputs.pop(prompt_id)
             request_json(
                 f"{self.api}/sendMessage",
                 {**reply, "text": self.tr("topic_settings_changed")},
             )
+            return True
+        if pending.updating:
+            self.tuning.send(reply, "tune_panel_retry")
             return True
         if field == "negative":
             value = "" if text == "-" else tidy_prompt(text)
@@ -2884,33 +2955,68 @@ class Bot:
                     f"{self.api}/sendMessage", {**reply, "text": self.tr("bad_number")}
                 )
                 return True
-        if session is not None and not self.topic_sessions.record_activity(session):
+        settings = self.topic_overrides(thread_id)
+        if pending.saved and settings[field] != value:
+            self.tuning.send(reply, "topic_input_panel_retry")
             return True
-        settings = {**self.topic_overrides(thread_id), field: value}
-        if self.save_topic_settings(thread_id, settings, field):
-            self.topic_inputs.pop(prompt_id)
-            if field == "negative" or session is not None:
-                page = "negative" if field == "negative" else "main"
-                card = self.topic_settings_view(
-                    thread_id,
-                    page,
-                    workspace=session.workspace if session is not None else None,
+        if session is not None and not self.topic_sessions.record_activity(session):
+            self.tuning.send(reply, "topic_input_retry")
+            return True
+        if not pending.saved and not self.save_topic_settings(
+            thread_id, {**settings, field: value}, field
+        ):
+            self.tuning.send(reply, "settings_save_failed")
+            return True
+        pending.saved = pending.updating = True
+        pending.version = self.topic_version(thread_id, field)
+
+        def current():
+            return (
+                self.topic_inputs.get(prompt_id) is pending
+                and pending.version == self.topic_version(thread_id, field)
+                and self.is_generation_topic(thread_id)
+                and (session is None or self.topic_sessions.usable(session))
+            )
+
+        def panel():
+            card = self.topic_settings_view(
+                thread_id,
+                "negative" if field == "negative" else "main",
+                workspace=session.workspace if session is not None else None,
+            )
+            note = self.input_confirmation(self.topic_field_label(field), value)
+            card["text"] = note + "\n\n" + card["text"]
+            return {"chat_id": self.chat_id, "message_id": pending.panel, **card}
+
+        def failed():
+            pending.updating = False
+            if self.topic_inputs.get(prompt_id) is pending and (
+                session is None or self.topic_sessions.usable(session)
+            ):
+                self.tuning.send(
+                    reply,
+                    (
+                        "topic_input_panel_retry"
+                        if current()
+                        else "topic_settings_changed"
+                    ),
                 )
-                self.edit(
-                    panel_id, card["text"], card["reply_markup"]["inline_keyboard"]
-                )
-                fields = {
-                    "text": self.tr(
-                        "topic_negative_saved"
-                        if field == "negative"
-                        else "topic_session_saved"
-                    )
-                }
-            else:
-                fields = self.topic_settings_view(thread_id)
-        else:
-            fields = {"text": self.tr("settings_save_failed")}
-        request_json(f"{self.api}/sendMessage", {**reply, **fields})
+
+        def delivered(result):
+            if not result or not current():
+                failed()
+                return
+            del self.topic_inputs[prompt_id]
+            self.clean_input(prompt_id, message)
+
+        self.tuning.request(
+            "editMessageText",
+            panel,
+            valid=current,
+            success=delivered,
+            failure=failed,
+            retry_gateway=True,
+        )
         return True
 
     def language_view(self, from_settings=False):
@@ -3804,7 +3910,7 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
                 )
             return False
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
-            if text and not command and group.topic_sessions.usable(session):
+            if text and not command:
                 reply = {
                     **target(message),
                     "reply_parameters": {"message_id": message["message_id"]},
