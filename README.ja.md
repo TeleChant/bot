@@ -55,7 +55,9 @@ cp examples/image-to-text.json tagger.local.json
 
 [SmilingWolf の WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）から `model.safetensors` と `selected_tags.csv` をダウンロードし、`ComfyUI/models/wd_tagger/` にそれぞれ `wd-eva02-large-tagger-v3.safetensors` と `wd-eva02-large-tagger-v3.csv` として保存します。
 
-ComfyUI を再起動してノードを読み込み、ワークフローを開いて画像を選びます。Telegram で使う場合は `.env` の `COMFY_TAG_WORKFLOW` に `tagger.local.json` の絶対パスを指定して TeleComfy を再起動します。既存グループでは `/settings` で `wd tagger` トピックを作り、画像を送るとタグが返ります。
+ComfyUI を再起動してノードを読み込み、ワークフローを開いて画像を選びます。Telegram で使う場合は `.env` の `COMFY_TAG_WORKFLOW` に `tagger.local.json` の絶対パスを指定して TeleComfy を再起動します。既存グループでは `/settings` で `wd tagger` トピックを作ります。そのトピックまたは自分で作ったトピックに画像を送ると、タグが返ります。
+
+Bot に管理者権限の **メッセージの削除** を許可すると、`settings` トピックに投稿された写真や画像ファイルが自動で削除されます。Bot からの返信はありません。
 
 ## 開発
 
