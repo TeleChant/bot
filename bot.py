@@ -98,6 +98,7 @@ TOPIC_CONTROLS = {
     "size": "resolution",
     "scale": "scale",
     "direct": "direct",
+    "clear": "negative",
 }
 SAMPLERS = [
     "euler",
@@ -1570,6 +1571,8 @@ class Bot:
                 )
             keyboard.append([button(self.tr("back"), "menu:main")])
             text = self.tr("topic_inherit")
+        elif page == "negative":
+            text, keyboard = self.topic_negative_view(thread_id)
         else:
             text, keyboard = settings_view(
                 self.tr, self.generation_workflow(thread_id), page
@@ -1580,28 +1583,13 @@ class Bot:
             ]
             keyboard = [row for row in keyboard if row]
             if page == "main":
-                negative = self.get_default_negative(thread_id=thread_id)
-                preview = negative[:240] + ("…" if len(negative) > 240 else "")
-                text = f"{self.tr('topic_settings')}\n{self.tr('topic_negative')}: {preview or self.tr('none')}"
+                text = self.tr("topic_settings")
                 keyboard.extend(
                     (
-                        [button(self.tr("topic_negative"), "ask:negative")],
+                        [button(self.tr("topic_negative"), "menu:negative")],
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
                 )
-                if 0 < len(negative) <= COPY_TEXT_LIMIT:
-                    keyboard.append(
-                        [
-                            {
-                                "text": self.tr("topic_negative_copy"),
-                                "copy_text": {"text": negative},
-                            }
-                        ]
-                    )
-                elif negative:
-                    keyboard.append(
-                        [button(self.tr("topic_negative_full"), "negative:show")]
-                    )
         scope = f"t:{self.chat_id:x}:{thread_id:x}:"
         for row in keyboard:
             for entry in row:
@@ -1613,6 +1601,37 @@ class Bot:
                     data += ":" + self.topic_version(thread_id, field)
                 entry["callback_data"] = scope + data
         return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+
+    def topic_negative_view(self, thread_id):
+        custom = "negative" in self.topic_overrides(thread_id)
+        source = "topic_negative_custom" if custom else "topic_negative_inherited"
+        negative = self.get_default_negative(thread_id=thread_id)
+        preview = negative[:COPY_TEXT_LIMIT]
+        if len(negative) > COPY_TEXT_LIMIT:
+            preview += "…"
+        text = f"{self.tr('topic_negative')}\n{self.tr(source)}\n\n{preview or self.tr('none')}"
+        keyboard = []
+        if 0 < len(negative) <= COPY_TEXT_LIMIT:
+            keyboard.append(
+                [
+                    {
+                        "text": self.tr("topic_negative_copy"),
+                        "copy_text": {"text": negative},
+                    }
+                ]
+            )
+        elif negative:
+            keyboard.append([button(self.tr("topic_negative_full"), "negative:show")])
+        keyboard.append(
+            [
+                button(self.tr("topic_negative_change"), "ask:negative"),
+                button(self.tr("topic_negative_clear"), "clear:negative"),
+            ]
+        )
+        if custom:
+            keyboard.append([button(self.tr("topic_inherit"), "inherit:negative")])
+        keyboard.append([button(self.tr("back"), "menu:main")])
+        return text, keyboard
 
     def show_topic_settings(self, message, reply):
         thread_id = message.get("message_thread_id")
@@ -1783,6 +1802,7 @@ class Bot:
                 user_id,
                 field,
                 self.topic_version(thread_id, field),
+                message["message_id"],
             )
             return
         else:
@@ -1792,10 +1812,12 @@ class Bot:
                 field = value if action == "inherit" else TOPIC_CONTROLS[action]
                 if field != "all" and field not in TOPIC_FIELDS:
                     return
+                if field == "negative":
+                    page = "negative"
                 if version != self.topic_version(thread_id, field):
-                    fields = self.topic_settings_view(
-                        thread_id, "inherit" if action == "inherit" else "main"
-                    )
+                    if page == "main" and action == "inherit":
+                        page = "inherit"
+                    fields = self.topic_settings_view(thread_id, page)
                     self.edit(
                         message["message_id"],
                         self.tr("topic_settings_changed") + "\n\n" + fields["text"],
@@ -1827,6 +1849,8 @@ class Bot:
                 settings[field] = value
             elif action == "direct":
                 settings[field] = value == "on"
+            elif action == "clear" and value == "negative":
+                settings[field] = ""
             else:
                 return
             if not self.save_topic_settings(thread_id, settings, field):
@@ -1855,7 +1879,7 @@ class Bot:
                     {**reply, "text": self.tr("topic_settings_changed")},
                 )
             return bool(stale)
-        thread_id, user_id, field, version = pending
+        thread_id, user_id, field, version, panel_id = pending
         if (
             message.get("from", {}).get("id") != user_id
             or message.get("message_thread_id") != thread_id
@@ -1898,7 +1922,14 @@ class Bot:
         settings = {**self.topic_overrides(thread_id), field: value}
         if self.save_topic_settings(thread_id, settings, field):
             self.topic_inputs.pop(prompt_id)
-            fields = self.topic_settings_view(thread_id)
+            if field == "negative":
+                card = self.topic_settings_view(thread_id, "negative")
+                self.edit(
+                    panel_id, card["text"], card["reply_markup"]["inline_keyboard"]
+                )
+                fields = {"text": self.tr("topic_negative_saved")}
+            else:
+                fields = self.topic_settings_view(thread_id)
         else:
             fields = {"text": self.tr("settings_save_failed")}
         request_json(f"{self.api}/sendMessage", {**reply, **fields})

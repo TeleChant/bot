@@ -122,8 +122,23 @@ class TopicSettingsTest(unittest.TestCase):
         self.click(f"ask:{field}", user=user)
         group = self.groups[self.first_chat]
         return next(
-            key for key, (_, owner, _, _) in group.topic_inputs.items() if owner == user
+            key
+            for key, (_, owner, _, _, _) in group.topic_inputs.items()
+            if owner == user
         )
+
+    def press_topic_button(self, chat, thread, fields, action, *, user=admin):
+        keyboard = fields["reply_markup"]["inline_keyboard"]
+        scoped_action = f"t:{chat:x}:{thread:x}:{action}"
+        callback = next(
+            data
+            for row in keyboard
+            for entry in row
+            if (data := entry.get("callback_data", "")) == scoped_action
+            or data.startswith(scoped_action + ":")
+        )
+        self.update(chat, thread, user=user, callback=callback, keyboard=keyboard)
+        return self.requests.call_args.args[1]
 
     def test_group_command_sync_hides_settings_but_keeps_manual_command(self):
         updates = SimpleQueue()
@@ -227,15 +242,69 @@ class TopicSettingsTest(unittest.TestCase):
         self.requests.assert_called_once()
         self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
 
+    def test_negative_card_edits_the_original_panel_and_keeps_admin_controls_versioned(
+        self,
+    ):
+        first = self.groups[self.first_chat]
+        chat, thread = first.chat_id, self.topic
+        self.update(chat, thread, user=self.member, text="/topic_settings")
+        main = self.requests.call_args.args[1]
+        self.assertNotIn("default a", str(main))
+        self.assertNotIn("copy_text", str(main))
+        self.assertNotIn(":ask:negative", str(main))
+
+        inherited = self.press_topic_button(
+            chat, thread, main, "menu:negative", user=self.member
+        )
+        self.assertEqual(self.requests.call_args.args[0], self.api + "/editMessageText")
+        self.assertEqual(inherited["message_id"], 7)
+        self.assertIn(first.tr("topic_negative_inherited"), inherited["text"])
+        self.assertIn("default a", inherited["text"])
+        self.assertNotIn("private a", str(inherited))
+        returned = self.press_topic_button(
+            chat, thread, inherited, "menu:main", user=self.member
+        )
+        self.assertEqual(returned["message_id"], inherited["message_id"])
+        self.assertEqual(returned["text"], main["text"])
+
+        for action in ("ask:negative", "clear:negative"):
+            self.press_topic_button(chat, thread, inherited, action, user=self.member)
+            self.assertTrue(self.requests.call_args.args[0].endswith("/getChatMember"))
+            self.assertEqual(first.topic_overrides(thread), {})
+
+        self.press_topic_button(chat, thread, inherited, "ask:negative")
+        prompt = next(iter(first.topic_inputs))
+        before = self.requests.call_count
+        self.update(chat, thread, text="blur", prompt=prompt)
+        edit, confirmation = self.requests.call_args_list[before:][-2:]
+        self.assertTrue(edit.args[0].endswith("/editMessageText"))
+        self.assertEqual(edit.args[1]["message_id"], inherited["message_id"])
+        self.assertIn(first.tr("topic_negative_custom"), edit.args[1]["text"])
+        self.assertNotIn("reply_markup", confirmation.args[1])
+
+        updated = self.press_topic_button(chat, thread, inherited, "clear:negative")
+        self.assertIn(first.tr("topic_settings_changed"), updated["text"])
+        self.assertEqual(first.get_default_negative(thread_id=thread), "blur")
+        cleared = self.press_topic_button(chat, thread, updated, "clear:negative")
+        self.assertIn(first.tr("topic_negative_custom"), cleared["text"])
+        self.assertNotIn("copy_text", str(cleared))
+        self.assertEqual(first.topic_overrides(thread), {"negative": ""})
+
+        restored = self.press_topic_button(chat, thread, cleared, "inherit:negative")
+        self.assertIn(first.tr("topic_negative_inherited"), restored["text"])
+        self.assertIn("default a", restored["text"])
+        self.assertEqual(first.topic_overrides(thread), {})
+
     def test_copy_button_uses_current_topic_negative_only(self):
         first, second = self.groups.values()
 
         def copy_values(chat, thread):
-            self.update(chat, thread, user=self.member, text="/topic_settings")
-            fields = next(
-                call.args[1]
-                for call in reversed(self.requests.call_args_list)
-                if call.args[0].endswith("/sendMessage")
+            fields = self.press_topic_button(
+                chat,
+                thread,
+                self.groups[chat].topic_settings_view(thread),
+                "menu:negative",
+                user=self.member,
             )
             self.assertNotIn("private", str(fields))
             copied = []
@@ -254,12 +323,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.assertEqual(copy_values(first.chat_id, self.topic), ["細"])
 
         first.save_topic_settings(self.topic, {"negative": ""})
-        self.requests.reset_mock()
-        self.update(first.chat_id, self.topic, user=self.admin, text="/topic_settings")
-        fields = self.requests.call_args.args[1]
-        self.assertNotIn("copy_text", str(fields))
-        self.assertNotIn(":negative:show", str(fields))
-        self.assertNotIn("default a", str(fields))
+        self.assertEqual(copy_values(first.chat_id, self.topic), [])
 
     def test_full_negative_callback_uses_real_panel_scope_and_falls_back_to_file(self):
         first, second = self.groups.values()
@@ -268,7 +332,7 @@ class TopicSettingsTest(unittest.TestCase):
             with self.subTest(length=length):
                 negative = "<>&" + "乙" * (length - 3)
                 second.save_topic_settings(self.topic, {"negative": negative})
-                fields = second.topic_settings_view(self.topic)
+                fields = second.topic_settings_view(self.topic, "negative")
                 keyboard = fields["reply_markup"]["inline_keyboard"]
                 callback = next(
                     entry["callback_data"]
@@ -316,7 +380,7 @@ class TopicSettingsTest(unittest.TestCase):
                     self.requests.call_args.args[0].endswith("/answerCallbackQuery")
                 )
 
-        keyboard = first.topic_settings_view(self.topic)["reply_markup"][
+        keyboard = first.topic_settings_view(self.topic, "negative")["reply_markup"][
             "inline_keyboard"
         ]
         callback = next(
@@ -358,7 +422,7 @@ class TopicSettingsTest(unittest.TestCase):
         second.save_generation_settings(steps=38)
         self.update(first.chat_id, self.topic, user=self.member, text="/topic_settings")
         fields = self.requests.call_args.args[1]
-        self.assertIn("default a", fields["text"])
+        self.assertNotIn("default a", fields["text"])
         self.assertNotIn("private a", str(fields))
         self.click("model:choice", user=self.member)
         self.assertEqual(first.topic_overrides(self.topic), {})
