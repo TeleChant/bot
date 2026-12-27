@@ -95,6 +95,10 @@ class TopicSettingsTest(unittest.TestCase):
         )
 
     def click(self, action, *, chat=first_chat, thread=topic, user=admin):
+        if action.startswith("inherit:"):
+            field = action.removeprefix("inherit:")
+            settings = self.groups[chat].topic_overrides(thread)
+            action = f"{action}:{bot.topic_reset_token(settings, field)}"
         self.update(chat, thread, user=user, callback=f"t:{chat:x}:{thread:x}:{action}")
 
     def input_prompt(self, field, user):
@@ -230,6 +234,74 @@ class TopicSettingsTest(unittest.TestCase):
         self.click("inherit:negative")
         self.assertEqual(first.get_default_negative(thread_id=self.topic), "default a")
         self.assertEqual(first.topic_overrides(self.topic), {"steps": 33})
+
+    def test_selective_prompts_and_stale_reset_do_not_override_another_admin(self):
+        first = self.groups[self.first_chat]
+        first.save_topic_settings(self.topic, {"steps": 21})
+        stale_reset = next(
+            entry["callback_data"]
+            for row in first.topic_settings_view(self.topic, "inherit")["reply_markup"][
+                "inline_keyboard"
+            ]
+            for entry in row
+            if ":inherit:all:" in entry["callback_data"]
+        )
+        negative = self.input_prompt("negative", self.second_admin)
+        fields = self.requests.call_args.args[1]
+        self.assertEqual(
+            fields["reply_markup"], {"force_reply": True, "selective": True}
+        )
+        self.assertIn(f"tg://user?id={self.second_admin}", fields["text"])
+        self.update(
+            first.chat_id, self.topic, user=self.admin, text="wrong", prompt=negative
+        )
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], first.tr("topic_input_denied")
+        )
+        self.update(
+            first.chat_id,
+            self.topic,
+            user=self.second_admin,
+            text="blur",
+            prompt=negative,
+        )
+        self.update(first.chat_id, self.topic, callback=stale_reset)
+        self.assertEqual(
+            first.topic_overrides(self.topic), {"steps": 21, "negative": "blur"}
+        )
+        self.assertIn(
+            first.tr("topic_settings_changed"), self.requests.call_args.args[1]["text"]
+        )
+
+        old_steps = self.input_prompt("Steps", self.admin)
+        cfg = self.input_prompt("CFG", self.second_admin)
+        self.click("inherit:steps")
+        self.update(first.chat_id, self.topic, text="22", prompt=old_steps)
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], first.tr("topic_settings_changed")
+        )
+        self.update(
+            first.chat_id, self.topic, user=self.second_admin, text="8", prompt=cfg
+        )
+        self.assertEqual(
+            first.topic_overrides(self.topic), {"negative": "blur", "cfg": 8}
+        )
+
+        old_steps = self.input_prompt("Steps", self.admin)
+        new_steps = self.input_prompt("Steps", self.second_admin)
+        self.update(
+            first.chat_id,
+            self.topic,
+            user=self.second_admin,
+            text="25",
+            prompt=new_steps,
+        )
+        self.update(first.chat_id, self.topic, text="26", prompt=old_steps)
+        self.assertEqual(first.topic_overrides(self.topic)["steps"], 25)
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], first.tr("topic_settings_changed")
+        )
+        self.jobs.assert_not_called()
 
     def test_replays_keep_original_model_and_use_current_topic_negative(self):
         first = self.groups[self.first_chat]

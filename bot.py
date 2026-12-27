@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -1065,6 +1066,12 @@ def settings_view(tr, workflow, page="main"):
     return text, [*keyboard, back]
 
 
+def topic_reset_token(settings, field):
+    value = settings if field == "all" else settings.get(field)
+    snapshot = json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    return sha256(snapshot).hexdigest()[:12]
+
+
 def target(message):
     """回到訊息所在的房間（話題）。"""
     place = {"chat_id": message["chat"]["id"]}
@@ -1533,19 +1540,27 @@ class Bot:
 
     def topic_settings_view(self, thread_id, page="main"):
         if page == "inherit":
+            settings = self.topic_overrides(thread_id)
             keyboard = [
                 [
                     button(
                         self.tr(
                             "topic_reset_field", field=self.topic_field_label(field)
                         ),
-                        f"inherit:{field}",
+                        f"inherit:{field}:{topic_reset_token(settings, field)}",
                     )
                 ]
-                for field in self.topic_overrides(thread_id)
+                for field in settings
             ]
             if keyboard:
-                keyboard.append([button(self.tr("topic_reset_all"), "inherit:all")])
+                keyboard.append(
+                    [
+                        button(
+                            self.tr("topic_reset_all"),
+                            f"inherit:all:{topic_reset_token(settings, 'all')}",
+                        )
+                    ]
+                )
             keyboard.append([button(self.tr("back"), "menu:main")])
             text = self.tr("topic_inherit")
         else:
@@ -1596,6 +1611,13 @@ class Bot:
         self.topic_settings = topics
         return True
 
+    def invalidate_topic_inputs(self, thread_id, field=None):
+        self.topic_inputs = {
+            key: pending
+            for key, pending in self.topic_inputs.items()
+            if pending[0] != thread_id or (field is not None and pending[2] != field)
+        }
+
     def handle_topic_callback(self, query, data):
         message = query["message"]
         thread_id = message.get("message_thread_id")
@@ -1605,7 +1627,8 @@ class Bot:
         if not data.startswith(scope):
             return
         action, _, value = data.removeprefix(scope).partition(":")
-        user_id = query["from"].get("id")
+        user = query["from"]
+        user_id = user.get("id")
         page = "main"
         note = ""
         if action == "menu":
@@ -1626,12 +1649,18 @@ class Bot:
                 )
             else:
                 return
+            if username := user.get("username"):
+                mention = html.escape(f"@{username}")
+            else:
+                name = html.escape(user.get("first_name") or str(user_id))
+                mention = f'<a href="tg://user?id={user_id}">{name}</a>'
             result = request_json(
                 f"{self.api}/sendMessage",
                 {
                     **target(message),
-                    "text": f"{self.tr('topic_input_title')}\n{text}",
-                    "reply_markup": {"force_reply": True},
+                    "text": f"{self.tr('topic_input_title')}\n{mention}\n{html.escape(text)}",
+                    "parse_mode": "HTML",
+                    "reply_markup": {"force_reply": True, "selective": True},
                 },
             )["result"]
             self.topic_inputs = {
@@ -1643,13 +1672,23 @@ class Bot:
             return
         else:
             settings = self.topic_overrides(thread_id).copy()
-            if action == "inherit" and value == "all":
-                settings.clear()
-            elif action == "inherit" and value in TOPIC_FIELDS:
-                settings.pop(value, None)
+            if action == "inherit":
+                field, _, token = value.partition(":")
+                if field != "all" and field not in settings:
+                    note = self.tr("topic_settings_changed") + "\n\n"
+                elif token != topic_reset_token(settings, field):
+                    note = self.tr("topic_settings_changed") + "\n\n"
+                elif field == "all":
+                    settings.clear()
+                    field = None
+                else:
+                    settings.pop(field)
+                if note:
+                    page = "inherit"
             elif action == "model":
                 if name := checkpoints().get(value):
-                    settings["ckpt_name"] = name
+                    field = "ckpt_name"
+                    settings[field] = name
                 else:
                     fields = self.topic_settings_view(thread_id, "model")
                     self.edit(
@@ -1659,17 +1698,24 @@ class Bot:
                     )
                     return
             elif action == "size":
-                settings["resolution"] = [int(side) for side in value.split("x")]
+                field = "resolution"
+                settings[field] = [int(side) for side in value.split("x")]
             elif action == "scale":
-                settings["scale"] = float(value)
+                field = "scale"
+                settings[field] = float(value)
             elif action == "sampler":
-                settings["sampler_name"] = value
+                field = "sampler_name"
+                settings[field] = value
             elif action == "direct":
-                settings["direct"] = value == "on"
+                field = "direct"
+                settings[field] = value == "on"
             else:
                 return
-            if not self.save_topic_settings(thread_id, settings):
-                note = self.tr("settings_save_failed") + "\n\n"
+            if not note:
+                if self.save_topic_settings(thread_id, settings):
+                    self.invalidate_topic_inputs(thread_id, field)
+                else:
+                    note = self.tr("settings_save_failed") + "\n\n"
         fields = self.topic_settings_view(thread_id, page)
         self.edit(
             message["message_id"],
@@ -1684,10 +1730,16 @@ class Bot:
         if pending is None:
             # A completed or replaced editor reply must not become an image prompt.
             heading = original.get("text", "").partition("\n")[0]
-            return original.get("from", {}).get("is_bot") and any(
+            stale = original.get("from", {}).get("is_bot") and any(
                 heading == translate(language, "topic_input_title")
                 for language in LANGUAGES
             )
+            if stale:
+                request_json(
+                    f"{self.api}/sendMessage",
+                    {**reply, "text": self.tr("topic_settings_changed")},
+                )
+            return bool(stale)
         thread_id, user_id, field = pending
         if (
             message.get("from", {}).get("id") != user_id
@@ -1695,6 +1747,10 @@ class Bot:
             or not self.is_generation_topic(thread_id)
             or not self.is_message_admin(message)
         ):
+            request_json(
+                f"{self.api}/sendMessage",
+                {**reply, "text": self.tr("topic_input_denied")},
+            )
             return True
         if field == "negative":
             value = "" if text == "-" else tidy_prompt(text)
@@ -1719,7 +1775,7 @@ class Bot:
                 return True
         settings = {**self.topic_overrides(thread_id), field: value}
         if self.save_topic_settings(thread_id, settings):
-            self.topic_inputs.pop(prompt_id)
+            self.invalidate_topic_inputs(thread_id, field)
             fields = self.topic_settings_view(thread_id)
         else:
             fields = {"text": self.tr("settings_save_failed")}

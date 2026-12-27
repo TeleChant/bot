@@ -34,6 +34,8 @@
   "topic_negative": "話題負向提示詞",
   "topic_input_title": "編輯話題預設",
   "topic_negative_edit": "回覆新的負向提示詞，或回覆 - 明確清空。",
+  "topic_settings_changed": "話題設定已變更，請開啟設定後重試。",
+  "topic_input_denied": "請回覆自己在這個話題開啟的輸入提示。",
   "topic_inherit": "恢復繼承群組設定",
   "topic_reset_field": "繼承{field}",
   "topic_reset_all": "全部恢復繼承",

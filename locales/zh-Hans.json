@@ -34,6 +34,8 @@
   "topic_negative": "话题负向提示词",
   "topic_input_title": "编辑话题默认设置",
   "topic_negative_edit": "回复新的负向提示词，或回复 - 明确清空。",
+  "topic_settings_changed": "话题设置已变更，请打开设置后重试。",
+  "topic_input_denied": "请回复自己在此话题打开的输入提示。",
   "topic_inherit": "恢复继承群组设置",
   "topic_reset_field": "继承{field}",
   "topic_reset_all": "全部恢复继承",

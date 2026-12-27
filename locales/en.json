@@ -34,6 +34,8 @@
   "topic_negative": "Topic negative prompt",
   "topic_input_title": "Edit topic default",
   "topic_negative_edit": "Reply with a new negative prompt, or with - to use an empty value.",
+  "topic_settings_changed": "Topic settings changed. Open the settings and try again.",
+  "topic_input_denied": "Reply to your own edit prompt in this topic.",
   "topic_inherit": "Restore inherited settings",
   "topic_reset_field": "Inherit {field}",
   "topic_reset_all": "Inherit all settings",
