@@ -8,7 +8,7 @@
   "settings_command": "打开设置",
   "chat_command": "将当前话题设为纯聊天",
   "chat_custom_topic": "请在自建话题中使用 /chat。",
-  "chat_enabled": "已开启纯聊天模式。使用 /chat off 可恢复生成图片和图片标签。",
+  "chat_enabled": "已开启纯聊天模式。Bot 只会响应群组管理员的 /chat off。",
   "chat_disabled": "已关闭纯聊天模式。可以再次发送提示词和图片。",
   "chat_usage": "使用 /chat 开启纯聊天模式，或用 /chat off 关闭。",
   "help_command": "显示使用说明",

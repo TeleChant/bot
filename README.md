@@ -31,7 +31,7 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
-Group owners and administrators can send `/chat` in a custom topic to make it chat-only. The bot ignores messages and image buttons in that topic. Use `/chat off` to restore image generation and tagging.
+Group owners and administrators can send `/chat` in a custom topic to make it chat-only. The bot ignores all messages, commands, and button presses there except `/chat off` from a group owner or administrator. That command restores image generation and tagging.
 
 ## Workflows
 

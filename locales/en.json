@@ -8,7 +8,7 @@
   "settings_command": "Open settings",
   "chat_command": "Set the topic to chat-only",
   "chat_custom_topic": "Use /chat in a custom topic.",
-  "chat_enabled": "Chat-only mode is on. Use /chat off to resume image generation and tagging.",
+  "chat_enabled": "Chat-only mode is on. The bot only responds to /chat off from a group administrator.",
   "chat_disabled": "Chat-only mode is off. Send prompts or images here to use the bot again.",
   "chat_usage": "Use /chat to enable chat-only mode or /chat off to disable it.",
   "help_command": "Show help",

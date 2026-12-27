@@ -1594,8 +1594,6 @@ class Bot:
             )
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
-        if message.get("message_thread_id") in self.chat_only_topics:
-            return
         keyboard = message.get("reply_markup", {}).get("inline_keyboard", [])
         if not any(
             button.get("callback_data") == data for row in keyboard for button in row
@@ -1700,10 +1698,9 @@ def handle_update(update, groups, create_group, api, username):
         if chat["type"] not in ("group", "supergroup"):
             return
         text = message.get("text", "").strip()
+        parts = text.split(maxsplit=1)
         command, _, addressed = (
-            text.split(maxsplit=1)[0].partition("@")
-            if text.startswith("/")
-            else ("", "", "")
+            parts[0].partition("@") if text.startswith("/") else ("", "", "")
         )
         if addressed and addressed.casefold() != username.casefold():
             return
@@ -1724,11 +1721,9 @@ def handle_update(update, groups, create_group, api, username):
             if command != "/start":
                 return
             group = create_group(chat_id)
-        if (
-            command != "/chat"
-            and message.get("message_thread_id") in group.chat_only_topics
-        ):
-            return
+        if message.get("message_thread_id") in group.chat_only_topics:
+            if command != "/chat" or len(parts) != 2 or parts[1].casefold() != "off":
+                return
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
@@ -1738,9 +1733,12 @@ def handle_update(update, groups, create_group, api, username):
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
-            if group is not None:
+            if (
+                group is not None
+                and message.get("message_thread_id") not in group.chat_only_topics
+            ):
                 group.handle_callback(query)
-                return message.get("message_thread_id") not in group.chat_only_topics
+                return True
 
 
 def main():
