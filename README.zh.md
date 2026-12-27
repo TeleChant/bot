@@ -29,6 +29,8 @@ python bot.py
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題，用 `/settings` 即可變更語言。所有群組共用設定中的工作流、生成佇列和 ComfyUI 開關。
 
+只有群組擁有者和管理員可以修改共用工作流設定、負向提示詞、圖片標籤門檻，或啟停 ComfyUI。其他成員的修改會被直接略過。所有群組成員都能生圖和查看設定。
+
 ## 工作流
 
 首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。

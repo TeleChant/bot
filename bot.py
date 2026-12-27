@@ -977,6 +977,23 @@ class Bot:
     def tr(self, key, **values):
         return translate(self.language, key, **values)
 
+    def is_admin(self, user_id):
+        if user_id is None:
+            return False
+        try:
+            member = request_json(
+                f"{self.api}/getChatMember",
+                {"chat_id": self.chat_id, "user_id": user_id},
+                timeout=5,
+            )["result"]
+        except OSError as error:
+            logging.warning(
+                "Could not check Telegram administrator status (%s)",
+                type(error).__name__,
+            )
+            return False
+        return member["status"] in ("administrator", "creator")
+
     # 房間
 
     def save_rooms(self):
@@ -1431,6 +1448,25 @@ class Bot:
             )
             return
         room = self.room_of(message)
+        writing_settings = (
+            not image
+            and not command
+            and (
+                room == NEGATIVE
+                or (room == TAGGER and TAG_WORKFLOW is not None)
+                or (
+                    room == SETTINGS
+                    and self.asking is not None
+                    and self.asking[1] == user_id
+                )
+            )
+        )
+        if (
+            writing_settings
+            and message.get("sender_chat", {}).get("id") != self.chat_id
+            and not self.is_admin(user_id)
+        ):
+            return
         if room == SETTINGS:
             self.remember(message["message_id"])
         try:
@@ -1475,8 +1511,9 @@ class Bot:
                         "reply_markup": {"inline_keyboard": keyboard},
                     }
                 elif command == "/settings":
-                    self.asking = None
-                    if room == SETTINGS:
+                    if self.asking is not None and self.asking[1] == user_id:
+                        self.asking = None
+                    if room == SETTINGS and self.asking is None:
                         self.show_settings()
                         return
                     heading, keyboard = settings_view(self.tr)
@@ -1526,9 +1563,20 @@ class Bot:
             button.get("callback_data") == data for row in keyboard for button in row
         ):
             return
+        action, _, value = data.partition(":")
+        changes_settings = action in (
+            "ask",
+            "model",
+            "sampler",
+            "size",
+            "scale",
+            "direct",
+            "threshold",
+        ) or (action == "power" and value in ("on", "off"))
+        if changes_settings and not self.is_admin(query["from"].get("id")):
+            return
         if self.room_of(message) == SETTINGS:
             self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
-        action, _, value = data.partition(":")
         if action in ("original", "again", "again4", "hires"):
             self.handle_image(action, message, output_file(value))
         elif action == "cancel":
@@ -1568,11 +1616,10 @@ class Bot:
                         "Could not update Telegram commands (%s)", type(error).__name__
                     )
         elif action == "menu" and value == "language":
-            self.asking = None
             self.edit(message["message_id"], *self.language_view(from_settings=True))
         elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
-            self.asking = None
             if action != "menu":
+                self.asking = None
                 workflow = load_workflow()
                 if action == "model":
                     name = checkpoints().get(value)
