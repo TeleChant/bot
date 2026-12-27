@@ -2,8 +2,11 @@ import json
 import tempfile
 import unittest
 from contextlib import ExitStack
+from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
+from threading import Event
+from urllib.error import HTTPError
 from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
@@ -61,14 +64,25 @@ class TopicSettingsTest(unittest.TestCase):
         return {"result": {"message_id": 100 + self.requests.call_count}}
 
     def update(
-        self, chat_id, thread, *, user=admin, text="", callback=None, prompt=None
+        self,
+        chat_id,
+        thread,
+        *,
+        user=admin,
+        text="",
+        callback=None,
+        prompt=None,
+        sender_chat=None,
     ):
         message = {
             "chat": {"id": chat_id, "is_forum": True, "type": "supergroup"},
             "message_id": 7,
             "message_thread_id": thread,
-            "from": {"id": user},
         }
+        if user is not None:
+            message["from"] = {"id": user}
+        if sender_chat is not None:
+            message["sender_chat"] = {"id": sender_chat}
         if callback is None:
             message["text"] = text
             if prompt is not None:
@@ -107,6 +121,108 @@ class TopicSettingsTest(unittest.TestCase):
         return next(
             key for key, (_, owner, _, _) in group.topic_inputs.items() if owner == user
         )
+
+    def test_group_command_sync_hides_settings_but_keeps_manual_command(self):
+        updates = SimpleQueue()
+        bot.queue_commands(updates)
+        group = self.groups[self.first_chat]
+        group.command_updates = updates
+        for language in bot.LANGUAGES:
+            group.language = language
+            group.refresh_commands()
+        updates.put(None)
+        self.requests.reset_mock()
+        bot.run_command_updates(self.api, updates, Event())
+        calls = self.requests.call_args_list
+        self.assertEqual(len(calls), 1 + len(bot.LANGUAGES))
+        for index, call in enumerate(calls):
+            url, fields = call.args
+            self.assertEqual(url, self.api + "/setMyCommands")
+            scope = {"type": "all_group_chats"}
+            if index:
+                scope = {"type": "chat", "chat_id": self.first_chat}
+            self.assertEqual(fields["scope"], scope)
+            self.assertEqual(
+                [entry["command"] for entry in fields["commands"]],
+                ["start", "topic_settings", "chat_on", "chat_off", "help"],
+            )
+
+        self.update(self.first_chat, self.topic, text="/settings@TeleComfyBot")
+        url, fields = self.requests.call_args.args
+        self.assertEqual(url, self.api + "/sendMessage")
+        self.assertEqual(fields["message_thread_id"], self.topic)
+        self.assertEqual(fields["text"], group.settings_view()[0])
+        self.assertIn("inline_keyboard", fields["reply_markup"])
+
+    def test_panel_replacement_deletes_only_the_callers_previous_panel(self):
+        def show(chat, thread, user, *, sender_chat=None):
+            self.update(
+                chat, thread, user=user, text="/topic_settings", sender_chat=sender_chat
+            )
+            return 100 + self.requests.call_count
+
+        first = show(self.first_chat, self.topic, self.admin)
+        show(self.first_chat, self.topic, self.second_admin)
+        show(self.first_chat, self.other_topic, self.admin)
+        show(self.second_chat, self.topic, self.admin)
+        show(self.first_chat, 18, self.admin)  # reserved settings Topic, no panel
+        for user, sender_chat in ((None, None), (self.admin, self.first_chat)):
+            show(self.first_chat, self.topic, user, sender_chat=sender_chat)
+            show(self.first_chat, self.topic, user, sender_chat=sender_chat)
+        self.input_prompt("Steps", self.admin)
+        self.assertFalse(
+            any(
+                call.args[0].endswith("/deleteMessage")
+                for call in self.requests.call_args_list
+            )
+        )
+
+        before = self.requests.call_count
+        self.update(self.first_chat, self.topic, text="/topic_settings")
+        send, delete = self.requests.call_args_list[before:]
+        self.assertEqual(send.args[0], self.api + "/sendMessage")
+        self.assertEqual(send.args[1]["message_thread_id"], self.topic)
+        self.assertEqual(
+            delete.args,
+            (
+                self.api + "/deleteMessage",
+                {"chat_id": self.first_chat, "message_id": first},
+            ),
+        )
+
+    def test_panel_send_or_delete_failure_preserves_latest_successful_panel(self):
+        self.update(self.first_chat, self.topic, text="/topic_settings")
+        first = 100 + self.requests.call_count
+        self.requests.reset_mock(side_effect=True)
+        self.requests.side_effect = IncompleteRead(b"partial")
+        with self.assertLogs(level="WARNING"):
+            self.update(self.first_chat, self.topic, text="/topic_settings")
+        self.requests.assert_called_once()
+        self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
+
+        self.requests.side_effect = [
+            {"result": {"message_id": 201}},
+            HTTPError(self.api + "/deleteMessage", 400, "not found", {}, None),
+        ]
+        with self.assertLogs(level="WARNING"):
+            self.update(self.first_chat, self.topic, text="/topic_settings")
+        self.assertEqual(self.requests.call_args.args[1]["message_id"], first)
+
+        self.requests.side_effect = [
+            {"result": {"message_id": 202}},
+            {"result": True},
+        ]
+        self.update(self.first_chat, self.topic, text="/topic_settings")
+        self.assertEqual(self.requests.call_args.args[1]["message_id"], 201)
+
+    def test_panel_older_than_telegram_delete_window_is_skipped(self):
+        with patch.object(bot.time, "monotonic", return_value=100):
+            self.update(self.first_chat, self.topic, text="/topic_settings")
+        self.requests.reset_mock()
+        with patch.object(bot.time, "monotonic", return_value=100 + 48 * 60 * 60):
+            self.update(self.first_chat, self.topic, text="/topic_settings")
+        self.requests.assert_called_once()
+        self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
 
     def test_overrides_inherit_per_field_and_stay_in_their_chat_and_topic(self):
         first, second = self.groups.values()

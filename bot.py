@@ -129,6 +129,7 @@ HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
 COMMAND_RETRY_DELAYS = (1, 3, 10)
+TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
 BASE_PROMPT = "telecomfy_base_prompt"
 
 
@@ -1100,7 +1101,6 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
                     }
                     for command in (
                         "start",
-                        "settings",
                         "topic_settings",
                         "chat_on",
                         "chat_off",
@@ -1213,6 +1213,7 @@ class Bot:
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
         self.topic_inputs = {}
+        self.topic_panels = {}
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1596,6 +1597,59 @@ class Bot:
                     data += ":" + self.topic_version(thread_id, field)
                 entry["callback_data"] = scope + data
         return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+
+    def show_topic_settings(self, message, reply):
+        thread_id = message.get("message_thread_id")
+        if not self.is_generation_topic(thread_id):
+            request_json(
+                f"{self.api}/sendMessage",
+                {**reply, "text": self.tr("topic_settings_custom_only")},
+            )
+            return
+
+        fields = self.topic_settings_view(thread_id)
+        expires = time.monotonic() + TOPIC_PANEL_DELETE_WINDOW
+        try:
+            sent = request_json(f"{self.api}/sendMessage", {**reply, **fields})
+            panel_id = sent["result"]["message_id"]
+        except (HTTPException, OSError, ValueError, KeyError, TypeError) as error:
+            logging.warning(
+                "Could not send Topic settings panel (%s)", type(error).__name__
+            )
+            return
+
+        sender = message.get("from") or {}
+        user_id = sender.get("id")
+        if (
+            message.get("sender_chat") is not None
+            or sender.get("is_bot")
+            or type(user_id) is not int
+            or user_id <= 0
+            or type(panel_id) is not int
+            or panel_id <= 0
+        ):
+            return
+
+        now = time.monotonic()
+        self.topic_panels = {
+            key: panel for key, panel in self.topic_panels.items() if panel[1] > now
+        }
+        key = (thread_id, user_id)
+        previous = self.topic_panels.get(key)
+        self.topic_panels[key] = panel_id, expires
+        if previous is None or previous[0] == panel_id:
+            return
+        try:
+            request_json(
+                f"{self.api}/deleteMessage",
+                {"chat_id": self.chat_id, "message_id": previous[0]},
+                timeout=5,
+            )
+        except (HTTPException, OSError, ValueError) as error:
+            logging.warning(
+                "Could not delete old Topic settings panel (%s)",
+                getattr(error, "code", type(error).__name__),
+            )
 
     def topic_field_label(self, field):
         label = TOPIC_FIELDS[field]
@@ -2233,12 +2287,7 @@ class Bot:
             self.remember(message["message_id"])
         try:
             if command == "/topic_settings":
-                fields = (
-                    self.topic_settings_view(thread_id)
-                    if self.is_generation_topic(thread_id)
-                    else {"text": self.tr("topic_settings_custom_only")}
-                )
-                request_json(f"{self.api}/sendMessage", {**reply, **fields})
+                self.show_topic_settings(message, reply)
                 return
             if self.handle_topic_input(message, text, reply):
                 return
