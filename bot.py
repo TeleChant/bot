@@ -129,15 +129,46 @@ def find_node(workflow, name):
     return nodes[0]
 
 
+def named_widgets(node, values):
+    # Comfy CLI uses named values when the map covers the saved widget layout.
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict):
+        positional = {
+            key
+            for key, value in zip(WIDGETS[node["type"]], values)
+            if value is not None and key != "control_after_generate"
+        }
+        if positional and all(named.get(key) is not None for key in positional):
+            return named
+    return {}
+
+
 def get_widget(node, name):
-    return node["widgets_values"][WIDGETS[node["type"]].index(name)]
+    values = node["widgets_values"]
+    if isinstance(values, dict):
+        return values[name]
+    if (
+        name != "control_after_generate"
+        and (named := named_widgets(node, values)).get(name) is not None
+    ):
+        return named[name]
+    return values[WIDGETS[node["type"]].index(name)]
 
 
 def set_widget(node, name, value):
     """新版 ComfyUI 同時存 widgets_values 與 widgets_values_named，網頁讀後者，兩份都要改。"""
-    node["widgets_values"][WIDGETS[node["type"]].index(name)] = value
-    if "widgets_values_named" in node:
-        node["widgets_values_named"][name] = value
+    values = node["widgets_values"]
+    if isinstance(values, dict):
+        values[name] = value
+    else:
+        named = named_widgets(node, values)
+        index = WIDGETS[node["type"]].index(name)
+        values.extend([None] * max(0, index + 1 - len(values)))
+        values[index] = value
+        if named:
+            named[name] = value
+        else:
+            node.pop("widgets_values_named", None)
 
 
 def hires_node(workflow, node_id):
@@ -943,7 +974,7 @@ def settings_view(tr, workflow, page="main"):
     sampler = find_node(workflow, "KSampler")
     current = get_widget(sampler, "sampler_name")
     latent = find_node(workflow, "EmptyLatentImage")
-    width, height = latent["widgets_values"][:2]
+    width, height = get_widget(latent, "width"), get_widget(latent, "height")
     scale = get_scale(workflow)
     model = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
     back = [button(tr("back"), "menu:main")]
@@ -1379,7 +1410,14 @@ class Bot:
                 if negative is None:
                     negative = self.get_default_negative(workflow)
             if TAG_WORKFLOW is not None and "tag_threshold" not in settings:
-                settings["tag_threshold"] = get_threshold()
+                try:
+                    settings["tag_threshold"] = get_threshold()
+                except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
+                    logging.warning(
+                        "Could not initialize tag threshold for chat %s (%s)",
+                        self.chat_id,
+                        type(error).__name__,
+                    )
             if (
                 settings == self.generation_settings
                 and negative == self.default_negative
@@ -1555,7 +1593,10 @@ class Bot:
     def tagging_threshold(self):
         if "tag_threshold" in self.generation_settings:
             return self.generation_settings["tag_threshold"]
-        return get_threshold()
+        threshold = get_threshold()
+        if self.initialized:
+            self.save_generation_settings(tag_threshold=threshold)
+        return threshold
 
     def threshold_view(self, note="threshold"):
         current = self.tagging_threshold()
