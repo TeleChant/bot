@@ -81,6 +81,17 @@ GENERATION_WIDGETS = {
     "sampler_name": "KSampler",
     **{widget: node for node, widget, *_ in NUMBERS.values()},
 }
+TOPIC_FIELDS = {
+    "ckpt_name": "model",
+    "sampler_name": "sampler",
+    "cfg": "CFG",
+    "steps": "Steps",
+    "resolution": "size",
+    "scale": "scale",
+    "batch_size": "batch_size",
+    "direct": "direct",
+    "negative": "topic_negative",
+}
 SAMPLERS = [
     "euler",
     "euler_ancestral",
@@ -1080,7 +1091,14 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
                         "command": command,
                         "description": translate(language, f"{command}_command"),
                     }
-                    for command in ("start", "settings", "chat_on", "chat_off", "help")
+                    for command in (
+                        "start",
+                        "settings",
+                        "topic_settings",
+                        "chat_on",
+                        "chat_off",
+                        "help",
+                    )
                 ],
             },
         )
@@ -1186,6 +1204,8 @@ class Bot:
         self.forced_prompts = saved.get("forced_prompts", {})
         self.default_negative = saved.get("default_negative")
         self.generation_settings = saved.get("generation_settings", {})
+        self.topic_settings = saved.get("topic_settings") or {}
+        self.topic_inputs = {}
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1230,6 +1250,7 @@ class Bot:
         forced_prompts=None,
         default_negative=None,
         generation_settings=None,
+        topic_settings=None,
         initialized=None,
     ):
         if chat_only_topics is None:
@@ -1240,6 +1261,8 @@ class Bot:
             default_negative = self.default_negative
         if generation_settings is None:
             generation_settings = self.generation_settings
+        if topic_settings is None:
+            topic_settings = self.topic_settings
         if initialized is None:
             initialized = self.initialized
         temporary = self.rooms_file.with_suffix(".tmp")
@@ -1252,6 +1275,7 @@ class Bot:
                     "forced_prompts": forced_prompts,
                     "default_negative": default_negative,
                     "generation_settings": generation_settings,
+                    "topic_settings": topic_settings,
                     "language": self.language,
                     "initialized": initialized,
                 },
@@ -1452,9 +1476,23 @@ class Bot:
             self.initialized = True
         return True
 
-    def generation_workflow(self):
+    def topic_overrides(self, thread_id):
+        if self.is_generation_topic(thread_id):
+            return self.topic_settings.get(str(thread_id), {})
+        return {}
+
+    def is_generation_topic(self, thread_id):
+        return (
+            type(thread_id) is int
+            and thread_id > 1
+            and thread_id not in self.chat_only_topics
+            and all(room["thread"] != thread_id for room in self.rooms.values())
+        )
+
+    def generation_workflow(self, thread_id=None):
         workflow = load_workflow()
-        settings = self.generation_settings
+        overrides = self.topic_overrides(thread_id)
+        settings = {**self.generation_settings, **overrides}
         for widget, node_type in GENERATION_WIDGETS.items():
             if widget in settings:
                 set_widget(find_node(workflow, node_type), widget, settings[widget])
@@ -1470,6 +1508,10 @@ class Bot:
             switch := hires_node(workflow, HIRES_SWITCH)
         ):
             set_widget(switch, "switch", settings["direct"])
+        if "resolution" in overrides or "scale" in overrides:
+            width, height = overrides.get("resolution", workflow_size(workflow)[:2])
+            scale = overrides.get("scale", get_scale(workflow))
+            set_size(workflow, width, height, scale)
         return workflow
 
     def save_generation_settings(self, **changes):
@@ -1488,6 +1530,201 @@ class Bot:
 
     def settings_view(self, page="main"):
         return settings_view(self.tr, self.generation_workflow(), page)
+
+    def topic_settings_view(self, thread_id, page="main"):
+        if page == "inherit":
+            keyboard = [
+                [
+                    button(
+                        self.tr(
+                            "topic_reset_field", field=self.topic_field_label(field)
+                        ),
+                        f"inherit:{field}",
+                    )
+                ]
+                for field in self.topic_overrides(thread_id)
+            ]
+            if keyboard:
+                keyboard.append([button(self.tr("topic_reset_all"), "inherit:all")])
+            keyboard.append([button(self.tr("back"), "menu:main")])
+            text = self.tr("topic_inherit")
+        else:
+            text, keyboard = settings_view(
+                self.tr, self.generation_workflow(thread_id), page
+            )
+            keyboard = [
+                [entry for entry in row if entry["callback_data"] != "menu:language"]
+                for row in keyboard
+            ]
+            keyboard = [row for row in keyboard if row]
+            if page == "main":
+                negative = self.get_default_negative(thread_id=thread_id)
+                preview = negative[:240] + ("…" if len(negative) > 240 else "")
+                text = f"{self.tr('topic_settings')}\n{self.tr('topic_negative')}: {preview or self.tr('none')}"
+                keyboard.extend(
+                    (
+                        [button(self.tr("topic_negative"), "ask:negative")],
+                        [button(self.tr("topic_inherit"), "menu:inherit")],
+                    )
+                )
+        scope = f"t:{self.chat_id:x}:{thread_id:x}:"
+        for row in keyboard:
+            for entry in row:
+                entry["callback_data"] = scope + entry["callback_data"]
+        return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+
+    def topic_field_label(self, field):
+        label = TOPIC_FIELDS[field]
+        return label if field in ("cfg", "steps") else self.tr(label)
+
+    def save_topic_settings(self, thread_id, settings):
+        topics = self.topic_settings.copy()
+        key = str(thread_id)
+        if settings:
+            topics[key] = settings
+        else:
+            topics.pop(key, None)
+        try:
+            self.save_rooms(topic_settings=topics)
+        except OSError as error:
+            logging.warning(
+                "Could not save topic settings for chat %s (%s)",
+                self.chat_id,
+                type(error).__name__,
+            )
+            return False
+        self.topic_settings = topics
+        return True
+
+    def handle_topic_callback(self, query, data):
+        message = query["message"]
+        thread_id = message.get("message_thread_id")
+        if not self.is_generation_topic(thread_id):
+            return
+        scope = f"{self.chat_id:x}:{thread_id:x}:"
+        if not data.startswith(scope):
+            return
+        action, _, value = data.removeprefix(scope).partition(":")
+        user_id = query["from"].get("id")
+        page = "main"
+        note = ""
+        if action == "menu":
+            page = value
+        elif not self.is_admin(user_id):
+            return
+        elif action == "ask":
+            if value == "negative":
+                field, text = value, self.tr("topic_negative_edit")
+            elif value in NUMBERS:
+                _, field, _, low, high, hint = NUMBERS[value]
+                text = self.tr(
+                    "ask_number",
+                    name=self.topic_field_label(field),
+                    low=low,
+                    high=high,
+                    hint=hint,
+                )
+            else:
+                return
+            result = request_json(
+                f"{self.api}/sendMessage",
+                {
+                    **target(message),
+                    "text": f"{self.tr('topic_input_title')}\n{text}",
+                    "reply_markup": {"force_reply": True},
+                },
+            )["result"]
+            self.topic_inputs = {
+                key: pending
+                for key, pending in self.topic_inputs.items()
+                if pending[:2] != (thread_id, user_id)
+            }
+            self.topic_inputs[result["message_id"]] = (thread_id, user_id, field)
+            return
+        else:
+            settings = self.topic_overrides(thread_id).copy()
+            if action == "inherit" and value == "all":
+                settings.clear()
+            elif action == "inherit" and value in TOPIC_FIELDS:
+                settings.pop(value, None)
+            elif action == "model":
+                if name := checkpoints().get(value):
+                    settings["ckpt_name"] = name
+                else:
+                    fields = self.topic_settings_view(thread_id, "model")
+                    self.edit(
+                        message["message_id"],
+                        fields["text"],
+                        fields["reply_markup"]["inline_keyboard"],
+                    )
+                    return
+            elif action == "size":
+                settings["resolution"] = [int(side) for side in value.split("x")]
+            elif action == "scale":
+                settings["scale"] = float(value)
+            elif action == "sampler":
+                settings["sampler_name"] = value
+            elif action == "direct":
+                settings["direct"] = value == "on"
+            else:
+                return
+            if not self.save_topic_settings(thread_id, settings):
+                note = self.tr("settings_save_failed") + "\n\n"
+        fields = self.topic_settings_view(thread_id, page)
+        self.edit(
+            message["message_id"],
+            note + fields["text"],
+            fields["reply_markup"]["inline_keyboard"],
+        )
+
+    def handle_topic_input(self, message, text, reply):
+        original = message.get("reply_to_message", {})
+        prompt_id = original.get("message_id")
+        pending = self.topic_inputs.get(prompt_id)
+        if pending is None:
+            # A completed or replaced editor reply must not become an image prompt.
+            heading = original.get("text", "").partition("\n")[0]
+            return original.get("from", {}).get("is_bot") and any(
+                heading == translate(language, "topic_input_title")
+                for language in LANGUAGES
+            )
+        thread_id, user_id, field = pending
+        if (
+            message.get("from", {}).get("id") != user_id
+            or message.get("message_thread_id") != thread_id
+            or not self.is_generation_topic(thread_id)
+            or not self.is_message_admin(message)
+        ):
+            return True
+        if field == "negative":
+            value = "" if text == "-" else tidy_prompt(text)
+            if not value and text != "-":
+                request_json(
+                    f"{self.api}/sendMessage",
+                    {**reply, "text": self.tr("topic_negative_edit")},
+                )
+                return True
+        else:
+            _, _, kind, low, high, _ = next(
+                entry for entry in NUMBERS.values() if entry[1] == field
+            )
+            try:
+                value = kind(text)
+            except ValueError:
+                value = None
+            if value is None or not low <= value <= high:
+                request_json(
+                    f"{self.api}/sendMessage", {**reply, "text": self.tr("bad_number")}
+                )
+                return True
+        settings = {**self.topic_overrides(thread_id), field: value}
+        if self.save_topic_settings(thread_id, settings):
+            self.topic_inputs.pop(prompt_id)
+            fields = self.topic_settings_view(thread_id)
+        else:
+            fields = {"text": self.tr("settings_save_failed")}
+        request_json(f"{self.api}/sendMessage", {**reply, **fields})
+        return True
 
     def language_view(self, from_settings=False):
         prefix = "lang:settings:" if from_settings else "lang:"
@@ -1561,7 +1798,10 @@ class Bot:
 
     # negative 房間
 
-    def get_default_negative(self, workflow=None):
+    def get_default_negative(self, workflow=None, *, thread_id=None):
+        overrides = self.topic_overrides(thread_id)
+        if "negative" in overrides:
+            return overrides["negative"]
         if self.default_negative is not None:
             return self.default_negative
         if workflow is None:
@@ -1706,7 +1946,11 @@ class Bot:
 
     def queue_render(self, reply, workflow):
         template = workflow if "nodes" in workflow else None
-        negative = tidy_prompt(self.get_default_negative(template))
+        negative = tidy_prompt(
+            self.get_default_negative(
+                template, thread_id=reply.get("message_thread_id")
+            )
+        )
         apply_group_prompts(workflow, negative, self.forced_prompts)
         self.queue_job(reply, self.render_and_reply, workflow)
 
@@ -1870,6 +2114,7 @@ class Bot:
     def handle_message(self, message, command):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
+        thread_id = message.get("message_thread_id")
         if not (text or image):
             return
         reply = {
@@ -1913,6 +2158,16 @@ class Bot:
         if room == SETTINGS:
             self.remember(message["message_id"])
         try:
+            if command == "/topic_settings":
+                fields = (
+                    self.topic_settings_view(thread_id)
+                    if self.is_generation_topic(thread_id)
+                    else {"text": self.tr("topic_settings_custom_only")}
+                )
+                request_json(f"{self.api}/sendMessage", {**reply, **fields})
+                return
+            if self.handle_topic_input(message, text, reply):
+                return
             if image:
                 if TAG_WORKFLOW is None:
                     request_json(
@@ -1985,7 +2240,7 @@ class Bot:
                 self.show_status()
             else:
                 self.queue_render(
-                    reply, build_workflow(self.generation_workflow(), text)
+                    reply, build_workflow(self.generation_workflow(thread_id), text)
                 )
         except (
             FileNotFoundError,
@@ -2015,6 +2270,9 @@ class Bot:
         ):
             return
         action, _, value = data.partition(":")
+        if action == "t":
+            self.handle_topic_callback(query, value)
+            return
         changes_settings = action in (
             "ask",
             "model",

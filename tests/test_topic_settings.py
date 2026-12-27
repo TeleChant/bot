@@ -1,0 +1,281 @@
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import patch
+
+from PIL import Image, PngImagePlugin
+
+import bot
+
+
+class TopicSettingsTest(unittest.TestCase):
+    first_chat = -101
+    second_chat = -102
+    topic = 45
+    other_topic = 46
+    admin = 8
+    second_admin = 9
+    member = 10
+    api = "https://telegram.test/bot"
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.workflow = (
+            Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        )
+        stack.enter_context(patch.object(bot, "WORKFLOW", self.workflow))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(bot, "OUTPUT", self.root))
+        stack.enter_context(
+            patch.object(
+                bot, "checkpoints", return_value={"choice": "topic.safetensors"}
+            )
+        )
+        self.requests = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.groups = {}
+        for chat_id, label in ((self.first_chat, "a"), (self.second_chat, "b")):
+            group = self.groups[chat_id] = self.open_group(chat_id)
+            group.initialized = True
+            group.rooms = {bot.SETTINGS: {"thread": 17}, bot.NEGATIVE: {"thread": 18}}
+            group.default_negative = f"default {label}"
+            group.forced_prompts = {"negative": f"private {label}"}
+            group.save_rooms()
+            group.initialize_generation_settings()
+
+    def open_group(self, chat_id):
+        return bot.Bot(self.api, chat_id, None, None, SimpleQueue())
+
+    def request(self, url, fields=None, **kwargs):
+        if url.endswith("/getChatMember"):
+            member = fields["user_id"] in (self.admin, self.second_admin)
+            return {"result": {"status": "administrator" if member else "member"}}
+        return {"result": {"message_id": 100 + self.requests.call_count}}
+
+    def update(
+        self, chat_id, thread, *, user=admin, text="", callback=None, prompt=None
+    ):
+        message = {
+            "chat": {"id": chat_id, "is_forum": True, "type": "supergroup"},
+            "message_id": 7,
+            "message_thread_id": thread,
+            "from": {"id": user},
+        }
+        if callback is None:
+            message["text"] = text
+            if prompt is not None:
+                message["reply_to_message"] = {
+                    "message_id": prompt,
+                    "text": "Edit topic default",
+                    "from": {"is_bot": True},
+                }
+            event = {"message": message}
+        else:
+            message["reply_markup"] = {
+                "inline_keyboard": [[{"callback_data": callback}]]
+            }
+            event = {
+                "callback_query": {
+                    "message": message,
+                    "from": {"id": user},
+                    "data": callback,
+                    "id": "test",
+                }
+            }
+        return bot.handle_update(
+            event, self.groups, self.open_group, self.api, "TeleComfyBot"
+        )
+
+    def click(self, action, *, chat=first_chat, thread=topic, user=admin):
+        self.update(chat, thread, user=user, callback=f"t:{chat:x}:{thread:x}:{action}")
+
+    def input_prompt(self, field, user):
+        self.click(f"ask:{field}", user=user)
+        group = self.groups[self.first_chat]
+        return next(
+            key for key, (_, owner, _) in group.topic_inputs.items() if owner == user
+        )
+
+    def test_overrides_inherit_per_field_and_stay_in_their_chat_and_topic(self):
+        first, second = self.groups.values()
+        first.save_generation_settings(steps=21, cfg=7.0, size=[512, 512, 1024, 1024])
+        second.save_generation_settings(steps=38)
+        self.update(first.chat_id, self.topic, user=self.member, text="/topic_settings")
+        fields = self.requests.call_args.args[1]
+        self.assertIn("default a", fields["text"])
+        self.assertNotIn("private a", str(fields))
+        self.click("model:choice", user=self.member)
+        self.assertEqual(first.topic_overrides(self.topic), {})
+
+        self.click("model:choice")
+        self.click("sampler:heun")
+        self.click("size:768x1152")
+        self.click("direct:on")
+        for field, value in (("CFG", "8.25"), ("Steps", "29"), ("batch_size", "3")):
+            prompt = self.input_prompt(field, self.admin)
+            self.update(first.chat_id, self.topic, text=value, prompt=prompt)
+        self.click("scale:3", thread=self.other_topic)
+        scope = f"t:{first.chat_id:x}:{self.topic:x}:"
+        self.update(second.chat_id, self.topic, callback=scope + "inherit:all")
+        self.update(first.chat_id, self.other_topic, callback=scope + "inherit:all")
+
+        self.update(first.chat_id, self.topic, text="a cat")
+        reply, _, snapshot = self.jobs.call_args.args
+        self.assertEqual(
+            (reply["chat_id"], reply["message_thread_id"]), (first.chat_id, self.topic)
+        )
+        self.assertEqual(bot.workflow_size(snapshot), [768, 1152, 1536, 2304])
+        self.assertEqual(
+            bot.get_widget(
+                bot.find_node(snapshot, "CheckpointLoaderSimple"), "ckpt_name"
+            ),
+            "topic.safetensors",
+        )
+        sampler = bot.find_node(snapshot, "KSampler")
+        self.assertEqual(bot.get_widget(sampler, "sampler_name"), "heun")
+        self.assertEqual(bot.get_widget(sampler, "cfg"), 8.25)
+        self.assertEqual(bot.get_widget(sampler, "steps"), 29)
+        self.assertEqual(
+            bot.get_widget(bot.find_node(snapshot, "EmptyLatentImage"), "batch_size"), 3
+        )
+        self.assertTrue(
+            bot.get_widget(bot.hires_node(snapshot, bot.HIRES_SWITCH), "switch")
+        )
+        self.assertEqual(
+            bot.workflow_size(first.generation_workflow(self.other_topic)),
+            [512, 512, 1536, 1536],
+        )
+        self.assertEqual(second.topic_overrides(self.topic), {})
+        self.assertEqual(
+            bot.get_widget(
+                bot.find_node(second.generation_workflow(self.topic), "KSampler"),
+                "steps",
+            ),
+            38,
+        )
+
+        self.click("inherit:steps")
+        first.save_generation_settings(steps=25)
+        self.assertEqual(bot.get_widget(sampler, "steps"), 29)
+        self.assertEqual(
+            bot.get_widget(
+                bot.find_node(first.generation_workflow(self.topic), "KSampler"),
+                "steps",
+            ),
+            25,
+        )
+        self.update(first.chat_id, self.topic, text="/start")
+        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
+        self.assertEqual(
+            first.topic_overrides(self.topic)["ckpt_name"], "topic.safetensors"
+        )
+        self.click("inherit:all")
+        self.assertEqual(first.topic_overrides(self.topic), {})
+        self.assertEqual(first.topic_overrides(self.other_topic), {"scale": 3.0})
+
+    def test_interleaved_admin_replies_and_failed_save_preserve_other_fields(self):
+        first = self.groups[self.first_chat]
+        steps = self.input_prompt("Steps", self.admin)
+        negative = self.input_prompt("negative", self.second_admin)
+        self.update(
+            first.chat_id,
+            self.topic,
+            user=self.admin,
+            text="wrong owner",
+            prompt=negative,
+        )
+        self.update(
+            first.chat_id, self.other_topic, user=self.admin, text="33", prompt=steps
+        )
+        self.assertEqual(first.topic_overrides(self.topic), {})
+        self.jobs.assert_not_called()
+        self.update(
+            first.chat_id, self.topic, user=self.second_admin, text="-", prompt=negative
+        )
+        saved = first.rooms_file.read_bytes()
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            self.update(
+                first.chat_id, self.topic, user=self.admin, text="33", prompt=steps
+            )
+        self.assertEqual(first.rooms_file.read_bytes(), saved)
+        self.assertEqual(first.topic_overrides(self.topic), {"negative": ""})
+        self.assertEqual(
+            self.requests.call_args.args[1]["text"], first.tr("settings_save_failed")
+        )
+        self.update(first.chat_id, self.topic, user=self.admin, text="33", prompt=steps)
+        self.assertEqual(
+            first.topic_overrides(self.topic), {"negative": "", "steps": 33}
+        )
+        self.update(first.chat_id, self.topic, user=self.admin, text="33", prompt=steps)
+        self.jobs.assert_not_called()
+
+        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
+        self.assertEqual(first.get_default_negative(thread_id=self.topic), "")
+        self.assertEqual(
+            first.get_default_negative(thread_id=self.other_topic), "default a"
+        )
+        self.update(first.chat_id, self.topic, text="a cat")
+        workflow = self.jobs.call_args.args[2]
+        self.assertEqual(
+            bot.get_widget(bot.prompt_node(workflow, "negative"), "text"), "private a"
+        )
+        self.click("inherit:negative")
+        self.assertEqual(first.get_default_negative(thread_id=self.topic), "default a")
+        self.assertEqual(first.topic_overrides(self.topic), {"steps": 33})
+
+    def test_replays_keep_original_model_and_use_current_topic_negative(self):
+        first = self.groups[self.first_chat]
+        first.save_topic_settings(
+            self.topic, {"negative": "topic negative", "ckpt_name": "other.safetensors"}
+        )
+
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "4": node("CheckpointLoaderSimple", ckpt_name="original.safetensors"),
+            "5": node("CLIPTextEncode", text="cat"),
+            "7": node("CLIPTextEncode", text="stale negative, old force"),
+            "6": node("KSampler", positive=["5", 0], negative=["7", 0], steps=52),
+            "8": node("VAEDecode", samples=["6", 0]),
+            "10": node("EmptyLatentImage", batch_size=3),
+            "11": node("ImageScale", image=["108", 0]),
+            "102": node("ImageUpscaleWithModel", image=["8", 0]),
+            "103": node("ImageScale", width=96, height=96),
+            "105": node("KSampler", positive=["5", 0], negative=["7", 0]),
+            "108": node("ComfySwitchNode", switch=False, on_false=["8", 0]),
+        }
+        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale negative"}
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(graph))
+        Image.new("RGB", (8, 8)).save(self.root / "selected.png", pnginfo=metadata)
+        for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
+            self.jobs.reset_mock()
+            self.update(first.chat_id, self.topic, callback=f"{action}:selected.png")
+            self.assertEqual(self.jobs.call_count, count)
+            for entry in self.jobs.call_args_list:
+                reply, _, graph_job = entry.args
+                self.assertEqual(
+                    (reply["chat_id"], reply["message_thread_id"]),
+                    (first.chat_id, self.topic),
+                )
+                self.assertEqual(
+                    graph_job["4"]["inputs"]["ckpt_name"], "original.safetensors"
+                )
+                self.assertEqual(graph_job["6"]["inputs"]["steps"], 52)
+                self.assertEqual(
+                    graph_job["7"]["inputs"]["text"], "topic negative, private a"
+                )
+                if action == "hires":
+                    source = graph_job["102"]["inputs"]["image"][0]
+                    self.assertEqual(
+                        graph_job[source]["inputs"]["image"], "selected.png [output]"
+                    )
