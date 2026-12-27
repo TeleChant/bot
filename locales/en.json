@@ -85,6 +85,7 @@
   "stop_failed": "ComfyUI failed to stop. Check the bot log.",
   "generation_failed": "ComfyUI generation failed. Check the bot log.",
   "telegram_failed": "❌ Telegram delivery failed. Any generated image is in output/.",
+  "telegram_partial": "Sent {sent} of {total} images. The other images are in output/.",
   "job_failed": "❌ Processing or delivery failed. Check the bot log.",
   "workflow_failed": "Couldn't load or change the workflow. Check the bot log."
 }

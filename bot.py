@@ -522,6 +522,16 @@ def reroll(graph):
     # 再來 1 張／4 張的按鈕以單張為一個工作。
     for key in graph_nodes(graph, "EmptyLatentImage"):
         graph[key]["inputs"]["batch_size"] = 1
+    if is_hires(graph) and "102" in graph:
+        inputs = graph["102"]["inputs"]
+        source, _ = inputs["image"]
+        image = graph[source]
+        if image["class_type"] == "LoadImage" and image["inputs"]["image"].endswith(
+            " [output]"
+        ):
+            [decode] = [key for key in graph_nodes(graph, "VAEDecode") if key != "106"]
+            inputs["image"] = [decode, 0]
+            del graph[source]
     return graph
 
 
@@ -531,10 +541,23 @@ def is_hires(graph):
     return len(graph_nodes(graph, "KSampler")) > 1
 
 
-def add_hires(graph):
-    """同一個 seed 先重現原構圖，再放大重繪。"""
+def add_hires(graph, path):
+    """從單張的 seed 或批次中選取的原圖開始重繪。"""
+    [latent] = graph_nodes(graph, "EmptyLatentImage")
+    size = graph[latent]["inputs"]
+    if size.get("batch_size", 1) > 1:
+        source = str(max(int(key) for key in (*graph, "108") if key.isdecimal()) + 1)
+        graph[source] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": f"{path.relative_to(OUTPUT).as_posix()} [output]"},
+        }
+        selected = [source, 0]
+    else:
+        selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
+        if selected is not None:
+            graph["102"]["inputs"]["image"] = selected
         size = graph[str(HIRES_RESIZE)]["inputs"]
         [scale] = [
             key for key in graph_nodes(graph, "ImageScale") if key != str(HIRES_RESIZE)
@@ -543,11 +566,9 @@ def add_hires(graph):
             width=size["width"] * 2, height=size["height"] * 2
         )
         return graph
-    [sampler], [decode], [scale], [latent] = (
-        graph_nodes(graph, name)
-        for name in ("KSampler", "VAEDecode", "ImageScale", "EmptyLatentImage")
+    [sampler], [decode], [scale] = (
+        graph_nodes(graph, name) for name in ("KSampler", "VAEDecode", "ImageScale")
     )
-    size = graph[latent]["inputs"]
     width, height = hires_size(size["width"], size["height"])
     vae, settings = graph[decode]["inputs"]["vae"], graph[sampler]["inputs"]
 
@@ -556,7 +577,12 @@ def add_hires(graph):
         return [key, 0]
 
     model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL)
-    image = add("102", "ImageUpscaleWithModel", upscale_model=model, image=[decode, 0])
+    image = add(
+        "102",
+        "ImageUpscaleWithModel",
+        upscale_model=model,
+        image=selected or [decode, 0],
+    )
     image = add(
         "103",
         "ImageScale",
@@ -1435,7 +1461,7 @@ class Bot:
         elif action == "hires":
             graph = load_graph(path)
             if HIRES_MODEL or str(HIRES_SWITCH) in graph:
-                self.queue_render(reply, add_hires(graph))
+                self.queue_render(reply, add_hires(graph, path))
         else:
             for _ in range(4 if action == "again4" else 1):
                 self.queue_render(reply, reroll(load_graph(path)))
@@ -1453,8 +1479,21 @@ class Bot:
         def work():
             paths = render(workflow, progress)
             progress.show(self.tr("uploading"), final=True)
+            sent = 0
             for path in paths:
-                send_photo(self.api, reply, path, self.tr)
+                try:
+                    send_photo(self.api, reply, path, self.tr)
+                except (HTTPException, OSError, ValueError) as error:
+                    logging.error(
+                        "Telegram photo delivery failed (%s)",
+                        getattr(error, "code", type(error).__name__),
+                    )
+                else:
+                    sent += 1
+            if sent == 0:
+                return self.tr("telegram_failed")
+            if sent < len(paths):
+                return self.tr("telegram_partial", sent=sent, total=len(paths))
 
         self.finish(work, reply, progress)
 
@@ -1474,7 +1513,10 @@ class Bot:
 
     def finish(self, work, reply, progress):
         try:
-            work()
+            notice = work()
+            if notice:
+                progress.show(notice, final=True)
+                return
             progress.close()
             logging.info(
                 "Replied to Telegram message %s",

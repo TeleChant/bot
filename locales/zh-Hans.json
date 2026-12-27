@@ -85,6 +85,7 @@
   "stop_failed": "ComfyUI 停止失败，请查看 Bot 日志。",
   "generation_failed": "ComfyUI 生成失败，请查看 Bot 日志。",
   "telegram_failed": "❌ Telegram 发送失败。已生成的图片在 output/。",
+  "telegram_partial": "已发送 {sent}／{total} 张图片。其余图片在 output/。",
   "job_failed": "❌ 处理或发送失败，请查看 Bot 日志。",
   "workflow_failed": "无法加载或修改工作流，请查看 Bot 日志。"
 }

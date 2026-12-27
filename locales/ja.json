@@ -85,6 +85,7 @@
   "stop_failed": "ComfyUI の停止に失敗しました。Bot のログを確認してください。",
   "generation_failed": "ComfyUI での生成に失敗しました。Bot のログを確認してください。",
   "telegram_failed": "❌ Telegram への送信に失敗しました。生成した画像は output/ にあります。",
+  "telegram_partial": "{total} 枚中 {sent} 枚を送信しました。残りの画像は output/ にあります。",
   "job_failed": "❌ 処理または送信に失敗しました。Bot のログを確認してください。",
   "workflow_failed": "ワークフローの読み込みまたは変更に失敗しました。Bot のログを確認してください。"
 }
