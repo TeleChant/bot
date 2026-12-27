@@ -57,7 +57,9 @@ On first run, TeleComfy copies the [example workflow](examples/text-to-image-hir
 
 Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
 
-TeleComfy uses [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) to run the workflow on the local ComfyUI server at `127.0.0.1:8188`. It can start a stopped server and stop a CLI-managed server after the configured idle period. Use `COMFY_LAUNCH_ARGS` to set launch options. Telegram receives the images the bot sends.
+TeleComfy submits workflows to ComfyUI at `127.0.0.1:8188` with [Comfy CLI](https://docs.comfy.org/comfy-cli/reference). Group owners and administrators can use **ComfyUI launch profile** under `/start` to choose Auto, Mac on Apple Silicon, or AMD/NVIDIA on Linux and Windows, and then select **Up**. The profile applies to the host across groups. Both **Up** and automatic wake-up use it. A running ComfyUI server is used as-is. Telegram receives the images the bot sends.
+
+On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`, then for an active ComfyUI environment. On [Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows), set `COMFYUI_DIR` to the bundle root or the inner `ComfyUI` folder. TeleComfy checks the GPU backend in the bundled Python and starts the portable build with it. Use `COMFY_LAUNCH_ARGS` in `.env` for local launch flags. Automatic idle shutdown applies to CLI-managed servers and portable processes started by the current TeleComfy process.
 
 Set `COMFY_UPSCALE_MODEL` to an installed upscaler filename for the high-resolution redraw button.
 

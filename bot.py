@@ -3,9 +3,9 @@ import io
 import json
 import logging
 import os
+import platform
 import random
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -21,7 +21,7 @@ from math import ceil
 from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zlib import crc32
@@ -29,6 +29,17 @@ from zlib import crc32
 from dotenv import load_dotenv
 from PIL import Image
 
+from comfy_launch import (
+    PROFILE_LABELS,
+    LaunchError,
+    host_profiles,
+    launch_environment,
+    load_profile,
+    parse_launch_args,
+    save_profile,
+    select_launch,
+    workspace_path,
+)
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -48,7 +59,9 @@ from tune_graph import (
 
 DIRECTORY = Path(__file__).resolve().parent
 load_dotenv(DIRECTORY / ".env")
-COMFY_DIR = Path(os.environ.get("COMFYUI_DIR", ".")).expanduser().resolve()
+COMFY_DIR = workspace_path(
+    Path(os.environ.get("COMFYUI_DIR", ".")).expanduser().resolve()
+)
 WORKFLOW = Path(
     os.environ.get("COMFY_WORKFLOW") or DIRECTORY / "workflow.local.json"
 ).expanduser()
@@ -62,15 +75,17 @@ SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd t
 OUTPUT = COMFY_DIR / "output"
 INPUT = COMFY_DIR / "input"
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
-COMFY_CLI = Path(sys.executable).with_name("comfy")
+COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
 if not COMFY_CLI.is_file():
     COMFY_CLI = shutil.which("comfy")
 COMFY_HOST = "127.0.0.1"
 COMFY_PORT = "8188"
 TIMEOUT = 1800
-COMFY_ARGS = shlex.split(
+COMFY_ARGS = parse_launch_args(
     os.environ.get("COMFY_LAUNCH_ARGS", "--listen 127.0.0.1 --preview-method auto")
 )
+COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
+COMFY_DIRECT_PROCESS = None
 
 # 各節點 widgets_values 的欄位順序
 WIDGETS = {
@@ -318,12 +333,18 @@ class ComfyError(RuntimeError):
     """The exception message is a translation key."""
 
 
-def comfy(*args, timeout=120, progress=None):
+def comfy(*args, timeout=120, progress=None, environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
     last = ""
-    env = {
-        key: value for key, value in os.environ.items() if key != "TELEGRAM_BOT_TOKEN"
-    }
+    env = (
+        launch_environment(os.environ, environment)
+        if environment is not None
+        else {
+            key: value
+            for key, value in os.environ.items()
+            if key != "TELEGRAM_BOT_TOKEN"
+        }
+    )
     env["PATH"] = os.pathsep.join(
         (str(Path(COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
@@ -361,9 +382,9 @@ def comfy_queue():
     """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
     try:
         queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
-    except URLError:
+        return bool(queue["queue_running"] or queue["queue_pending"])
+    except (HTTPException, OSError, KeyError, TypeError, ValueError):
         return None
-    return bool(queue["queue_running"] or queue["queue_pending"])
 
 
 def post_comfy(path, fields):
@@ -379,26 +400,78 @@ def post_comfy(path, fields):
 
 
 def ensure_comfy():
+    global COMFY_DIRECT_PROCESS
     if comfy_queue() is not None:
         return
+    try:
+        plan = select_launch(
+            COMFY_DIR, load_profile(COMFY_PROFILE), COMFY_ARGS, COMFY_PORT
+        )
+    except LaunchError as error:
+        raise ComfyError(str(error)) from None
     logging.info("Starting ComfyUI")
-    envelope = comfy(
-        "--json",
-        "launch",
-        "--background",
-        "--",
-        *COMFY_ARGS,
-        "--port",
-        COMFY_PORT,
-        timeout=300,
-    )
-    if not envelope["ok"]:
-        logging.error("ComfyUI failed to start: %s", envelope["error"])
-        raise ComfyError("boot_failed")
+    if plan.environment is not None:
+        envelope = comfy(
+            "--json",
+            "launch",
+            "--background",
+            "--",
+            *plan.args,
+            timeout=300,
+            environment=plan.environment,
+        )
+        if not envelope["ok"]:
+            error = envelope["error"].get("code")
+            if error not in ("server_already_running", "port_in_use"):
+                logging.error("ComfyUI failed to start (%s)", error)
+                raise ComfyError("boot_failed")
+        process = None
+    else:
+        cwd, command = plan.direct_command()
+        try:
+            with (DIRECTORY / "comfyui-launch.log").open("ab") as log:
+                process = subprocess.Popen(
+                    command,
+                    cwd=cwd,
+                    env=launch_environment(os.environ),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=subprocess.DETACHED_PROCESS
+                    | subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+        except OSError:
+            raise ComfyError("boot_failed") from None
+        COMFY_DIRECT_PROCESS = process
+    deadline = time.monotonic() + (300 if process is not None else 20)
+    while True:
+        if comfy_queue() is not None:
+            return
+        if process is not None and process.poll() is not None:
+            raise ComfyError("boot_failed")
+        if time.monotonic() >= deadline:
+            if process is not None:
+                stop_direct_comfy()
+            raise ComfyError("launch_timeout")
+        time.sleep(1)
+
+
+def stop_direct_comfy():
+    if COMFY_DIRECT_PROCESS is None or COMFY_DIRECT_PROCESS.poll() is not None:
+        return False
+    COMFY_DIRECT_PROCESS.terminate()
+    try:
+        COMFY_DIRECT_PROCESS.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        raise ComfyError("stop_failed") from None
+    return True
 
 
 def stop_comfy():
     """使用者按關機：先停背景啟動的，不是的話就停 8188 上的 ComfyUI（例如在終端機開的）。"""
+    if stop_direct_comfy() and comfy_queue() is None:
+        logging.info("Stopped ComfyUI")
+        return
     envelope = comfy("--json", "stop")
     if comfy_queue() is not None:
         envelope = comfy("--json", "stop", "--port", COMFY_PORT)
@@ -431,6 +504,9 @@ class IdleTimer:
             self.extend()
         elif time.monotonic() >= self.deadline:
             self.deadline = None
+            if stop_direct_comfy():
+                logging.info("Stopped idle ComfyUI")
+                return
             envelope = comfy("--json", "stop")
             if envelope["ok"]:
                 logging.info("Stopped idle ComfyUI")
@@ -3251,9 +3327,57 @@ class Bot:
                 self.edit(panel, text, keyboard)
                 self.status_text = text
 
+    def launch_entry(self):
+        return button(self.tr("launch_title"), f"launch:{self.chat_id:x}:menu")
+
+    def launch_view(self, error=None):
+        try:
+            selected = load_profile(COMFY_PROFILE)
+        except LaunchError as problem:
+            selected = None
+            error = error or str(problem)
+        choices = host_profiles(platform.system(), platform.machine())
+        title = self.tr("launch_help")
+        if selected not in choices and selected is not None:
+            error = error or "launch_profile_mismatch"
+        if error:
+            title = self.tr(error) + "\n\n" + title
+        keyboard = rows(
+            [
+                button(
+                    self.tr(PROFILE_LABELS[value]),
+                    f"launch:{self.chat_id:x}:{value}",
+                    value == selected,
+                )
+                for value in choices
+            ],
+            2,
+        )
+        keyboard.append([button(self.tr("power_on"), "power:on")])
+        return title, keyboard
+
+    def handle_launch_profile(self, query, data):
+        scope, _, value = data.partition(":")
+        if scope != f"{self.chat_id:x}" or not self.tuning.own_message(
+            query["message"]
+        ):
+            return
+        if not self.is_admin(query["from"].get("id")):
+            return
+        error = None
+        if value in host_profiles(platform.system(), platform.machine()):
+            try:
+                save_profile(COMFY_PROFILE, value)
+            except OSError:
+                error = "launch_save_failed"
+        elif value != "menu":
+            return
+        self.edit(query["message"]["message_id"], *self.launch_view(error))
+
     def boot(self):
         try:
             ensure_comfy()
+            self.send_room(STATUS, {"text": self.tr("launch_ready")})
         except ComfyError as error:
             self.send_room(STATUS, {"text": self.tr(str(error))})
         except Exception as error:  # 執行緒內的例外不記錄就會消失
@@ -3462,9 +3586,12 @@ class Bot:
         if text and self.tuning.handle_input(message, text, reply):
             return
         if command == "/start" and self.initialized:
+            fields = {"text": self.tr("already_started")}
+            if not message.get("sender_chat") and self.is_admin(user_id):
+                fields["reply_markup"] = {"inline_keyboard": [[self.launch_entry()]]}
             request_json(
                 f"{self.api}/sendMessage",
-                {**reply, "text": self.tr("already_started")},
+                {**reply, **fields},
             )
             return
         room = self.room_of(message)
@@ -3545,6 +3672,8 @@ class Bot:
                         )
                         return
                     heading, keyboard = self.language_view()
+                    if not message.get("sender_chat") and self.is_admin(user_id):
+                        keyboard.append([self.launch_entry()])
                     fields = {
                         "text": heading,
                         "reply_markup": {"inline_keyboard": keyboard},
@@ -3632,6 +3761,9 @@ class Bot:
         if action == "t":
             self.handle_topic_callback(query, value)
             return
+        if action == "launch":
+            self.handle_launch_profile(query, value)
+            return
         changes_settings = action in (
             "ask",
             "model",
@@ -3674,6 +3806,8 @@ class Bot:
             else:
                 _, keyboard = self.language_view()
                 heading = self.tr("help")
+                if self.is_admin(query["from"].get("id")):
+                    keyboard.append([self.launch_entry()])
             self.edit(
                 message["message_id"],
                 self.tr("language_saved") + "\n\n" + heading,
