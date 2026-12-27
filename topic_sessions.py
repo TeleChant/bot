@@ -30,6 +30,11 @@ def forum_link(chat_id, thread_id):
         return f"https://t.me/c/{group}/{thread_id}"
 
 
+def forum_message_link(chat_id, thread_id, message_id):
+    if positive_id(message_id) and (topic := forum_link(chat_id, thread_id)):
+        return f"{topic}/{message_id}?single"
+
+
 def telegram_error(error):
     try:
         payload = json.load(error)
@@ -51,7 +56,7 @@ class TopicSession:
     source: int
     workspace: int
     owner: int
-    command: int
+    command: int | None
     state: str = "opening"
     panel: int | None = None
     entry: int | None = None
@@ -63,12 +68,28 @@ class TopicSession:
     workspace_retry: float = 0
     return_retry: float = 0
     purge_after: float = 0
+    source_image: int | None = None
+    trigger: str | None = None
+    submitted: bool = False
 
     def valid(self):
         return (
             all(
                 positive_id(value)
-                for value in (self.source, self.workspace, self.owner, self.command)
+                for value in (self.source, self.workspace, self.owner)
+            )
+            and (
+                (
+                    positive_id(self.command)
+                    and self.source_image is None
+                    and self.trigger is None
+                )
+                or (
+                    self.command is None
+                    and positive_id(self.source_image)
+                    and isinstance(self.trigger, str)
+                    and bool(self.trigger)
+                )
             )
             and self.source != self.workspace
             and self.state in STATES
@@ -76,10 +97,18 @@ class TopicSession:
                 value is None or positive_id(value)
                 for value in (self.panel, self.entry)
             )
-            and self.panel != self.command
-            and (self.entry is None or self.entry not in (self.panel, self.command))
+            and (
+                self.panel is None
+                or self.panel not in (self.command, self.source_image)
+            )
+            and (
+                self.entry is None
+                or self.entry not in (self.panel, self.command, self.source_image)
+            )
             and type(self.command_pending) is bool
+            and (not self.command_pending or positive_id(self.command))
             and type(self.workspace_deleted) is bool
+            and type(self.submitted) is bool
             and all(
                 type(value) in (int, float) and 0 <= value < 10**12
                 for value in (
@@ -129,6 +158,12 @@ class TopicSessions:
             if session.state == "opening":
                 session.state = "deleting"
                 session.command_pending = False
+            elif session.source_image is not None and session.state in (
+                "waiting",
+                "active",
+            ):
+                # Tune drafts are in memory; a restored workspace can only return.
+                session.state = "returning" if self.usable(session) else "deleting"
             self.sessions[session.workspace] = session
         return True
 
@@ -180,101 +215,150 @@ class TopicSessions:
             f"{self.api}/{method}", {"chat_id": self.chat_id, **fields}, timeout=5
         )["result"]
 
-    def has_permissions(self, bot_id):
-        try:
-            member = self.call("getChatMember", user_id=bot_id)
-            return member["status"] == "creator" or (
-                member["status"] == "administrator"
-                and member.get("can_manage_topics") is True
-                and member.get("can_delete_messages") is True
-            )
-        except SEND_ERRORS as error:
-            logging.warning(
-                "Could not verify temporary Topic permissions (%s)",
-                type(error).__name__,
-            )
-            return False
-
     def open(self, source, owner, command, bot_id, panel_fields):
-        """Return False to preserve the previous in-place settings entry as a fallback."""
-        if (
-            not self.available
-            or not forum_link(self.chat_id, source)
-            or not positive_id(owner)
-        ):
-            return False
+        """Open a settings workspace, preserving the in-place fallback on failure."""
         if any(session.command == command for session in self.sessions.values()):
             return True
-        if not positive_id(bot_id) or not self.has_permissions(bot_id):
-            return False
-        session = None
+        opening = self.opening(
+            source,
+            owner,
+            bot_id,
+            lambda session: panel_fields(session.workspace),
+            command=command,
+        )
         try:
-            workspace = self.call(
-                "createForumTopic", name=self.tr("topic_session_name")
-            )["message_thread_id"]
-            if (
-                not positive_id(workspace)
-                or workspace == source
-                or workspace in self.sessions
-            ):
-                raise ValueError("Invalid temporary Topic ID")
-            session = TopicSession(source, workspace, owner, command)
-            self.sessions[workspace] = session
+            method, fields = next(opening)
+            while True:
+                method, fields = opening.send(self.call(method, **fields))
+        except StopIteration as result:
+            if result.value is None:
+                return False
+            self.opened(result.value)
+            return True
+        except SEND_ERRORS as error:
+            logging.warning(
+                "Could not open temporary settings Topic (%s)", type(error).__name__
+            )
+            return False
+        finally:
+            opening.close()
+
+    def opening(
+        self,
+        source,
+        owner,
+        bot_id,
+        panel_fields,
+        *,
+        command=None,
+        source_image=None,
+        trigger=None,
+    ):
+        """Yield one API operation at a time so callers can retry a rate-limited step."""
+        if (
+            not self.ready()
+            or not forum_link(self.chat_id, source)
+            or not positive_id(owner)
+            or not positive_id(bot_id)
+        ):
+            return None
+        member = yield "getChatMember", {"user_id": bot_id}
+        if member["status"] != "creator" and not (
+            member["status"] == "administrator"
+            and member.get("can_manage_topics") is True
+            and member.get("can_delete_messages") is True
+        ):
+            return None
+
+        tune = source_image is not None
+        topic = yield "createForumTopic", {
+            "name": self.tr("tune_session_name" if tune else "topic_session_name")
+        }
+        workspace = topic["message_thread_id"]
+        if (
+            not positive_id(workspace)
+            or workspace == source
+            or workspace in self.sessions
+        ):
+            raise ValueError("Invalid temporary Topic ID")
+        session = TopicSession(
+            source,
+            workspace,
+            owner,
+            command,
+            source_image=source_image,
+            trigger=trigger,
+        )
+        if not session.valid():
+            raise ValueError("Invalid temporary Topic route")
+        self.sessions[workspace] = session
+        complete = False
+        try:
             if not self.save():
                 raise OSError("Could not persist temporary Topic")
-            panel = self.call(
-                "sendMessage", message_thread_id=workspace, **panel_fields(workspace)
-            )["message_id"]
-            if not positive_id(panel):
-                raise ValueError("Invalid settings panel ID")
+            sent = yield "sendMessage", {
+                "message_thread_id": workspace,
+                **panel_fields(session),
+            }
+            panel = sent["message_id"]
+            if not positive_id(panel) or panel in (command, source_image):
+                raise ValueError("Invalid panel ID")
             session.panel = panel
             if not self.save():
-                raise OSError("Could not persist settings panel")
-            entry = self.call(
-                "sendMessage",
-                message_thread_id=source,
-                reply_parameters={"message_id": command},
-                text=self.tr("topic_session_entry"),
-                reply_markup={
+                raise OSError("Could not persist panel")
+
+            entry_fields = {
+                "message_thread_id": source,
+                "text": self.tr(
+                    "tune_session_entry" if tune else "topic_session_entry"
+                ),
+                "reply_markup": {
                     "inline_keyboard": [
                         [
                             {
-                                "text": self.tr("topic_session_enter"),
+                                "text": self.tr(
+                                    "tune_session_enter"
+                                    if tune
+                                    else "topic_session_enter"
+                                ),
                                 "url": forum_link(self.chat_id, workspace),
                             }
                         ]
                     ]
                 },
-            )["message_id"]
-            if not positive_id(entry) or entry in (command, panel):
-                raise ValueError("Invalid settings entry ID")
+            }
+            if command is not None:
+                entry_fields["reply_parameters"] = {"message_id": command}
+            sent = yield "sendMessage", entry_fields
+            entry = sent["message_id"]
+            if not positive_id(entry) or entry in (command, panel, source_image):
+                raise ValueError("Invalid entry ID")
             session.entry = entry
             session.state = "waiting"
             session.deadline = time.time() + START_WINDOW
-            session.command_pending = True
+            session.command_pending = command is not None
             if not self.save():
-                raise OSError("Could not persist settings entry")
-        except SEND_ERRORS as error:
-            logging.warning(
-                "Could not open temporary settings Topic (%s)", type(error).__name__
-            )
-            if session is not None:
+                raise OSError("Could not persist entry")
+            complete = True
+            return session
+        finally:
+            if not complete:
                 session.command_pending = False
                 session.state = "deleting"
                 self.save()
                 self.tick_session(session, time.time())
-            return False
 
+    def opened(self, session):
         self.tick_session(session, time.time())
         for previous in tuple(self.sessions.values()):
             if (
                 previous is not session
-                and previous.source == source
-                and previous.owner == owner
+                and previous.source == session.source
+                and previous.owner == session.owner
+                and previous.source_image == session.source_image
                 and previous.state in ("waiting", "active")
             ):
                 self.close(previous)
-        return True
 
     def usable(self, session):
         return session.state in ("waiting", "active") and session.deadline > time.time()
@@ -294,13 +378,13 @@ class TopicSessions:
             return self.usable(session)
         return True
 
-    def close(self, session):
+    def close(self, session, *, submitted=False):
         if not self.usable(session):
             return False
         previous = session.state
-        session.state = "returning"
+        session.state, session.submitted = "returning", submitted
         if not self.save():
-            session.state = previous
+            session.state, session.submitted = previous, False
             return False
         self.tick_session(session, time.time())
         return True
@@ -328,8 +412,11 @@ class TopicSessions:
         return RETRY_DELAY
 
     def show_return(self, session):
+        note = "topic_session_closed"
+        if session.source_image is not None:
+            note = "tune_submitted" if session.submitted else "tune_cancelled"
         fields = {
-            "text": self.tr("topic_session_closed"),
+            "text": self.tr(note),
             "reply_markup": {
                 "inline_keyboard": [
                     [
