@@ -122,9 +122,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.click(f"ask:{field}", user=user)
         group = self.groups[self.first_chat]
         return next(
-            key
-            for key, (_, owner, _, _, _) in group.topic_inputs.items()
-            if owner == user
+            key for key, (_, owner, *_) in group.topic_inputs.items() if owner == user
         )
 
     def press_topic_button(self, chat, thread, fields, action, *, user=admin):

@@ -1,0 +1,524 @@
+import io
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
+from urllib.error import HTTPError
+from unittest.mock import patch
+
+import bot
+import topic_sessions
+
+
+class TemporaryTopicTest(unittest.TestCase):
+    api = "https://telegram.test/bot"
+    chat, other_chat = -1000000123456, -1000000123457
+    source, other_source = 42, 43
+    bot_id, alice, bob, member = 999, 8, 9, 10
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        work = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(bot, "WORKFLOW", work))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        self.clock = stack.enter_context(
+            patch.object(topic_sessions.time, "time", return_value=5000)
+        )
+        self.network = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.messages = {}
+        self.events = []
+        self.next_message = 110
+        self.next_topic = {self.chat: 401, self.other_chat: 401}
+        self.manage = self.delete = True
+        self.failures = {}
+        self.groups = {
+            chat: self.open_group(chat) for chat in (self.chat, self.other_chat)
+        }
+        for group in self.groups.values():
+            group.initialized = True
+            group.rooms = {bot.SETTINGS: {"thread": 17}, bot.NEGATIVE: {"thread": 18}}
+            group.default_negative = "ordinary negative"
+            group.forced_prompts = {"negative": "private group negative"}
+            group.save_rooms()
+
+    def open_group(self, chat):
+        return bot.Bot(self.api, chat, None, None, SimpleQueue())
+
+    def request(self, url, fields=None, **kwargs):
+        method = url.rpartition("/")[2]
+        self.events.append((method, fields))
+        failures = self.failures.get(method, [])
+        if failures and (error := failures.pop(0)) is not None:
+            raise error
+        if method == "getChatMember":
+            if fields["user_id"] == self.bot_id:
+                return {
+                    "result": {
+                        "status": "administrator",
+                        "can_manage_topics": self.manage,
+                        "can_delete_messages": self.delete,
+                    }
+                }
+            return {
+                "result": {
+                    "status": (
+                        "administrator"
+                        if fields["user_id"] in (self.alice, self.bob)
+                        else "member"
+                    )
+                }
+            }
+        if method == "createForumTopic":
+            chat = fields["chat_id"]
+            value = self.next_topic[chat]
+            self.next_topic[chat] += 1
+            return {"result": {"message_thread_id": value}}
+        if method == "sendMessage":
+            self.next_message += 1
+            message = self.make_message(
+                fields["chat_id"],
+                fields["message_thread_id"],
+                self.bot_id,
+                self.next_message,
+            )
+            message["text"] = fields["text"]
+            if "reply_markup" in fields:
+                message["reply_markup"] = fields["reply_markup"]
+            self.messages[(fields["chat_id"], self.next_message)] = message
+            return {"result": {"message_id": self.next_message}}
+        if method == "editMessageText":
+            key = fields["chat_id"], fields["message_id"]
+            self.messages[key] = {
+                **self.messages[key],
+                "text": fields["text"],
+                "reply_markup": fields["reply_markup"],
+            }
+        return {"result": True}
+
+    def make_message(self, chat, thread, user, message_id):
+        return {
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "message_thread_id": thread,
+            "from": {"id": user, "is_bot": user == self.bot_id},
+            "message_id": message_id,
+        }
+
+    def update(self, **event):
+        return bot.handle_update(
+            event, self.groups, self.open_group, self.api, "TheBot", self.bot_id
+        )
+
+    def say(
+        self,
+        text,
+        *,
+        chat=chat,
+        thread=source,
+        user=alice,
+        prompt=None,
+        message_id=None,
+    ):
+        if message_id is None:
+            self.next_message += 1
+            message_id = self.next_message
+        message = self.make_message(chat, thread, user, message_id)
+        message["text"] = text
+        if prompt is not None:
+            message["reply_to_message"] = self.messages[chat, prompt]
+        self.update(message=message)
+        return message_id
+
+    def start(self, *, chat=chat, thread=source, user=alice, command="/topic_settings"):
+        message_id = self.say(command, chat=chat, thread=thread, user=user)
+        return next(
+            s
+            for s in self.groups[chat].topic_sessions.sessions.values()
+            if s.command == message_id
+        )
+
+    def button(self, session, action, *, chat=chat, user=alice, panel=None):
+        if panel is None:
+            panel = self.messages[chat, session.panel]
+        scope = f":{session.workspace:x}:"
+        value = next(
+            data
+            for row in panel["reply_markup"]["inline_keyboard"]
+            for entry in row
+            if scope + action in (data := entry.get("callback_data", ""))
+        )
+        self.update(
+            callback_query={
+                "id": "press",
+                "from": {"id": user},
+                "message": panel,
+                "data": value,
+            }
+        )
+
+    def deletes(self, method="deleteMessage"):
+        return [fields for event, fields in self.events if event == method]
+
+    def error(self, code, description="", retry=None):
+        body = {"description": description}
+        if retry is not None:
+            body["parameters"] = {"retry_after": retry}
+        return HTTPError(
+            self.api, code, description, {}, io.BytesIO(json.dumps(body).encode())
+        )
+
+    def test_addressed_open_orders_deliveries_and_first_valid_action(self):
+        self.say("/topic_settings@OtherBot")
+        self.assertEqual(self.events, [])
+        session = self.start(command="/topic_settings@THEBOT")
+        original_entry = session.entry
+        self.assertEqual(
+            [method for method, _ in self.events],
+            [
+                "getChatMember",
+                "createForumTopic",
+                "sendMessage",
+                "sendMessage",
+                "deleteMessage",
+            ],
+        )
+        panel, jump = self.events[2][1], self.events[3][1]
+        self.assertEqual(panel["message_thread_id"], session.workspace)
+        self.assertEqual(jump["message_thread_id"], self.source)
+        self.assertEqual(jump["reply_parameters"]["message_id"], session.command)
+        self.assertEqual(
+            jump["reply_markup"]["inline_keyboard"][0][0]["url"],
+            f"https://t.me/c/123456/{session.workspace}",
+        )
+        self.assertEqual(
+            self.deletes(), [{"chat_id": self.chat, "message_id": session.command}]
+        )
+
+        self.button(session, "menu:negative", user=self.bob)
+        self.assertEqual(session.state, "waiting")
+        self.button(session, "menu:negative")
+        self.assertEqual(session.state, "active")
+        self.assertEqual(
+            self.deletes()[-1], {"chat_id": self.chat, "message_id": original_entry}
+        )
+        fields = self.messages[self.chat, session.panel]
+        self.assertIn("ordinary negative", fields["text"])
+        self.assertNotIn("private group negative", str(fields))
+        self.assertIn("copy_text", str(fields))
+        self.clock.return_value += 301
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(self.deletes("deleteForumTopic"), [])
+
+    def test_waiting_expiry_and_close_grace_with_queued_updates(self):
+        opened = self.start(user=self.alice)
+        use = self.start(user=self.bob)
+        self.button(use, "menu:negative", user=self.bob)
+        self.clock.return_value += 299
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(self.deletes("deleteForumTopic"), [])
+        self.clock.return_value += 1
+        self.button(opened, "menu:negative")  # expired even before the next sweep
+        self.assertEqual(opened.state, "waiting")
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic"),
+            [{"chat_id": self.chat, "message_thread_id": opened.workspace}],
+        )
+        self.assertEqual(use.state, "active")
+        self.say("queued on a deleted Topic", thread=opened.workspace)
+
+        stale = self.messages[self.chat, use.panel]
+        self.button(use, "close:", user=self.bob)
+        self.assertEqual(use.state, "closing")
+        returned = self.messages[self.chat, use.panel]["reply_markup"][
+            "inline_keyboard"
+        ][0][0]
+        self.assertEqual(returned["url"], f"https://t.me/c/123456/{self.source}")
+        self.button(use, "clear:negative:", user=self.bob, panel=stale)
+        self.say(
+            "ordinary text that must never render", thread=use.workspace, user=self.bob
+        )
+        self.jobs.assert_not_called()
+        self.assertEqual(self.groups[self.chat].topic_overrides(self.source), {})
+        self.clock.return_value += 29
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(len(self.deletes("deleteForumTopic")), 1)
+        self.clock.return_value += 1
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic")[-1]["message_thread_id"], use.workspace
+        )
+
+    def test_two_people_two_groups_and_queued_generation_keep_their_scopes(self):
+        self.say("owl")
+        queued = self.jobs.call_args.args[2]
+        before = bot.get_widget(bot.find_node(queued, "KSampler"), "steps")
+        self.jobs.reset_mock()
+        a = self.start()
+        b = self.start(user=self.bob)
+        other = self.start(chat=self.other_chat)
+        self.assertEqual(a.workspace, other.workspace)
+        a_panel = self.messages[self.chat, a.panel]
+        crossed = {
+            **a_panel,
+            "chat": self.messages[self.other_chat, other.panel]["chat"],
+        }
+        self.button(a, "ask:Steps", chat=self.other_chat, panel=crossed)
+        self.assertEqual(other.state, "waiting")
+        self.button(a, "ask:Steps")
+        a_prompt = self.next_message
+        self.button(b, "menu:negative", user=self.bob)
+        self.button(b, "ask:negative", user=self.bob)
+        b_prompt = self.next_message
+        self.say("26", thread=b.workspace, user=self.bob, prompt=a_prompt)
+        self.say("28", thread=self.source, user=self.alice, prompt=a_prompt)
+        self.assertEqual(self.groups[self.chat].topic_overrides(self.source), {})
+        self.say("photo prompt in temporary Topic", thread=b.workspace)
+        self.say("haze", thread=b.workspace, user=self.bob, prompt=b_prompt)
+        self.say("39", thread=a.workspace, prompt=a_prompt)
+        self.assertEqual(
+            self.groups[self.chat].topic_overrides(self.source),
+            {"negative": "haze", "steps": 39},
+        )
+        self.assertEqual(self.groups[self.chat].topic_overrides(a.workspace), {})
+        self.assertEqual(self.groups[self.other_chat].topic_overrides(self.source), {})
+        self.assertEqual(
+            bot.get_widget(bot.find_node(queued, "KSampler"), "steps"), before
+        )
+        self.jobs.assert_not_called()
+        self.say("new owl")
+        self.assertEqual(
+            bot.get_widget(
+                bot.find_node(self.jobs.call_args.args[2], "KSampler"), "steps"
+            ),
+            39,
+        )
+
+    def test_member_can_open_and_close_without_becoming_an_admin(self):
+        session = self.start(user=self.member)
+        self.button(session, "ask:Steps", user=self.member)
+        self.assertEqual(session.state, "waiting")
+        self.button(session, "menu:negative", user=self.member)
+        self.assertEqual(session.state, "active")
+        self.button(session, "clear:negative:", user=self.member)
+        self.assertEqual(self.groups[self.chat].topic_overrides(self.source), {})
+        self.button(session, "close:", user=self.member)
+        self.assertEqual(session.state, "closing")
+
+    def test_workspace_routes_neither_generation_tagging_nor_chat_commands(self):
+        group = self.groups[self.chat]
+        group.chat_only_topics.add(self.other_source)
+        group.save_rooms()
+        original = group.rooms_file.read_bytes()
+        session = self.start()
+        before = len(self.events)
+        with (
+            patch.object(bot, "TAG_WORKFLOW", bot.WORKFLOW),
+            patch.object(group, "handle_image") as image_action,
+            patch.object(
+                group, "handle_chat_mode", wraps=group.handle_chat_mode
+            ) as chat_mode,
+        ):
+            for text in (
+                "a cat",
+                "/chat_on@TheBot",
+                "/chat_off",
+                "/topic_settings",
+                "/start",
+            ):
+                self.say(text, thread=session.workspace)
+            photo = self.make_message(self.chat, session.workspace, self.alice, 701)
+            self.update(message={**photo, "photo": [{"file_id": "image"}]})
+            self.update(
+                message={
+                    **photo,
+                    "document": {"file_id": "image", "mime_type": "image/png"},
+                }
+            )
+            for action in ("again", "again4", "hires", "original"):
+                data = action + ":output.png"
+                self.update(
+                    callback_query={
+                        "id": "image",
+                        "from": {"id": self.alice},
+                        "data": data,
+                        "message": {
+                            **photo,
+                            "reply_markup": {
+                                "inline_keyboard": [[{"callback_data": data}]]
+                            },
+                        },
+                    }
+                )
+            image_action.assert_not_called()
+            chat_mode.assert_not_called()
+        self.jobs.assert_not_called()
+        self.assertEqual(group.chat_only_topics, {self.other_source})
+        self.assertEqual(group.rooms_file.read_bytes(), original)
+        self.assertEqual(session.state, "waiting")
+        self.assertTrue(
+            all(method == "answerCallbackQuery" for method, _ in self.events[before:])
+        )
+
+    def test_repeat_replaces_only_successful_new_same_owner_and_source(self):
+        first = self.start()
+        self.say("/topic_settings", message_id=first.command)
+        self.assertEqual(len(self.groups[self.chat].topic_sessions.sessions), 1)
+        other_source = self.start(thread=self.other_source)
+        other_user = self.start(user=self.bob)
+        self.failures["sendMessage"] = [self.error(500)]
+        failed_command = self.say("/topic_settings")
+        self.assertNotIn(
+            failed_command, [fields["message_id"] for fields in self.deletes()]
+        )
+        self.assertEqual(first.state, "waiting")
+        replacement = self.start()
+        self.assertEqual(replacement.state, "waiting")
+        self.assertEqual(first.state, "closing")
+        self.assertEqual(other_source.state, "waiting")
+        self.assertEqual(other_user.state, "waiting")
+
+    def test_missing_permissions_or_failed_delivery_falls_back_without_deleting_command(
+        self,
+    ):
+        for manage, delete in ((False, True), (True, False)):
+            self.manage, self.delete = manage, delete
+            self.events.clear()
+            command = self.say("/topic_settings")
+            self.assertEqual(
+                [method for method, _ in self.events[:2]],
+                ["getChatMember", "sendMessage"],
+            )
+            self.assertEqual(
+                self.events[1][1]["reply_parameters"]["message_id"], command
+            )
+            self.assertEqual(self.events[1][1]["message_thread_id"], self.source)
+            self.assertNotIn(
+                command, [fields["message_id"] for fields in self.deletes()]
+            )
+        self.manage, self.delete = True, True
+        self.failures["createForumTopic"] = [self.error(403)]
+        self.events.clear()
+        command = self.say("/topic_settings")
+        self.assertNotIn(command, [fields["message_id"] for fields in self.deletes()])
+        self.assertEqual(self.deletes("deleteForumTopic"), [])
+        self.failures["sendMessage"] = [None, self.error(503)]
+        self.events.clear()
+        command = self.say("/topic_settings")
+        self.assertNotIn(command, [fields["message_id"] for fields in self.deletes()])
+        self.assertEqual(len(self.deletes("deleteForumTopic")), 1)
+        last_send = next(
+            fields
+            for method, fields in reversed(self.events)
+            if method == "sendMessage"
+        )
+        self.assertEqual(last_send["reply_parameters"]["message_id"], command)
+
+    def test_restart_retries_only_recorded_deletions_and_preserves_active_session(self):
+        self.failures["deleteMessage"] = [self.error(429, retry=60)]
+        waiting = self.start()
+        active = self.start(user=self.bob)
+        self.button(active, "menu:negative", user=self.bob)
+        self.clock.return_value += 59
+        self.groups[self.chat] = self.open_group(self.chat)
+        registry = self.groups[self.chat].topic_sessions
+        self.events.clear()
+        registry.tick()
+        self.assertEqual(self.events, [])
+        self.clock.return_value += 1
+        registry.tick()
+        self.assertEqual(
+            self.deletes(), [{"chat_id": self.chat, "message_id": waiting.command}]
+        )
+        self.failures["deleteForumTopic"] = [self.error(502)]
+        self.clock.return_value += 240
+        registry.tick()
+        self.assertEqual(self.deletes()[-1]["message_id"], waiting.entry)
+        self.assertFalse(registry.sessions[waiting.workspace].workspace_deleted)
+        self.assertEqual(registry.sessions[active.workspace].state, "active")
+        self.groups[self.chat] = self.open_group(self.chat)
+        registry = self.groups[self.chat].topic_sessions
+        self.clock.return_value += topic_sessions.RETRY_DELAY
+        registry.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic")[-1]["message_thread_id"], waiting.workspace
+        )
+        self.assertTrue(registry.sessions[waiting.workspace].workspace_deleted)
+        self.assertEqual(registry.sessions[active.workspace].state, "active")
+        self.button(active, "clear:negative:", user=self.bob)
+        self.assertEqual(
+            self.groups[self.chat].topic_overrides(self.source)["negative"], ""
+        )
+
+    def test_restart_does_not_delete_command_when_opening_was_incomplete(self):
+        registry = self.groups[self.chat].topic_sessions
+        partial = topic_sessions.TopicSession(
+            self.source, 499, self.alice, 77, panel=78
+        )
+        registry.sessions[partial.workspace] = partial
+        self.assertTrue(registry.save())
+        self.groups[self.chat] = self.open_group(self.chat)
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(
+            self.deletes("deleteForumTopic"),
+            [{"chat_id": self.chat, "message_thread_id": 499}],
+        )
+
+    def test_return_link_retry_keeps_the_workspace_locked_until_grace_ends(self):
+        session = self.start()
+        self.button(session, "menu:negative")
+        stale = self.messages[self.chat, session.panel]
+        self.failures["editMessageText"] = [self.error(429, retry=60)]
+        self.button(session, "close:")
+        self.assertEqual(session.state, "returning")
+        self.button(session, "clear:negative:", panel=stale)
+        self.assertEqual(self.groups[self.chat].topic_overrides(self.source), {})
+        self.clock.return_value += 59
+        self.groups[self.chat] = self.open_group(self.chat)
+        registry = self.groups[self.chat].topic_sessions
+        registry.tick()
+        self.assertEqual(registry.sessions[session.workspace].state, "returning")
+        self.assertEqual(self.deletes("deleteForumTopic"), [])
+        self.clock.return_value += 1
+        registry.tick()
+        self.assertEqual(registry.sessions[session.workspace].state, "closing")
+        self.assertEqual(self.deletes("deleteForumTopic"), [])
+        self.assertIn(
+            "url",
+            self.messages[self.chat, session.panel]["reply_markup"]["inline_keyboard"][
+                0
+            ][0],
+        )
+        self.clock.return_value += topic_sessions.RETURN_WINDOW
+        registry.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic")[-1]["message_thread_id"], session.workspace
+        )
+
+    def test_unwritable_ledger_keeps_user_command_and_removes_only_created_topic(self):
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            command = self.say("/topic_settings")
+        self.assertNotIn(command, [fields["message_id"] for fields in self.deletes()])
+        self.assertEqual(
+            self.deletes("deleteForumTopic"),
+            [{"chat_id": self.chat, "message_thread_id": 401}],
+        )
+        fallback = next(
+            fields
+            for method, fields in reversed(self.events)
+            if method == "sendMessage"
+        )
+        self.assertEqual(fallback["message_thread_id"], self.source)
+        self.assertEqual(fallback["reply_parameters"]["message_id"], command)
+
+
+if __name__ == "__main__":
+    unittest.main()

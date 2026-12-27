@@ -25,6 +25,7 @@ from zlib import crc32
 from dotenv import load_dotenv
 from PIL import Image
 
+from topic_sessions import TopicSessions, positive_id
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
 
 DIRECTORY = Path(__file__).resolve().parent
@@ -1217,6 +1218,14 @@ class Bot:
         self.topic_settings = saved.get("topic_settings") or {}
         self.topic_inputs = {}
         self.topic_panels = {}
+        self.bot_id = None
+        self.topic_sessions = TopicSessions(
+            api,
+            chat_id,
+            ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
+            lambda *args, **kwargs: request_json(*args, **kwargs),
+            self.tr,
+        )
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1501,6 +1510,7 @@ class Bot:
             type(thread_id) is int
             and thread_id > 1
             and thread_id not in self.chat_only_topics
+            and thread_id not in self.topic_sessions.sessions
             and all(room["thread"] != thread_id for room in self.rooms.values())
         )
 
@@ -1546,7 +1556,7 @@ class Bot:
     def settings_view(self, page="main"):
         return settings_view(self.tr, self.generation_workflow(), page)
 
-    def topic_settings_view(self, thread_id, page="main"):
+    def topic_settings_view(self, thread_id, page="main", *, workspace=None):
         if page == "inherit":
             settings = self.topic_overrides(thread_id)
             keyboard = [
@@ -1590,7 +1600,11 @@ class Bot:
                         [button(self.tr("topic_inherit"), "menu:inherit")],
                     )
                 )
-        scope = f"t:{self.chat_id:x}:{thread_id:x}:"
+        if workspace is not None:
+            keyboard.append([button(self.tr("topic_session_close"), "close:")])
+            scope = f"s:{self.chat_id:x}:{workspace:x}:"
+        else:
+            scope = f"t:{self.chat_id:x}:{thread_id:x}:"
         for row in keyboard:
             for entry in row:
                 if (data := entry.get("callback_data")) is None:
@@ -1642,6 +1656,24 @@ class Bot:
             )
             return
 
+        sender = message.get("from") or {}
+        user_id = sender.get("id")
+        if (
+            self.bot_id is not None
+            and not message.get("sender_chat")
+            and not sender.get("is_bot")
+            and positive_id(user_id)
+            and self.topic_sessions.open(
+                thread_id,
+                user_id,
+                message["message_id"],
+                self.bot_id,
+                lambda workspace: self.topic_settings_view(
+                    thread_id, workspace=workspace
+                ),
+            )
+        ):
+            return
         fields = self.topic_settings_view(thread_id)
         expires = time.monotonic() + TOPIC_PANEL_DELETE_WINDOW
         try:
@@ -1653,8 +1685,6 @@ class Bot:
             )
             return
 
-        sender = message.get("from") or {}
-        user_id = sender.get("id")
         if (
             message.get("sender_chat") is not None
             or sender.get("is_bot")
@@ -1690,10 +1720,7 @@ class Bot:
         label = TOPIC_FIELDS[field]
         return label if field in ("cfg", "steps") else self.tr(label)
 
-    def reply_topic_negative(self, message):
-        negative = self.get_default_negative(thread_id=message["message_thread_id"])
-        if len(negative) <= COPY_TEXT_LIMIT:
-            return
+    def reply_topic_negative(self, message, negative):
         reply = {
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
@@ -1744,23 +1771,51 @@ class Bot:
         self.topic_settings = topics
         return True
 
-    def handle_topic_callback(self, query, data):
+    def handle_topic_callback(self, query, data, session=None):
         message = query["message"]
-        thread_id = message.get("message_thread_id")
-        if not self.is_generation_topic(thread_id):
+        user = query["from"]
+        user_id = user.get("id")
+        if session is not None and (
+            session.owner != user_id
+            or session.panel != message["message_id"]
+            or not self.topic_sessions.usable(session)
+        ):
             return
-        scope = f"{self.chat_id:x}:{thread_id:x}:"
+        thread_id = (
+            session.source if session is not None else message.get("message_thread_id")
+        )
+        if type(thread_id) is not int:
+            return
+        workspace = session.workspace if session is not None else None
+        view_thread = thread_id if workspace is None else workspace
+        scope = f"{self.chat_id:x}:{view_thread:x}:"
         if not data.startswith(scope):
             return
         action, _, value = data.removeprefix(scope).partition(":")
-        user = query["from"]
-        user_id = user.get("id")
         page = "main"
         note = ""
+        if action == "close" and session is not None:
+            if self.topic_sessions.close(session):
+                self.topic_inputs = {
+                    key: pending
+                    for key, pending in self.topic_inputs.items()
+                    if pending[4] != session.panel
+                }
+            return
+        if not self.is_generation_topic(thread_id):
+            return
+
+        def started():
+            return session is None or self.topic_sessions.begin(session)
+
         if action == "menu":
+            if not started():
+                return
             page = value
         elif action == "negative" and value == "show":
-            self.reply_topic_negative(message)
+            negative = self.get_default_negative(thread_id=thread_id)
+            if len(negative) > COPY_TEXT_LIMIT and started():
+                self.reply_topic_negative(message, negative)
             return
         elif not self.is_admin(user_id):
             return
@@ -1777,6 +1832,8 @@ class Bot:
                     hint=hint,
                 )
             else:
+                return
+            if not started():
                 return
             if username := user.get("username"):
                 mention = html.escape(f"@{username}")
@@ -1803,6 +1860,7 @@ class Bot:
                 field,
                 self.topic_version(thread_id, field),
                 message["message_id"],
+                message["message_thread_id"],
             )
             return
         else:
@@ -1817,7 +1875,9 @@ class Bot:
                 if version != self.topic_version(thread_id, field):
                     if page == "main" and action == "inherit":
                         page = "inherit"
-                    fields = self.topic_settings_view(thread_id, page)
+                    fields = self.topic_settings_view(
+                        thread_id, page, workspace=workspace
+                    )
                     self.edit(
                         message["message_id"],
                         self.tr("topic_settings_changed") + "\n\n" + fields["text"],
@@ -1834,7 +1894,9 @@ class Bot:
                 if name := checkpoints().get(value):
                     settings[field] = name
                 else:
-                    fields = self.topic_settings_view(thread_id, "model")
+                    fields = self.topic_settings_view(
+                        thread_id, "model", workspace=workspace
+                    )
                     self.edit(
                         message["message_id"],
                         fields["text"],
@@ -1853,16 +1915,18 @@ class Bot:
                 settings[field] = ""
             else:
                 return
+            if not started():
+                return
             if not self.save_topic_settings(thread_id, settings, field):
                 note = self.tr("settings_save_failed") + "\n\n"
-        fields = self.topic_settings_view(thread_id, page)
+        fields = self.topic_settings_view(thread_id, page, workspace=workspace)
         self.edit(
             message["message_id"],
             note + fields["text"],
             fields["reply_markup"]["inline_keyboard"],
         )
 
-    def handle_topic_input(self, message, text, reply):
+    def handle_topic_input(self, message, text, reply, session=None):
         original = message.get("reply_to_message", {})
         prompt_id = original.get("message_id")
         pending = self.topic_inputs.get(prompt_id)
@@ -1879,10 +1943,20 @@ class Bot:
                     {**reply, "text": self.tr("topic_settings_changed")},
                 )
             return bool(stale)
-        thread_id, user_id, field, version, panel_id = pending
+        thread_id, user_id, field, version, panel_id, destination = pending
         if (
             message.get("from", {}).get("id") != user_id
-            or message.get("message_thread_id") != thread_id
+            or message.get("message_thread_id") != destination
+            or (
+                session is not None
+                and (
+                    session.source != thread_id
+                    or session.owner != user_id
+                    or session.panel != panel_id
+                    or message.get("sender_chat")
+                    or not self.topic_sessions.usable(session)
+                )
+            )
             or not self.is_generation_topic(thread_id)
             or not self.is_message_admin(message)
         ):
@@ -1922,12 +1996,23 @@ class Bot:
         settings = {**self.topic_overrides(thread_id), field: value}
         if self.save_topic_settings(thread_id, settings, field):
             self.topic_inputs.pop(prompt_id)
-            if field == "negative":
-                card = self.topic_settings_view(thread_id, "negative")
+            if field == "negative" or session is not None:
+                page = "negative" if field == "negative" else "main"
+                card = self.topic_settings_view(
+                    thread_id,
+                    page,
+                    workspace=session.workspace if session is not None else None,
+                )
                 self.edit(
                     panel_id, card["text"], card["reply_markup"]["inline_keyboard"]
                 )
-                fields = {"text": self.tr("topic_negative_saved")}
+                fields = {
+                    "text": self.tr(
+                        "topic_negative_saved"
+                        if field == "negative"
+                        else "topic_session_saved"
+                    )
+                }
             else:
                 fields = self.topic_settings_view(thread_id)
         else:
@@ -2474,6 +2559,11 @@ class Bot:
         ):
             return
         action, _, value = data.partition(":")
+        session = self.topic_sessions.sessions.get(message.get("message_thread_id"))
+        if session is not None:
+            if action == "s":
+                self.handle_topic_callback(query, value, session)
+            return
         if action == "t":
             self.handle_topic_callback(query, value)
             return
@@ -2716,7 +2806,7 @@ class PrivatePromptSettings:
         return True
 
 
-def handle_update(update, groups, create_group, api, username):
+def handle_update(update, groups, create_group, api, username, bot_id=None):
     if "message" in update:
         message = update["message"]
         chat = message["chat"]
@@ -2750,7 +2840,17 @@ def handle_update(update, groups, create_group, api, username):
             group = create_group(chat_id)
         if not group.initialized and command != "/start":
             return
-        chat_only = message.get("message_thread_id") in group.chat_only_topics
+        group.bot_id = bot_id
+        thread_id = message.get("message_thread_id")
+        if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
+            if text and not command and group.topic_sessions.usable(session):
+                reply = {
+                    **target(message),
+                    "reply_parameters": {"message_id": message["message_id"]},
+                }
+                group.handle_topic_input(message, text, reply, session)
+            return False
+        chat_only = thread_id in group.chat_only_topics
         if command in ("/chat_on", "/chat_off"):
             mode = command.removeprefix("/chat_") if len(parts) == 1 else ""
             if mode == "off" or not chat_only:
@@ -2769,7 +2869,11 @@ def handle_update(update, groups, create_group, api, username):
             group = groups.get(message["chat"]["id"])
             if group is None or not group.initialized:
                 return
-            if message.get("message_thread_id") in group.chat_only_topics or (
+            thread_id = message.get("message_thread_id")
+            if thread_id in group.topic_sessions.sessions:
+                group.handle_callback(query)
+                return False
+            if thread_id in group.chat_only_topics or (
                 message.get("date") == 0 and group.chat_only_topics
             ):
                 return
@@ -2836,6 +2940,9 @@ def main():
             logging.info("Bot stopped")
             return
         try:
+            if online:
+                for group in groups.values():
+                    group.topic_sessions.tick()
             idle.check()
             if online:
                 for group in groups.values():
@@ -2867,7 +2974,13 @@ def main():
                 f"{api}/getUpdates",
                 {
                     "offset": offset,
-                    "timeout": 25,
+                    "timeout": min(
+                        (
+                            group.topic_sessions.poll_timeout()
+                            for group in groups.values()
+                        ),
+                        default=25,
+                    ),
                     "allowed_updates": ["message", "callback_query"],
                 },
                 timeout=35,
@@ -2889,7 +3002,12 @@ def main():
         for update in updates:
             try:
                 if not private_prompts.handle_update(update) and handle_update(
-                    update, groups, create_group, api, profile["username"]
+                    update,
+                    groups,
+                    create_group,
+                    api,
+                    profile["username"],
+                    profile["id"],
                 ):
                     idle.extend()
             except HTTPError as error:
