@@ -6,7 +6,7 @@
   "start_command": "开始并选择语言",
   "settings_command": "打开设置",
   "help_command": "显示使用说明",
-  "help": "在自己创建的话题中发送提示词，Bot 会在同一话题回复图片。发送图片可获取提示词。\n照片下方可再生成、高清重绘或获取原图。用进度消息上的按钮可取消任务。\n\n/settings 可调整模型、采样器、分辨率和语言。\nbot status（群组为 General）显示 ComfyUI 状态并提供启停按钮。\nnegative 可编辑负面提示词，wd tagger 可调整标签阈值。",
+  "help": "在自己创建的话题中发送提示词，Bot 会在同一话题回复图片。发送图片可获取提示词。\n照片下方可再生成、高清重绘或获取原图。用进度消息上的按钮可取消任务。\n\n/settings 可调整模型、采样器、分辨率和语言。\nbot status（General）显示 ComfyUI 状态并提供启停按钮。\nnegative 可编辑负面提示词，wd tagger 可调整标签阈值。",
   "back": "« 返回",
   "previous": "◀ 上一页",
   "next": "下一页 ▶",

@@ -6,7 +6,7 @@
   "start_command": "開始並選擇語言",
   "settings_command": "開啟設定",
   "help_command": "顯示操作說明",
-  "help": "在自己建立的話題傳提示詞，Bot 會在同一話題回覆圖片。傳圖片可取得提示詞。\n照片下方可再生圖、高清重繪或取得原圖。用進度訊息上的按鈕可取消工作。\n\n/settings 可調整模型、取樣器、解析度與語言。\nbot status（群組為 General）顯示 ComfyUI 狀態並提供開關。\nnegative 可編輯負向提示詞，wd tagger 可調整標籤門檻。",
+  "help": "在自己建立的話題傳提示詞，Bot 會在同一話題回覆圖片。傳圖片可取得提示詞。\n照片下方可再生圖、高清重繪或取得原圖。用進度訊息上的按鈕可取消工作。\n\n/settings 可調整模型、取樣器、解析度與語言。\nbot status（General）顯示 ComfyUI 狀態並提供開關。\nnegative 可編輯負向提示詞，wd tagger 可調整標籤門檻。",
   "back": "« 返回",
   "previous": "◀ 上一頁",
   "next": "下一頁 ▶",

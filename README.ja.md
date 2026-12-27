@@ -6,7 +6,7 @@ Telegram からローカルの ComfyUI で画像を生成できます。トピ�
 
 - チェックポイント、サンプラー、ステップ数、CFG、解像度、拡大倍率を Telegram から変更できます。
 - ジョブのキャンセル、別シードでの追加生成、元の PNG の取得に対応しています。
-- 個別チャットやトピックを有効にしたグループで使えます。操作できるのは指定した Telegram アカウントだけです。
+- トピックを有効にした Telegram グループで使えます。操作できるのは指定したアカウントだけです。
 
 ## クイックスタート
 
@@ -25,13 +25,13 @@ pip の入っていない uv 環境では、環境を有効にした状態で `u
 python bot.py
 ```
 
-Telegram で `/start` を送信して言語を選び、`/settings` でインストール済みのチェックポイントを指定します。Bot とのチャットでトピックを作り、そのトピックにプロンプトを送信してください。グループで使う場合はトピックを有効にして Bot にトピック管理権限を付与し、グループ内で `/start` を送信します。
+Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。指定したアカウントから General に `/start@YourBotUsername` を送信し、言語を選びます。`/settings` でインストール済みのチェックポイントを指定してから、グループにトピックを作成し、プロンプトを送信してください。
 
 ## ワークフロー
 
 初回起動時に[サンプルワークフロー](examples/text-to-image.json)が `workflow.local.json` にコピーされます。初期解像度は 1024 × 1024 です。`COMFY_WORKFLOW` には編集可能な ComfyUI ワークフロー JSON を指定できます。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。Telegram での設定変更は指定したワークフローファイルに保存されます。
 
-TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。返信画像は Telegram に送信されます。
+TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。起動オプションは `COMFY_LAUNCH_ARGS` で指定できます。返信画像は Telegram に送信されます。
 
 `COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。画像タグ付けはオプションで、対応する `WDTagger` ノードと `COMFY_TAG_WORKFLOW` に指定したワークフローが必要です。
 

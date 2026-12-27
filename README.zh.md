@@ -6,7 +6,7 @@
 
 - 直接在 Telegram 調整模型、取樣器、步數、CFG、解析度與放大倍率。
 - 可取消工作、再生幾張變化圖，或下載原尺寸 PNG。
-- 支援私訊與啟用話題的群組。只有指定的 Telegram 帳號能操控 Bot。
+- 在啟用話題的 Telegram 群組使用。只有指定的帳號能操作 Bot。
 
 ## 快速開始
 
@@ -25,13 +25,13 @@ cp .env.example .env
 python bot.py
 ```
 
-在 Telegram 傳送 `/start` 並選擇語言，再用 `/settings` 選擇已安裝的模型。在 Bot 對話建立一個話題，將提示詞傳到該話題。若要在群組使用，先啟用話題並給 Bot 管理話題的權限，再於群組傳送 `/start`。
+在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。用指定帳號在 General 傳送 `/start@YourBotUsername` 並選擇語言。用 `/settings` 選擇已安裝的模型，再建立一個群組話題並傳送提示詞。
 
 ## 工作流
 
 首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image.json)複製成 `workflow.local.json`，預設解析度為 1024 × 1024。可透過 `COMFY_WORKFLOW` 指定自己的可編輯 ComfyUI 工作流 JSON。請沿用範例的結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。在 Telegram 調整的設定會儲存到指定的工作流。
 
-TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。Bot 可啟動已停止的 ComfyUI，也可在閒置時關閉由 CLI 管理的執行個體。Bot 回覆的圖片會傳到 Telegram。
+TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。Bot 可啟動已停止的 ComfyUI，也可在閒置時關閉由 CLI 管理的執行個體。啟動參數可用 `COMFY_LAUNCH_ARGS` 設定。Bot 回覆的圖片會傳到 Telegram。
 
 將 `COMFY_UPSCALE_MODEL` 設為已安裝的放大模型檔名，即可啟用高清重繪按鈕。圖片標籤為選用功能，需要相容的 `WDTagger` 節點，以及透過 `COMFY_TAG_WORKFLOW` 指定的工作流。
 

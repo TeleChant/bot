@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -41,7 +42,7 @@ if not COMFY_CLI.is_file():
 COMFY_HOST = "127.0.0.1"
 COMFY_PORT = "8188"
 TIMEOUT = 1800
-COMFY_ARGS = ["--listen", COMFY_HOST, "--preview-method", "auto"]
+COMFY_ARGS = shlex.split(os.environ.get("COMFY_LAUNCH_ARGS", "--listen 127.0.0.1 --preview-method auto"))
 
 # 各節點 widgets_values 的欄位順序
 WIDGETS = {
@@ -718,8 +719,9 @@ class Bot:
         self.status_lock = threading.Lock()
         self.status_text = None
         saved = json.loads(ROOMS_FILE.read_text(encoding="utf-8")) if ROOMS_FILE.exists() else {}
-        self.chat_id = saved.get("chat_id", user_id)  # 房間所在的私訊或群組
-        self.rooms = saved.get("rooms", {})
+        chat_id = saved.get("chat_id")
+        self.chat_id = chat_id if chat_id is not None and chat_id < 0 else None
+        self.rooms = saved.get("rooms", {}) if self.chat_id is not None else {}
         self.language = saved.get("language", DEFAULT_LANGUAGE)
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
@@ -729,6 +731,7 @@ class Bot:
 
     def set_commands(self):
         request_json(f"{self.api}/setMyCommands", {
+            "scope": {"type": "all_group_chats"},
             "commands": [
                 {"command": command, "description": self.tr(f"{command}_command")}
                 for command in ("start", "settings", "help")
@@ -736,7 +739,7 @@ class Bot:
         })
 
     def allowed(self, user, chat):
-        return user.get("id") == self.user_id and chat["id"] == self.chat_id
+        return user.get("id") == self.user_id and chat.get("is_forum") and chat["id"] == self.chat_id
 
     # 房間
 
@@ -751,7 +754,7 @@ class Bot:
                            (TAGGER, self.show_threshold)):
             if name in self.rooms or (name == TAGGER and TAG_WORKFLOW is None):
                 continue
-            if name == STATUS and self.chat_id != self.user_id:
+            if name == STATUS:
                 self.rooms[STATUS] = {"thread": None}  # 群組的 General，訊息不帶話題 ID
             else:
                 self.create_room(name)
@@ -759,12 +762,9 @@ class Bot:
             self.unpin(name)
 
     def move_here(self, message):
-        """在私訊或開了話題的群組傳 /start，就把房間搬到那裡。"""
+        """把房間搬到傳了 /start 的群組。"""
         chat = message["chat"]
         reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
-        if chat["type"] != "private" and not chat.get("is_forum"):
-            request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("enable_topics")})
-            return
         previous = self.chat_id, self.rooms
         self.chat_id, self.rooms, self.asking = chat["id"], {}, None
         try:
@@ -1078,17 +1078,24 @@ class Bot:
         return document["file_id"] if document.get("mime_type", "").startswith("image/") else None
 
     def handle_message(self, message):
+        chat = message["chat"]
+        if chat["type"] not in ("group", "supergroup") or message.get("from", {}).get("id") != self.user_id:
+            return
         text, image = message.get("text", "").strip(), self.image_id(message)
-        if message.get("from", {}).get("id") != self.user_id or not (text or image):
+        if not (text or image):
             return
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else ""
-        if message["chat"]["id"] != self.chat_id:
+        reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
+        if not chat.get("is_forum"):
+            if command == "/start":
+                request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr("enable_topics")})
+            return
+        if chat["id"] != self.chat_id:
             if command != "/start":
                 return
             self.move_here(message)
-            if message["chat"]["id"] != self.chat_id:
+            if chat["id"] != self.chat_id:
                 return
-        reply = {**target(message), "reply_parameters": {"message_id": message["message_id"]}}
         room = self.room_of(message)
         if room == SETTINGS:
             self.remember(message["message_id"])
@@ -1245,12 +1252,9 @@ def main():
                 profile = request_json(f"{api}/getMe", {})["result"]
                 if request_json(f"{api}/getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
-                logging.info("Bot @%s 已連線", profile["username"])
-                if not (profile.get("has_topics_enabled") and profile.get("allows_users_to_create_topics")):
-                    request_json(f"{api}/setMySettings", {
-                        "has_topics_enabled": True, "allows_users_to_create_topics": True,
-                    })
                 bot.set_commands()
+                request_json(f"{api}/deleteMyCommands", {})
+                logging.info("Bot @%s 已連線", profile["username"])
                 online = True
             updates = request_json(
                 f"{api}/getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
