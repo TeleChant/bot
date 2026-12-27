@@ -57,7 +57,9 @@ Telegram グループでトピックを有効にし、Bot を管理者にして�
 
 別の編集可能な ComfyUI ワークフロー JSON を使う場合は、`COMFY_WORKFLOW` に指定します。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。ワークフローの値が各グループの初期設定になり、Telegram での変更はグループごとに保存されます。再生成と高画質化では元画像の生成パラメーターを使用し、リクエスト元グループの現在のネガティブプロンプトと強制プロンプトを適用します。
 
-TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。起動オプションは `COMFY_LAUNCH_ARGS` で指定できます。返信画像は Telegram に送信されます。
+TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。グループのオーナーと管理者は `/start` の **ComfyUI 起動プロファイル**で、自動、Apple Silicon の Mac、または Linux／Windows の AMD か NVIDIA を選び、起動ボタンを押せます。プロファイルはホスト全体に適用され、手動起動と自動起動で共通です。すでに稼働している ComfyUI はそのまま利用します。返信画像は Telegram に送信されます。
+
+通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
 
 `COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。
 

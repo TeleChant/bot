@@ -1,0 +1,209 @@
+"""Select a ComfyUI launch plan for the local installation."""
+
+import json
+import os
+import platform
+import shlex
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+PROFILE_LABELS = {
+    "auto": "launch_auto",
+    "mac": "launch_mac",
+    "amd": "launch_amd",
+    "nvidia": "launch_nvidia",
+}
+
+PROBE = """
+import json
+import sys
+
+import aiohttp
+import safetensors
+import torch
+import torchvision
+import tqdm
+
+backend = None
+if torch.backends.mps.is_available():
+    backend = "mac"
+elif torch.cuda.is_available():
+    backend = "amd" if torch.version.hip else "nvidia"
+if "--directml" in sys.argv:
+    import torch_directml
+    if torch_directml.device_count():
+        backend = "directml"
+print(json.dumps(backend))
+"""
+
+
+class LaunchError(RuntimeError):
+    """Carries a translated startup diagnostic key."""
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    workspace: Path
+    python: Path
+    environment: Path | None
+    portable: bool
+    args: tuple[str, ...]
+
+    def direct_command(self):
+        root = self.workspace.parent if self.portable else self.workspace
+        isolation = ["-s"] if self.portable else []
+        return root, [
+            str(self.python),
+            *isolation,
+            str(self.workspace / "main.py"),
+            *self.args,
+        ]
+
+
+def workspace_path(path):
+    if not (path / "main.py").is_file() and (path / "ComfyUI" / "main.py").is_file():
+        return path / "ComfyUI"
+    return path
+
+
+def host_profiles(system, machine):
+    if system == "Darwin" and machine.lower() in {"arm64", "aarch64"}:
+        return ("auto", "mac")
+    if system in {"Windows", "Linux"}:
+        return ("auto", "amd", "nvidia")
+    return ("auto",)
+
+
+def parse_launch_args(text, *, system=None):
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if (system or platform.system()) == "Windows":
+        lexer.escape = ""
+    return list(lexer)
+
+
+def load_profile(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "auto"
+    except (OSError, ValueError):
+        raise LaunchError("launch_profile_invalid") from None
+    if not isinstance(value, str) or value not in PROFILE_LABELS:
+        raise LaunchError("launch_profile_invalid")
+    return value
+
+
+def save_profile(path, value):
+    temp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", delete=False
+        ) as file:
+            temp = Path(file.name)
+            json.dump(value, file)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def interpreter(workspace, system, env):
+    windows = system == "Windows"
+    if windows:
+        bundle = workspace.parent
+        embedded = bundle / "python_embeded"
+        if workspace.name.casefold() == "comfyui" and (
+            embedded.is_dir()
+            or (bundle / "run_amd_gpu.bat").is_file()
+            or (bundle / "run_nvidia_gpu.bat").is_file()
+        ):
+            python = embedded / "python.exe"
+            if python.is_file():
+                return python, None, True
+            raise LaunchError("launch_portable_python")
+    binary = Path("Scripts", "python.exe") if windows else Path("bin", "python")
+    for folder in (".venv", "venv"):
+        root = workspace / folder
+        if (root / binary).is_file():
+            return root / binary, root, False
+    for variable in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        if path := env.get(variable):
+            root = Path(path).expanduser().absolute()
+            if (root / binary).is_file():
+                return root / binary, root, False
+            if (
+                windows
+                and variable == "CONDA_PREFIX"
+                and (root / "python.exe").is_file()
+            ):
+                return root / "python.exe", None, False
+    raise LaunchError("launch_python")
+
+
+def launch_environment(env, environment=None):
+    prepared = {
+        key: value
+        for key, value in env.items()
+        if key not in {"TELEGRAM_BOT_TOKEN", "VIRTUAL_ENV", "CONDA_PREFIX"}
+    }
+    if environment is not None:
+        prepared["VIRTUAL_ENV"] = str(environment)
+    return prepared
+
+
+def probe_backend(python, workspace, args, env):
+    flags = (
+        ["--directml"]
+        if any(arg.split("=", 1)[0] == "--directml" for arg in args)
+        else []
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-s", "-c", PROBE, *flags],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return json.loads(result.stdout.splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        raise LaunchError("launch_dependencies") from None
+
+
+def select_launch(
+    workspace,
+    profile,
+    args,
+    port,
+    *,
+    system=None,
+    machine=None,
+    env=None,
+):
+    system = system or platform.system()
+    machine = machine or platform.machine()
+    env = os.environ if env is None else env
+    profiles = host_profiles(system, machine)
+    if profile not in profiles:
+        raise LaunchError("launch_profile_mismatch")
+    python, environment, portable = interpreter(workspace, system, env)
+    backend = probe_backend(
+        python, workspace, args, launch_environment(env, environment)
+    )
+    if "--cpu" in args or (system == "Windows" and backend == "directml"):
+        if profile != "auto":
+            raise LaunchError("launch_profile_mismatch")
+    elif backend not in profiles:
+        raise LaunchError("launch_backend")
+    elif profile != "auto" and profile != backend:
+        raise LaunchError("launch_profile_mismatch")
+    if portable and "--windows-standalone-build" not in args:
+        args = (*args, "--windows-standalone-build")
+    if portable and not {"--auto-launch", "--disable-auto-launch"}.intersection(args):
+        args = (*args, "--disable-auto-launch")
+    return LaunchPlan(workspace, python, environment, portable, (*args, "--port", port))
