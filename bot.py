@@ -526,9 +526,10 @@ def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
 
 
-def apply_forced_prompts(workflow, forced_prompts):
-    for side, forced in forced_prompts.items():
-        if not forced:
+def apply_group_prompts(workflow, default_negative, forced_prompts):
+    for side in ("positive", "negative"):
+        forced = forced_prompts.get(side)
+        if side == "positive" and not forced:
             continue
         if "nodes" in workflow:
             samplers = [find_node(workflow, "KSampler")]
@@ -538,12 +539,14 @@ def apply_forced_prompts(workflow, forced_prompts):
             for sampler in samplers:
                 node = prompt_node(workflow, side, sampler)
                 nodes[str(node["id"])] = node
-            if workflow.get("extra") is None:
-                workflow["extra"] = {}
-            base = workflow["extra"].setdefault(BASE_PROMPT, {})
             for node_id, node in nodes.items():
-                text = get_widget(node, "text")
-                base[node_id] = text
+                text = (
+                    default_negative if side == "negative" else get_widget(node, "text")
+                )
+                if forced:
+                    if workflow.get("extra") is None:
+                        workflow["extra"] = {}
+                    workflow["extra"].setdefault(BASE_PROMPT, {})[node_id] = text
                 set_widget(node, "text", ", ".join(filter(None, (text, forced))))
         else:
             prompt_ids = {
@@ -556,10 +559,13 @@ def apply_forced_prompts(workflow, forced_prompts):
                     raise ValueError(
                         f"The KSampler {side} input must come from CLIPTextEncode"
                     )
-                text = node["inputs"]["text"]
-                metadata = node.get("_meta") or {}
-                metadata[BASE_PROMPT] = text
-                node["_meta"] = metadata
+                text = (
+                    default_negative if side == "negative" else node["inputs"]["text"]
+                )
+                if forced:
+                    metadata = node.get("_meta") or {}
+                    metadata[BASE_PROMPT] = text
+                    node["_meta"] = metadata
                 node["inputs"]["text"] = ", ".join(filter(None, (text, forced)))
 
 
@@ -1142,6 +1148,7 @@ class Bot:
         self.rooms = saved.get("rooms", {})
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})
+        self.default_negative = saved.get("default_negative")
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1179,11 +1186,15 @@ class Bot:
 
     # 房間
 
-    def save_rooms(self, *, chat_only_topics=None, forced_prompts=None):
+    def save_rooms(
+        self, *, chat_only_topics=None, forced_prompts=None, default_negative=None
+    ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
         if forced_prompts is None:
             forced_prompts = self.forced_prompts
+        if default_negative is None:
+            default_negative = self.default_negative
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -1192,6 +1203,7 @@ class Bot:
                     "rooms": self.rooms,
                     "chat_only_topics": sorted(chat_only_topics),
                     "forced_prompts": forced_prompts,
+                    "default_negative": default_negative,
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1393,8 +1405,15 @@ class Bot:
 
     # negative 房間
 
+    def get_default_negative(self, workflow=None):
+        if self.default_negative is not None:
+            return self.default_negative
+        if workflow is None:
+            workflow = load_workflow()
+        return get_widget(prompt_node(workflow, "negative"), "text")
+
     def show_negative(self, title="negative"):
-        text = get_widget(prompt_node(load_workflow(), "negative"), "text")
+        text = self.get_default_negative()
         self.send_room(
             NEGATIVE,
             {
@@ -1410,10 +1429,19 @@ class Bot:
         )
 
     def handle_negative(self, text):
-        workflow = load_workflow()
-        set_widget(prompt_node(workflow, "negative"), "text", tidy_prompt(text))
-        save_workflow(workflow)
-        self.show_negative("negative_saved")
+        negative = "" if text == "-" else tidy_prompt(text)
+        try:
+            self.save_rooms(default_negative=negative)
+        except OSError as error:
+            logging.warning(
+                "Could not save the default negative prompt for chat %s (%s)",
+                self.chat_id,
+                type(error).__name__,
+            )
+            self.show_negative("negative_save_failed")
+        else:
+            self.default_negative = negative
+            self.show_negative("negative_saved")
 
     # wd tagger 房間
 
@@ -1518,7 +1546,9 @@ class Bot:
     # 其他房間：生圖
 
     def queue_render(self, reply, workflow):
-        apply_forced_prompts(workflow, self.forced_prompts)
+        template = workflow if "nodes" in workflow else None
+        negative = tidy_prompt(self.get_default_negative(template))
+        apply_group_prompts(workflow, negative, self.forced_prompts)
         self.queue_job(reply, self.render_and_reply, workflow)
 
     def queue_job(self, reply, job, argument):
