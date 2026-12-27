@@ -943,7 +943,7 @@ def set_commands(api, language=DEFAULT_LANGUAGE, chat_id=None):
                     "command": command,
                     "description": translate(language, f"{command}_command"),
                 }
-                for command in ("start", "settings", "help")
+                for command in ("start", "settings", "chat", "help")
             ],
         },
     )
@@ -967,6 +967,7 @@ class Bot:
             else {}
         )
         self.rooms = saved.get("rooms", {})
+        self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -994,6 +995,11 @@ class Bot:
             return False
         return member["status"] in ("administrator", "creator")
 
+    def is_message_admin(self, message):
+        return message.get("sender_chat", {}).get(
+            "id"
+        ) == self.chat_id or self.is_admin(message.get("from", {}).get("id"))
+
     # 房間
 
     def save_rooms(self):
@@ -1003,6 +1009,7 @@ class Bot:
                 {
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
+                    "chat_only_topics": sorted(self.chat_only_topics),
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1432,6 +1439,26 @@ class Bot:
             else None
         )
 
+    def handle_chat_mode(self, message, text, reply):
+        if not self.is_message_admin(message):
+            return
+        thread_id = message.get("message_thread_id")
+        parts = text.split(maxsplit=1)
+        mode = parts[1].casefold() if len(parts) == 2 else "on"
+        if thread_id in (None, 1) or self.room_of(message) is not None:
+            note = "chat_custom_topic"
+        elif mode not in ("on", "off"):
+            note = "chat_usage"
+        else:
+            if mode == "on":
+                self.chat_only_topics.add(thread_id)
+                note = "chat_enabled"
+            else:
+                self.chat_only_topics.discard(thread_id)
+                note = "chat_disabled"
+            self.save_rooms()
+        request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr(note)})
+
     def handle_message(self, message, command):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
@@ -1441,6 +1468,9 @@ class Bot:
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
         }
+        if command == "/chat":
+            self.handle_chat_mode(message, text, reply)
+            return
         if command == "/start" and self.initialized:
             request_json(
                 f"{self.api}/sendMessage",
@@ -1473,11 +1503,7 @@ class Bot:
                 )
             )
         )
-        if (
-            writing_settings
-            and message.get("sender_chat", {}).get("id") != self.chat_id
-            and not self.is_admin(user_id)
-        ):
+        if writing_settings and not self.is_message_admin(message):
             return
         if room == SETTINGS:
             self.remember(message["message_id"])
@@ -1568,6 +1594,8 @@ class Bot:
             )
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
+        if message.get("message_thread_id") in self.chat_only_topics:
+            return
         keyboard = message.get("reply_markup", {}).get("inline_keyboard", [])
         if not any(
             button.get("callback_data") == data for row in keyboard for button in row
@@ -1696,10 +1724,15 @@ def handle_update(update, groups, create_group, api, username):
             if command != "/start":
                 return
             group = create_group(chat_id)
+        if (
+            command != "/chat"
+            and message.get("message_thread_id") in group.chat_only_topics
+        ):
+            return
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
-        return True
+        return command != "/chat"
     elif "callback_query" in update:
         query = update["callback_query"]
         message = query.get("message")
@@ -1707,7 +1740,7 @@ def handle_update(update, groups, create_group, api, username):
             group = groups.get(message["chat"]["id"])
             if group is not None:
                 group.handle_callback(query)
-                return True
+                return message.get("message_thread_id") not in group.chat_only_topics
 
 
 def main():
