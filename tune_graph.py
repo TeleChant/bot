@@ -138,6 +138,26 @@ def retain_output(graph, root, bypass):
     return reduced
 
 
+def has_standby_hires(graph, bypass):
+    if "108" not in bypass or graph["108"]["inputs"].get("switch") is not False:
+        return False
+    pipeline = (
+        ("107", "ImageUpscaleWithModel", "image", "106"),
+        ("106", "VAEDecode", "samples", "105"),
+        ("105", "KSampler", "latent_image", "104"),
+        ("104", "VAEEncode", "pixels", "103"),
+        ("103", "ImageScale", "image", "102"),
+        ("102", "ImageUpscaleWithModel", "image", link(graph["108"], "on_false")),
+    )
+    if link(graph["108"], "on_true") != "107":
+        return False
+    for key, kind, field, source in pipeline:
+        node = graph.get(key)
+        if node is None or node["class_type"] != kind or link(node, field) != source:
+            return False
+    return graph.get("101", {}).get("class_type") == "UpscaleModelLoader"
+
+
 def parsed_value(field, value):
     if field == "seed":
         return value if type(value) is int and 0 <= value <= MAX_SEED else None
@@ -195,6 +215,7 @@ class Source:
     batch: bool
     selected_image: str | None
     hires: bool
+    standby_hires: bool
 
     def workflow(self, values):
         graph = deepcopy(self.graph)
@@ -238,6 +259,9 @@ def inspect_output(graph, base_prompts, output_ref, selected_available):
     selected = leaf["inputs"]["image"] if leaf["class_type"] == "LoadImage" else None
     if selected is not None and not selected_available(selected):
         raise MissingSelectedImage
+    standby_hires = has_standby_hires(graph, bypass)
+    if standby_hires:
+        del bypass["108"]
     graph = retain_output(graph, root, bypass)
     paths = [key for key in paths if key not in bypass]
     samplers = [key for key in paths if graph[key]["class_type"] == "KSampler"]
@@ -290,4 +314,5 @@ def inspect_output(graph, base_prompts, output_ref, selected_available):
         batch,
         selected,
         len(samplers) > 1 or selected is not None,
+        standby_hires,
     )

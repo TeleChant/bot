@@ -353,6 +353,85 @@ class TuningTest(unittest.TestCase):
         )
         self.assertEqual(self.jobs.call_count, 1)
 
+    def test_tuned_standard_result_keeps_its_builtin_hires_action_and_parameters(self):
+        original = graph()
+        original["6"]["inputs"]["scheduler"] = "simple"
+        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+            original = bot.add_hires(original, self.root / "source.png")
+        original["108"] = node(
+            "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
+        )
+        original["11"]["inputs"]["image"] = ["108", 0]
+        self.write_png("source.png", original)
+        group = self.groups[self.chat]
+        group.save_topic_settings(self.topic, {"negative": "topic-negative"})
+
+        with patch.object(bot, "HIRES_MODEL", None):
+            self.button(self.source("source.png"), "tune:")
+            panel = self.deliveries[-1]["message_id"]
+            self.press(panel, "menu:ckpt_name")
+            self.press(panel, "pick:ab123456")
+            self.press(panel, "menu:sampler_name")
+            self.press(panel, f"pick:{bot.crc32(b'heun'):08x}")
+            self.press(panel, "menu:seed")
+            self.press(panel, "ask:seed")
+            self.reply(self.deliveries[-1], "71")
+            for field, value in (
+                ("steps", "36"),
+                ("cfg", "8.25"),
+                ("size", "768×1024"),
+                ("positive", "owl"),
+                ("negative", "mist"),
+            ):
+                self.enter(panel, field, value)
+            self.press(panel, "submit")
+
+            tuned = self.jobs.call_args.args[2]
+            self.assertFalse(tuned["108"]["inputs"]["switch"])
+            self.assertEqual(tuned["11"]["inputs"]["image"], ["108", 0])
+            self.write_png("tuned.png", tuned, proven=False)
+            with patch.object(bot, "upload") as upload:
+                bot.send_photo(
+                    self.api,
+                    {"chat_id": self.chat, "message_thread_id": self.topic},
+                    self.root / "tuned.png",
+                    group.tr,
+                )
+            image = self.source("tuned.png")
+            image["reply_markup"] = upload.call_args.args[2]["reply_markup"]
+            group.forced_prompts = {
+                "positive": "later-force",
+                "negative": "later-negative",
+            }
+            self.button(image, "hires:tuned.png")
+
+        self.assertEqual(self.jobs.call_count, 2)
+        reply, _, hires = self.jobs.call_args.args
+        self.assertEqual(reply["reply_parameters"]["message_id"], self.source_id)
+        self.assertTrue(hires["108"]["inputs"]["switch"])
+        self.assertEqual(hires["10"]["inputs"]["batch_size"], 1)
+        self.assertEqual(hires["4"]["inputs"]["ckpt_name"], "preferred.safetensors")
+        for key, steps in (("6", 36), ("105", 18)):
+            sampler = hires[key]["inputs"]
+            self.assertEqual(
+                (
+                    sampler["seed"],
+                    sampler["cfg"],
+                    sampler["sampler_name"],
+                    sampler["steps"],
+                ),
+                (71, 8.25, "heun", steps),
+            )
+        self.assertEqual(
+            [hires["103"]["inputs"][axis] for axis in ("width", "height")],
+            bot.hires_size(768, 1024),
+        )
+        self.assertEqual(hires["5"]["inputs"]["text"], "owl, later-force")
+        self.assertEqual(hires["7"]["inputs"]["text"], "mist, later-negative")
+        self.assertEqual(
+            group.topic_overrides(self.topic)["negative"], "topic-negative"
+        )
+
     def test_combined_batch_uses_history_index_and_single_output(self):
         left, right = graph(seed=17, count=2), graph(seed=92, count=3)
         for key, entry in right.items():

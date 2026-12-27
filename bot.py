@@ -147,6 +147,7 @@ COPY_TEXT_LIMIT = 256
 TELEGRAM_TEXT_LIMIT = 4096
 BASE_PROMPT = "telecomfy_base_prompt"
 TUNE_PROMPT = "telecomfy_verified_prompt"
+TUNE_RESULT = "telecomfy_tuned"
 TUNE_TTL = 20 * 60
 TUNE_PROMPT_FIELDS = ("positive", "negative")
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
@@ -606,7 +607,7 @@ def load_graph_with_base(path):
         canvas = image.info.get("workflow", "")
         extra = (
             (json.loads(canvas).get("extra") or {})
-            if BASE_PROMPT in canvas or TUNE_PROMPT in canvas
+            if BASE_PROMPT in canvas or TUNE_PROMPT in canvas or TUNE_RESULT in canvas
             else {}
         )
     base = {
@@ -619,15 +620,18 @@ def load_graph_with_base(path):
         for key, text in extra.get(TUNE_PROMPT, {}).items()
         if isinstance(text, str)
     }
+    tuned = extra.get(TUNE_RESULT) is True
     for key, node in graph.items():
         metadata = node.get("_meta") or {}
+        if node["class_type"] == "KSampler" and metadata.get(TUNE_RESULT) is True:
+            tuned = True
         if isinstance(text := metadata.pop(BASE_PROMPT, None), str):
             base[key] = text
         if isinstance(text := metadata.pop(TUNE_PROMPT, None), str):
             verified[key] = text
         if node["class_type"] == "CLIPTextEncode" and (key in verified or key in base):
             node["inputs"]["text"] = verified[key] if key in verified else base[key]
-    return graph, verified
+    return graph, verified, tuned
 
 
 def load_graph(path):
@@ -1444,7 +1448,7 @@ class TunePanels:
             return
 
         try:
-            graph, base = load_graph_with_base(path)
+            graph, base, _ = load_graph_with_base(path)
             plan = inspect_output(graph, base, output_ref, self.selected_exists)
         except MissingSelectedImage:
             self.send(reply, "tune_selected_missing")
@@ -1652,8 +1656,33 @@ class TunePanels:
             values["seed"] = random.randrange(2**64)
         if draft.source is not None:
             workflow = draft.source.workflow(values)
+            if draft.source.standby_hires:
+                source = workflow[draft.source.sampler]["inputs"]
+                standby = workflow[str(HIRES_SAMPLER)]["inputs"]
+                for field in (
+                    "model",
+                    "positive",
+                    "negative",
+                    "seed",
+                    "cfg",
+                    "sampler_name",
+                    "scheduler",
+                ):
+                    if field in source:
+                        standby[field] = source[field]
+                standby["steps"] = hires_steps(values["steps"])
+                resize = workflow[str(HIRES_RESIZE)]["inputs"]
+                resize["width"], resize["height"] = hires_size(*values["size"])
+            for key in graph_nodes(workflow, "KSampler"):
+                workflow[key]["_meta"] = {
+                    **(workflow[key].get("_meta") or {}),
+                    TUNE_RESULT: True,
+                }
         else:
             workflow = deepcopy(draft.template)
+            if workflow.get("extra") is None:
+                workflow["extra"] = {}
+            workflow["extra"][TUNE_RESULT] = True
             sampler = find_node(workflow, "KSampler")
             for name in ("sampler_name", "steps", "cfg", "seed"):
                 set_widget(sampler, name, values[name])
@@ -2808,13 +2837,14 @@ class Bot:
 
     # 其他房間：生圖
 
-    def queue_render(self, reply, workflow, *, fresh_prompt=False):
+    def queue_render(self, reply, workflow, *, fresh_prompt=False, negative=None):
         template = workflow if "nodes" in workflow else None
-        negative = tidy_prompt(
-            self.get_default_negative(
-                template, thread_id=reply.get("message_thread_id")
+        if negative is None:
+            negative = tidy_prompt(
+                self.get_default_negative(
+                    template, thread_id=reply.get("message_thread_id")
+                )
             )
-        )
         proven = ("positive", "negative") if fresh_prompt else ("negative",)
         apply_group_prompts(workflow, negative, self.forced_prompts, record_base=proven)
         self.queue_job(reply, self.render_and_reply, workflow)
@@ -2854,15 +2884,26 @@ class Bot:
                 target=self.reply_original, args=(reply, path), daemon=True
             ).start()
         else:
-            graph, verified = load_graph_with_base(path)
+            graph, verified, tuned = load_graph_with_base(path)
             fresh_prompt = all(
                 graph[key]["inputs"]["positive"][0] in verified
                 for key in graph_nodes(graph, "KSampler")
             )
             if action == "hires":
                 if HIRES_MODEL or str(HIRES_SWITCH) in graph:
+                    negatives = (
+                        {
+                            verified.get(graph[key]["inputs"]["negative"][0])
+                            for key in graph_nodes(graph, "KSampler")
+                        }
+                        if tuned
+                        else set()
+                    )
                     self.queue_render(
-                        reply, add_hires(graph, path), fresh_prompt=fresh_prompt
+                        reply,
+                        add_hires(graph, path),
+                        fresh_prompt=fresh_prompt,
+                        negative=negatives.pop() if len(negatives) == 1 else None,
                     )
             else:
                 for _ in range(4 if action == "again4" else 1):
