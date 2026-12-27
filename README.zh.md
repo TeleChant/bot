@@ -10,7 +10,7 @@
 
 ## 快速開始
 
-準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、放在 `models/checkpoints/` 的相容模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
+準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、相容的生圖模型和放大模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
@@ -31,7 +31,9 @@ python bot.py
 
 ## 工作流
 
-首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image.json)複製成 `workflow.local.json`，預設解析度為 1024 × 1024。可透過 `COMFY_WORKFLOW` 指定自己的可編輯 ComfyUI 工作流 JSON。請沿用範例的結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。在 Telegram 調整的設定會儲存到指定的工作流。
+首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。
+
+透過 `COMFY_WORKFLOW` 可指定其他可編輯的 ComfyUI 工作流 JSON。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。在 Telegram 調整的設定會儲存到指定的工作流。
 
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。Bot 可啟動已停止的 ComfyUI，也可在閒置時關閉由 CLI 管理的執行個體。啟動參數可用 `COMFY_LAUNCH_ARGS` 設定。Bot 回覆的圖片會傳到 Telegram。
 

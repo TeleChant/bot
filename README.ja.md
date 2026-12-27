@@ -10,7 +10,7 @@ Telegram からローカルの ComfyUI で画像を生成できます。トピ�
 
 ## クイックスタート
 
-動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、`models/checkpoints/` に配置した対応チェックポイント、[uv](https://docs.astral.sh/uv/getting-started/installation/)、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
+動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、対応するチェックポイントと拡大モデル、[uv](https://docs.astral.sh/uv/getting-started/installation/)、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
@@ -31,7 +31,9 @@ Telegram グループでトピックを有効にし、Bot を管理者にして�
 
 ## ワークフロー
 
-初回起動時に[サンプルワークフロー](examples/text-to-image.json)が `workflow.local.json` にコピーされます。初期解像度は 1024 × 1024 です。`COMFY_WORKFLOW` には編集可能な ComfyUI ワークフロー JSON を指定できます。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。Telegram での設定変更は指定したワークフローファイルに保存されます。
+初回起動時に[サンプルワークフロー](examples/text-to-image-hires.json)が `workflow.local.json` にコピーされます。生成する前に、このファイルを ComfyUI で開き、インストール済みのチェックポイントと拡大モデルを選んで保存してください。初期解像度は 1024 × 1024 です。**Direct High-Resolution Redraw** を有効にすると再描画が実行されます。
+
+別の編集可能な ComfyUI ワークフロー JSON を使う場合は、`COMFY_WORKFLOW` に指定します。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。Telegram での設定変更は指定したワークフローファイルに保存されます。
 
 TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。ComfyUI が停止中なら起動し、CLI が管理するインスタンスは設定した時間だけアイドル状態が続くと停止します。起動オプションは `COMFY_LAUNCH_ARGS` で指定できます。返信画像は Telegram に送信されます。
 

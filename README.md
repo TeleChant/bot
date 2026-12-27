@@ -10,7 +10,7 @@ Run your local ComfyUI image workflow from Telegram. Send a prompt in a topic, f
 
 ## Quick start
 
-You need a working [ComfyUI](https://github.com/Comfy-Org/ComfyUI) checkout, a compatible checkpoint in its `models/checkpoints/` folder, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a bot token from [BotFather](https://t.me/BotFather). These commands use a macOS or Linux shell. Activate the Python environment you use for ComfyUI first.
+You need a working [ComfyUI](https://github.com/Comfy-Org/ComfyUI) checkout, a compatible checkpoint and upscale model, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a bot token from [BotFather](https://t.me/BotFather). These commands use a macOS or Linux shell. Activate the Python environment you use for ComfyUI first.
 
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
@@ -31,7 +31,9 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 ## Workflows
 
-On first run, TeleComfy copies the [example workflow](examples/text-to-image.json) to `workflow.local.json`. The example starts at 1024 × 1024. Use `COMFY_WORKFLOW` to point to your own editable ComfyUI workflow JSON. Use the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. Changes made in Telegram are saved to the configured workflow file.
+On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.
+
+Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. Changes made in Telegram are saved to the configured workflow file.
 
 TeleComfy uses [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) to run the workflow on the local ComfyUI server at `127.0.0.1:8188`. It can start a stopped server and stop a CLI-managed server after the configured idle period. Use `COMFY_LAUNCH_ARGS` to set launch options. Telegram receives the images the bot sends.
 

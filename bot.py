@@ -1666,7 +1666,7 @@ def main():
     if not WORKFLOW.is_file():
         if os.environ.get("COMFY_WORKFLOW"):
             raise SystemExit("COMFY_WORKFLOW does not point to an existing workflow.")
-        shutil.copyfile(DIRECTORY / "examples" / "text-to-image.json", WORKFLOW)
+        shutil.copyfile(DIRECTORY / "examples" / "text-to-image-hires.json", WORKFLOW)
     if TAG_WORKFLOW is not None and not TAG_WORKFLOW.is_file():
         raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
     api = f"https://api.telegram.org/bot{token}"
