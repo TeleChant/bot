@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 from queue import SimpleQueue
 from urllib.error import HTTPError, URLError
@@ -973,13 +974,20 @@ def run_command_updates(api, updates, stopping):
                         delay = max(
                             1, int(json.load(error)["parameters"]["retry_after"])
                         )
-                    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+                    except (
+                        HTTPException,
+                        KeyError,
+                        OSError,
+                        OverflowError,
+                        TypeError,
+                        ValueError,
+                    ):
                         delay = 5
                 logging.warning(
                     "Telegram %s rate limited. Retrying in %s seconds.", method, delay
                 )
                 stopping.wait(delay)
-            except (OSError, ValueError) as error:
+            except (HTTPException, OSError, ValueError) as error:
                 logging.warning("Telegram %s failed (%s)", method, type(error).__name__)
                 break
 
