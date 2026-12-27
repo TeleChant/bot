@@ -27,9 +27,9 @@ python bot.py
 
 Enable Topics in your group and add the bot as an admin with permission to manage topics. In General, send `/start@YourBotUsername` and pick a language. Use `/settings` to select your installed checkpoint. Create a topic in the group and send a prompt there.
 
-`/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics. All groups share the configured workflow, generation queue, and ComfyUI power controls.
+`/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
-Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
+Only group owners and administrators can change their group's generation settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
 Group owners and administrators can choose `/chat_on` from the Telegram command menu in a custom topic to make it chat-only. In that mode, the bot only handles `/chat_off` from an owner or administrator. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot is upgraded or restarted.
 
@@ -39,11 +39,11 @@ Jobs submitted before the switch still finish and post their results. The bot si
 
 Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts are appended to new generations, rerolls, and hires jobs in that group. Both photos and original images sent to the group omit prompt metadata.
 
-Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. Until a group sets its own value, it uses the workflow's default. Send `-` in the topic to use an empty default. Any forced negative prompt configured in the private chat is appended separately.
+Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. Any forced negative prompt configured in the private chat is appended separately.
 
 On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.
 
-Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. Changes made in Telegram are saved to the configured workflow file.
+Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
 
 TeleComfy uses [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) to run the workflow on the local ComfyUI server at `127.0.0.1:8188`. It can start a stopped server and stop a CLI-managed server after the configured idle period. Use `COMFY_LAUNCH_ARGS` to set launch options. Telegram receives the images the bot sends.
 

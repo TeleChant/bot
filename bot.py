@@ -76,6 +76,11 @@ NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "CFG": ("KSampler", "cfg", float, 1, 30, "4–8"),
     "batch_size": ("EmptyLatentImage", "batch_size", int, 1, 4096, "1–4"),
 }
+GENERATION_WIDGETS = {
+    "ckpt_name": "CheckpointLoaderSimple",
+    "sampler_name": "KSampler",
+    **{widget: node for node, widget, *_ in NUMBERS.values()},
+}
 SAMPLERS = [
     "euler",
     "euler_ancestral",
@@ -111,14 +116,6 @@ BASE_PROMPT = "telecomfy_base_prompt"
 
 def load_workflow(path=None):
     return json.loads((path or WORKFLOW).read_text(encoding="utf-8"))
-
-
-def save_workflow(workflow, path=None):
-    sync_hires(workflow)
-    path = path or WORKFLOW
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
 
 
 def find_node(workflow, name):
@@ -194,8 +191,7 @@ def tidy_prompt(text):
     return ", ".join(tag for tag in tags if tag)
 
 
-def build_workflow(text):
-    workflow = load_workflow()
+def build_workflow(workflow, text):
     set_widget(prompt_node(workflow, "positive"), "text", tidy_prompt(text))
     negative = prompt_node(workflow, "negative")  # 網頁也能改負向詞，送出前再整理一次
     set_widget(negative, "text", tidy_prompt(get_widget(negative, "text")))
@@ -210,6 +206,16 @@ def build_workflow(text):
 def get_scale(workflow):
     width = get_widget(find_node(workflow, "EmptyLatentImage"), "width")
     return get_widget(find_node(workflow, "ImageScale"), "width") / width
+
+
+def workflow_size(workflow):
+    latent = find_node(workflow, "EmptyLatentImage")
+    upscale = find_node(workflow, "ImageScale")
+    return [
+        get_widget(node, axis)
+        for node in (latent, upscale)
+        for axis in ("width", "height")
+    ]
 
 
 def set_size(workflow, width, height, scale):
@@ -479,7 +485,7 @@ def get_threshold():
     return get_widget(find_node(load_workflow(TAG_WORKFLOW), "WDTagger"), "threshold")
 
 
-def describe(data, progress):
+def describe(data, threshold, progress):
     """Generate image tags using the optional WDTagger node."""
     with tempfile.NamedTemporaryFile(
         dir=INPUT, prefix="telegram-", suffix=".png"
@@ -494,7 +500,7 @@ def describe(data, progress):
                 },
                 "2": {
                     "class_type": "WDTagger",
-                    "inputs": {"image": ["1", 0], "threshold": get_threshold()},
+                    "inputs": {"image": ["1", 0], "threshold": threshold},
                 },
                 "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
             },
@@ -932,9 +938,8 @@ def sampler_view(tr, current, page):
     return text, [*keyboard, turn] if turn else keyboard
 
 
-def settings_view(tr, page="main"):
+def settings_view(tr, workflow, page="main"):
     page, _, number = page.partition(":")
-    workflow = load_workflow()
     sampler = find_node(workflow, "KSampler")
     current = get_widget(sampler, "sampler_name")
     latent = find_node(workflow, "EmptyLatentImage")
@@ -1149,6 +1154,7 @@ class Bot:
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})
         self.default_negative = saved.get("default_negative")
+        self.generation_settings = saved.get("generation_settings", {})
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -1187,7 +1193,12 @@ class Bot:
     # 房間
 
     def save_rooms(
-        self, *, chat_only_topics=None, forced_prompts=None, default_negative=None
+        self,
+        *,
+        chat_only_topics=None,
+        forced_prompts=None,
+        default_negative=None,
+        generation_settings=None,
     ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
@@ -1195,6 +1206,8 @@ class Bot:
             forced_prompts = self.forced_prompts
         if default_negative is None:
             default_negative = self.default_negative
+        if generation_settings is None:
+            generation_settings = self.generation_settings
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -1204,6 +1217,7 @@ class Bot:
                     "chat_only_topics": sorted(chat_only_topics),
                     "forced_prompts": forced_prompts,
                     "default_negative": default_negative,
+                    "generation_settings": generation_settings,
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1291,7 +1305,15 @@ class Bot:
         messages = self.rooms[SETTINGS].setdefault("messages", [])
         if message_id not in messages:
             messages.append(message_id)
-            self.save_rooms()
+            try:
+                self.save_rooms()
+            except OSError as error:
+                messages.pop()
+                logging.warning(
+                    "Could not track settings messages for chat %s (%s)",
+                    self.chat_id,
+                    type(error).__name__,
+                )
 
     def clear_settings(self):
         messages = self.rooms[SETTINGS].get("messages", [])
@@ -1333,6 +1355,91 @@ class Bot:
 
     # settings 房間
 
+    def initialize_generation_settings(self):
+        settings = self.generation_settings.copy()
+        negative = self.default_negative
+        try:
+            if (
+                negative is None
+                or (set(GENERATION_WIDGETS) | {"size", "direct"}) - settings.keys()
+            ):
+                workflow = load_workflow()
+                for widget, node_type in GENERATION_WIDGETS.items():
+                    if widget not in settings:
+                        settings[widget] = get_widget(
+                            find_node(workflow, node_type), widget
+                        )
+                if "size" not in settings:
+                    settings["size"] = workflow_size(workflow)
+                if "direct" not in settings:
+                    switch = hires_node(workflow, HIRES_SWITCH)
+                    settings["direct"] = (
+                        get_widget(switch, "switch") if switch else None
+                    )
+                if negative is None:
+                    negative = self.get_default_negative(workflow)
+            if TAG_WORKFLOW is not None and "tag_threshold" not in settings:
+                settings["tag_threshold"] = get_threshold()
+            if (
+                settings == self.generation_settings
+                and negative == self.default_negative
+            ):
+                return
+            self.save_rooms(generation_settings=settings, default_negative=negative)
+        except (
+            OSError,
+            KeyError,
+            IndexError,
+            StopIteration,
+            TypeError,
+            ValueError,
+        ) as error:
+            logging.warning(
+                "Could not initialize generation settings for chat %s (%s)",
+                self.chat_id,
+                type(error).__name__,
+            )
+            return
+        self.generation_settings = settings
+        self.default_negative = negative
+
+    def generation_workflow(self):
+        workflow = load_workflow()
+        settings = self.generation_settings
+        for widget, node_type in GENERATION_WIDGETS.items():
+            if widget in settings:
+                set_widget(find_node(workflow, node_type), widget, settings[widget])
+        if "size" in settings:
+            width, height, output_width, output_height = settings["size"]
+            latent = find_node(workflow, "EmptyLatentImage")
+            upscale = find_node(workflow, "ImageScale")
+            set_widget(latent, "width", width)
+            set_widget(latent, "height", height)
+            set_widget(upscale, "width", output_width)
+            set_widget(upscale, "height", output_height)
+        if settings.get("direct") is not None and (
+            switch := hires_node(workflow, HIRES_SWITCH)
+        ):
+            set_widget(switch, "switch", settings["direct"])
+        return workflow
+
+    def save_generation_settings(self, **changes):
+        settings = {**self.generation_settings, **changes}
+        try:
+            self.save_rooms(generation_settings=settings)
+        except OSError as error:
+            logging.warning(
+                "Could not save generation settings for chat %s (%s)",
+                self.chat_id,
+                type(error).__name__,
+            )
+            return False
+        self.generation_settings = settings
+        return True
+
+    def settings_view(self, page="main"):
+        return settings_view(self.tr, self.generation_workflow(), page)
+
     def language_view(self, from_settings=False):
         prefix = "lang:settings:" if from_settings else "lang:"
         keyboard = rows(
@@ -1347,7 +1454,7 @@ class Bot:
         return self.tr("choose_language"), keyboard
 
     def show_settings(self, note=""):
-        text, keyboard = settings_view(self.tr)
+        text, keyboard = self.settings_view()
         self.send_room(
             SETTINGS,
             {
@@ -1389,7 +1496,7 @@ class Bot:
         if requester != user_id:
             return
         self.asking = None
-        node, widget, kind, low, high, _ = NUMBERS[name]
+        _, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
         except ValueError:
@@ -1397,9 +1504,9 @@ class Bot:
         if value is None or not low <= value <= high:
             self.ask(name, user_id, self.tr("bad_number"))
             return
-        workflow = load_workflow()
-        set_widget(find_node(workflow, node), widget, value)
-        save_workflow(workflow)
+        if not self.save_generation_settings(**{widget: value}):
+            self.show_settings(self.tr("settings_save_failed"))
+            return
         label = self.tr("batch_size") if name == "batch_size" else name
         self.show_settings(self.tr("number_saved", name=label, value=value))
 
@@ -1445,8 +1552,13 @@ class Bot:
 
     # wd tagger 房間
 
+    def tagging_threshold(self):
+        if "tag_threshold" in self.generation_settings:
+            return self.generation_settings["tag_threshold"]
+        return get_threshold()
+
     def threshold_view(self, note="threshold"):
-        current = get_threshold()
+        current = self.tagging_threshold()
         text = f"{self.tr(note)}\n{self.tr('current', value=f'{current:g}')}\n\n{self.tr('threshold_help')}"
         buttons = [
             button(value, f"threshold:{value}", float(value) == current)
@@ -1460,11 +1572,6 @@ class Bot:
             TAGGER, {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
         )
 
-    def set_threshold(self, value):
-        workflow = load_workflow(TAG_WORKFLOW)
-        set_widget(find_node(workflow, "WDTagger"), "threshold", value)
-        save_workflow(workflow, TAG_WORKFLOW)
-
     def handle_threshold(self, text):
         try:
             value = float(text)
@@ -1473,8 +1580,8 @@ class Bot:
         if value is None or not 0.05 <= value <= 1:
             self.show_threshold("threshold_range")
             return
-        self.set_threshold(value)
-        self.show_threshold("threshold_saved")
+        saved = self.save_generation_settings(tag_threshold=value)
+        self.show_threshold("threshold_saved" if saved else "settings_save_failed")
 
     # bot status 房間
 
@@ -1624,9 +1731,10 @@ class Bot:
 
         self.finish(work, reply, progress)
 
-    def describe_and_reply(self, reply, file_id, progress):
+    def describe_and_reply(self, reply, request, progress):
         def work():
-            text = describe(download(self.api, file_id), progress)
+            file_id, threshold = request
+            text = describe(download(self.api, file_id), threshold, progress)
             request_json(
                 f"{self.api}/sendMessage",
                 {
@@ -1765,7 +1873,11 @@ class Bot:
                         {**reply, "text": self.tr("image_topic")},
                     )
                 else:
-                    self.queue_job(reply, self.describe_and_reply, image)
+                    self.queue_job(
+                        reply,
+                        self.describe_and_reply,
+                        (image, self.tagging_threshold()),
+                    )
             elif command:
                 fields = {"text": self.tr("help")}
                 if command == "/start" or (
@@ -1786,6 +1898,7 @@ class Bot:
                 if command == "/start":
                     self.initialized = True
                     self.save_rooms()
+                    self.initialize_generation_settings()
                     heading, keyboard = self.language_view()
                     fields = {
                         "text": heading,
@@ -1797,7 +1910,7 @@ class Bot:
                     if room == SETTINGS and self.asking is None:
                         self.show_settings()
                         return
-                    heading, keyboard = settings_view(self.tr)
+                    heading, keyboard = self.settings_view()
                     fields = {
                         "text": heading,
                         "reply_markup": {"inline_keyboard": keyboard},
@@ -1816,7 +1929,9 @@ class Bot:
             elif room == STATUS:
                 self.show_status()
             else:
-                self.queue_render(reply, build_workflow(text))
+                self.queue_render(
+                    reply, build_workflow(self.generation_workflow(), text)
+                )
         except (
             FileNotFoundError,
             KeyError,
@@ -1867,8 +1982,11 @@ class Bot:
         elif action == "negative":
             self.show_negative()
         elif action == "threshold" and TAG_WORKFLOW is not None and value in THRESHOLDS:
-            self.set_threshold(float(value))
-            self.edit(message["message_id"], *self.threshold_view())
+            saved = self.save_generation_settings(tag_threshold=float(value))
+            self.edit(
+                message["message_id"],
+                *self.threshold_view("threshold" if saved else "settings_save_failed"),
+            )
         elif action == "power":
             self.handle_power(value)
         elif action == "lang":
@@ -1880,7 +1998,7 @@ class Bot:
             self.language = language
             self.save_rooms()
             if settings:
-                heading, keyboard = settings_view(self.tr)
+                heading, keyboard = self.settings_view()
             else:
                 _, keyboard = self.language_view()
                 heading = self.tr("help")
@@ -1896,38 +2014,37 @@ class Bot:
         elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
             if action != "menu":
                 self.asking = None
-                workflow = load_workflow()
                 if action == "model":
                     name = checkpoints().get(value)
                     if name is None:  # 選單開著時檔案被刪掉
-                        self.edit(
-                            message["message_id"], *settings_view(self.tr, "model")
-                        )
+                        self.edit(message["message_id"], *self.settings_view("model"))
                         return
-                    set_widget(
-                        find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name", name
-                    )
+                    changes = {"ckpt_name": name}
                 elif action == "sampler":
-                    set_widget(find_node(workflow, "KSampler"), "sampler_name", value)
+                    changes = {"sampler_name": value}
                 elif action == "direct":
-                    set_widget(
-                        hires_node(workflow, HIRES_SWITCH), "switch", value == "on"
-                    )
-                elif action == "size":
-                    width, height = map(int, value.split("x"))
-                    set_size(workflow, width, height, get_scale(workflow))
+                    changes = {"direct": value == "on"}
                 else:
-                    latent = find_node(workflow, "EmptyLatentImage")
-                    set_size(
-                        workflow,
-                        get_widget(latent, "width"),
-                        get_widget(latent, "height"),
-                        float(value),
+                    workflow = self.generation_workflow()
+                    if action == "size":
+                        width, height = map(int, value.split("x"))
+                        scale = get_scale(workflow)
+                    else:
+                        width, height, _, _ = workflow_size(workflow)
+                        scale = float(value)
+                    set_size(workflow, width, height, scale)
+                    changes = {"size": workflow_size(workflow)}
+                if not self.save_generation_settings(**changes):
+                    heading, keyboard = self.settings_view()
+                    self.edit(
+                        message["message_id"],
+                        f"{self.tr('settings_save_failed')}\n\n{heading}",
+                        keyboard,
                     )
-                save_workflow(workflow)
+                    return
             self.edit(
                 message["message_id"],
-                *settings_view(self.tr, value if action == "menu" else "main"),
+                *self.settings_view(value if action == "menu" else "main"),
             )
 
 
@@ -2180,7 +2297,9 @@ def main():
     groups = {}
     for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
         chat_id = int(path.stem.removeprefix("rooms."))
-        groups[chat_id] = create_group(chat_id)
+        group = groups[chat_id] = create_group(chat_id)
+        if group.initialized:
+            group.initialize_generation_settings()
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
