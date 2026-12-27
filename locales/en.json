@@ -30,6 +30,7 @@
   "landscape": "Landscape",
   "topic_settings_command": "Open topic defaults",
   "topic_settings": "Topic defaults",
+  "topic_session_unavailable": "Temporary settings are unavailable. Try again shortly.",
   "topic_session_name": "Temporary topic settings",
   "topic_session_entry": "Open the temporary topic to edit these settings.",
   "topic_session_enter": "Open settings",

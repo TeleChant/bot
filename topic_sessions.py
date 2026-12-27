@@ -100,9 +100,10 @@ class TopicSessions:
         self.request = request
         self.tr = translate
         self.sessions = {}
-        self.available = self.load()
+        self.available = self.load(missing_ok=True)
+        self.load_retry = 0
 
-    def load(self):
+    def load(self, *, missing_ok=False):
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if data["chat_id"] != self.chat_id:
@@ -116,7 +117,7 @@ class TopicSessions:
             ):
                 raise ValueError("Duplicate temporary Topic record")
         except FileNotFoundError:
-            return True
+            return missing_ok
         except SEND_ERRORS as error:
             logging.warning(
                 "Could not read temporary Topic ledger (%s)", type(error).__name__
@@ -128,6 +129,13 @@ class TopicSessions:
                 session.command_pending = False
             self.sessions[session.workspace] = session
         return True
+
+    def ready(self):
+        if not self.available and time.time() >= self.load_retry:
+            self.available = self.load()
+            if not self.available:
+                self.load_retry = time.time() + RETRY_DELAY
+        return self.available
 
     def save(self):
         if not self.available:
@@ -266,14 +274,14 @@ class TopicSessions:
                 self.close(previous)
         return True
 
-    def usable(self, session):
-        now = time.time()
+    def usable(self, session, received_at=None):
+        now = time.time() if received_at is None else received_at
         return session.state == "active" or (
             session.state == "waiting" and session.deadline > now
         )
 
-    def begin(self, session):
-        if not self.usable(session):
+    def begin(self, session, received_at=None):
+        if not self.usable(session, received_at):
             return False
         if session.state == "waiting":
             session.state = "active"
@@ -283,8 +291,8 @@ class TopicSessions:
             self.tick_session(session, time.time())
         return True
 
-    def close(self, session):
-        if not self.usable(session):
+    def close(self, session, received_at=None):
+        if not self.usable(session, received_at):
             return False
         previous = session.state
         session.state = "returning"
@@ -425,11 +433,15 @@ class TopicSessions:
             self.save()
 
     def tick(self):
+        if not self.ready():
+            return
         now = time.time()
         for session in tuple(self.sessions.values()):
             self.tick_session(session, now)
 
     def poll_timeout(self):
+        if not self.available:
+            return max(0, min(25, ceil(self.load_retry - time.time())))
         deadlines = []
         for session in self.sessions.values():
             if session.command_pending:

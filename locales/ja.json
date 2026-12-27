@@ -30,6 +30,7 @@
   "landscape": "横長",
   "topic_settings_command": "トピックの既定設定を開く",
   "topic_settings": "トピックの既定設定",
+  "topic_session_unavailable": "トピックの状態を確認できません。しばらくしてからお試しください。",
   "topic_session_name": "一時トピック設定",
   "topic_session_entry": "一時トピックで設定を確認または編集できます。",
   "topic_session_enter": "設定へ移動",

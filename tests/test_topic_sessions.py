@@ -519,6 +519,111 @@ class TemporaryTopicTest(unittest.TestCase):
         self.assertEqual(fallback["message_thread_id"], self.source)
         self.assertEqual(fallback["reply_parameters"]["message_id"], command)
 
+    def test_restart_reloads_ledger_after_first_read_fails(self):
+        session = self.start()
+        self.button(session, "menu:negative")
+        path = self.groups[self.chat].topic_sessions.path
+        read_text = Path.read_text
+        read_failed = False
+
+        def fail_first(file, *args, **kwargs):
+            nonlocal read_failed
+            if file == path and not read_failed:
+                read_failed = True
+                raise PermissionError("temporary read failure")
+            return read_text(file, *args, **kwargs)
+
+        with patch.object(Path, "read_text", fail_first):
+            self.groups[self.chat] = self.open_group(self.chat)
+            registry = self.groups[self.chat].topic_sessions
+            self.assertFalse(registry.available)
+            registry.tick()
+        self.assertTrue(registry.available)
+        self.assertEqual(registry.sessions[session.workspace].state, "active")
+        self.say("must not generate", thread=session.workspace)
+        self.jobs.assert_not_called()
+        self.button(session, "clear:negative:")
+        self.assertEqual(
+            self.groups[self.chat].topic_overrides(self.source), {"negative": ""}
+        )
+
+    def test_unreadable_ledger_blocks_unidentified_topic_routes_in_only_its_group(self):
+        session = self.start()
+        path = self.groups[self.chat].topic_sessions.path
+        read_text = Path.read_text
+
+        def forbid_ledger(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError("ledger unavailable")
+            return read_text(file, *args, **kwargs)
+
+        self.events.clear()
+        with (
+            patch.object(Path, "read_text", forbid_ledger),
+            patch.object(bot, "TAG_WORKFLOW", bot.WORKFLOW),
+        ):
+            self.groups[self.chat] = self.open_group(self.chat)
+            group = self.groups[self.chat]
+            with (
+                patch.object(group, "handle_image") as image_action,
+                patch.object(group, "handle_chat_mode") as chat_mode,
+            ):
+                for thread in (session.workspace, self.source):
+                    for text in ("owl", "/chat_on", "/chat_off"):
+                        self.say(text, thread=thread)
+                    photo = self.make_message(self.chat, thread, self.alice, 701)
+                    self.update(message={**photo, "photo": [{"file_id": "image"}]})
+                    self.update(
+                        callback_query={
+                            "id": "photo",
+                            "from": {"id": self.alice},
+                            "data": "hires:output.png",
+                            "message": {
+                                **photo,
+                                "reply_markup": {
+                                    "inline_keyboard": [
+                                        [{"callback_data": "hires:output.png"}]
+                                    ]
+                                },
+                            },
+                        }
+                    )
+                image_action.assert_not_called()
+                chat_mode.assert_not_called()
+            self.jobs.assert_not_called()
+            self.say("other group can still render", chat=self.other_chat)
+            self.assertEqual(self.jobs.call_args.args[0]["chat_id"], self.other_chat)
+            self.assertEqual(self.deletes(), [])
+            self.assertEqual(self.deletes("deleteForumTopic"), [])
+            self.assertFalse(group.topic_sessions.available)
+        self.clock.return_value += topic_sessions.RETRY_DELAY
+        group.topic_sessions.tick()
+        self.assertIn(session.workspace, group.topic_sessions.sessions)
+
+    def test_first_valid_click_uses_arrival_time_before_callback_answer(self):
+        accepted = self.start()
+        expired = self.start(user=self.bob)
+        real_request = self.request
+
+        def slow_answer(url, fields=None, **kwargs):
+            if url.endswith("/answerCallbackQuery"):
+                self.clock.return_value += 2
+            return real_request(url, fields, **kwargs)
+
+        self.network.side_effect = slow_answer
+        self.clock.return_value = accepted.deadline - 1
+        self.button(accepted, "menu:negative")
+        self.assertEqual(self.clock.return_value, accepted.deadline + 1)
+        self.assertEqual(accepted.state, "active")
+        self.clock.return_value = expired.deadline
+        self.button(expired, "menu:negative", user=self.bob)
+        self.assertEqual(expired.state, "waiting")
+        self.groups[self.chat].topic_sessions.tick()
+        self.assertEqual(
+            self.deletes("deleteForumTopic"),
+            [{"chat_id": self.chat, "message_thread_id": expired.workspace}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
