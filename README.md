@@ -31,6 +31,10 @@ Enable Topics in your group and add the bot as an admin with permission to manag
 
 Only group owners and administrators can change shared workflow settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. All members can view settings and generate images. A generation job starts ComfyUI automatically when needed.
 
+Group owners and administrators can send `/chat` in a custom topic to make it chat-only. The bot ignores all messages, commands, and button presses there except `/chat off` from a group owner or administrator. That command restores image generation and tagging.
+
+Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
+
 ## Workflows
 
 On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.

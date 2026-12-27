@@ -14,7 +14,9 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
+from queue import SimpleQueue
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -930,27 +932,68 @@ def group_rooms_file(chat_id):
     return ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
 
 
-def set_commands(api, language=DEFAULT_LANGUAGE, chat_id=None):
+def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
     scope = {"type": "all_group_chats"}
     if chat_id is not None:
         scope = {"type": "chat", "chat_id": chat_id}
-    request_json(
-        f"{api}/setMyCommands",
-        {
-            "scope": scope,
-            "commands": [
-                {
-                    "command": command,
-                    "description": translate(language, f"{command}_command"),
-                }
-                for command in ("start", "settings", "help")
-            ],
-        },
+    updates.put(
+        (
+            "setMyCommands",
+            {
+                "scope": scope,
+                "commands": [
+                    {
+                        "command": command,
+                        "description": translate(language, f"{command}_command"),
+                    }
+                    for command in ("start", "settings", "chat", "help")
+                ],
+            },
+        )
     )
 
 
+def run_command_updates(api, updates, stopping):
+    while not stopping.is_set():
+        update = updates.get()
+        if update is None:
+            return
+        method, fields = update
+        while not stopping.is_set():
+            try:
+                request_json(f"{api}/{method}", fields, timeout=5)
+                break
+            except HTTPError as error:
+                with error:
+                    if error.code != 429:
+                        logging.warning(
+                            "Telegram %s failed (HTTP %s)", method, error.code
+                        )
+                        break
+                    try:
+                        delay = max(
+                            1, int(json.load(error)["parameters"]["retry_after"])
+                        )
+                    except (
+                        HTTPException,
+                        KeyError,
+                        OSError,
+                        OverflowError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        delay = 5
+                logging.warning(
+                    "Telegram %s rate limited. Retrying in %s seconds.", method, delay
+                )
+                stopping.wait(delay)
+            except (HTTPException, OSError, ValueError) as error:
+                logging.warning("Telegram %s failed (%s)", method, type(error).__name__)
+                break
+
+
 class Bot:
-    def __init__(self, api, chat_id, idle, renderer):
+    def __init__(self, api, chat_id, idle, renderer, command_updates):
         self.api = api
         self.chat_id = chat_id
         self.idle = idle
@@ -958,6 +1001,7 @@ class Bot:
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
+        self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
         self.rooms_file = group_rooms_file(chat_id)
@@ -967,6 +1011,7 @@ class Bot:
             else {}
         )
         self.rooms = saved.get("rooms", {})
+        self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
@@ -976,6 +1021,9 @@ class Bot:
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
+
+    def refresh_commands(self):
+        queue_commands(self.command_updates, self.language, self.chat_id)
 
     def is_admin(self, user_id):
         if user_id is None:
@@ -994,6 +1042,11 @@ class Bot:
             return False
         return member["status"] in ("administrator", "creator")
 
+    def is_message_admin(self, message):
+        return message.get("sender_chat", {}).get(
+            "id"
+        ) == self.chat_id or self.is_admin(message.get("from", {}).get("id"))
+
     # 房間
 
     def save_rooms(self):
@@ -1003,6 +1056,7 @@ class Bot:
                 {
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
+                    "chat_only_topics": sorted(self.chat_only_topics),
                     "language": self.language,
                     "initialized": self.initialized,
                 },
@@ -1432,6 +1486,26 @@ class Bot:
             else None
         )
 
+    def handle_chat_mode(self, message, text, reply):
+        if not self.is_message_admin(message):
+            return
+        thread_id = message.get("message_thread_id")
+        parts = text.split(maxsplit=1)
+        mode = parts[1].casefold() if len(parts) == 2 else "on"
+        if thread_id in (None, 1) or self.room_of(message) is not None:
+            note = "chat_custom_topic"
+        elif mode not in ("on", "off"):
+            note = "chat_usage"
+        else:
+            if mode == "on":
+                self.chat_only_topics.add(thread_id)
+                note = "chat_enabled"
+            else:
+                self.chat_only_topics.discard(thread_id)
+                note = "chat_disabled"
+            self.save_rooms()
+        request_json(f"{self.api}/sendMessage", {**reply, "text": self.tr(note)})
+
     def handle_message(self, message, command):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
@@ -1441,6 +1515,9 @@ class Bot:
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
         }
+        if command == "/chat":
+            self.handle_chat_mode(message, text, reply)
+            return
         if command == "/start" and self.initialized:
             request_json(
                 f"{self.api}/sendMessage",
@@ -1473,11 +1550,7 @@ class Bot:
                 )
             )
         )
-        if (
-            writing_settings
-            and message.get("sender_chat", {}).get("id") != self.chat_id
-            and not self.is_admin(user_id)
-        ):
+        if writing_settings and not self.is_message_admin(message):
             return
         if room == SETTINGS:
             self.remember(message["message_id"])
@@ -1619,12 +1692,7 @@ class Bot:
                 keyboard,
             )
             if changed:
-                try:
-                    set_commands(self.api, self.language, self.chat_id)
-                except OSError as error:
-                    logging.warning(
-                        "Could not update Telegram commands (%s)", type(error).__name__
-                    )
+                self.refresh_commands()
         elif action == "menu" and value == "language":
             self.edit(message["message_id"], *self.language_view(from_settings=True))
         elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
@@ -1672,12 +1740,11 @@ def handle_update(update, groups, create_group, api, username):
         if chat["type"] not in ("group", "supergroup"):
             return
         text = message.get("text", "").strip()
-        command, _, addressed = (
-            text.split(maxsplit=1)[0].partition("@")
-            if text.startswith("/")
-            else ("", "", "")
+        parts = text.split(maxsplit=1)
+        command, separator, addressed = (
+            parts[0].partition("@") if text.startswith("/") else ("", "", "")
         )
-        if addressed and addressed.casefold() != username.casefold():
+        if separator and addressed.casefold() != username.casefold():
             return
         if not chat.get("is_forum"):
             if command == "/start":
@@ -1696,18 +1763,26 @@ def handle_update(update, groups, create_group, api, username):
             if command != "/start":
                 return
             group = create_group(chat_id)
+        if message.get("message_thread_id") in group.chat_only_topics:
+            if command != "/chat" or len(parts) != 2 or parts[1].casefold() != "off":
+                return
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
-        return True
+        return command != "/chat"
     elif "callback_query" in update:
         query = update["callback_query"]
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
-            if group is not None:
-                group.handle_callback(query)
-                return True
+            if group is None:
+                return
+            if message.get("message_thread_id") in group.chat_only_topics or (
+                message.get("date") == 0 and group.chat_only_topics
+            ):
+                return
+            group.handle_callback(query)
+            return True
 
 
 def main():
@@ -1733,9 +1808,10 @@ def main():
         raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
     api = f"https://api.telegram.org/bot{token}"
     renderer = ThreadPoolExecutor(1)
+    command_updates = SimpleQueue()
 
     def create_group(chat_id):
-        return Bot(api, chat_id, idle, renderer)
+        return Bot(api, chat_id, idle, renderer, command_updates)
 
     if ROOMS_FILE.exists():
         chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
@@ -1756,6 +1832,7 @@ def main():
     while True:
         if stopping.is_set():
             logging.info("Shutting down with %s jobs remaining", idle.pending())
+            command_updates.put(None)
             renderer.shutdown(wait=True)
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
                 request_json(
@@ -1780,8 +1857,15 @@ def main():
                 profile = request_json(f"{api}/getMe", {})["result"]
                 if request_json(f"{api}/getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
-                set_commands(api)
-                request_json(f"{api}/deleteMyCommands", {})
+                queue_commands(command_updates)
+                command_updates.put(("deleteMyCommands", {}))
+                for group in groups.values():
+                    group.refresh_commands()
+                threading.Thread(
+                    target=run_command_updates,
+                    args=(api, command_updates, stopping),
+                    daemon=True,
+                ).start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
             updates = request_json(
