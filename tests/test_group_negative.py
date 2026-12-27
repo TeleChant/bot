@@ -476,7 +476,12 @@ class GroupNegativeTest(unittest.TestCase):
             patch.object(
                 bot,
                 "request_json",
-                return_value={"test": {"outputs": {"3": {"text": ["tag"]}}}},
+                return_value={
+                    "test": {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {"3": {"text": ["tag"]}},
+                    }
+                },
             ),
         ):
             self.assertEqual(bot.describe(b"image data", first_request[1], None), "tag")

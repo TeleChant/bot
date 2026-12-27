@@ -78,6 +78,12 @@ Restart ComfyUI to load the node. In ComfyUI, open the workflow and choose an im
 
 Give the bot the **Delete Messages** administrator permission if you want it to remove photos and image files posted in the `settings` topic. The bot handles these images without a reply.
 
+## Content filter
+
+Group administrators can open **Content filter** from `/settings`. Add literal words or phrases using the [example list](examples/content-filter.txt) as a starting point, then enable the filter. Groups start with filtering off and maintain separate lists. New jobs use the list and the group's WDTagger threshold at the time they are queued.
+
+The filter checks positive inputs to supported image-generation workflows before generation, then checks WDTagger results for each image. If any check matches a blocked term, fails, or cannot verify the output, the bot sends no images from that job. Filtering requires the optional WDTagger setup above.
+
 ## Development
 
 ```sh

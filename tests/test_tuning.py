@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
@@ -431,6 +431,241 @@ class TuningTest(unittest.TestCase):
             self.assertIn(group.tr("tune_prompt_unknown"), panel)
             for unsafe in ("old-force", "current-force", "legacy base"):
                 self.assertNotIn(unsafe, panel)
+
+    def test_filter_checks_positive_and_freezes_group_rules_before_uploading_batch(
+        self,
+    ):
+        group = self.groups[self.chat]
+        other = self.groups[self.other_chat]
+        group.save_generation_settings(
+            content_filter_enabled=True,
+            content_filter_terms=["blocked subject"],
+            tag_threshold=0.55,
+        )
+        group.forced_prompts = {"negative": "blocked subject"}
+        tag_workflow = self.root / "tag-workflow.json"
+        tag_workflow.touch()
+
+        def generate(text, *, chat=self.chat):
+            message = self.message(chat, self.topic, 301, self.alice)
+            self.update(message={**message, "text": text})
+
+        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+            generate("(BLOCKED_subject:1.2)")
+            self.jobs.assert_not_called()
+            self.assertEqual(
+                self.deliveries[-1]["text"], group.tr("filter_prompt_blocked")
+            )
+            group.forced_prompts["positive"] = "blocked subject"
+            generate("unrelated")
+            self.jobs.assert_not_called()
+            del group.forced_prompts["positive"]
+            generate("approved")
+            reply, job, workflow = self.jobs.call_args.args
+            group.save_generation_settings(
+                content_filter_terms=["other term"], tag_threshold=0.9
+            )
+            generate("blocked subject", chat=self.other_chat)
+            self.assertEqual(self.jobs.call_args.args[1], other.render_and_reply)
+
+        paths = []
+        for index in range(2):
+            path = self.root / f"image-{index}.png"
+            path.touch()
+            output = next(
+                str(node["id"])
+                for node in workflow["nodes"]
+                if node["type"] == "SaveImage"
+            )
+            paths.append((path, (output, index, 2)))
+        for responses, notice in (
+            (["fine", "blocked_subject"], "filter_image_blocked"),
+            (["fine", OSError("tagging failed")], "filter_unavailable"),
+            (["fine", ""], None),
+        ):
+            with self.subTest(notice=notice):
+                progress = Mock()
+                with (
+                    patch.object(bot, "render", return_value=paths),
+                    patch.object(bot, "tag_image", side_effect=responses) as tag,
+                    patch.object(bot, "send_photo") as upload,
+                ):
+                    upload.side_effect = lambda *args: self.assertEqual(
+                        tag.call_count, 2
+                    )
+                    job(reply, workflow, progress)
+                self.assertEqual(
+                    [call.args[1] for call in tag.call_args_list], [0.55, 0.55]
+                )
+                if notice:
+                    upload.assert_not_called()
+                    progress.show.assert_called_with(group.tr(notice), final=True)
+                else:
+                    self.assertEqual(upload.call_count, 2)
+                    for call in upload.call_args_list:
+                        destination = call.args[1]
+                        self.assertEqual(destination["chat_id"], self.chat)
+                        self.assertEqual(destination["message_thread_id"], self.topic)
+                        self.assertEqual(
+                            destination["reply_parameters"]["message_id"], 301
+                        )
+
+    def test_filter_gates_rerender_hires_and_tune_without_consuming_rejected_draft(
+        self,
+    ):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_enabled=True,
+            content_filter_terms=["cat"],
+            tag_threshold=0.55,
+        )
+        self.write_png("filter-source.png", graph(count=3))
+        source = self.source("filter-source.png")
+        tag_workflow = self.root / "tag-workflow.json"
+        tag_workflow.touch()
+        with (
+            patch.object(bot, "TAG_WORKFLOW", tag_workflow),
+            patch.object(bot, "HIRES_MODEL", "upscale.pth"),
+        ):
+            for action in ("again", "again4", "hires"):
+                before = len(self.deliveries)
+                group.handle_image(action, source, self.root / "filter-source.png")
+                self.assertEqual(len(self.deliveries), before + 1)
+                self.assertEqual(
+                    self.deliveries[-1]["text"], group.tr("filter_prompt_blocked")
+                )
+            self.button(source, "tune:")
+            panel = self.panels[-1]["message_id"]
+            self.press(panel, "submit")
+            self.jobs.assert_not_called()
+            self.enter(panel, "positive", "owl")
+            self.press(panel, "submit")
+            self.jobs.assert_called_once()
+            self.assertEqual(
+                self.jobs.call_args.args[0]["message_thread_id"], self.topic
+            )
+
+    def test_filter_fails_closed_if_tagger_or_image_route_is_unknown(self):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_enabled=True,
+            content_filter_terms=["blocked"],
+            tag_threshold=0.55,
+        )
+        workflow = graph()
+        with self.assertRaisesRegex(bot.ComfyError, "^filter_unavailable$"):
+            group.prepare_render(workflow)
+        tag_workflow = self.root / "tag-workflow.json"
+        tag_workflow.touch()
+        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+            workflow["11"]["class_type"] = "UnknownImageNode"
+            with self.assertRaisesRegex(bot.ComfyError, "^filter_unavailable$"):
+                group.prepare_render(workflow)
+            workflow["11"]["class_type"] = "ImageScale"
+            job = group.prepare_render(workflow)
+        progress = Mock()
+        with (
+            patch.object(
+                bot, "render", return_value=[(self.root / "unverified.png", None)]
+            ),
+            patch.object(bot, "send_photo") as upload,
+        ):
+            job({}, workflow, progress)
+        upload.assert_not_called()
+        progress.show.assert_called_with(group.tr("filter_unavailable"), final=True)
+
+    def test_filter_only_examines_the_effective_image_switch_branch(self):
+        workflow = graph()
+        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+            workflow = bot.add_hires(workflow, self.root / "unused.png")
+        workflow["13"] = node("CLIPTextEncode", text="only hires")
+        workflow["105"]["inputs"]["positive"] = ["13", 0]
+        workflow["108"] = node(
+            "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
+        )
+        workflow["11"]["inputs"]["image"] = ["108", 0]
+        self.assertEqual(
+            bot.positive_prompts(workflow)[0], [workflow["5"]["inputs"]["text"]]
+        )
+        workflow["108"]["inputs"]["switch"] = True
+        self.assertIn("only hires", bot.positive_prompts(workflow)[0])
+
+    def test_filter_does_not_upload_partial_or_malformed_wdtagger_history(self):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_enabled=True,
+            content_filter_terms=["blocked"],
+            tag_threshold=0.55,
+        )
+        clean = graph(count=3)
+        tag_workflow = self.root / "tag-workflow.json"
+        tag_workflow.touch()
+        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+            job = group.prepare_render(clean)
+        paths = []
+        for index in range(3):
+            path = self.root / f"test-{index}.png"
+            path.touch()
+            paths.append((path, ("12", index, 3)))
+        success = {"status_str": "success", "completed": True}
+        for name, status, texts, uploads in (
+            (
+                "failed with partial output",
+                {"status_str": "error", "completed": False},
+                ["fine"],
+                0,
+            ),
+            (
+                "incomplete despite success",
+                {"status_str": "success", "completed": False},
+                ["fine"],
+                0,
+            ),
+            ("missing completion status", {"status_str": "success"}, ["fine"], 0),
+            ("scalar text", success, "blocked", 0),
+            ("extra text", success, ["fine", "blocked"], 0),
+            ("one empty string", success, [""], 3),
+        ):
+            with self.subTest(name=name):
+                progress = Mock()
+                histories = [
+                    {"status": success, "outputs": {"3": {"text": ["fine"]}}},
+                    {"status": success, "outputs": {"3": {"text": ["fine"]}}},
+                    {"status": status, "outputs": {"3": {"text": texts}}},
+                ]
+                with (
+                    patch.object(bot, "render", return_value=paths),
+                    patch.object(
+                        bot,
+                        "run_workflow",
+                        side_effect=[{"prompt_id": str(i)} for i in range(3)],
+                    ) as run,
+                    patch.object(
+                        bot,
+                        "request_json",
+                        side_effect=[
+                            {str(i): history} for i, history in enumerate(histories)
+                        ],
+                    ),
+                    patch.object(bot, "send_photo") as upload,
+                ):
+                    job(
+                        {"reply_parameters": {"message_id": self.source_id}},
+                        clean,
+                        progress,
+                    )
+                    self.assertEqual(upload.call_count, uploads)
+                self.assertEqual(
+                    [
+                        call.args[0]["1"]["inputs"]["image"]
+                        for call in run.call_args_list
+                    ],
+                    [f"test-{i}.png [output]" for i in range(3)],
+                )
+                if not uploads:
+                    progress.show.assert_called_with(
+                        group.tr("filter_unavailable"), final=True
+                    )
 
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())

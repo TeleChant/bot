@@ -43,6 +43,7 @@ from comfy_launch import (
     workspace_path,
 )
 from telegram_setup import TelegramSetup
+from content_filter import ContentFilter, normalize_term, parse_terms
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -59,6 +60,7 @@ from workflow_defaults import (
 )
 from tune_graph import (
     FIELDS as TUNE_FIELDS,
+    IMAGE_INPUTS,
     MissingSelectedImage,
     Source,
     inspect_output,
@@ -691,6 +693,7 @@ def history_result(prompt_id, history):
 
 def run_workflow(workflow, progress):
     progress.check()
+    progress.prompt_id = progress.process = None
     if comfy_queue() is None:
         progress.show(progress.tr("booting"))
     ensure_comfy()
@@ -793,23 +796,38 @@ def describe(data, threshold, progress):
     ) as file:
         file.write(data)
         file.flush()
-        result = run_workflow(
-            {
-                "1": {
-                    "class_type": "LoadImage",
-                    "inputs": {"image": Path(file.name).name},
-                },
-                "2": {
-                    "class_type": "WDTagger",
-                    "inputs": {"image": ["1", 0], "threshold": threshold},
-                },
-                "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
+        return tag_image(Path(file.name).name, threshold, progress)
+
+
+def tag_image(name, threshold, progress):
+    result = run_workflow(
+        {
+            "1": {"class_type": "LoadImage", "inputs": {"image": name}},
+            "2": {
+                "class_type": "WDTagger",
+                "inputs": {"image": ["1", 0], "threshold": threshold},
             },
-            progress,
-        )
+            "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
+        },
+        progress,
+    )
     prompt_id = result["prompt_id"]
     history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
-    return history[prompt_id]["outputs"]["3"]["text"][0]
+    try:
+        record = history[prompt_id]
+        status = record["status"]
+        texts = record["outputs"]["3"]["text"]
+        if (
+            status["status_str"] == "success"
+            and status["completed"] is True
+            and isinstance(texts, list)
+            and len(texts) == 1
+            and isinstance(texts[0], str)
+        ):
+            return texts[0]
+    except (KeyError, TypeError):
+        pass
+    raise ComfyError("generation_failed")
 
 
 def load_graph_with_base(path):
@@ -852,6 +870,57 @@ def load_graph(path):
 
 def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
+
+
+def positive_prompts(workflow):
+    canvas = "nodes" in workflow
+    kind = "type" if canvas else "class_type"
+    nodes = workflow
+    if canvas:
+        nodes = {
+            str(node["id"]): node
+            for node in workflow["nodes"]
+            if node.get("mode", 0) not in (2, 4)
+        }
+        links = {link[0]: str(link[1]) for link in workflow["links"]}
+
+    def source(node, name):
+        if canvas:
+            slot = next(slot for slot in node["inputs"] if slot["name"] == name)
+            return links[slot["link"]]
+        return graph_link(node, name)
+
+    def value(node, name):
+        return get_widget(node, name) if canvas else node["inputs"][name]
+
+    outputs = frozenset(key for key, node in nodes.items() if node[kind] == "SaveImage")
+    pending, seen, prompts = list(outputs), set(), []
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        node = nodes[key]
+        node_type = node[kind]
+        if node_type in ("LoadImage", "EmptyLatentImage"):
+            continue
+        if node_type in ("KSampler", "KSamplerAdvanced"):
+            prompt = nodes[source(node, "positive")]
+            if prompt[kind] != "CLIPTextEncode":
+                raise ValueError("Unrecognized positive conditioning")
+            prompts.append(value(prompt, "text"))
+            inputs = ("latent_image",)
+        elif node_type == "ComfySwitchNode":
+            switch = value(node, "switch")
+            if type(switch) is not bool:
+                raise ValueError("Unrecognized image switch")
+            inputs = ("on_true" if switch else "on_false",)
+        elif node_type == "ImageBatch":
+            inputs = ("image1", "image2")
+        else:
+            inputs = (IMAGE_INPUTS[node_type],)
+        pending.extend(source(node, name) for name in inputs)
+    return prompts, outputs
 
 
 def apply_group_prompts(
@@ -1626,6 +1695,14 @@ class TuneDraft:
     field: str | None = None
 
 
+@dataclass(frozen=True)
+class FilterInput:
+    owner: int
+    destination: int | None
+    panel: int
+    revision: int
+
+
 @dataclass
 class TopicInput:
     source: int
@@ -2275,6 +2352,13 @@ class TunePanels:
                 return
             try:
                 workflow = self.workflow(draft)
+                reply = self.reply(draft)
+                model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
+                apply_upscalers(workflow, model)
+                job = self.group.prepare_render(workflow)
+            except ComfyError as error:
+                self.answer(query, str(error))
+                return
             except (
                 OSError,
                 KeyError,
@@ -2289,10 +2373,7 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            reply = self.reply(draft)
-            model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
-            apply_upscalers(workflow, model)
-            self.group.queue_image_reply(reply, workflow)
+            self.group.queue_image_reply(reply, workflow, job)
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
@@ -2446,6 +2527,7 @@ class Bot:
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
         self.topic_inputs = {}
+        self.filter_inputs = {}
         self.topic_panels = {}
         self.bot_id = None
         self.topic_sessions = TopicSessions(
@@ -2925,7 +3007,143 @@ class Bot:
         text, keyboard = settings_view(self.tr, self.generation_workflow(), page)
         if page == "main":
             keyboard.insert(-1, self.upscale_entry(None))
+            keyboard.append(
+                [button(self.tr("filter_title"), f"filter:{self.chat_id:x}:menu")]
+            )
         return text, keyboard
+
+    def filter_view(self, note=None):
+        scope = f"filter:{self.chat_id:x}:"
+        enabled = self.generation_settings.get("content_filter_enabled") is True
+        terms = self.generation_settings.get("content_filter_terms") or []
+        preview = "\n".join(term for term in terms if isinstance(term, str))
+        if len(preview) > 1400:
+            preview = preview[:1400] + "…"
+        mode = self.tr("on" if enabled else "off")
+        text = self.tr("filter_status", mode=mode) + "\n" + self.tr("filter_help")
+        text += "\n\n" + (preview or self.tr("none"))
+        if note:
+            text = self.tr(note) + "\n\n" + text
+        return text, [
+            [
+                button(
+                    self.tr("filter_turn_off" if enabled else "filter_turn_on"),
+                    scope + ("off" if enabled else "on"),
+                )
+            ],
+            [button(self.tr("filter_edit"), scope + "edit")],
+            [button(self.tr("back"), "menu:main")],
+        ]
+
+    def handle_filter_callback(self, query, data):
+        scope, _, action = data.partition(":")
+        message = query["message"]
+        user = query["from"]
+        user_id = user.get("id")
+        if (
+            scope != f"{self.chat_id:x}"
+            or not self.tuning.own_message(message)
+            or not self.is_admin(user_id)
+        ):
+            return
+        if action == "edit":
+            name = html.escape(user.get("first_name") or str(user_id))
+            mention = f'<a href="tg://user?id={user_id}">{name}</a>'
+            result = request_json(
+                f"{self.api}/sendMessage",
+                {
+                    **target(message),
+                    "text": f"{self.tr('filter_input_title')}\n{mention}\n{html.escape(self.tr('filter_input_hint'))}",
+                    "parse_mode": "HTML",
+                    "reply_markup": {"force_reply": True, "selective": True},
+                },
+            )["result"]
+            self.filter_inputs = {
+                key: pending
+                for key, pending in self.filter_inputs.items()
+                if pending.owner != user_id
+            }
+            self.filter_inputs[result["message_id"]] = FilterInput(
+                user_id,
+                message.get("message_thread_id"),
+                message["message_id"],
+                self.generation_settings.get("content_filter_revision", 0),
+            )
+            return
+        note = None
+        if action == "on" and not self.generation_settings.get("content_filter_terms"):
+            note = "filter_empty"
+        elif action == "on" and (TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file()):
+            note = "filter_requires_tagger"
+        elif action in ("on", "off"):
+            if not self.save_generation_settings(content_filter_enabled=action == "on"):
+                note = "settings_save_failed"
+        elif action != "menu":
+            return
+        self.edit(message["message_id"], *self.filter_view(note))
+
+    def handle_filter_input(self, message, text, reply):
+        original = message.get("reply_to_message") or {}
+        if not self.tuning.own_message(original):
+            return False
+        prompt_id = original.get("message_id")
+        pending = self.filter_inputs.get(prompt_id)
+        if pending is None:
+            heading = original.get("text", "").partition("\n")[0]
+            stale = any(
+                heading == translate(language, "filter_input_title")
+                for language in LANGUAGES
+            )
+            if stale:
+                self.tuning.send(reply, "filter_input_stale")
+            return stale
+        if (
+            message.get("from", {}).get("id") != pending.owner
+            or message.get("message_thread_id") != pending.destination
+            or message.get("sender_chat")
+            or not self.is_admin(pending.owner)
+        ):
+            self.tuning.send(reply, "topic_input_denied")
+            return True
+        revision = self.generation_settings.get("content_filter_revision", 0)
+        if revision != pending.revision:
+            del self.filter_inputs[prompt_id]
+            self.tuning.send(reply, "filter_input_stale")
+            return True
+        terms = parse_terms(text)
+        if not terms and (
+            text != "-" or self.generation_settings.get("content_filter_enabled")
+        ):
+            self.tuning.send(reply, "filter_empty")
+            return True
+        if not self.save_generation_settings(
+            content_filter_terms=terms,
+            content_filter_revision=revision + 1,
+        ):
+            self.tuning.send(reply, "settings_save_failed")
+            return True
+        del self.filter_inputs[prompt_id]
+
+        def confirmed_panel():
+            heading, keyboard = self.filter_view("filter_saved")
+            return {
+                "chat_id": self.chat_id,
+                "message_id": pending.panel,
+                "text": heading,
+                "reply_markup": {"inline_keyboard": keyboard},
+            }
+
+        self.tuning.request(
+            "editMessageText",
+            confirmed_panel,
+            valid=lambda: self.generation_settings.get("content_filter_revision")
+            == revision + 1,
+            success=lambda result: (
+                self.clean_input(prompt_id, message) if result else None
+            ),
+            failure=lambda: self.tuning.send(reply, "filter_saved"),
+        )
+        return True
 
     def topic_settings_view(self, thread_id, page="main", *, workspace=None):
         chat_only = thread_id in self.chat_only_topics
@@ -3811,6 +4029,40 @@ class Bot:
 
     # 其他房間：生圖
 
+    def prepare_render(self, workflow):
+        enabled = self.generation_settings.get("content_filter_enabled", False)
+        if enabled is False:
+            return self.render_and_reply
+        terms = self.generation_settings.get("content_filter_terms")
+        if (
+            enabled is not True
+            or TAG_WORKFLOW is None
+            or not TAG_WORKFLOW.is_file()
+            or not isinstance(terms, list)
+            or not terms
+            or not all(
+                isinstance(term, str) and term and term == normalize_term(term)
+                for term in terms
+            )
+        ):
+            raise ComfyError("filter_unavailable")
+        try:
+            threshold = self.tagging_threshold()
+            prompts, outputs = positive_prompts(workflow)
+        except (OSError, KeyError, IndexError, StopIteration, TypeError, ValueError):
+            raise ComfyError("filter_unavailable") from None
+        if (
+            type(threshold) not in (int, float)
+            or not 0.05 <= threshold <= 1
+            or not prompts
+            or not all(isinstance(prompt, str) for prompt in prompts)
+        ):
+            raise ComfyError("filter_unavailable")
+        policy = ContentFilter.from_terms(terms, threshold, outputs)
+        if any(policy.matches(prompt) for prompt in prompts):
+            raise ComfyError("filter_prompt_blocked")
+        return partial(self.render_and_reply, content_filter=policy)
+
     def queue_render(
         self,
         reply,
@@ -3835,17 +4087,18 @@ class Bot:
             record_base=proven,
             verified_positive=verified_positive,
         )
-        self.queue_image_reply(reply, workflow)
+        try:
+            job = self.prepare_render(workflow)
+        except ComfyError as error:
+            self.tuning.send(reply, str(error))
+            return False
+        self.queue_image_reply(reply, workflow, job)
+        return True
 
-    def queue_image_reply(self, reply, workflow):
-        thread = reply.get("message_thread_id")
-        preferred, _ = self.upscale_selection(thread)
-        using_hires = preferred or dynamic_upscaler(workflow)
-        job = (
-            partial(self.render_and_reply, can_upscale=True)
-            if using_hires
-            else self.render_and_reply
-        )
+    def queue_image_reply(self, reply, workflow, job):
+        preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
+        if preferred or dynamic_upscaler(workflow):
+            job = partial(job, can_upscale=True)
         self.queue_job(reply, job, workflow)
 
     def queue_job(self, reply, job, argument):
@@ -3919,9 +4172,13 @@ class Bot:
             else:
                 apply_upscalers(graph, model)
                 for _ in range(4 if action == "again4" else 1):
-                    self.queue_render(
-                        reply, reroll(deepcopy(graph)), verified_positive=verified
-                    )
+                    if (
+                        self.queue_render(
+                            reply, reroll(deepcopy(graph)), verified_positive=verified
+                        )
+                        is False
+                    ):
+                        break
 
     def reply_original(self, reply, path):
         try:
@@ -3932,9 +4189,39 @@ class Bot:
                 getattr(error, "code", type(error).__name__),
             )
 
-    def render_and_reply(self, reply, workflow, progress, *, can_upscale=False):
+    def render_and_reply(
+        self, reply, workflow, progress, *, can_upscale=False, content_filter=None
+    ):
         def work():
             paths = render(workflow, progress)
+            if content_filter is not None:
+                for path, output_ref in paths:
+                    if (
+                        output_ref is None
+                        or output_ref[0] not in content_filter.outputs
+                    ):
+                        return self.tr("filter_unavailable")
+                    progress.check()
+                    progress.show(self.tr("filter_checking"))
+                    try:
+                        relative = path.resolve(strict=True).relative_to(
+                            OUTPUT.resolve()
+                        )
+                        tags = tag_image(
+                            f"{relative.as_posix()} [output]",
+                            content_filter.threshold,
+                            progress,
+                        )
+                    except Cancelled:
+                        raise
+                    except Exception as error:
+                        logging.warning(
+                            "Output content check failed (%s)", type(error).__name__
+                        )
+                        return self.tr("filter_unavailable")
+                    if content_filter.matches(tags):
+                        return self.tr("filter_image_blocked")
+                progress.check()
             progress.show(self.tr("uploading"), final=True)
             sent = 0
             for path, output_ref in paths:
@@ -4048,6 +4335,8 @@ class Bot:
             **target(message),
             "reply_parameters": {"message_id": message["message_id"]},
         }
+        if text and self.handle_filter_input(message, text, reply):
+            return
         if command == "/tune":
             self.tuning.open(
                 message.get("reply_to_message") or {},
@@ -4236,6 +4525,9 @@ class Bot:
             return
         if action == "launch":
             self.handle_launch_profile(query, value)
+            return
+        if action == "filter":
+            self.handle_filter_callback(query, value)
             return
         changes_settings = action in (
             "ask",

@@ -78,6 +78,12 @@ cp examples/image-to-text.json tagger.local.json
 
 授予 Bot **刪除訊息**的管理員權限後，它會自動刪除傳到 `settings` 話題的照片和圖片檔。Bot 不會另外回覆。
 
+## 內容過濾
+
+群組管理員可在 `/settings` 開啟**內容過濾**，參考[過濾清單範例](examples/content-filter.txt)填入要比對的字詞，再啟用過濾。各群組初始為停用，並各自儲存清單。每項工作使用入列當下的清單及群組 WDTagger 門檻。
+
+系統會在生圖前檢查支援流程的正向提示詞，並用 WDTagger 檢查每張出圖。任一檢查命中、失敗或無法驗證結果時，該項工作的所有圖片均不會傳送。啟用前需完成上述 WDTagger 設定。
+
 ## 開發
 
 ```sh
