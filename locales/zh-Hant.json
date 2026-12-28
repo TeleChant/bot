@@ -107,7 +107,6 @@
   "cover": "🙈 遮住",
   "uncover": "👁 取消遮住",
   "cover_denied": "只有提交者或群組管理員能切換遮住。",
-  "cover_stopped": "Bot 停止前未能完成切換。請在重新啟動後再按一次。",
   "cover_failed": "無法更新圖片，可能已被刪除或無法再編輯。",
   "spoiler": "暴雷模式",
   "direct": "直出高清",

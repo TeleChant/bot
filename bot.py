@@ -5035,7 +5035,8 @@ class Bot:
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
         self.forget_jobs()
-        self.running[progress.message_id] = future, progress
+        # Without a progress message there is nothing to press, but the job still ends.
+        self.running[progress.message_id or progress] = future, progress
 
     def forget_jobs(self):
         """Forget ended jobs, but keep them long enough for a press on its way."""
@@ -5095,6 +5096,7 @@ class Bot:
         elif progress.sending:
             return  # The images are on their way.
         elif future.cancel():  # 還在排隊
+            progress.closed = time.monotonic()  # Skip waiting button updates.
             progress.show(self.tr("cancelled"), final=True)
         else:
             progress.cancel()
@@ -5512,6 +5514,9 @@ class Bot:
             self.handle_cover(query, value)
             return
         answer = {"callback_query_id": query["id"]}
+        if action == "cover" and message.get("date") == 0:
+            # Telegram no longer lets the bot read or change this message.
+            answer["text"] = self.tr("cover_failed")
         denied = (
             present
             and action == "cancel"
@@ -5949,7 +5954,11 @@ def handle_update(
             if thread_id in group.topic_sessions.sessions:
                 group.handle_callback(query)
                 return False
-            if message.get("date") == 0 and group.chat_only_topics:
+            if (
+                message.get("date") == 0
+                and group.chat_only_topics
+                and not query.get("data", "").startswith("cover:")
+            ):
                 return
             if thread_id in group.chat_only_topics and not query.get(
                 "data", ""

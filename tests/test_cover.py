@@ -1,6 +1,7 @@
 import io
 import itertools
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -56,6 +57,7 @@ class CoverTest(unittest.TestCase):
         self.lock = threading.Lock()
         self.messages, self.next_id, self.edits, self.answers = {}, 100, [], []
         self.failures, self.on_send, self.on_edit = [], None, None
+        self.button_failures = []
         self.now = 1000.0
         clock = patch.object(covers.time, "monotonic", side_effect=lambda: self.now)
         self.clock = stack.enter_context(clock)
@@ -133,6 +135,8 @@ class CoverTest(unittest.TestCase):
             return {
                 "result": self.store(fields, text=fields["text"], notice=not progress)
             }
+        if method == "editMessageReplyMarkup" and self.button_failures:
+            raise self.button_failures.pop(0)
         if method == "editMessageMedia" and self.on_edit:
             self.on_edit(fields)
         with self.lock:
@@ -234,6 +238,9 @@ class CoverTest(unittest.TestCase):
     def covered(self):
         """Apply pending updates and return each photo's state and matching button."""
         self.drain()
+        return self.states()
+
+    def states(self):
         states = []
         for message in self.photos():
             state = message.get("has_media_spoiler", False)
@@ -562,19 +569,229 @@ class CoverTest(unittest.TestCase):
         self.press_batch(progress, True)
         updates.stop()
         self.assertFalse(updates.worker.is_alive())
-        self.assertEqual(self.covered(), [True] * 3)
+        self.assertEqual(self.states(), [True] * 3)
         self.assertEqual(self.notices(), [])
 
-    def test_stopping_reports_changes_that_cannot_be_finished(self):
+    def test_stopping_drops_what_it_cannot_finish_in_time(self):
         updates = self.threaded()
-        job, progress = self.submit(count=3)
-        job.result(5)
-        self.failures = [(429, "", 600)] * 3
-        with patch.object(covers, "STOP_SECONDS", 0.2):
-            self.press_batch(progress, True)
+        jobs = [self.submit(chat=chat, count=3) for chat in (GROUP, OTHER)]
+        for job, _ in jobs:
+            job.result(5)
+        self.failures = [(429, "", 600)] * 2
+        with patch.object(covers, "STOP_SECONDS", 0.2), self.assertLogs() as logs:
+            for photo in self.photos():
+                self.press(photo["message_id"])
+            started = REAL_MONOTONIC()
             updates.stop()
+            self.assertLess(REAL_MONOTONIC() - started, 1)
         self.assertFalse(updates.worker.is_alive())
-        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_stopped")])
+        self.assertIn("photo updates finished", logs.output[-1])
+        self.assertEqual((updates.tasks, self.notices()), ({}, []))
+        self.assertEqual(self.states(), [False] * 6)
+
+    def test_a_failure_notice_waits_for_a_rate_limit_while_stopping(self):
+        self.submit()[0].result(5)
+        photo = self.photos()[0]["message_id"]
+        self.failures = [(400, "Bad Request: message can't be edited")]
+        limits = [(429, "", 2)] * 3
+        send = bot.telegram_request
+
+        def limited(api, method, fields=None, **kwargs):
+            if method == "sendMessage" and limits:
+                raise self.error(API, *limits.pop())
+            return send(api, method, fields, **kwargs)
+
+        with (
+            patch.object(bot, "telegram_request", limited),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.press(photo)
+            self.covers.deadline = self.now + covers.STOP_SECONDS
+            for _ in range(8):
+                self.drain()
+                self.now += 1
+        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")])
+
+    def press_state(self, photo, covered):
+        """Press a photo's button as it looked when it asked for this state."""
+        shown = json.loads(json.dumps(photo))
+        button = shown["reply_markup"]["inline_keyboard"][-1][0]
+        data = button["callback_data"].split(":")
+        button["callback_data"] = ":".join(
+            [data[0], "on" if covered else "off", *data[2:]]
+        )
+        return self.press(photo["message_id"], message=shown)
+
+    def test_an_old_result_never_replaces_a_newer_press(self):
+        """The photo is forgotten while its first edit is still running."""
+        for source, failure in itertools.product(
+            ("batch", "photo"),
+            (None, (502, ""), (429, "", 1), (400, "refused"), RuntimeError("bug")),
+        ):
+            for during in (False, True):
+                with self.subTest(source=source, failure=failure, during=during):
+                    self.messages.clear()
+                    job, progress = self.submit(count=2)
+                    job.result(5)
+                    photo, other = self.photos()
+                    calls = []
+
+                    def forget(fields):
+                        calls.append(fields)
+                        if len(calls) > 1:
+                            return
+                        self.now += covers.KEEP_SECONDS + 1
+                        self.groups[GROUP].forget_jobs()
+                        self.press_state(other, True)
+                        if during:
+                            self.press_state(photo, False)
+                        if failure is not None:
+                            self.failures = [failure]
+
+                    self.on_edit = forget
+                    if source == "batch":
+                        self.press_batch(progress, True)
+                    else:
+                        self.press_state(photo, True)
+                    with self.assertLogs(level="WARNING"):
+                        logging.warning("Not every case logs a failure")
+                        while not calls:
+                            self.assertTrue(self.covers.step())
+                        if not during:
+                            self.press_state(photo, False)
+                        for _ in range(8):
+                            self.drain()
+                            self.now += 1
+                    self.on_edit, self.failures = None, []
+                    self.assertEqual(self.states(), [False, True])
+                    # A refusal that came before the next press was worth a notice.
+                    refused = not during and failure == (400, "refused")
+                    self.assertEqual(len(self.notices()), int(refused))
+                    self.now += covers.KEEP_SECONDS + 1
+                    self.covers.forget_old_photos()
+                    self.assertEqual(self.covers.photos, {})
+
+    def test_unexpected_errors_do_not_stop_other_updates(self):
+        updates = self.threaded()
+        self.submit(count=2)[0].result(5)
+        first, second = self.photos()
+
+        def broken(fields):
+            if fields["message_id"] == first["message_id"]:
+                raise RuntimeError("bug")
+
+        self.on_edit = broken
+        with (
+            patch.object(covers, "RETRY_DELAY", 0.01),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.press_state(first, True)
+            self.press_state(second, True)
+            updates.stop()
+        self.assertEqual(self.states(), [False, True])
+        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")])
+
+        # Even a failure outside the requests leaves the worker running.
+        updates = self.threaded()
+        self.on_edit = None
+        real, broken_once = updates.edit, [True]
+
+        def edit(photo):
+            if broken_once:
+                raise RuntimeError(broken_once.pop())
+            return real(photo)
+
+        with patch.object(updates, "edit", edit), self.assertLogs(level="ERROR"):
+            self.press_state(first, True)
+            deadline = REAL_MONOTONIC() + 5
+            while broken_once and REAL_MONOTONIC() < deadline:
+                time.sleep(0.001)
+            self.assertTrue(updates.worker.is_alive())
+            self.press_state(first, True)
+            updates.stop()
+        self.assertEqual(self.states(), [True, True])
+
+    def test_the_progress_button_recovers_from_failed_updates(self):
+        for failures in (
+            [self.error(API, 502)] * 2,
+            [self.error(API, 429, retry=5), OSError("offline"), RuntimeError("bug")],
+        ):
+            with self.subTest(failures=failures):
+                self.messages.clear()
+                self.render_gate.clear()
+                job, progress = self.submit()
+                self.assertTrue(self.rendering.wait(5))
+                self.button_failures = list(failures)
+                self.press(progress)
+                for _ in range(12):
+                    self.drain()
+                    self.now += 1
+                self.assertIn("cover:off", self.buttons(self.messages[progress]))
+                self.press(progress)
+                self.drain()
+                self.assertIn("cover:on", self.buttons(self.messages[progress]))
+                self.render_gate.set()
+                job.result(5)
+                self.assertEqual(self.covered(), [False])
+
+        # Updates end with the job, or when they never succeed.
+        self.render_gate.clear()
+        job, progress = self.submit()
+        self.assertTrue(self.rendering.wait(5))
+        self.button_failures = [self.error(API, 502) for _ in range(50)]
+        self.press(progress)
+        for _ in range(60):
+            self.drain()
+            self.now += 1
+        self.assertEqual(self.covers.tasks, {})
+        self.assertGreater(len(self.button_failures), 40)
+        self.button_failures = []
+        self.render_gate.set()
+        job.result(5)
+
+    def test_an_inaccessible_photo_shows_a_notice(self):
+        self.submit()[0].result(5)
+        chat = {"id": GROUP, "type": "supergroup", "is_forum": True}
+        for chat_only in (set(), {99}):
+            with (
+                self.subTest(chat_only=chat_only),
+                patch.object(self.groups[GROUP], "chat_only_topics", chat_only),
+            ):
+                self.answers.clear()
+                self.dispatch(
+                    {
+                        "callback_query": {
+                            "id": "tap",
+                            "from": {"id": ALICE},
+                            "message": {"message_id": 9, "date": 0, "chat": chat},
+                            "data": f"cover:on:{ALICE}:",
+                        }
+                    }
+                )
+                failed = self.groups[GROUP].tr("cover_failed")
+                self.assertEqual(self.answers, [failed])
+        self.drain()
+        self.assertEqual((self.edits, len(self.photos())), ([], 1))
+
+    def test_jobs_without_a_progress_message_are_forgotten(self):
+        group = self.groups[GROUP]
+        with patch.object(bot.Progress, "call", return_value=None):
+            for _ in range(2):
+                bot.Bot.queue_job(
+                    group,
+                    {"chat_id": GROUP},
+                    lambda reply, argument, progress: progress.show("", final=True),
+                    None,
+                    spoiler=False,
+                )
+        self.assertEqual(len(group.running), 2)
+        for future, _ in group.running.values():
+            future.result(5)
+        self.now += covers.KEEP_SECONDS + 1
+        for _, progress in group.running.values():
+            progress.closed = 0
+        group.forget_jobs()
+        self.assertEqual(group.running, {})
 
     def test_presses_return_at_once_while_edits_are_slow(self):
         updates = self.threaded()

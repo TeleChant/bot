@@ -701,7 +701,7 @@ class TuningTest(unittest.TestCase):
             (["fine", ""], None),
         ):
             with self.subTest(notice=notice):
-                progress = Mock()
+                progress = Mock(cover=bot.JobState(False))
                 with (
                     patch.object(bot, "render", return_value=paths),
                     patch.object(bot, "tag_image", side_effect=responses) as tag,
@@ -710,7 +710,7 @@ class TuningTest(unittest.TestCase):
 
                     def send(*args, **kwargs):
                         self.assertEqual(tag.call_count, 2)
-                        return {"result": {}}
+                        return {"message_id": 1}, False
 
                     upload.side_effect = send
                     job(reply, workflow, progress)
@@ -1298,7 +1298,7 @@ class TuningTest(unittest.TestCase):
             ("one empty string", success, [""], 3),
         ):
             with self.subTest(name=name):
-                progress = Mock()
+                progress = Mock(cover=bot.JobState(False))
                 histories = [
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
@@ -1318,7 +1318,9 @@ class TuningTest(unittest.TestCase):
                             {str(i): history} for i, history in enumerate(histories)
                         ],
                     ),
-                    patch.object(bot, "send_photo") as upload,
+                    patch.object(
+                        bot, "send_photo", return_value=({"message_id": 1}, False)
+                    ) as upload,
                 ):
                     job(
                         {"reply_parameters": {"message_id": self.source_id}},

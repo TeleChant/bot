@@ -8,7 +8,6 @@ import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from http.client import HTTPException
 from threading import Condition, Thread
 from urllib.error import HTTPError
 
@@ -22,7 +21,6 @@ STOP_SECONDS = 20
 # A press can arrive after a job ends, or before its photo is handed over.
 KEEP_SECONDS = 60
 PROMPT_MARKS = {"p": "positive", "n": "negative"}
-ERRORS = (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError)
 
 
 def cover_button(tr, covered, owner, hidden_prompts):
@@ -71,7 +69,6 @@ class Task:
 class Notice:
     group: object
     message: dict
-    key: str
     limits: int = 0
 
 
@@ -81,6 +78,7 @@ class JobState:
 
     covered: bool
     order: int = 0
+    failures: int = 0  # Failed updates of the progress button since the last press.
     photos: list = field(default_factory=list)
 
 
@@ -91,6 +89,7 @@ class CoverUpdates:
         self.changed = Condition()  # Guards everything below and every JobState.
         self.photos = {}
         self.tasks = OrderedDict()
+        self.active = None  # The task that is running now.
         self.resume = {}  # When each rate-limited chat can be used again.
         self.order = 0
         self.noticed = set()
@@ -110,7 +109,7 @@ class CoverUpdates:
         with self.changed:
             self.order += 1
             job = progress.cover
-            job.covered, job.order = covered, self.order
+            job.covered, job.order, job.failures = covered, self.order, 0
             for photo in job.photos:
                 self.want(photo, covered)
             self.add_task(
@@ -149,7 +148,7 @@ class CoverUpdates:
             job.photos.clear()
 
     def stop(self):
-        """Finish accepted changes, or say which ones were not made."""
+        """Finish accepted changes within a time limit and drop the rest."""
         with self.changed:
             self.deadline = time.monotonic() + STOP_SECONDS
             self.changed.notify_all()
@@ -172,8 +171,8 @@ class CoverUpdates:
         if task is None:
             self.tasks[key] = Task(group, run)
         else:
-            task.due = 0
-        if self.threaded and self.worker is None:
+            task.run, task.due = run, 0
+        if self.threaded and (self.worker is None or not self.worker.is_alive()):
             self.worker = Thread(target=self.work, name="photo-covers", daemon=True)
             self.worker.start()
         self.changed.notify_all()
@@ -183,7 +182,7 @@ class CoverUpdates:
         if (
             photo.job is None
             and photo.expires <= time.monotonic()
-            and ("photo", *key) not in self.tasks
+            and ("photo", *key) not in (self.active, *self.tasks)
         ):
             self.photos.pop(key, None)
 
@@ -200,13 +199,17 @@ class CoverUpdates:
         with self.changed:
             while True:
                 now = time.monotonic()
-                late = self.deadline is not None and now >= self.deadline
-                if late:
-                    self.give_up()
+                if self.deadline is not None and now >= self.deadline:
+                    if self.tasks:
+                        logging.warning(
+                            "Stopped before %s photo updates finished", len(self.tasks)
+                        )
+                        self.tasks.clear()
+                    return False
                 ready, soonest = [], None
                 for key, task in self.tasks.items():
                     due = max(task.due, self.resume.get(task.group.chat_id, 0))
-                    if due <= now or late:
+                    if due <= now:
                         ready.append(key)
                     else:
                         soonest = due if soonest is None else min(soonest, due)
@@ -221,30 +224,30 @@ class CoverUpdates:
             )
             task = self.tasks.pop(ready)
             self.served[task.group.chat_id] = now
-        delay = task.run()
+            self.active = ready
+        try:
+            delay = task.run()
+        except Exception as error:  # One task must not stop the others.
+            logging.error("A photo update failed (%s)", type(error).__name__)
+            delay = None
         with self.changed:
+            self.active = None
             if delay is not None and ready not in self.tasks:
                 # Go behind the tasks of other groups.
                 self.tasks[ready] = task
                 task.due = time.monotonic() + delay
+            elif photo := self.photos.get(ready[1:]):
+                self.release(photo)
         return True
 
-    def give_up(self):
-        """Turn unfinished changes into notices. Each of those is tried once."""
-        for key, task in list(self.tasks.items()):
-            if key[0] == "notice":
-                continue
-            del self.tasks[key]
-            if key[0] == "photo":
-                photo = self.photos[key[1:]]
-                self.notify(photo.group, photo.message, photo.order, "cover_stopped")
-
-    def notify(self, group, message, order, text):
+    def notify(self, group, message, order):
         """Report a press once, even if it changed several photos."""
         if order in self.noticed:
             return
-        self.noticed.add(order)
-        notice = Notice(group, message, text)
+        # Much older presses can no longer fail.
+        recent = {number for number in self.noticed if number > order - 1000}
+        self.noticed = recent | {order}
+        notice = Notice(group, message)
         self.add_task(("notice", order), group, lambda: self.send_notice(notice))
 
     def limited(self, group, error):
@@ -252,10 +255,23 @@ class CoverUpdates:
         with self.changed:
             self.resume[group.chat_id] = time.monotonic() + delay
 
+    def failure(self, group, error):
+        """Return "limited", "retry", "refused", or "done" for a failed request."""
+        if not isinstance(error, HTTPError):
+            logging.warning("Could not update a photo (%s)", type(error).__name__)
+            return "retry"
+        if error.code == 429:
+            self.limited(group, error)
+            return "limited"
+        if error.code >= 500:
+            return "retry"
+        description, _ = telegram_error(error)
+        return "done" if "message is not modified" in description else "refused"
+
     def edit(self, photo):
         with self.changed:
             covered, order = photo.covered, photo.order
-        delay, failed = None, False
+        outcome = "done"
         try:
             self.request(
                 photo.group.api,
@@ -263,49 +279,44 @@ class CoverUpdates:
                 cover_fields(photo.message, covered, photo.group.tr),
                 timeout=EDIT_TIMEOUT,
             )
-        except HTTPError as error:
-            if error.code == 429:
-                self.limited(photo.group, error)
-                photo.limits += 1
-                delay, failed = 0, photo.limits > MAX_RATE_LIMITS
-            else:
-                description, _ = telegram_error(error)
-                if error.code >= 500:
-                    photo.failures += 1
-                    delay, failed = RETRY_DELAY, photo.failures >= MAX_FAILURES
-                else:
-                    failed = "message is not modified" not in description
-        except ERRORS as error:
-            logging.warning("Could not change a photo (%s)", type(error).__name__)
-            photo.failures += 1
-            delay, failed = RETRY_DELAY, photo.failures >= MAX_FAILURES
+        except Exception as error:
+            outcome = self.failure(photo.group, error)
         with self.changed:
             if photo.order != order:
-                return 0  # Someone pressed again during the request.
-            if failed:
+                return 0  # Someone pressed again, so this result no longer matters.
+            if outcome == "limited" and photo.limits < MAX_RATE_LIMITS:
+                photo.limits += 1
+                return 0
+            if outcome == "retry" and photo.failures < MAX_FAILURES - 1:
+                photo.failures += 1
+                return RETRY_DELAY
+            if outcome != "done":
                 logging.warning("Could not change a photo after a press")
-                self.notify(photo.group, photo.message, order, "cover_failed")
-                delay = None
-            if delay is None:
-                self.release(photo)
-        return delay
+                self.notify(photo.group, photo.message, order)
+        return None
 
     def draw(self, group, progress):
+        """Show the latest choice on the progress message."""
+        job = progress.cover
+        with self.changed:
+            order = job.order
         try:
             return None if progress.draw_buttons() else 0.1
-        except HTTPError as error:
-            if error.code == 429:
-                self.limited(group, error)
+        except Exception as error:
+            outcome = self.failure(group, error)
+        with self.changed:
+            if job.order != order:
                 return 0
-        except ERRORS:
-            pass
-        return None  # The next progress update draws the buttons again.
+            if outcome not in ("limited", "retry") or job.failures >= MAX_RATE_LIMITS:
+                return None
+            job.failures += 1
+        return 0 if outcome == "limited" else RETRY_DELAY
 
     def send_notice(self, notice):
         message = notice.message
         fields = {
             "chat_id": notice.group.chat_id,
-            "text": notice.group.tr(notice.key),
+            "text": notice.group.tr("cover_failed"),
             "reply_parameters": {
                 "message_id": message["message_id"],
                 "allow_sending_without_reply": True,
@@ -315,16 +326,12 @@ class CoverUpdates:
             fields["message_thread_id"] = message["message_thread_id"]
         try:
             self.request(notice.group.api, "sendMessage", fields, timeout=EDIT_TIMEOUT)
-        except HTTPError as error:
-            if error.code == 429 and notice.limits < MAX_RATE_LIMITS:
-                self.limited(notice.group, error)
+        except Exception as error:
+            outcome = self.failure(notice.group, error)
+            if outcome == "limited" and notice.limits < MAX_RATE_LIMITS:
                 notice.limits += 1
-                return 0 if self.deadline is None else None
-            logging.warning("Could not report a failed change (HTTP %s)", error.code)
-        except ERRORS as error:
-            logging.warning(
-                "Could not report a failed change (%s)", type(error).__name__
-            )
+                return 0
+            logging.warning("Could not report a failed change")
         return None
 
 
