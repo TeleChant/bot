@@ -84,6 +84,8 @@ TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工�
 
 群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時使用工作流中的模型。放大倍率有獨立控制。
 
+群組或話題選用的 checkpoint 或放大模型已不在 ComfyUI 時，一般生圖會改用主機預設的模型，並在進度訊息說明原本與改用的模型。設定不會改變，模型裝回來就會恢復使用。再生與高清重繪沿用原圖的 checkpoint，不見時可用「微調」改選。放大模型則使用目前的設定，不見時請到設定改選。
+
 ### 圖片資料夾
 
 產出的圖存在 ComfyUI 的 output 資料夾，每個話題各有一個資料夾：

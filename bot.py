@@ -134,12 +134,6 @@ COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS)
 COMFY_FOLDERS = DIRECTORY / FOLDERS
 INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
 COMFY_RUNNING = False
-# Groups can still have a model that an older setup replaced (#73 removes this).
-OLD_CHECKPOINTS = (
-    CHECKPOINT_PLACEHOLDER,
-    os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT"),
-)
-OLD_REPLACEMENT = os.environ.get("COMFY_SETUP_CHECKPOINT")
 COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
 COMFY_DIRECT_PROCESS = None
 
@@ -440,7 +434,11 @@ def request_json(url, fields=None, timeout=30):
 
 
 class ComfyError(RuntimeError):
-    """The exception message is a translation key."""
+    """The exception message is a translation key, with values for its text."""
+
+    def __init__(self, key, **values):
+        super().__init__(key)
+        self.values = values
 
 
 def comfy(*args, timeout=120, progress=None, environment=None):
@@ -710,15 +708,108 @@ def start_comfy(progress):
     progress.check()
 
 
+def used_nodes(graph, name):
+    """Return the nodes of one kind that lead to a saved image."""
+    pending, seen = graph_nodes(graph, "SaveImage"), set()
+    while pending:
+        key = pending.pop()
+        if key in seen or key not in graph:
+            continue
+        seen.add(key)
+        for value in graph[key]["inputs"].values():
+            if isinstance(value, list) and value and isinstance(value[0], str):
+                pending.append(value[0])
+    return [graph[key] for key in seen if graph[key]["class_type"] == name]
+
+
+def host_models():
+    """Return the checkpoint and the upscalers of the host's own workflow."""
+    try:
+        workflow = load_workflow()
+        node = find_node(workflow, "CheckpointLoaderSimple")
+        upscalers = {
+            loader["id"]: get_widget(loader, "model_name")
+            for loader in upscale_loaders(workflow, include_custom_outputs=True)
+        }
+        return get_widget(node, "ckpt_name"), upscalers
+    except (OSError, LookupError, StopIteration, TypeError, ValueError):
+        return None, {}
+
+
+def short_name(name):
+    """Fit a model name into a message, which has a limited length."""
+    return name if len(name) <= 200 else f"{name[:100]}…{name[-99:]}"
+
+
+def use_available_models(workflow, progress):
+    """Use the host's models if ComfyUI no longer has the ones that a group chose.
+
+    Settings do not change, so a model that comes back is used again. Images keep the
+    checkpoint of their source, so a missing one is reported instead.
+    """
+    canvas = "nodes" in workflow
+    if canvas:
+        loaders = [
+            n for n in workflow["nodes"] if n["type"] == "CheckpointLoaderSimple"
+        ]
+        if len(loaders) != 1:
+            loaders = []  # Not a workflow that the Bot fills in.
+        tuned = (workflow.get("extra") or {}).get(TUNE_RESULT) is True
+        names = [get_widget(node, "ckpt_name") for node in loaders]
+    else:
+        tuned = True
+        names = [
+            node["inputs"].get("ckpt_name")
+            for node in used_nodes(workflow, "CheckpointLoaderSimple")
+        ]
+    checkpoints = online_checkpoints() if names else None
+    models = upscale_names(workflow)
+    upscalers = online_upscalers() if models else None
+    progress.check()  # A press on Cancel comes before any problem with a model.
+    missing = [
+        name for name in names if checkpoints is not None and name not in checkpoints
+    ]
+    if missing and tuned:
+        raise ComfyError("source_model_missing", model=short_name(str(missing[0])))
+    notes = []
+
+    def note(key, old, new):
+        text = progress.tr(key, old=short_name(old), new=short_name(new))
+        if text not in notes:
+            notes.append(text)
+
+    checkpoint, host_upscalers = (None, {}) if tuned else host_models()
+    if missing:
+        if checkpoint not in checkpoints:
+            raise ComfyError("host_model_missing", model=short_name(missing[0]))
+        set_widget(loaders[0], "ckpt_name", checkpoint)
+        note("model_replaced", missing[0], checkpoint)
+    if upscalers is not None:
+        if not tuned:
+            switch = hires_node(workflow, HIRES_SWITCH)
+            # ComfyUI also checks a model that is switched off, but nobody sees it.
+            unused = (
+                switch is not None
+                and switch["type"] == "ComfySwitchNode"
+                and get_widget(switch, "switch") is False
+            )
+            for node in upscale_loaders(workflow, include_custom_outputs=True):
+                chosen = get_widget(node, "model_name")
+                default = host_upscalers.get(node["id"])
+                if chosen not in upscalers and default in upscalers:
+                    set_widget(node, "model_name", default)
+                    if not unused:
+                        note("upscaler_replaced", chosen, default)
+        if not set(upscale_names(workflow)).issubset(upscalers):
+            raise ComfyError("upscale_model_missing")
+    progress.note = "\n".join(notes)
+
+
 def run_workflow(workflow, progress):
     progress.prompt_id = progress.process = None
     start_comfy(progress)
+    use_available_models(workflow, progress)
     progress.show(progress.tr("preparing"))
-    models = upscale_names(workflow)
-    if models:
-        available = online_upscalers()
-        if available is not None and not set(models).issubset(available):
-            raise ComfyError("upscale_model_missing")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "workflow.json"
         path.write_text(json.dumps(workflow), encoding="utf-8")
@@ -759,7 +850,7 @@ def run_workflow(workflow, progress):
     if not envelope["ok"]:
         error = envelope["error"]
         logging.error("comfy CLI failed (%s)", error["code"])  # 錯誤訊息可能帶有提示詞
-        if models and progress.prompt_id:
+        if upscale_names(workflow) and progress.prompt_id:
             try:
                 history = request_json(
                     f"http://{COMFY_HOST}:{COMFY_PORT}/history/{progress.prompt_id}",
@@ -1436,6 +1527,25 @@ def restore_hires_upscalers(graph, template):
         graph[key]["inputs"]["model_name"] = name
 
 
+def use_current_upscalers(graph, model):
+    """Give an older image the upscaler of the settings, or else of the workflow."""
+    if not model and "nodes" not in graph:
+        try:
+            template = load_workflow()
+            current, fallback = upscale_assignments(template), dynamic_upscaler(
+                template
+            )
+        except (OSError, LookupError, AttributeError, TypeError, ValueError):
+            return  # The image still has its own.
+        for key in upscale_assignments(graph):
+            name = current.get(key, UPSCALER_PLACEHOLDER)
+            if name == UPSCALER_PLACEHOLDER:
+                name = fallback
+            if name:
+                graph[key]["inputs"]["model_name"] = name
+    apply_upscalers(graph, model)
+
+
 def apply_upscalers(workflow, model):
     if not model:
         return
@@ -1707,6 +1817,7 @@ class Progress:
         self.owner = owner
         self.chat_id = reply["chat_id"]
         self.message_id = None
+        self.note = ""  # Stays above every later text.
         self.shown = text
         self.edited = time.monotonic()
         self.sampling = None  # （節點, 開始時間, 開始步數）
@@ -1783,6 +1894,8 @@ class Progress:
         post_comfy("interrupt", {"prompt_id": self.prompt_id})
 
     def show(self, text, final=False):
+        if self.note:
+            text = f"{self.note}\n\n{text}"
         with self.message_lock:
             if final:
                 self.closed = time.monotonic()
@@ -2834,7 +2947,7 @@ class TunePanels:
                 workflow = self.workflow(draft)
                 reply = self.reply(draft)
                 model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
-                apply_upscalers(workflow, model)
+                use_current_upscalers(workflow, model)
                 job = self.group.prepare_render(workflow)
             except ComfyError as error:
                 self.answer(query, str(error))
@@ -3481,14 +3594,9 @@ class Bot:
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
         for widget, node_type in GENERATION_WIDGETS.items():
-            value = settings.get(widget)
-            if widget == "ckpt_name":
-                if value in OLD_CHECKPOINTS and OLD_REPLACEMENT:
-                    value = OLD_REPLACEMENT
-                elif value == CHECKPOINT_PLACEHOLDER:
-                    continue  # It was saved before the installation.
-            if widget in settings:
-                set_widget(find_node(workflow, node_type), widget, value)
+            # A placeholder saved before the installation means the workflow's model.
+            if widget in settings and settings[widget] != CHECKPOINT_PLACEHOLDER:
+                set_widget(find_node(workflow, node_type), widget, settings[widget])
         model, _ = self.upscale_selection(thread_id)
         apply_upscalers(workflow, model)
         switch = hires_node(workflow, HIRES_SWITCH)
@@ -5094,7 +5202,7 @@ class Bot:
                     owner=user_id,
                 )
             else:
-                apply_upscalers(graph, model)
+                use_current_upscalers(graph, model)
                 for _ in range(4 if action == "again4" else 1):
                     if (
                         self.queue_render(
@@ -5212,7 +5320,8 @@ class Bot:
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
         except ComfyError as error:
-            progress.show(f"❌ {self.tr(str(error))}", final=True)
+            text = self.tr(str(error), **error.values)
+            progress.show(f"❌ {text}", final=True)
         except HTTPError as error:
             logging.error("Telegram upload failed (HTTP %s)", error.code)
             progress.show(self.tr("telegram_failed"), final=True)
