@@ -2,21 +2,29 @@
 
     TeleComfy/<group name> (<group number>)/<topic name> (<topic number>)/
 
-Only the numbers identify a folder, so the host can change the names.
+Only the numbers identify a folder, so the host can change the names. Linked folders
+are not supported, because they can lead to another topic or out of the output folder.
 """
 
 import filecmp
+import os
 import posixpath
 import re
+import time
 import unicodedata
 from pathlib import PurePosixPath
 
 ROOT = "TeleComfy"
 GENERAL = 1
 NAME_LIMIT = 40
-NUMBERED = re.compile(r"(?:.*[ )])?\((\d+)\)", re.DOTALL)
+NUMBERED = re.compile(r".*\(([0-9]+)\)\s*", re.DOTALL)
 # Not allowed on Windows. ComfyUI also replaces text such as %year%.
 UNSAFE = re.compile(r'[<>:"/\\|?*%]')
+# Windows reserves these, also with an extension.
+RESERVED = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\..*)?",
+    re.IGNORECASE,
+)
 BIDI_CONTROLS = {"LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"}
 
 
@@ -40,6 +48,8 @@ def folder_name(name, number):
         if unicodedata.bidirectional(char) not in BIDI_CONTROLS
     )
     name = " ".join(name.split())[:NAME_LIMIT].strip(" .")
+    if RESERVED.fullmatch(name):
+        name = f"_{name}"
     return f"{name} ({number})" if name else f"({number})"
 
 
@@ -48,13 +58,41 @@ def folder_number(name):
     return int(match[1]) if match else None
 
 
+def same_place(path, parent):
+    """Return whether a path is really in its parent, not a link to elsewhere."""
+    expected = parent.resolve() / path.name
+    return os.path.normcase(path.resolve()) == os.path.normcase(expected)
+
+
+def has_links(output, name):
+    """Return whether an image saved with this prefix would go through a link."""
+    now = time.localtime()
+    for field, value in (
+        ("year", f"{now.tm_year}"),
+        ("month", f"{now.tm_mon:02}"),
+        ("day", f"{now.tm_mday:02}"),
+        ("hour", f"{now.tm_hour:02}"),
+        ("minute", f"{now.tm_min:02}"),
+        ("second", f"{now.tm_sec:02}"),
+    ):
+        name = name.replace(f"%{field}%", value)
+    path = output
+    for part in PurePosixPath(name).parts[:-1]:
+        parent, path = path, path / part
+        if os.path.lexists(path) and not same_place(path, parent):
+            return True
+    return False
+
+
 def find_folders(parent, number):
     """Return the folders with this number."""
     try:
         return sorted(
             path
             for path in parent.iterdir()
-            if folder_number(path.name) == number and path.is_dir()
+            if folder_number(path.name) == number
+            and path.is_dir()
+            and same_place(path, parent)
         )
     except (FileNotFoundError, NotADirectoryError):
         return []
@@ -85,12 +123,14 @@ def topic_folder(output, chat_id, thread_id, group_name, topic_name):
 def find_image(output, group, topic, rest):
     """Return the topic's image, or None if different images have this name."""
     found = []
+    if not same_place(output / ROOT, output):
+        return None
     for parent in find_folders(output / ROOT, group):
         for folder in find_folders(parent, topic):
-            path = (folder / rest).resolve()
-            inside = path.is_relative_to(folder.resolve())
-            if inside and path.is_relative_to(output) and path.is_file():
-                found.append(path)
+            path = folder / rest
+            # Any link or ".." on the way makes these differ.
+            if path.is_file() and path.resolve() == folder.resolve() / rest:
+                found.append(path.resolve())
     # The host may have copied a folder. A changed name can also start a new count.
     if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):
         return None

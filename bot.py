@@ -69,6 +69,7 @@ from covers import (
 from output_folders import (
     find_image,
     group_number,
+    has_links,
     place_prefix,
     split_output,
     topic_folder,
@@ -1737,17 +1738,24 @@ def image_button_name(path):
 
 def place_images(workflow, folder):
     """Save a job's images in this folder. The workflow file does not change."""
+
+    def place(prefix):
+        placed = place_prefix(prefix, folder)
+        if has_links(OUTPUT, placed):
+            raise ComfyError("output_link")
+        return placed
+
     if "nodes" in workflow:
         for node in workflow["nodes"]:
             if node["type"] == "SaveImage":
                 prefix = get_widget(node, "filename_prefix")
                 if isinstance(prefix, str):
-                    set_widget(node, "filename_prefix", place_prefix(prefix, folder))
+                    set_widget(node, "filename_prefix", place(prefix))
         return
     for key in graph_nodes(workflow, "SaveImage"):
         inputs = workflow[key]["inputs"]
         if isinstance(prefix := inputs.get("filename_prefix"), str):
-            inputs["filename_prefix"] = place_prefix(prefix, folder)
+            inputs["filename_prefix"] = place(prefix)
     for key in graph_nodes(workflow, "LoadImage"):
         # The source image can be in a folder that was renamed since.
         inputs = workflow[key]["inputs"]
@@ -5936,7 +5944,8 @@ def handle_update(
                     {**target(message), "text": group.tr("topic_session_unavailable")},
                 )
             return False
-        group.note_topic_name(message)
+        if group.initialized:  # Nothing is stored before the host approves a group.
+            group.note_topic_name(message)
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
             if text and not command:
                 reply = reply_target(message)

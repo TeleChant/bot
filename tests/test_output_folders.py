@@ -1,6 +1,7 @@
 import json
 import re
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -40,7 +41,13 @@ class NameTest(unittest.TestCase):
             ("...", "(33)"),
             ("", "(33)"),
             (" . ", "(33)"),
-            ("CON", "CON (33)"),
+            ("CON", "_CON (33)"),
+            ("nul.txt", "_nul.txt (33)"),
+            ("COM1 .a.b", "_COM1 .a.b (33)"),
+            ("lpt¹", "_lpt¹ (33)"),
+            ("Console", "Console (33)"),
+            ("COM10", "COM10 (33)"),
+            ("x. ", "x (33)"),
             ("a (12)", "a (12) (33)"),
             ("evil\u202egnp.exe", "evilgnp.exe (33)"),
             ("\x00\ud800x", "x (33)"),
@@ -54,7 +61,10 @@ class NameTest(unittest.TestCase):
                 self.assertEqual(output_folders.folder_number(folder), 33)
                 self.assertLess(len(folder.encode()), 255)
                 self.assertNotRegex(folder, r'[<>:"/\\|?*%\x00-\x1f]|[ .]$|^[ .]')
-        for name in ("33", "a 33", "a (x)", "a (33) copy", "a(33)", "(33", "(3 3)"):
+        for name in ("Cats(33)", "貓(33)", "(33)", "Cats (33) ", "a (1)(33)"):
+            with self.subTest(name=name):
+                self.assertEqual(output_folders.folder_number(name), 33)
+        for name in ("33", "a 33", "a (x)", "a (33) copy", "(33", "(3 3)", "(３３)"):
             with self.subTest(name=name):
                 self.assertIsNone(output_folders.folder_number(name))
 
@@ -379,6 +389,11 @@ class OutputFolderTest(unittest.TestCase):
         group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
         topic = group / "貓咪 (33)"
         # Another number, no number, and a deleted folder.
+        topic.rename(group / "Cats(33)")
+        self.assertEqual(self.press(photo, "original"), [])
+        self.prompt()
+        self.assertEqual([p.name for p in group.iterdir()], ["Cats(33)"])
+        (group / "Cats(33)").rename(topic)
         for name in ("貓咪 (35)", "貓咪"):
             topic.rename(group / name)
             self.assertEqual(self.press(photo, "again"), [missing])
@@ -413,11 +428,85 @@ class OutputFolderTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(group.image_file(photo, name))
         self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
-        link = self.output / "TeleComfy" / "畫圖群 (1234567890)" / "Link (35)"
-        link.symlink_to(self.output.parent, target_is_directory=True)
-        self.save(self.output.parent / "outside.png")
-        photo["message_thread_id"] = 35
-        self.assertIsNone(group.image_file(photo, "@outside.png"))
+
+    def test_links_are_never_read_or_written(self):
+        group = self.groups[GROUP]
+        photo = self.prompt()
+        folder = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        outside = self.output.parent / "outside"
+        (outside / "貓咪 (36)").mkdir(parents=True)
+        self.save(outside / "TeleComfy_00001_.png")
+        self.save(outside / "貓咪 (36)" / "TeleComfy_00001_.png")
+        cats = folder / "貓咪 (33)"
+        (folder / "貓咪 (34)").symlink_to(cats, target_is_directory=True)
+        (folder / "貓咪 (35)").symlink_to(outside, target_is_directory=True)
+        (cats / "link.png").symlink_to(outside / "TeleComfy_00001_.png")
+        (cats / "sub").symlink_to(outside, target_is_directory=True)
+        for thread, name in (
+            (34, "TeleComfy_00001_.png"),
+            (35, "TeleComfy_00001_.png"),
+            (33, "link.png"),
+            (33, "sub/TeleComfy_00001_.png"),
+        ):
+            with self.subTest(thread=thread, name=name):
+                photo["message_thread_id"] = thread
+                self.assertIsNone(group.image_file(photo, f"@{name}"))
+
+        def refused(prefix="TeleComfy", thread=33):
+            workflow = json.loads(self.example_text())
+            node = next(n for n in workflow["nodes"] if n["type"] == "SaveImage")
+            bot.set_widget(node, "filename_prefix", prefix)
+            place = group.output_folder({"message_thread_id": thread})
+            with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                bot.place_images(workflow, place)
+
+        group.topic_names.update({34: "貓咪", 35: "貓咪"})
+        year = str(time.localtime().tm_year)
+        (cats / year).symlink_to(outside, target_is_directory=True)
+        for prefix, thread in (
+            ("TeleComfy", 34),
+            ("TeleComfy", 35),
+            ("sub/cat", 33),
+            ("%year%/cat", 33),
+        ):
+            with self.subTest(prefix=prefix, thread=thread):
+                refused(prefix, thread)
+
+        # A linked group folder or top folder is refused as well.
+        moved = self.output.parent / "moved"
+        for path in (folder, self.output / "TeleComfy"):
+            with self.subTest(path=path.name):
+                path.rename(moved)
+                path.symlink_to(moved, target_is_directory=True)
+                photo["message_thread_id"] = 33
+                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+                refused()
+                path.unlink()
+                moved.rename(path)
+        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+
+    def example_text(self):
+        return (self.example / "text-to-image-hires.json").read_text(encoding="utf-8")
+
+    def test_a_group_stores_nothing_before_the_host_approves_it(self):
+        chat = -1001234567899
+        message = {
+            "message_id": 5,
+            "message_thread_id": 33,
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "from": {"id": ALICE},
+            "text": "/start",
+            "reply_to_message": {"forum_topic_created": {"name": "Secret"}},
+        }
+        setup = Mock()
+        before = sorted(self.output.parent.iterdir())
+        update = {"message": message}
+        bot.handle_update(
+            update, self.groups, self.open_group, API, "TestBot", BOT, host_setup=setup
+        )
+        setup.begin.assert_called_once()
+        self.assertEqual(sorted(self.output.parent.iterdir()), before)
+        self.assertEqual(setup.begin.call_args.args[0].topic_names, {})
 
     def test_topic_names_come_from_messages_and_survive_a_restart(self):
         group = self.groups[GROUP]
