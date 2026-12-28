@@ -440,6 +440,7 @@ class TuningTest(unittest.TestCase):
                 self.enter(panel_id, "negative", "-")
                 self.press(panel_id, "submit")
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
+                self.assertEqual(self.jobs.call_args.kwargs["owner"], self.alice)
 
     def test_spoiler_formatting_on_a_tuned_prompt_hides_the_image(self):
         self.write_png("blank.png", None)

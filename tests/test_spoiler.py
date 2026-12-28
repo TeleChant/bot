@@ -207,6 +207,8 @@ class SpoilerTest(unittest.TestCase):
                             self.generated(data=f"{action}:a.png", **source),
                             [default or bool(source)] * count,
                         )
+                        for call in self.jobs.call_args_list:
+                            self.assertEqual(call.kwargs["owner"], ADMIN)
 
     def test_photos_use_the_state_when_they_are_sent(self):
         paths = []
