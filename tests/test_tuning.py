@@ -773,6 +773,36 @@ class TuningTest(unittest.TestCase):
                     with self.assertRaisesRegex(bot.ComfyError, error):
                         group.prepare_render(workflow)
 
+        # The prompts that made the image count, whatever the IDs of its samplers.
+        def made_by(sampler, prompt, others=()):
+            """Return an image's workflow whose output comes from this sampler."""
+            workflow = {
+                key: node("KSampler", positive=[f"{key}p", 0], negative=["7", 0])
+                for key in others
+            }
+            workflow.update(
+                (f"{key}p", node("CLIPTextEncode", text="unused blocked"))
+                for key in others
+            )
+            main = graph()
+            sampler_node, text_node = main.pop("6"), main.pop("5")
+            text_node["inputs"]["text"] = prompt
+            sampler_node["inputs"]["positive"] = [f"{sampler}p", 0]
+            workflow |= main | {sampler: sampler_node, f"{sampler}p": text_node}
+            workflow["8"]["inputs"]["samples"] = [sampler, 0]
+            return workflow
+
+        for sampler, others in (
+            ("300:6", ("6",)),
+            ("105", ("300:6",)),
+            ("101", ("300:6", "6")),
+            ("9:3", ("105",)),
+        ):
+            with self.subTest(sampler=sampler, others=others):
+                group.prepare_render(made_by(sampler, "cat", others))
+                with self.assertRaisesRegex(bot.ComfyError, "filter_prompt_blocked"):
+                    group.prepare_render(made_by(sampler, "blocked", others))
+
         # A stage without its own text has nothing for the Bot to check.
         workflow = graph()
         workflow["60"] = node("KSampler", positive=["61", 0], negative=["7", 0])
@@ -815,14 +845,14 @@ class TuningTest(unittest.TestCase):
                     if linked == "hires":
                         bot.set_widget(main, "text", "cat")
                     target = hires if linked == "hires" else main
-                    slot = {
-                        "name": "text",
-                        "type": "STRING",
-                        "widget": {"name": "text"},
-                        "link": 900,
-                    }
-                    target["inputs"].append(slot)
-                    canvas["links"].append([900, 500, 0, target["id"], 1, "STRING"])
+                    names = [slot["name"] for slot in target["inputs"]]
+                    if "text" not in names:
+                        names.append("text")
+                        target["inputs"].append({"name": "text", "type": "STRING"})
+                    index = names.index("text")
+                    target["inputs"][index]["link"] = 900
+                    link = [900, 500, 0, target["id"], index, "STRING"]
+                    canvas["links"].append(link)
                     canvas["nodes"].append(
                         {
                             "id": 500,

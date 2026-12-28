@@ -1292,10 +1292,18 @@ def settle_prompt(text):
 def settle_bot_prompts(workflow, forced):
     """Fix the positive prompts that the Bot wrote and return its text in them.
 
-    The first sampler's prompt is the user's, in an image's workflow as well. Other
-    prompts belong to the host, so only the forced prompts before them count.
+    The first sampler's prompt is the user's. Other prompts belong to the host, so
+    only the forced prompts before them count.
     """
     canvas = "nodes" in workflow
+    if not canvas:
+        # An image's workflow is sent as it is, so check the prompts that made it.
+        try:
+            traced, _ = positive_prompts(workflow)
+        except (LookupError, StopIteration, RuntimeError, TypeError, ValueError):
+            traced = []  # Another node hides the path. Use the rules below.
+        if traced and all(isinstance(text, str) for text in traced):
+            return traced
     written = prompt_nodes(workflow, "positive")
     if canvas:
         main = str(prompt_node(workflow, "positive")["id"])
