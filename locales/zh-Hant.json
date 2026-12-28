@@ -192,5 +192,10 @@
   "setup_installing": "正在背景安裝已確認的 ComfyUI 套件與模型。",
   "setup_progress": "正在準備 {item}…",
   "setup_configuring": "正在儲存首圖設定…",
-  "setup_failed": "主機設定未能完成。請重新送出 /start。若問題持續，請主機管理者查看安裝日誌。"
+  "setup_failed": "主機設定未能完成。請重新送出 /start。若問題持續，請主機管理者查看安裝日誌。",
+  "setup_failed_busy": "主機正由另一個程序安裝，請稍後重新送出 /start。",
+  "setup_failed_asset": "模型或資產不完整，或未通過完整性驗證。請送出 /start 重試。",
+  "setup_failed_download": "下載中斷或來源暫時無法連線。請送出 /start 重試。",
+  "setup_activation_wait": "群組已啟用。Telegram 暫緩語言選單，Bot 會重送。",
+  "setup_activation_reply_failed": "群組已啟用。請送出 /start 重新開啟語言選單。"
 }

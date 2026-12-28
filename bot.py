@@ -2345,6 +2345,7 @@ class Bot:
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
+        self.start_panel_pending = saved.get("start_panel_pending", False)
         self.language = saved.get("language", DEFAULT_LANGUAGE)
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
@@ -2388,6 +2389,7 @@ class Bot:
         generation_settings=None,
         topic_settings=None,
         initialized=None,
+        start_panel_pending=None,
     ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
@@ -2401,6 +2403,8 @@ class Bot:
             topic_settings = self.topic_settings
         if initialized is None:
             initialized = self.initialized
+        if start_panel_pending is None:
+            start_panel_pending = self.start_panel_pending
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -2414,6 +2418,7 @@ class Bot:
                     "topic_settings": topic_settings,
                     "language": self.language,
                     "initialized": initialized,
+                    "start_panel_pending": start_panel_pending,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2591,6 +2596,7 @@ class Bot:
                 generation_settings=settings,
                 default_negative=negative,
                 initialized=True if activate else None,
+                start_panel_pending=True if activate else None,
             )
         except (
             OSError,
@@ -2610,6 +2616,7 @@ class Bot:
         self.default_negative = negative
         if activate:
             self.initialized = True
+            self.start_panel_pending = True
         return True
 
     def topic_overrides(self, thread_id):
@@ -3730,6 +3737,35 @@ class Bot:
             else None
         )
 
+    def send_start_panel(self, message):
+        heading, keyboard = self.language_view()
+        if not message.get("sender_chat") and self.is_admin(
+            message.get("from", {}).get("id")
+        ):
+            keyboard.append([self.launch_entry()])
+        sent = request_json(
+            f"{self.api}/sendMessage",
+            {
+                **target(message),
+                "reply_parameters": {
+                    "message_id": message["message_id"],
+                    "allow_sending_without_reply": True,
+                },
+                "text": heading,
+                "reply_markup": {"inline_keyboard": keyboard},
+            },
+        )["result"]
+        if self.room_of(message) == SETTINGS:
+            self.remember(sent["message_id"])
+        try:
+            self.save_rooms(start_panel_pending=False)
+        except OSError as error:
+            logging.warning(
+                "Could not save start panel delivery (%s)", type(error).__name__
+            )
+        else:
+            self.start_panel_pending = False
+
     def handle_message(self, message, command):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
@@ -3751,6 +3787,9 @@ class Bot:
         if text and self.tuning.handle_input(message, text, reply):
             return
         if command == "/start" and self.initialized:
+            if self.start_panel_pending:
+                self.send_start_panel(message)
+                return
             fields = {"text": self.tr("already_started")}
             if not message.get("sender_chat") and self.is_admin(user_id):
                 fields["reply_markup"] = {"inline_keyboard": [[self.launch_entry()]]}
@@ -3836,13 +3875,8 @@ class Bot:
                             {**reply, "text": self.tr("settings_save_failed")},
                         )
                         return
-                    heading, keyboard = self.language_view()
-                    if not message.get("sender_chat") and self.is_admin(user_id):
-                        keyboard.append([self.launch_entry()])
-                    fields = {
-                        "text": heading,
-                        "reply_markup": {"inline_keyboard": keyboard},
-                    }
+                    self.send_start_panel(message)
+                    return
                 elif command == "/settings":
                     if self.asking is not None and self.asking[1] == user_id:
                         self.asking = None
@@ -4229,7 +4263,11 @@ def handle_update(
         if (
             host_setup is not None
             and command == "/start"
-            and (not group.initialized or not comfy_configured())
+            and (
+                not group.initialized
+                or group.start_panel_pending
+                or not comfy_configured()
+            )
         ):
             host_setup.begin(
                 group,
@@ -4238,6 +4276,7 @@ def handle_update(
                     **target(message),
                     "reply_parameters": {"message_id": message["message_id"]},
                 },
+                resume=group.start_panel_pending and comfy_configured(),
             )
             return False
         if thread_id in group.chat_only_topics:
@@ -4328,10 +4367,13 @@ def main():
         if group.initialized and comfy_configured():
             group.initialize_generation_settings()
 
-    def activate(group, message):
+    def activate(group, message, *, retry=False):
         group = groups.get(group.chat_id, group)
         try:
-            group.handle_message(message, "/start")
+            if retry:
+                group.send_start_panel(message)
+            else:
+                group.handle_message(message, "/start")
         finally:
             if group.rooms:
                 groups[group.chat_id] = group
@@ -4407,7 +4449,14 @@ def main():
                 {
                     "offset": offset,
                     "timeout": min(
-                        2 if host_setup.job or host_setup.progress else 25, poll_timeout
+                        (
+                            2
+                            if host_setup.job
+                            or host_setup.progress
+                            or host_setup.activations
+                            else 25
+                        ),
+                        poll_timeout,
                     ),
                     "allowed_updates": ["message", "callback_query"],
                 },

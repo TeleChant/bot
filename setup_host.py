@@ -57,9 +57,7 @@ class Asset:
 
     @property
     def url(self):
-        return (
-            f"{REMOTE}/{self.repo}/resolve/{self.revision}/{self.source}?download=true"
-        )
+        return f"{REMOTE}/{self.repo}/resolve/{self.revision}/{self.source}"
 
 
 CHECKPOINT = Asset(
@@ -151,6 +149,10 @@ class SetupError(RuntimeError):
     pass
 
 
+class AssetVerificationError(SetupError):
+    pass
+
+
 def atomic_new(target, write):
     """Publish on the same filesystem and fail if another file already exists."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +187,7 @@ def verify_asset(path, asset):
 def install_asset(asset, target):
     if target.exists() or target.is_symlink():
         if not verify_asset(target, asset):
-            raise SetupError(
+            raise AssetVerificationError(
                 f"Existing file does not match the pinned download: {target}"
             )
         return
@@ -197,11 +199,13 @@ def install_asset(asset, target):
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 length += len(chunk)
                 if length > asset.size:
-                    raise SetupError(f"Unexpected download size: {asset.name}")
+                    raise AssetVerificationError(
+                        f"Unexpected download size: {asset.name}"
+                    )
                 digest.update(chunk)
                 file.write(chunk)
         if length != asset.size or digest.hexdigest() != asset.sha256:
-            raise SetupError(f"Download verification failed: {asset.name}")
+            raise AssetVerificationError(f"Download verification failed: {asset.name}")
 
     atomic_new(target, download)
 

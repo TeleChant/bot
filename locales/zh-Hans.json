@@ -192,5 +192,10 @@
   "setup_installing": "正在后台安装已确认的 ComfyUI 软件包和模型。",
   "setup_progress": "正在准备 {item}…",
   "setup_configuring": "正在保存首图设置…",
-  "setup_failed": "主机设置未能完成。请重新发送 /start。若问题持续，请主机管理员查看安装日志。"
+  "setup_failed": "主机设置未能完成。请重新发送 /start。若问题持续，请主机管理员查看安装日志。",
+  "setup_failed_busy": "主机正由另一进程安装，请稍后重新发送 /start。",
+  "setup_failed_asset": "模型或资源不完整，或未通过完整性验证。请发送 /start 重试。",
+  "setup_failed_download": "下载中断或来源暂时无法连接。请发送 /start 重试。",
+  "setup_activation_wait": "群组已启用。Telegram 暂缓语言菜单，Bot 会重发。",
+  "setup_activation_reply_failed": "群组已启用。请发送 /start 重新打开语言菜单。"
 }

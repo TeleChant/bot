@@ -88,9 +88,14 @@ class TelegramSetupTest(unittest.TestCase):
     def create_group(self, chat_id):
         return bot.Bot("api", chat_id, None, None, SimpleQueue())
 
-    def activate(self, group, message):
-        group.handle_message(message, "/start")
-        self.groups[group.chat_id] = group
+    def activate(self, group, message, *, retry=False):
+        try:
+            if retry:
+                group.send_start_panel(message)
+            else:
+                group.handle_message(message, "/start")
+        finally:
+            self.groups[group.chat_id] = group
         return group.initialized
 
     def dispatch(self, update):
@@ -175,7 +180,8 @@ class TelegramSetupTest(unittest.TestCase):
         )
         self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 83)
         self.assertEqual(
-            self.methods("sendMessage")[-1]["reply_parameters"], {"message_id": 31}
+            self.methods("sendMessage")[-1]["reply_parameters"],
+            {"message_id": 31, "allow_sending_without_reply": True},
         )
         self.assertEqual(set(x["chat_id"] for x in self.methods("sendMessage")), {-101})
         self.confirm(data, panel=panel)
@@ -268,6 +274,73 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertTrue(self.groups[-101].initialized)
         self.assertFalse(self.route.offers)
         self.assertFalse(self.install_calls)
+
+    def test_language_reply_429_retries_in_original_topic_without_reopening_rooms(self):
+        self.ready = True
+        self.start(thread=83)
+        panel = self.route.panels[-101]
+        self.fail_progress["sendMessage"] = 429
+        with patch.object(bot.Bot, "open_rooms", autospec=True) as open_rooms:
+            open_rooms.side_effect = lambda group: group.rooms.update(
+                settings={"thread": 55}
+            )
+            self.tick_after_job()
+            self.assertTrue(self.groups[-101].initialized)
+            self.assertTrue(self.create_group(-101).start_panel_pending)
+            self.assertFalse(self.methods("deleteMessage"))
+            self.assertIn(-101, self.route.activations)
+            self.clock += 9
+            self.route.tick()
+            self.assertFalse(self.methods("deleteMessage"))
+            self.clock += 1
+            self.route.tick()
+            open_rooms.assert_called_once()
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.install_calls)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 83)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+
+    def test_permanent_language_reply_failure_recovers_from_start_after_restart(self):
+        self.ready = True
+        self.start()
+        self.fail_progress["sendMessage"] = 403
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
+        self.assertFalse(self.methods("deleteMessage"))
+        self.groups[-101] = self.create_group(-101)
+        with patch.object(bot, "comfy_configured", return_value=True):
+            self.start(thread=84)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 84)
+        self.assertFalse(self.install_calls)
+
+    def test_worker_failure_categories_do_not_expose_host_details(self):
+        from setup_host import AssetVerificationError
+        from urllib.error import URLError
+
+        self.pending.set()
+        for error, expected in (
+            (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
+            (AssetVerificationError("/secret/model"), "failed verification"),
+            (URLError("/secret/downloader"), "download was interrupted"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.failure = error
+                self.confirm(self.offer())
+                try:
+                    self.route.job[2].result(timeout=3)
+                except (OSError, AssetVerificationError):
+                    pass
+                self.route.tick()
+                text = self.methods("editMessageText")[-1]["text"]
+                self.assertIn(expected, text)
+                self.assertIn("/start", text)
+                self.assertNotIn("/secret", text)
+                self.assertFalse(self.methods("deleteMessage"))
 
 
 class HostSetupLockTest(unittest.TestCase):

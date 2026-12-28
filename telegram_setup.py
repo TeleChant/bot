@@ -5,14 +5,16 @@ import os
 import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from http.client import HTTPException
 from queue import Empty, SimpleQueue
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 from comfy_cli.locking import file_lock
 
-from setup_host import HOST_LOCK, SetupError, SetupPlan, setup
+from setup_host import HOST_LOCK, AssetVerificationError, SetupError, SetupPlan, setup
 from topic_sessions import positive_id, telegram_error
 
 
@@ -32,6 +34,10 @@ class InstallOffer:
 
 
 class SetupDenied(RuntimeError):
+    pass
+
+
+class HostSetupBusy(TimeoutError):
     pass
 
 
@@ -56,7 +62,11 @@ def host_setup(root, plan=None, authorize=None, progress=None):
         tagger=os.environ.get("COMFY_SETUP_WITH_TAGGER") == "1",
         yes=True,
     )
-    with file_lock(HOST_LOCK, timeout=0):
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(file_lock(HOST_LOCK, timeout=0))
+        except TimeoutError:
+            raise HostSetupBusy from None
         current = setup(args, root, preview=True)
         if plan is None:
             return current
@@ -81,6 +91,7 @@ class TelegramSetup:
         self.progress = {}
         self.cooldown = {}
         self.events = SimpleQueue()
+        self.activations = {}
         self.job = None
 
     def show(self, start, key=None, *, keyboard=None, **values):
@@ -161,7 +172,7 @@ class TelegramSetup:
             and start.group.is_admin(start.owner)
         )
 
-    def begin(self, group, message, reply):
+    def begin(self, group, message, reply, *, resume=False):
         sender = message.get("from") or {}
         owner = sender.get("id")
         start = StartRequest(
@@ -178,6 +189,15 @@ class TelegramSetup:
                 else None
             ),
         )
+        if group.chat_id in self.activations:
+            return
+        if resume:
+            due = self.cooldown.get(group.chat_id, 0)
+            if time.monotonic() < due:
+                self.activations[group.chat_id] = (start, due, 0)
+            else:
+                self.finish_activation(start, retry=True)
+            return
         if self.job is not None:
             if self.job[0].group.chat_id != group.chat_id:
                 self.request_json(
@@ -261,8 +281,44 @@ class TelegramSetup:
             if offer.start.group.chat_id != start.group.chat_id
         }
 
+    def finish_activation(self, start, *, retry=False, attempts=0):
+        chat_id = start.group.chat_id
+        try:
+            activated = self.activate(start.group, start.message, retry=retry)
+        except HTTPError as error:
+            if not start.group.initialized:
+                self.show(start, "setup_failed")
+                return
+            if error.code == 429:
+                _, delay = telegram_error(error)
+                due = time.monotonic() + max(1, delay)
+                self.cooldown[chat_id] = max(self.cooldown.get(chat_id, 0), due)
+                if attempts < 3:
+                    self.activations[chat_id] = (start, due, attempts + 1)
+                    self.show(start, "setup_activation_wait")
+                    return
+            self.show(start, "setup_activation_reply_failed")
+        except (OSError, KeyError, ValueError) as error:
+            logging.warning(
+                "Could not finish group activation (%s)", type(error).__name__
+            )
+            self.show(
+                start,
+                (
+                    "setup_activation_reply_failed"
+                    if start.group.initialized
+                    else "setup_failed"
+                ),
+            )
+        else:
+            self.show(start, None if activated else "setup_failed")
+
     def tick(self):
         now = time.monotonic()
+        for chat_id, (start, due, attempts) in list(self.activations.items()):
+            if now >= due:
+                del self.activations[chat_id]
+                self.finish_activation(start, retry=True, attempts=attempts)
         self.cooldown = {chat: due for chat, due in self.cooldown.items() if now < due}
         latest = None
         while True:
@@ -298,10 +354,17 @@ class TelegramSetup:
             elif isinstance(error, HTTPError):
                 detail = f"HTTP {error.code} from installer"
             logging.warning("Host setup failed (%s)", detail)
-            self.show(
-                start,
-                "setup_denied" if isinstance(error, SetupDenied) else "setup_failed",
-            )
+            if isinstance(error, SetupDenied):
+                reason = "setup_denied"
+            elif isinstance(error, HostSetupBusy):
+                reason = "setup_failed_busy"
+            elif isinstance(error, AssetVerificationError):
+                reason = "setup_failed_asset"
+            elif isinstance(error, (URLError, HTTPException, TimeoutError)):
+                reason = "setup_failed_download"
+            else:
+                reason = "setup_failed"
+            self.show(start, reason)
             return
         if not installed and result.items:
             self.job = None
@@ -330,11 +393,4 @@ class TelegramSetup:
             if not self.allowed(start):
                 self.show(start, "setup_denied")
                 return
-        try:
-            activated = self.activate(start.group, start.message)
-        except (OSError, KeyError, ValueError) as error:
-            logging.warning(
-                "Could not finish group activation (%s)", type(error).__name__
-            )
-            activated = start.group.initialized
-        self.show(start, None if activated else "setup_failed")
+        self.finish_activation(start)
