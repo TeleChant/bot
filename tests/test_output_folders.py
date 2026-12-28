@@ -462,8 +462,8 @@ class OutputFolderTest(unittest.TestCase):
             workflow = json.loads(self.example_text())
             node = next(n for n in workflow["nodes"] if n["type"] == "SaveImage")
             bot.set_widget(node, "filename_prefix", prefix)
-            place = group.output_folder({"message_thread_id": thread})
             with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                place = group.output_folder({"message_thread_id": thread})
                 bot.place_images(workflow, place)
 
         group.topic_names.update({34: "貓咪", 35: "貓咪"})
@@ -576,7 +576,9 @@ class OutputFolderTest(unittest.TestCase):
                 patch.object(os, "listdir", spy(os.listdir)),
                 patch.object(os, "scandir", spy(os.scandir)),
             ):
-                group.output_folder({"message_thread_id": 33})
+                if linked != image:
+                    with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                        group.output_folder({"message_thread_id": 33})
                 self.assertIsNone(bot.output_file(name))
                 self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
                 if linked != image:
@@ -630,8 +632,10 @@ class OutputFolderTest(unittest.TestCase):
                 self.subTest(error=type(error).__name__),
                 patch.object(os, "lstat", lstat),
             ):
-                self.assertIsNone(output_folders.safe_path(self.output, name))
+                self.assertIsNone(bot.output_file(name))
                 self.assertTrue(output_folders.has_links(self.output, name))
+                with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                    self.groups[GROUP].output_folder({"message_thread_id": 33})
                 self.assertEqual(looked, [])
         self.assertFalse(
             output_folders.has_links(self.output, "TeleComfy/New (1)/New (2)/x")
@@ -642,6 +646,81 @@ class OutputFolderTest(unittest.TestCase):
             for action in ("again", "original"):
                 self.assertEqual(self.press(photo, action), [missing])
         self.assertEqual(self.press(photo, "original"), [])
+
+    def test_an_unusable_folder_is_never_replaced_by_another(self):
+        group = self.groups[GROUP]
+        photo = self.prompt()
+        (name,) = self.tree()
+        image = self.output / name
+        cats, reply = image.parent, {"message_thread_id": 33}
+        group.topic_names[33] = "Renamed"
+
+        def refused():
+            with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                group.output_folder(reply)
+
+        def unreadable(blocked):
+            real = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                if Path(path) == blocked:
+                    raise PermissionError(13, "no")
+                return real(path, *args, **kwargs)
+
+            return patch.object(os, "lstat", lstat)
+
+        # The renamed topic must not start a new folder.
+        with unreadable(cats):
+            refused()
+            self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+
+        # Another folder with this number has a different image with the same name.
+        other = cats.with_name("Other (33)")
+        self.save(other / image.name)
+        for blocked in (cats, image, other, other / image.name):
+            with self.subTest(blocked=blocked), unreadable(blocked):
+                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+
+        # The same applies if one of the images is a link.
+        moved = self.output.parent / "moved.png"
+        image.rename(moved)
+        image.symlink_to(moved)
+        self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        image.unlink()
+        moved.rename(image)
+
+        # The host moves the folder away and leaves a link.
+        (other / image.name).unlink()
+        other.rmdir()
+        away = self.output.parent / "away"
+        cats.rename(away)
+        cats.symlink_to(away, target_is_directory=True)
+        refused()
+        self.save(other / image.name)
+        self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        refused()
+        (other / image.name).unlink()
+        other.rmdir()
+        cats.unlink()
+        away.rename(cats)
+        self.assertEqual(group.image_file(photo, "@TeleComfy_00001_.png"), image)
+        self.assertEqual(group.output_folder(reply), Path(name).parent.as_posix())
+
+    def test_a_file_in_place_of_a_folder_is_refused(self):
+        group = self.groups[GROUP]
+        self.prompt()
+        (name,) = self.tree()
+        folder = Path(name).parent.as_posix()
+        (self.output / folder / "sub").write_text("a file")
+        self.assertTrue(output_folders.has_links(self.output, f"{folder}/sub/deep/x"))
+        self.assertIsNone(bot.output_file(f"{folder}/sub/deep/x.png"))
+        self.assertFalse(output_folders.has_links(self.output, f"{folder}/new/deep/x"))
+        top = self.output / "TeleComfy"
+        top.rename(self.output.parent / "moved")
+        top.write_text("a file")
+        with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+            group.output_folder({"message_thread_id": 33})
+        self.assertIsNone(bot.output_file(name))
 
     def test_a_refused_folder_ends_the_job_with_a_notice(self):
         group = self.groups[GROUP]

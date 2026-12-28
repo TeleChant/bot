@@ -60,19 +60,26 @@ def folder_number(name):
 
 
 def is_link(path):
-    """Return whether a path is, or might be, a link. Never look behind it."""
+    """Return whether a path is a link. Never look behind it.
+
+    Raise OSError if that cannot be checked. Such a path must not be skipped, because
+    another folder with the same number could then take its place.
+    """
     try:
         info = os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return False
-    except (OSError, ValueError):
-        return True  # It cannot be checked, so do not use it.
+    except ValueError as error:
+        raise OSError(str(error)) from error
     junction = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction
 
 
 def safe_path(folder, name):
-    """Return a path inside the folder, or None if it leaves it or uses a link."""
+    """Return a path inside the folder, or None if it leaves it or uses a link.
+
+    Raise OSError if a part cannot be checked.
+    """
     parts = PurePath(name)
     if name.startswith("/") or any(
         part == ".." or PurePath(part).anchor for part in parts.parts
@@ -98,23 +105,23 @@ def has_links(output, name):
         ("second", f"{now.tm_sec:02}"),
     ):
         name = name.replace(f"%{field}%", value)
-    return safe_path(output, posixpath.dirname(name)) is None
+    try:
+        return safe_path(output, posixpath.dirname(name)) is None
+    except OSError:
+        return True
 
 
 def find_folders(parent, number):
-    """Return the folders with this number."""
+    """Return the folders with this number. Raise OSError if one cannot be used."""
     if is_link(parent):
-        return []
+        raise OSError("a linked folder")
     try:
-        return sorted(
-            path
-            for path in parent.iterdir()
-            if folder_number(path.name) == number
-            and not is_link(path)
-            and path.is_dir()
-        )
-    except (FileNotFoundError, NotADirectoryError):
+        paths = [p for p in parent.iterdir() if folder_number(p.name) == number]
+    except FileNotFoundError:
         return []
+    if any(is_link(path) for path in paths):
+        raise OSError("a linked folder")
+    return sorted(path for path in paths if path.is_dir())
 
 
 def split_output(name):
@@ -146,7 +153,9 @@ def find_image(output, group, topic, rest):
         for parent in find_folders(output / ROOT, group):
             for folder in find_folders(parent, topic):
                 path = safe_path(folder, rest)
-                if path is not None and path.is_file():
+                if path is None:
+                    return None
+                if path.is_file():
                     found.append(path)
         # The host may have copied a folder. A changed name can also start a new count.
         if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):

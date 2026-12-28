@@ -1717,11 +1717,14 @@ def send_photo(
 
 
 def output_file(name):
-    path = safe_path(OUTPUT, name)
-    if path is None:
+    try:
+        path = safe_path(OUTPUT, name)
+        if path is None:
+            return None
+        if path.is_file():
+            return path
+    except OSError:
         return None
-    if path.is_file():
-        return path
     # The host can rename a folder, as long as its number stays. If the folder is still
     # there, the image was deleted, and another folder's image would be a different one.
     place = split_output(name)
@@ -5147,7 +5150,10 @@ class Bot:
                 return "General"
             return self.topic_names.get(thread_id) or self.tr("output_topic")
 
-        return topic_folder(OUTPUT, self.chat_id, thread_id, group_name, topic_name)
+        try:
+            return topic_folder(OUTPUT, self.chat_id, thread_id, group_name, topic_name)
+        except OSError:
+            raise ComfyError("output_link") from None
 
     def image_file(self, message, name):
         """Find the image that a button on this message names."""

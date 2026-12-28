@@ -174,7 +174,7 @@
   "hires": "✨ High-res redraw",
   "original": "📎 Send original",
   "image_missing": "Image missing. It may have been deleted, or the number in its folder's name was changed.",
-  "output_link": "The folder for this topic's images is a link, which is not supported. Replace it with a normal folder.",
+  "output_link": "The folder for this topic's images is a link or cannot be read. Use a normal folder that the bot can read.",
   "output_group": "Group",
   "output_topic": "Topic",
   "image_topic": "Send images to wd tagger or to a topic you created.",
