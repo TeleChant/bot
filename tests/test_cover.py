@@ -811,6 +811,23 @@ class CoverTest(unittest.TestCase):
         # Both failures were reported.
         self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")] * 2)
 
+    def test_an_internal_error_keeps_a_press_that_came_during_it(self):
+        self.submit()[0].result(5)
+        photo = self.photos()[0]
+        real = self.covers.edit
+
+        def edit(changed):
+            self.covers.edit = real
+            self.press_state(photo, True)
+            raise RuntimeError("bug")
+
+        self.covers.edit = edit
+        with self.assertLogs(level="ERROR"):
+            self.press_state(photo, False)
+            self.assertTrue(self.covers.step())
+        self.assertIs(self.covers.state(GROUP, photo["message_id"]), True)
+        self.assertEqual((self.covered(), self.notices()), ([True], []))
+
     def test_the_progress_button_recovers_from_failed_updates(self):
         for failures in (
             [self.error(API, 502)] * 2,

@@ -1194,21 +1194,35 @@ class TuningTest(unittest.TestCase):
     def test_tuned_image_follows_the_source_image_after_the_panel_opened(self):
         group = self.groups[self.chat]
         self.write_png("blank.png", None)
-        covers = group.covers = bot.CoverUpdates(Mock(), threaded=False)
+        shown = {}  # What Telegram shows for each photo.
+        broken = []
 
-        def change(source, covered, *, batch=False, chat=group):
+        def request(api, method, fields, **kwargs):
+            if broken:
+                raise broken[0]
+            if method == "editMessageMedia":
+                key = fields["chat_id"], fields["message_id"]
+                shown[key] = fields["media"]["has_spoiler"]
+
+        covers = group.covers = bot.CoverUpdates(request, threaded=False)
+
+        def change(source, covered, *, batch=False, chat=group, move=0):
+            message_id = source["message_id"] + move
+            key = chat.chat_id, message_id
+            before = shown.setdefault(key, source.get("has_media_spoiler") is True)
             photo = {
                 **source,
+                "message_id": message_id,
+                "chat": {**source["chat"], "id": chat.chat_id},
                 "photo": [{"file_id": "a"}],
+                "has_media_spoiler": before,
                 "reply_markup": {
-                    "inline_keyboard": [
-                        [bot.cover_button(str, not covered, self.alice)]
-                    ]
+                    "inline_keyboard": [[bot.cover_button(str, before, self.alice)]]
                 },
             }
             if batch:
-                progress = Mock(cover=bot.JobState(not covered))
-                covers.add_photo(chat, photo, progress.cover, not covered)
+                progress = Mock(cover=bot.JobState(before))
+                covers.add_photo(chat, photo, progress.cover, before)
                 covers.set_job(chat, progress, covered)
                 covers.end_job(progress.cover)
             else:
@@ -1216,40 +1230,44 @@ class TuningTest(unittest.TestCase):
             while covers.step():
                 pass
 
-        def other_photo(source, covered):
-            change({**source, "message_id": source["message_id"] + 1}, covered)
-
-        def other_group(source, covered):
-            change(source, covered, chat=self.groups[self.other_chat])
-
-        def batch(source, covered):
-            change(source, covered, batch=True)
-
-        def twice(source, covered):
-            change(source, not covered)
-            change(source, covered, batch=True)
-
-        def failed(source, covered):
-            covers.request.side_effect = RuntimeError("bug")
+        def failed(source, covered, **kwargs):
+            broken.append(RuntimeError("bug"))
             with (
                 self.assertLogs(level="WARNING"),
                 patch.object(covers_module, "RETRY_DELAY", 0),
             ):
-                change(source, covered)
-            covers.request.side_effect = None
+                change(source, covered, **kwargs)
+            broken.clear()
 
+        def many_others(source, covered):
+            change(source, covered)
+            # Scanning every photo each time is only slow in a test this large.
+            with patch.object(covers, "forget_old_photos"):
+                for number in range(1, 1500):
+                    change(source, covered, move=number)
+
+        other = self.groups[self.other_chat]
+        actions = {
+            "photo": (True, lambda s, c: change(s, c)),
+            "batch": (True, lambda s, c: change(s, c, batch=True)),
+            "back": (False, lambda s, c: (change(s, c), change(s, not c, batch=True))),
+            "other photo": (False, lambda s, c: change(s, c, move=1)),
+            "other group": (False, lambda s, c: change(s, c, chat=other)),
+            "failed": (False, lambda s, c: failed(s, c)),
+            "photo, then failed": (True, lambda s, c: (change(s, c), failed(s, not c))),
+            "batch, then failed": (
+                True,
+                lambda s, c: (change(s, c, batch=True), failed(s, not c, batch=True)),
+            ),
+            "many others": (True, many_others),
+        }
         for start in (False, True):
             for default in (False, True):
-                for action, applies in (
-                    (change, True),
-                    (batch, True),
-                    (twice, True),
-                    (other_photo, False),
-                    (other_group, False),
-                    (failed, False),
-                ):
-                    with self.subTest(start, default=default, action=action.__name__):
+                for name, (changed, action) in actions.items():
+                    with self.subTest(start=start, default=default, action=name):
                         covers.latest.clear()
+                        covers.photos.clear()
+                        shown.clear()
                         group.save_topic_settings(self.topic, {"spoiler": default})
                         source = self.source("blank.png", native=False)
                         if start:
@@ -1260,10 +1278,13 @@ class TuningTest(unittest.TestCase):
                         self.enter(panel_id, "positive", "cat")
                         self.enter(panel_id, "negative", "-")
                         action(source, not start)
+                        visible = shown.get((self.chat, source["message_id"]), start)
+                        self.assertIs(visible, start ^ changed)
+                        self.jobs.reset_mock()
                         self.press(panel_id, "submit")
+                        self.jobs.assert_called_once()
                         self.assertIs(
-                            self.jobs.call_args.kwargs["spoiler"],
-                            default or (start ^ applies),
+                            self.jobs.call_args.kwargs["spoiler"], default or visible
                         )
 
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):

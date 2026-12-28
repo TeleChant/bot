@@ -20,7 +20,7 @@ MAX_RATE_LIMITS = 5
 STOP_SECONDS = 20
 # A press can arrive a little after a job ends.
 KEEP_SECONDS = 60
-RECENT_PRESSES = 1000
+RECENT_PRESSES = 20000
 # A slow upload can report a photo long after people can press its button.
 UNCLAIMED_SECONDS = 30 * 60
 
@@ -48,6 +48,7 @@ class Photo:
     group: object
     message: dict
     covered: bool = False
+    shown: bool = False  # What Telegram shows, as far as we know.
     order: int = 0  # The press that asked for this state.
     failures: int = 0
     limits: int = 0
@@ -123,6 +124,7 @@ class CoverUpdates:
             if photo is None:
                 self.forget_old_photos()
                 photo = self.photos[key] = Photo(group, message)
+                photo.shown = message.get("has_media_spoiler") is True
                 photo.expires = time.monotonic() + UNCLAIMED_SECONDS
             self.want(photo, covered)
 
@@ -132,7 +134,7 @@ class CoverUpdates:
             key = group.chat_id, message["message_id"]
             photo = self.photos.get(key)
             if photo is None:
-                photo = self.photos[key] = Photo(group, message, sent)
+                photo = self.photos[key] = Photo(group, message, sent, sent)
             photo.job, photo.expires = job, 0
             job.photos.append(photo)
             if photo.order < job.order and (photo.order or job.covered != sent):
@@ -243,8 +245,8 @@ class CoverUpdates:
         with self.changed:
             self.active = None
             photo = self.photos.get(ready[1:])
-            if failed and photo is not None:
-                self.latest.pop(ready[1:], None)
+            if failed and photo is not None and ready not in self.tasks:
+                self.latest[ready[1:]] = photo.shown
                 self.notify(photo.group, photo.message, photo.order)
             if delay is not None and ready not in self.tasks:
                 # Go behind the tasks of other groups.
@@ -296,6 +298,8 @@ class CoverUpdates:
         except Exception as error:
             outcome = self.failure(photo.group, error)
         with self.changed:
+            if outcome == "done":
+                photo.shown = covered
             if photo.order != order:
                 return 0  # Someone pressed again, so this result no longer matters.
             if outcome == "limited" and photo.limits < MAX_RATE_LIMITS:
@@ -306,9 +310,8 @@ class CoverUpdates:
                 return RETRY_DELAY
             if outcome != "done":
                 logging.warning("Could not change a photo after a press")
-                self.latest.pop(
-                    (photo.group.chat_id, photo.message["message_id"]), None
-                )
+                key = photo.group.chat_id, photo.message["message_id"]
+                self.latest[key] = photo.shown
                 self.notify(photo.group, photo.message, order)
         return None
 
