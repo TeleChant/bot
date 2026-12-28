@@ -43,6 +43,16 @@ def to_prompt(name):
     return name.replace("(", r"\(").replace(")", r"\)")
 
 
+def build_model(tag_count):
+    return timm.create_model(
+        "eva02_large_patch14_448",
+        num_classes=tag_count,
+        img_size=SIZE,
+        ref_feat_shape=(32, 32),
+        global_pool="avg",
+    )
+
+
 class WDTagger(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -61,13 +71,7 @@ class WDTagger(io.ComfyNode):
     def execute(cls, image, threshold):
         tags = load_tags()
         device = comfy.model_management.get_torch_device()
-        model = timm.create_model(
-            "eva02_large_patch14_448",
-            num_classes=len(tags),
-            img_size=SIZE,
-            ref_feat_shape=(32, 32),
-            global_pool="avg",
-        )
+        model = build_model(len(tags))
         model.load_state_dict(comfy.utils.load_torch_file(str(MODEL), safe_load=True))
         model.eval().to(device)
         scores = model(prepare(image[0]).to(device)).sigmoid()[0].cpu().tolist()

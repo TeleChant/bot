@@ -482,14 +482,14 @@ def install_tagger(root, assets, node, python, cwd, env, flags):
         )
     if not entry.exists():
         atomic_new(entry, lambda file: file.write((source / entry.name).read_bytes()))
-    verify_tagger_installation(entry, python, cwd, env, flags)
+    verify_tagger_installation(entry, source / entry.name, python, cwd, env, flags)
 
 
 def missing_tagger_asset(path):
     return not path.exists() and not path.is_symlink()
 
 
-def verify_tagger_installation(entry, python, cwd, env, flags):
+def verify_tagger_installation(entry, reference, python, cwd, env, flags):
     result = subprocess.run(
         [
             str(python),
@@ -498,18 +498,31 @@ def verify_tagger_installation(entry, python, cwd, env, flags):
             """
 import runpy, sys
 sys.path.insert(0, sys.argv.pop(1))
-entry = sys.argv.pop(1)
+entry, reference = sys.argv.pop(1), sys.argv.pop(1)
 import comfy.options
 comfy.options.enable_args_parsing()
 from safetensors import safe_open
+import torch
 extension = runpy.run_path(entry)
-assert extension["WDTagger"].define_schema().node_id == "WDTagger"
-assert extension["load_tags"]()
+if extension["WDTagger"].define_schema().node_id != "WDTagger":
+    raise ValueError("Unexpected WDTagger schema")
+tags = extension["load_tags"]()
+if not tags or any(not name or not category for name, category in tags):
+    raise ValueError("Invalid WDTagger CSV")
+# An older installed copy has the same architecture but no exported factory.
+build_model = extension.get("build_model")
+if build_model is None:
+    build_model = runpy.run_path(reference)["build_model"]
+with torch.device("meta"):
+    expected = {key: tuple(tensor.shape) for key, tensor in build_model(len(tags)).state_dict().items()}
 with safe_open(str(extension["MODEL"]), framework="pt", device="cpu") as model:
-    assert model.keys()
+    actual = {key: tuple(model.get_slice(key).get_shape()) for key in model.keys()}
+if actual != expected:
+    raise ValueError("WDTagger weights do not match the model and CSV")
 """,
             str(workspace_path(cwd)),
             str(entry),
+            str(reference),
             *flags,
         ],
         cwd=cwd,
@@ -809,7 +822,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 == 0
             ):
                 if not tagger_downloads:
-                    verify_tagger_installation(entry, python, cwd, process_env, flags)
+                    reference = root / "custom_nodes" / NODE_NAME / entry.name
+                    verify_tagger_installation(
+                        entry, reference, python, cwd, process_env, flags
+                    )
             else:
                 items.append("WDTagger node / dependencies (sizes vary)")
         if marker.is_file():
