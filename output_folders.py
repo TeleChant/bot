@@ -75,6 +75,14 @@ def is_link(path):
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction
 
 
+def behind_link(path):
+    """Return whether a path is a link or below one, checking from the top.
+
+    The output folder had no links when the bot started, but the host can change it.
+    """
+    return any(is_link(part) for part in (*reversed(path.parents), path))
+
+
 def safe_path(folder, name):
     """Return a path inside the folder, or None if it leaves it or uses a link.
 
@@ -85,6 +93,8 @@ def safe_path(folder, name):
         part == ".." or PurePath(part).anchor for part in parts.parts
     ):
         return None  # On Windows, a drive in any part starts a new path.
+    if behind_link(folder):
+        return None
     path = folder
     for part in parts.parts:
         path = path / part
@@ -113,7 +123,7 @@ def has_links(output, name):
 
 def find_folders(parent, number):
     """Return the folders with this number. Raise OSError if one cannot be used."""
-    if is_link(parent):
+    if behind_link(parent):
         raise OSError("a linked folder")
     try:
         paths = [p for p in parent.iterdir() if folder_number(p.name) == number]

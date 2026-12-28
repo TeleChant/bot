@@ -1717,18 +1717,20 @@ def send_photo(
 
 
 def output_file(name):
+    place = split_output(name)
     try:
         path = safe_path(OUTPUT, name)
         if path is None:
             return None
         if path.is_file():
             return path
+        # The host can rename a folder, as long as its number stays. If the folder is
+        # still there, the image was deleted, and another folder's image would be a
+        # different one.
+        folder = OUTPUT.joinpath(*path.relative_to(OUTPUT).parts[:3])
+        if place is None or folder.is_dir():
+            return None
     except OSError:
-        return None
-    # The host can rename a folder, as long as its number stays. If the folder is still
-    # there, the image was deleted, and another folder's image would be a different one.
-    place = split_output(name)
-    if place is None or OUTPUT.joinpath(*path.relative_to(OUTPUT).parts[:3]).is_dir():
         return None
     return find_image(OUTPUT, *place)
 

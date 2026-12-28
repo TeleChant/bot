@@ -102,8 +102,8 @@ class OutputFolderTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.output = root / "output"
-        self.output.mkdir()
+        self.output = root / "comfy" / "output"
+        self.output.mkdir(parents=True)
         self.example = Path(bot.__file__).with_name("examples")
         for name, value in {
             "ROOMS_FILE": root / "rooms.json",
@@ -705,6 +705,37 @@ class OutputFolderTest(unittest.TestCase):
         away.rename(cats)
         self.assertEqual(group.image_file(photo, "@TeleComfy_00001_.png"), image)
         self.assertEqual(group.output_folder(reply), Path(name).parent.as_posix())
+
+    def test_an_output_folder_that_became_a_link_is_refused(self):
+        group = self.groups[GROUP]
+        photo = self.prompt()
+        (name,) = self.tree()
+        self.save(self.output / "old.png")
+        folder = Path(name).parent.as_posix()
+        away = self.output.parent.parent / "away"
+        for linked in (self.output, self.output.parent):
+            with self.subTest(linked=linked.name):
+                linked.rename(away)
+                linked.symlink_to(away, target_is_directory=True)
+                button = "@TeleComfy_00001_.png"
+                self.assertIsNone(group.image_file(photo, button))
+                self.assertIsNone(bot.output_file("old.png"))
+                self.assertIsNone(bot.output_file(name))
+                self.assertTrue(output_folders.has_links(self.output, f"{folder}/x"))
+                with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+                    group.output_folder({"message_thread_id": 33})
+                linked.unlink()
+                away.rename(linked)
+                self.assertIsNotNone(group.image_file(photo, button))
+                self.assertIsNotNone(bot.output_file("old.png"))
+
+    def test_a_failed_folder_check_only_hides_the_image(self):
+        self.prompt()
+        (name,) = self.tree()
+        renamed = name.replace("貓咪", "Renamed")
+        self.assertIsNotNone(bot.output_file(renamed))
+        with patch.object(Path, "is_dir", side_effect=PermissionError(13, "no")):
+            self.assertIsNone(bot.output_file(renamed))
 
     def test_a_file_in_place_of_a_folder_is_refused(self):
         group = self.groups[GROUP]
