@@ -327,7 +327,7 @@ class TelegramSetup:
                 "Could not finish group activation (%s)", type(error).__name__
             )
             self.show(
-                start,
+                start.group,
                 (
                     "setup_activation_reply_failed"
                     if start.group.initialized

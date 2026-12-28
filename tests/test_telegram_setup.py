@@ -64,6 +64,8 @@ class TelegramSetupTest(unittest.TestCase):
             return {"result": {"status": "administrator" if admin else "member"}}
         if method in self.fail_progress:
             code = self.fail_progress.pop(method)
+            if isinstance(code, OSError):
+                raise code
             body = {"description": "rate limited", "parameters": {"retry_after": 10}}
             raise HTTPError(
                 url, code, "retry", {}, io.BytesIO(json.dumps(body).encode())
@@ -325,6 +327,29 @@ class TelegramSetupTest(unittest.TestCase):
             self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
         )
         self.assertIsNone(self.create_group(-101).start_progress_id)
+        self.assertFalse(self.install_calls)
+
+    def test_language_reply_timeout_leaves_bot_and_other_group_operable(self):
+        self.ready = True
+        self.start(thread=83)
+        panel = self.route.panels[-101]
+        self.fail_progress["sendMessage"] = TimeoutError("connection interrupted")
+        self.tick_after_job()
+        self.assertTrue(self.create_group(-101).start_panel_pending)
+        self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
+        self.assertFalse(self.methods("deleteMessage"))
+
+        self.start(chat=-102)
+        self.tick_after_job()
+        self.assertTrue(self.groups[-102].initialized)
+        self.assertTrue(self.create_group(-101).start_panel_pending)
+
+        with patch.object(bot, "comfy_configured", return_value=True):
+            self.start(thread=84)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(
+            self.methods("deleteMessage")[-1], {"chat_id": -101, "message_id": panel}
+        )
         self.assertFalse(self.install_calls)
 
     def test_restarts_after_language_delivery_and_cleans_only_recorded_progress(self):
