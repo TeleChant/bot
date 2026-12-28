@@ -3078,8 +3078,24 @@ class Bot:
         return text, [
             *keyboard,
             [button(self.tr("filter_edit"), scope + "edit")],
-            [button(self.tr("back"), "menu:main")],
+            [button(self.tr("back"), scope + "back")],
         ]
+
+    def cancel_filter_input(self, owner, message):
+        destination = message.get("message_thread_id")
+        panel = message["message_id"]
+        prompts = [
+            prompt
+            for prompt, pending in self.filter_inputs.items()
+            if (pending.owner, pending.destination, pending.panel)
+            == (owner, destination, panel)
+        ]
+        for prompt in prompts:
+            del self.filter_inputs[prompt]
+        for prompt in prompts:
+            self.tuning.request(
+                "deleteMessage", {"chat_id": self.chat_id, "message_id": prompt}
+            )
 
     def handle_filter_callback(self, query, data):
         scope, _, action = data.partition(":")
@@ -3088,9 +3104,15 @@ class Bot:
         user_id = user.get("id")
         if (
             scope != f"{self.chat_id:x}"
+            or message.get("chat", {}).get("id") != self.chat_id
+            or self.room_of(message) != SETTINGS
             or not self.tuning.own_message(message)
             or not self.is_admin(user_id)
         ):
+            return
+        if action == "back":
+            self.cancel_filter_input(user_id, message)
+            self.edit(message["message_id"], *self.settings_view())
             return
         if action == "edit":
             name = html.escape(user.get("first_name") or str(user_id))
@@ -3105,11 +3127,7 @@ class Bot:
                     "reply_markup": force_reply(selective=True),
                 },
             )["result"]
-            self.filter_inputs = {
-                key: pending
-                for key, pending in self.filter_inputs.items()
-                if pending.owner != user_id
-            }
+            self.cancel_filter_input(user_id, message)
             self.filter_inputs[result["message_id"]] = FilterInput(
                 user_id,
                 message.get("message_thread_id"),
@@ -4651,6 +4669,13 @@ class Bot:
             return
         if action == "filter":
             self.handle_filter_callback(query, value)
+            return
+        if (action, value) == ("menu", "main") and any(
+            entry.get("callback_data") == f"filter:{self.chat_id:x}:edit"
+            for row in keyboard
+            for entry in row
+        ):
+            self.handle_filter_callback(query, f"{self.chat_id:x}:back")
             return
         changes_settings = action in (
             "ask",
