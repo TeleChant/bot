@@ -1949,6 +1949,25 @@ class TopicInput:
     updating: bool = False
 
 
+def split_text(text, limit):
+    """Split at line breaks, counting UTF-16 units as Telegram does."""
+    parts = []
+    while text:
+        end = used = 0
+        for char in text:
+            used += 2 if char > "\uffff" else 1
+            if used > limit:
+                break
+            end += 1
+        if end < len(text) and (line := text.rfind("\n", 0, end + 1)) > 0:
+            parts.append(text[:line])
+            text = text[line + 1 :]
+        else:
+            parts.append(text[:end])
+            text = text[end:]
+    return parts
+
+
 class TunePanels:
     """Owns per-user drafts and rate-limited panel requests on the polling thread."""
 
@@ -3315,9 +3334,29 @@ class Bot:
             )
         return text, [
             *keyboard,
+            [button(self.tr("filter_show"), scope + "show")],
             [button(self.tr("filter_edit"), scope + "edit")],
             [button(self.tr("back"), scope + "back")],
         ]
+
+    def show_filter_terms(self, message):
+        terms = self.generation_settings.get("content_filter_terms") or []
+        text = "\n".join(term for term in terms if isinstance(term, str))
+        heading = self.tr("filter_terms")
+        # Leave room for the heading and card number.
+        parts = split_text(text, TELEGRAM_TEXT_LIMIT - 96)
+        cards = [f"{heading}\n{self.tr('filter_terms_unset')}"]
+        if parts:
+            cards = [
+                f"{heading} ({self.tr('copy')})"
+                + (f" {number}/{len(parts)}" if len(parts) > 1 else "")
+                + f"\n<pre>{html.escape(part)}</pre>"
+                for number, part in enumerate(parts, 1)
+            ]
+        for card in cards:
+            self.tuning.request(
+                "sendMessage", {**target(message), "text": card, "parse_mode": "HTML"}
+            )
 
     def cancel_filter_input(self, owner, message):
         destination = message.get("message_thread_id")
@@ -3350,6 +3389,9 @@ class Bot:
         if action == "back":
             self.cancel_filter_input(user_id, message)
             self.edit(message["message_id"], *self.settings_view())
+            return
+        if action == "show":
+            self.show_filter_terms(message)
             return
         if action == "edit":
             name = html.escape(user.get("first_name") or str(user_id))
