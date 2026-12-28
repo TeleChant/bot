@@ -11,6 +11,7 @@ rooms.json
 rooms.*.json
 rooms.*.tmp
 *.local.json
+.telecomfy-*
 .DS_Store
 /ComfyUI/
 /.ComfyUI.telecomfy-install.json

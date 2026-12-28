@@ -59,6 +59,7 @@ from telegram_api import (
     telegram_transport,
     upload,
 )
+from owner import OwnerRegistration
 from telegram_setup import TelegramSetup
 from content_filter import ContentFilter, normalize_term, parse_terms
 from topic_sessions import (
@@ -5433,8 +5434,17 @@ def poll_bot(api, idle, workers, *, ptb):
                 groups[group.chat_id] = group
         return group.initialized
 
+    registration = OwnerRegistration(
+        api, telegram_request, DIRECTORY / "owner.local.json"
+    )
     host_setup = TelegramSetup(
-        api, telegram_request, activate, apply_setup_config, DIRECTORY, idle
+        api,
+        telegram_request,
+        activate,
+        apply_setup_config,
+        DIRECTORY,
+        idle,
+        registration.is_owner,
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(api, groups)
@@ -5494,6 +5504,7 @@ def poll_bot(api, idle, workers, *, ptb):
                 command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
+                registration.open(profile["username"])
             poll_timeout = min(
                 (
                     min(
@@ -5546,14 +5557,18 @@ def poll_bot(api, idle, workers, *, ptb):
             if stopping.is_set():
                 break
             try:
-                if not private_prompts.handle_update(update) and handle_update(
-                    update,
-                    groups,
-                    create_group,
-                    api,
-                    profile["username"],
-                    profile["id"],
-                    host_setup,
+                if (
+                    not registration.handle_update(update)
+                    and not private_prompts.handle_update(update)
+                    and handle_update(
+                        update,
+                        groups,
+                        create_group,
+                        api,
+                        profile["username"],
+                        profile["id"],
+                        host_setup,
+                    )
                 ):
                     idle.extend()
             except HTTPError as error:
