@@ -1,11 +1,13 @@
 import json
+import os
 import re
+import stat
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
@@ -505,7 +507,10 @@ class OutputFolderTest(unittest.TestCase):
             ("cats/TeleComfy_00001_.png", None),
             ("root.png", "root.png"),
             ("plain/old.png", "plain/old.png"),
-            ("link/old.png", "plain/old.png"),  # The host set this up earlier.
+            ("link/old.png", None),
+            (str(self.output / "root.png"), None),
+            ("plain/../root.png", None),
+            ("gone.png", None),
             (name.replace("貓咪", "Renamed"), name),
         ):
             with self.subTest(path=path):
@@ -515,10 +520,16 @@ class OutputFolderTest(unittest.TestCase):
                 )
 
         graph = json.loads(json.dumps(GRAPH))
-        source = {"image": f"{name.replace('(33)', '(34)')} [output]"}
-        graph["20"] = node("LoadImage", **source)
-        with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
-            bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        for source in (name.replace("(33)", "(34)"), "link/old.png", "gone.png"):
+            with self.subTest(source=source):
+                graph["20"] = node("LoadImage", image=f"{source} [output]")
+                with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
+                    bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        graph["20"] = node("LoadImage", image="plain/old.png [output]")
+        graph["21"] = node("LoadImage", image="upload.png")  # Not an output image.
+        bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        self.assertEqual(graph["20"]["inputs"]["image"], "plain/old.png [output]")
+        self.assertEqual(graph["21"]["inputs"]["image"], "upload.png")
 
         # A full path still works if two folders have the same number.
         copy = cats.with_name("Copy (33)") / "TeleComfy_00001_.png"
@@ -526,27 +537,76 @@ class OutputFolderTest(unittest.TestCase):
         for path in (self.output / name, copy):
             found = bot.output_file(path.relative_to(self.output).as_posix())
             self.assertEqual(found, path)
+        # The other folder's image is not a replacement for a deleted one.
+        (self.output / name).unlink()
+        self.assertIsNone(bot.output_file(name))
 
-    def test_links_are_refused_before_their_content_is_listed(self):
-        self.prompt()
+    def test_nothing_behind_a_link_is_queried(self):
+        photo = self.prompt()
         (name,) = self.tree()
-        outside = self.output.parent / "away"
-        top = self.output / "TeleComfy"
-        top.rename(outside)
-        top.symlink_to(outside, target_is_directory=True)
-        listed, real = [], Path.iterdir
+        image = self.output / name
+        away = self.output.parent / "away"
+        group = self.groups[GROUP]
+        for linked in (
+            self.output / "TeleComfy",
+            image.parent.parent,
+            image.parent,
+            image,
+        ):
+            queried = []
 
-        def iterdir(path):
-            listed.append(path)
-            return real(path)
+            def spy(real):
+                def query(path, *args, **kwargs):
+                    follows = kwargs.get("follow_symlinks", True)
+                    path = Path(path)
+                    inside = linked in path.parents or away in (path, *path.parents)
+                    if inside or (path == linked and follows and real is not lstat):
+                        queried.append(path)
+                    return real(path, *args, **kwargs)
 
-        with patch.object(Path, "iterdir", iterdir):
-            self.groups[GROUP].output_folder({"message_thread_id": 33})
-            self.assertIsNone(bot.output_file(name))
-            photo = self.photos[0]
-            found = self.groups[GROUP].image_file(photo, "@TeleComfy_00001_.png")
-            self.assertIsNone(found)
-        self.assertEqual(listed, [])
+                return query
+
+            lstat = os.lstat
+            linked.rename(away)
+            linked.symlink_to(away)
+            with (
+                self.subTest(linked=linked.name),
+                patch.object(os, "stat", spy(os.stat)),
+                patch.object(os, "lstat", spy(os.lstat)),
+                patch.object(os, "listdir", spy(os.listdir)),
+                patch.object(os, "scandir", spy(os.scandir)),
+            ):
+                group.output_folder({"message_thread_id": 33})
+                self.assertIsNone(bot.output_file(name))
+                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+                if linked != image:
+                    folder = str(Path(name).parent)
+                    self.assertTrue(
+                        output_folders.has_links(self.output, f"{folder}/x")
+                    )
+            self.assertEqual(queried, [])
+            linked.unlink()
+            away.rename(linked)
+        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+
+    def test_windows_paths_and_junctions_are_refused(self):
+        for name in (
+            "\\x.png",
+            "C:x.png",
+            "C:\\x.png",
+            "\\\\host\\share\\x.png",
+            "..\\x.png",
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(output_folders, "PurePath", PureWindowsPath),
+            ):
+                self.assertIsNone(output_folders.safe_path(self.output, name))
+        junction = Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0xA0000003)
+        cloud = Mock(st_mode=stat.S_IFDIR, st_reparse_tag=0x9000001A)
+        for info, linked in ((junction, True), (cloud, False)):
+            with patch.object(output_folders.os, "lstat", return_value=info):
+                self.assertIs(output_folders.is_link(self.output), linked)
 
     def test_a_refused_folder_ends_the_job_with_a_notice(self):
         group = self.groups[GROUP]
@@ -690,15 +750,10 @@ class OutputFolderTest(unittest.TestCase):
             "class_type": "LoadImage",
             "inputs": {"image": f"{name} [output]"},
         }
-        graph["21"] = {
-            "class_type": "LoadImage",
-            "inputs": {"image": "gone.png [output]"},
-        }
         self.assertIsNotNone(bot.output_file(name))
         bot.place_images(graph, "TeleComfy/A (1)/B (2)")
         renamed = name.replace("貓咪 (33)", "Renamed (33)")
         self.assertEqual(graph["20"]["inputs"]["image"], f"{renamed} [output]")
-        self.assertEqual(graph["21"]["inputs"]["image"], "gone.png [output]")
 
 
 def node(kind, **inputs):

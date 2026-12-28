@@ -10,6 +10,7 @@ import filecmp
 import os
 import posixpath
 import re
+import stat
 import time
 import unicodedata
 from pathlib import PurePath, PurePosixPath
@@ -58,10 +59,27 @@ def folder_number(name):
     return int(match[1]) if match else None
 
 
-def same_place(path, parent):
-    """Return whether a path is really in its parent, not a link to elsewhere."""
-    expected = parent.resolve() / path.name
-    return os.path.normcase(path.resolve()) == os.path.normcase(expected)
+def is_link(path):
+    """Return whether a path is a link or a Windows junction. Never look behind it."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    junction = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction
+
+
+def safe_path(folder, name):
+    """Return a path inside the folder, or None if it leaves it or uses a link."""
+    parts = PurePath(name)
+    if parts.anchor or name.startswith("/") or ".." in parts.parts:
+        return None
+    path = folder
+    for part in parts.parts:
+        path = path / part
+        if is_link(path):
+            return None
+    return path
 
 
 def has_links(output, name):
@@ -76,24 +94,19 @@ def has_links(output, name):
         ("second", f"{now.tm_sec:02}"),
     ):
         name = name.replace(f"%{field}%", value)
-    path = output
-    for part in PurePosixPath(name).parts[:-1]:
-        parent, path = path, path / part
-        if os.path.lexists(path) and not same_place(path, parent):
-            return True
-    return False
+    return safe_path(output, posixpath.dirname(name)) is None
 
 
 def find_folders(parent, number):
     """Return the folders with this number."""
-    if not same_place(parent, parent.parent):
+    if is_link(parent):
         return []
     try:
         return sorted(
             path
             for path in parent.iterdir()
             if folder_number(path.name) == number
-            and same_place(path, parent)
+            and not is_link(path)
             and path.is_dir()
         )
     except (FileNotFoundError, NotADirectoryError):
@@ -125,14 +138,11 @@ def topic_folder(output, chat_id, thread_id, group_name, topic_name):
 def find_image(output, group, topic, rest):
     """Return the topic's image, or None if different images have this name."""
     found = []
-    if PurePath(rest).is_absolute() or PurePosixPath(rest).is_absolute():
-        return None
     for parent in find_folders(output / ROOT, group):
         for folder in find_folders(parent, topic):
-            path = folder / rest
-            # Any link or ".." on the way makes these differ.
-            if path.resolve() == folder.resolve() / rest and path.is_file():
-                found.append(path.resolve())
+            path = safe_path(folder, rest)
+            if path is not None and path.is_file():
+                found.append(path)
     # The host may have copied a folder. A changed name can also start a new count.
     if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):
         return None

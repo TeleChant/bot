@@ -71,6 +71,7 @@ from output_folders import (
     group_number,
     has_links,
     place_prefix,
+    safe_path,
     split_output,
     topic_folder,
     topic_number,
@@ -1716,16 +1717,17 @@ def send_photo(
 
 
 def output_file(name):
-    path = (OUTPUT / name).resolve()
-    if place := split_output(name):
-        if path == OUTPUT / name and path.is_file():
-            return path
-        # The host can rename a folder, as long as its number stays.
-        return find_image(OUTPUT, *place)
-    if not path.is_relative_to(OUTPUT) or not path.is_file():
+    path = safe_path(OUTPUT, name)
+    if path is None:
         return None
-    # An older image must not lead into a topic's folder through a link.
-    return None if split_output(path.relative_to(OUTPUT).as_posix()) else path
+    if path.is_file():
+        return path
+    # The host can rename a folder, as long as its number stays. If the folder is still
+    # there, the image was deleted, and another folder's image would be a different one.
+    place = split_output(name)
+    if place is None or OUTPUT.joinpath(*path.relative_to(OUTPUT).parts[:3]).is_dir():
+        return None
+    return find_image(OUTPUT, *place)
 
 
 def image_button_name(path):
@@ -1764,10 +1766,9 @@ def place_images(workflow, folder):
         image = inputs.get("image")
         if isinstance(image, str) and image.endswith(" [output]"):
             name = image.removesuffix(" [output]")
-            if split_output(name):
-                if (path := output_file(name)) is None:
-                    raise ComfyError("image_missing")
-                inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
+            if (path := output_file(name)) is None:
+                raise ComfyError("image_missing")
+            inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
 
 
 def send_original(api, reply, path):
