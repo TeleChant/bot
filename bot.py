@@ -1636,6 +1636,11 @@ def submitter_id(message):
     return sender.get("id")
 
 
+def utf16_length(text):
+    """Count text as Telegram does for entity offsets."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def spoiler_requested(message):
     """A prompt with any spoiler formatting asks for a hidden image."""
     return any(
@@ -2200,7 +2205,7 @@ class TuneDraft:
     prompt_id: int | None = None
     field: str | None = None
     source_hidden: bool = False
-    prompt_hidden: bool = False
+    hidden_prompts: frozenset = frozenset()  # Fields to show as spoilers.
 
 
 @dataclass(frozen=True)
@@ -2493,6 +2498,7 @@ class TunePanels:
             plan = None
 
         token = uuid4().hex[:16]
+        hidden = source.get("has_media_spoiler") is True
         self.opening_triggers.add(trigger)
         draft = None
 
@@ -2507,7 +2513,9 @@ class TunePanels:
                 plan,
                 values,
                 plan is not None and plan.batch,
-                source_hidden=source.get("has_media_spoiler") is True,
+                source_hidden=hidden,
+                # The image does not record how its prompt was formatted.
+                hidden_prompts=frozenset(TUNE_PROMPT_FIELDS if hidden else ()),
             )
             return self.view(token, draft)
 
@@ -2571,19 +2579,47 @@ class TunePanels:
             return " × ".join(map(str, value))
         return str(value)
 
-    def parameter_text(self, values):
-        lines = []
-        for field in TUNE_FIELDS:
+    def add_parameters(self, text, values, hidden):
+        """Append a summary and return the spans of its hidden prompts."""
+        spoilers = []
+        for number, field in enumerate(TUNE_FIELDS):
             value = self.display(field, values.get(field))
-            preview = value[:100] + ("…" if len(value) > 100 else "")
-            lines.append(f"{self.label(field)}: {preview}")
-        return "\n".join(lines)
+            text += ("\n" if number else "") + f"{self.label(field)}: "
+            start = len(text)
+            text += value[:100] + ("…" if len(value) > 100 else "")
+            if field in hidden and values.get(field):
+                spoilers.append((start, len(text)))
+        return text, spoilers
+
+    @staticmethod
+    def spoiler_entities(text, spans):
+        return [
+            {
+                "type": "spoiler",
+                "offset": utf16_length(text[:start]),
+                "length": utf16_length(text[start:end]),
+            }
+            for start, end in spans
+        ]
+
+    @staticmethod
+    def add_note(fields, note):
+        """Put a note before a panel and move its hidden spans along."""
+        note += "\n\n"
+        shift = utf16_length(note)
+        fields["text"] = note + fields["text"]
+        fields["entities"] = [
+            {**entity, "offset": entity["offset"] + shift}
+            for entity in fields["entities"]
+        ]
 
     def view(self, token, draft):
         def action(label, operation):
             return button(label, f"u:{token}:{draft.revision:x}:{operation}")
 
         source_values = draft.source.values if draft.source is not None else {}
+        source_hidden = TUNE_PROMPT_FIELDS if draft.source_hidden else ()
+        spoilers = []
         source_link = {
             "text": self.tr("tune_origin_link"),
             "url": forum_message_link(
@@ -2601,10 +2637,8 @@ class TunePanels:
                 keyboard.append([action(self.tr("tune_keep"), "keep")])
             text = self.label("seed")
         elif draft.page == "source":
-            text = (
-                self.tr("tune_origin_values")
-                + "\n\n"
-                + self.parameter_text(source_values)
+            text, spoilers = self.add_parameters(
+                self.tr("tune_origin_values") + "\n\n", source_values, source_hidden
             )
             keyboard = [[source_link]]
             for field in TUNE_PROMPT_FIELDS:
@@ -2626,7 +2660,11 @@ class TunePanels:
                 pages = ceil(len(value) / size)
                 if pages > 1:
                     text += f" ({draft.option_page + 1}/{pages})"
-                text += "\n\n" + value[start : start + size]
+                text += "\n\n"
+                hidden = source_hidden if original else draft.hidden_prompts
+                if field in hidden and values.get(field):
+                    spoilers = [(len(text), len(text + value[start : start + size]))]
+                text += value[start : start + size]
                 keyboard = (
                     [] if original else [[action(self.tr("tune_edit"), f"ask:{field}")]]
                 )
@@ -2647,7 +2685,9 @@ class TunePanels:
             if navigation:
                 keyboard.append(navigation)
         else:
-            text = self.tr("tune_title") + "\n\n" + self.parameter_text(draft.values)
+            text, spoilers = self.add_parameters(
+                self.tr("tune_title") + "\n\n", draft.values, draft.hidden_prompts
+            )
             entries = []
             for field in TUNE_FIELDS:
                 operation = (
@@ -2675,10 +2715,18 @@ class TunePanels:
                     action(self.tr("tune_cancel"), "cancel"),
                 ]
             )
-            return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+            return {
+                "text": text,
+                "entities": self.spoiler_entities(text, spoilers),
+                "reply_markup": {"inline_keyboard": keyboard},
+            }
         back = "menu:source" if draft.page in TUNE_SOURCE_PROMPTS else "menu:main"
         keyboard.append([action(self.tr("back"), back)])
-        return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+        return {
+            "text": text,
+            "entities": self.spoiler_entities(text, spoilers),
+            "reply_markup": {"inline_keyboard": keyboard},
+        }
 
     def options(self, field):
         if field == "ckpt_name":
@@ -2695,7 +2743,7 @@ class TunePanels:
 
     def restore_panel(self, token, draft):
         fields = self.panel_edit(token, draft)
-        fields["text"] = self.tr("tune_panel_retry") + "\n\n" + fields["text"]
+        self.add_note(fields, self.tr("tune_panel_retry"))
         self.request(
             "editMessageText",
             fields,
@@ -2709,7 +2757,7 @@ class TunePanels:
         candidate.revision = candidate.issued_revision = visible.issued_revision
         fields = self.panel_edit(token, candidate)
         if note:
-            fields["text"] = note + "\n\n" + fields["text"]
+            self.add_note(fields, note)
         self.pending_edits[token] = candidate
 
         def pending():
@@ -2921,7 +2969,7 @@ class TunePanels:
             self.answer(query)
             spoiler = (
                 draft.source_hidden
-                or draft.prompt_hidden
+                or "positive" in draft.hidden_prompts
                 or self.group.spoiler_default(draft.route.source)
             )
             self.group.queue_image_reply(
@@ -3039,10 +3087,10 @@ class TunePanels:
                 prompt_id=None,
                 field=None,
                 page="main",
-                prompt_hidden=(
-                    spoiler_requested(message)
-                    if draft.field == "positive"
-                    else draft.prompt_hidden
+                hidden_prompts=(
+                    draft.hidden_prompts | {draft.field}
+                    if draft.field in TUNE_PROMPT_FIELDS and spoiler_requested(message)
+                    else draft.hidden_prompts - {draft.field}
                 ),
             )
             self.publish(

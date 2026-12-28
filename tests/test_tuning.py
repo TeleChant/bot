@@ -140,6 +140,7 @@ class TuningTest(unittest.TestCase):
                 args["chat_id"], args["message_thread_id"], self.next_id, self.bot_id
             )
             message["text"] = args["text"]
+            message["entities"] = args.get("entities", [])
             if "reply_markup" in args:
                 message["reply_markup"] = args["reply_markup"]
             self.messages[self.next_id] = message
@@ -159,6 +160,7 @@ class TuningTest(unittest.TestCase):
             self.messages[args["message_id"]] = {
                 **original,
                 "text": args["text"],
+                "entities": args.get("entities", []),
                 "reply_markup": args["reply_markup"],
             }
             if error is not None:
@@ -474,6 +476,90 @@ class TuningTest(unittest.TestCase):
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
                 prompt = bot.prompt_node(self.jobs.call_args.args[2], "positive")
                 self.assertTrue(bot.get_widget(prompt, "text").endswith("red hat"))
+
+    def shown(self, panel_id):
+        """Return a panel's visible text and its hidden parts."""
+        message = self.messages[panel_id]
+        data = message["text"].encode("utf-16-le")
+        hidden, visible, position = [], b"", 0
+        for entity in message["entities"]:
+            self.assertEqual(entity["type"], "spoiler")
+            start = 2 * entity["offset"]
+            end = start + 2 * entity["length"]
+            self.assertLessEqual(end, len(data))
+            visible += data[position:start]
+            hidden.append(data[start:end].decode("utf-16-le"))
+            position = end
+        return (visible + data[position:]).decode("utf-16-le"), hidden
+
+    def test_panels_show_hidden_prompts_as_spoilers_on_every_page(self):
+        self.write_png("source.png", graph())
+        mark = [{"type": "spoiler", "offset": 0, "length": 1}]
+        long = "😀 red hat, " * 320 + "end"  # Fills several pages.
+        for source_hidden in (False, True):
+            with self.subTest(source_hidden=source_hidden):
+                source = self.source("source.png", ref=("12", 0, 1))
+                if source_hidden:
+                    source["has_media_spoiler"] = True
+                self.button(source, "tune:12:0:1")
+                panel = self.panels[-1]["message_id"]
+                (draft,) = self.groups[self.chat].tuning.drafts.values()
+                original = draft.source.values["positive"]
+                negative = draft.source.values["negative"]
+                expected = [original, negative] if source_hidden else []
+                self.assertEqual(self.shown(panel)[1], expected)
+                self.press(panel, "menu:source")
+                self.assertEqual(self.shown(panel)[1], expected)
+                self.press(panel, "menu:source:positive")
+                self.assertEqual(self.shown(panel)[1], expected[:1])
+                self.press(panel, "menu:source")
+                self.press(panel, "menu:main")
+
+                self.enter(panel, "positive", long, entities=mark)
+                visible, hidden = self.shown(panel)
+                self.assertEqual(hidden[0], bot.tidy_prompt(long)[:100] + "…")
+                self.assertNotIn("red hat", visible)
+                self.press(panel, "menu:positive")
+                pages = []
+                while True:
+                    visible, hidden = self.shown(panel)
+                    self.assertNotIn("red hat", visible)
+                    pages += hidden
+                    current = f"page:{len(pages)}"
+                    if not any(
+                        entry.get("callback_data", "").endswith(current)
+                        for row in self.messages[panel]["reply_markup"][
+                            "inline_keyboard"
+                        ]
+                        for entry in row
+                    ):
+                        break
+                    self.press(panel, current)
+                self.assertGreater(len(pages), 1)
+                self.assertEqual("".join(pages), bot.tidy_prompt(long))
+
+                # A failed update shows the same panel again under a notice.
+                self.press(panel, "menu:main")
+                self.enter(panel, "negative", "blue shoe", entities=mark)
+                self.edit_errors = [(403, False)]
+                self.press(panel, "menu:seed")
+                self.assertEqual(self.edit_errors, [])
+                visible, hidden = self.shown(panel)
+                self.assertIn(self.groups[self.chat].tr("tune_panel_retry"), visible)
+                self.assertEqual(hidden[1], "blue shoe")
+                self.assertNotIn("red hat", visible)
+
+                for field, text in (("positive", "cat"), ("negative", "dog")):
+                    self.enter(panel, field, text, entities=[])
+                visible, hidden = self.shown(panel)
+                self.assertEqual(hidden, [])
+                self.assertIn("cat", visible)
+                self.enter(panel, "positive", "-", entities=mark)
+                self.assertEqual(self.shown(panel)[1], [])
+                self.press(panel, "menu:source")
+                self.assertEqual(self.shown(panel)[1], expected)
+                self.press(panel, "menu:main")
+                self.press(panel, "cancel")
 
     def test_failed_panel_update_keeps_the_previous_spoiler_choice(self):
         self.write_png("blank.png", None)
