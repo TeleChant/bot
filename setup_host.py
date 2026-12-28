@@ -456,7 +456,10 @@ def json_new(path, value):
 
 def install_tagger(root, assets, node, python, cwd, env, flags):
     for asset, target in assets:
-        install_asset(asset, target)
+        # Existing models may be a compatible local build. The loader probe
+        # below verifies them without replacing them with the pinned download.
+        if missing_tagger_asset(target):
+            install_asset(asset, target)
     source = root / "custom_nodes" / NODE_NAME
     entry = node / "__init__.py"
     dependencies = subprocess.run(
@@ -479,8 +482,15 @@ def install_tagger(root, assets, node, python, cwd, env, flags):
         )
     if not entry.exists():
         atomic_new(entry, lambda file: file.write((source / entry.name).read_bytes()))
-    # Verify the installed extension can import and define the WDTagger node.
-    subprocess.run(
+    verify_tagger_installation(entry, python, cwd, env, flags)
+
+
+def missing_tagger_asset(path):
+    return not path.exists() and not path.is_symlink()
+
+
+def verify_tagger_installation(entry, python, cwd, env, flags):
+    result = subprocess.run(
         [
             str(python),
             "-s",
@@ -504,10 +514,14 @@ with safe_open(str(extension["MODEL"]), framework="pt", device="cpu") as model:
         ],
         cwd=cwd,
         env=env,
-        check=True,
         capture_output=True,
         timeout=90,
     )
+    if result.returncode:
+        raise AssetVerificationError(
+            "WDTagger could not load its existing node, model or tag CSV. "
+            "Review the installed files before retrying."
+        )
 
 
 def confirm(lines, yes):
@@ -726,11 +740,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         tagger_files = [
             (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
         ]
-        if (
-            all(target.is_file() for _, target in tagger_files)
-            and (tagger / "__init__.py").is_file()
-        ):
-            tagger_files = []  # Preserve an existing complete installation.
         tag_workflow = tag_workflow or root / TAGGER_WORKFLOW
 
     described_upscalers = sorted(
@@ -778,10 +787,16 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             or "--listen 127.0.0.1 --preview-method auto"
         ) + " --cpu"
     if preview:
-        items = [asset_label(asset) for asset, _ in [*todo, *tagger_files]]
+        items = [asset_label(asset) for asset, _ in todo]
+        tagger_downloads = [
+            asset_label(asset)
+            for asset, target in tagger_files
+            if missing_tagger_asset(target)
+        ]
+        items.extend(tagger_downloads)
         if tagger is not None:
             entry = tagger / "__init__.py"
-            if not (
+            if (
                 entry.is_file()
                 and Path(tag_workflow).is_file()
                 and subprocess.run(
@@ -793,6 +808,9 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 ).returncode
                 == 0
             ):
+                if not tagger_downloads:
+                    verify_tagger_installation(entry, python, cwd, process_env, flags)
+            else:
                 items.append("WDTagger node / dependencies (sizes vary)")
         if marker.is_file():
             items.append("TeleComfy installation configuration")
