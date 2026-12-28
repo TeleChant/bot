@@ -35,7 +35,7 @@
   "filter_edit": "编辑过滤词",
   "filter_input_title": "编辑本群组的过滤词",
   "filter_input_hint": "请回复要匹配的词语，每行一项，也可用逗号分隔。停用过滤时可输入 - 清空列表。",
-  "filter_term_too_long": "有过滤词超过 {limit} 字，列表未更改。请拆短后再回复同一条提示。",
+  "filter_term_too_long": "有过滤词超过单张卡片容量（最多 {limit} 字，部分字符会按多个字计算），列表未更改。请拆短后再回复同一条提示。",
   "filter_empty": "启用前请先添加过滤词。要清空列表，请先停用过滤。",
   "filter_requires_tagger": "请先安装图转标签并配置工作流，再启用产图后审核。",
   "filter_input_stale": "此次编辑已过期。请重新打开内容过滤设置。",

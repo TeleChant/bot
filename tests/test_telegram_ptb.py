@@ -316,14 +316,21 @@ class PtbTransportTest(unittest.TestCase):
             async def aclose(self):
                 raise close_error(f"close failed: {API}")
 
+        limited = httpx.Response(429, json={"parameters": {"retry_after": 9}})
         # Each case lists the outcomes, the expected requests and delays, and success.
         for name, outcomes, count, delays, delivered in (
             ("sent", [response(True)], 1, [], True),
             ("retried", [httpx.ConnectError, response(True)], 2, [5], True),
+            ("limited", [limited, response(True)], 2, [9], True),
             ("uncertain", [httpx.ReadError], 1, [], False),
             ("rejected", [httpx.Response(400, json={"ok": False})], 1, [], False),
         ):
-            for close_error in (httpx.ConnectError, OSError, RuntimeError):
+            for close_error in (
+                httpx.ConnectError,
+                telegram_api.RequestNotSent,
+                OSError,
+                RuntimeError,
+            ):
                 with self.subTest(name=name, close_error=close_error.__name__):
                     remaining, requests = iter(outcomes), []
 

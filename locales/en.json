@@ -35,7 +35,7 @@
   "filter_edit": "Edit blocked terms",
   "filter_input_title": "Edit blocked terms for this group",
   "filter_input_hint": "Reply with one literal word or phrase per line, or use commas. Enter - to clear the list while the filter is off.",
-  "filter_term_too_long": "A blocked term is longer than {limit} characters. The list was not changed. Shorten or split it, then reply to the same prompt again.",
+  "filter_term_too_long": "A blocked term is too long for one card. The limit is {limit} characters, and some characters count as more than one. The list was not changed. Shorten or split the term, then reply to the same prompt again.",
   "filter_empty": "Add at least one blocked term before enabling the filter. Disable the filter before clearing its terms.",
   "filter_requires_tagger": "Install Image-to-Tag and configure its workflow before enabling image review.",
   "filter_input_stale": "This editing request has expired. Reopen the content filter settings.",
