@@ -109,16 +109,17 @@ def known_folders(path, workspace, args):
     return comfy_folders(workspace, args)
 
 
+def folder_record(workspace, args, folders):
+    return {
+        "for": [str(workspace), *args],
+        "input": str(folders[0]),
+        "output": str(folders[1]),
+    }
+
+
 def remember_folders(path, workspace, args, folders):
     """Keep reported folders, because someone else can start ComfyUI with others."""
-    write_json(
-        path,
-        {
-            "for": [str(workspace), *args],
-            "input": str(folders[0]),
-            "output": str(folders[1]),
-        },
-    )
+    write_json(path, folder_record(workspace, args, folders))
 
 
 def host_profiles(system, machine):

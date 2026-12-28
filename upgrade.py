@@ -1,7 +1,6 @@
 """Take over settings from versions that kept them in environment variables."""
 
 import json
-from contextlib import suppress
 from pathlib import Path
 
 from comfy_launch import (
@@ -10,7 +9,7 @@ from comfy_launch import (
     comfy_folders,
     configured_workspace,
     parse_launch_args,
-    remember_folders,
+    folder_record,
     write_json,
 )
 from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, replace_workflow
@@ -44,52 +43,65 @@ PARTS = {
     TAGGER_WORKFLOW: ("COMFY_TAG_WORKFLOW",),
     FOLDERS: ("COMFY_INPUT_DIR", "COMFY_OUTPUT_DIR"),
 }
-# Lists the parts that are finished. Their old settings never count again.
+# What is left to write for each part, or null for a finished one. Its old settings
+# never count again. Nothing may log this, because workflows contain prompts.
 DONE = "upgrade.local.json"
 
 
 def upgrade_settings(root, values):
     """Write what the old version used into this version's files, once.
 
+    Everything is read and saved in one step before the first change. A failure or a
+    stop then needs no undo: the next start continues with what was saved.
     Return messages for the host. They contain no paths and no models.
     """
-    done, messages, unfinished = read_done(root / DONE), [], set()
-    for group in part_groups(root, values):
-        parts = [part for part in group if part not in done]
-        before, told, undo = set(done), [], []
+    state, messages, unfinished = read_state(root / DONE), [], set()
 
-        def finish(part):
-            done.add(part)
-            write_json(root / DONE, sorted(done))
+    def failed(part, error, then):
+        unfinished.add(part)
+        messages.append(
+            f"Could not take over the old settings into {part} "
+            f"({type(error).__name__}). Check {' and '.join(PARTS[part][:2])}.{then}"
+        )
 
+    if new := [part for part in PARTS if part not in state]:
+        found, errors = {}, {}
+        for part in new:
+            try:
+                found[part] = read_old(root, values, part)
+            except Exception as error:
+                errors[part] = error
+        for part, error in errors.items():
+            if any(found.get(p) and reads(root, values, part, p) for p in found):
+                # The other part replaces this unusable file, so it cannot wait.
+                found[part] = None
+                failed(part, error, "")
+                unfinished.discard(part)
+            else:
+                failed(part, error, " Then restart to try again.")
         try:
-            # Read every old file of the group before the first change.
-            sources = {part: read_source(root, values, part) for part in parts}
-            for part in parts:
-                if isinstance(sources[part], Exception):
-                    if len(parts) == 1:
-                        raise sources[part]
-                    # The other part replaces this unusable file, so it cannot wait.
-                    told.append(failure(part, sources[part]))
-                elif part == FOLDERS and sources[part]:
-                    take_folders(root, values, undo)
-                elif sources[part]:
-                    told += replace(root / part, sources[part], undo)
-                finish(part)
+            write_json(root / DONE, {**state, **found})
         except Exception as error:
-            for restore in reversed(undo):
-                restore()
-            if done != before:
-                done = before
-                with suppress(OSError):  # The Bot must start even on a full disk.
-                    write_json(root / DONE, sorted(done))
-            for part in parts:
-                unfinished.update(PARTS[part])
-                messages.append(failure(part, error, " Restart to try again."))
+            for part, content in found.items():
+                if content is not None:
+                    failed(part, error, " Then restart to try again.")
         else:
-            messages += told
-    names = [name for name in REMOVED if name in values and name not in unfinished]
-    if names:
+            state.update(found)
+    for part in PARTS:
+        if (content := state.get(part)) is None:
+            continue
+        try:
+            if part == FOLDERS:
+                if not (root / FOLDERS).exists():  # ComfyUI can have reported since.
+                    write_json(root / FOLDERS, content)
+            else:
+                messages += replace(root / part, content)
+            write_json(root / DONE, {**state, part: None})
+            state[part] = None
+        except Exception as error:
+            failed(part, error, " Then restart to try again.")
+    waiting = {name for part in unfinished for name in PARTS[part]}
+    if names := [name for name in REMOVED if name in values and name not in waiting]:
         messages.append(
             "These settings have no effect any more. You can delete them: "
             f"{', '.join(names)}."
@@ -97,59 +109,46 @@ def upgrade_settings(root, values):
     return messages
 
 
-def failure(part, error, then=""):
-    return (
-        f"Could not take over the old settings into {part} ({type(error).__name__}). "
-        f"Nothing changed there. Check {' and '.join(PARTS[part][:2])}.{then}"
-    )
+def read_state(path):
+    try:
+        return dict(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    except (OSError, TypeError, ValueError):
+        # The upgrade ran before. Never undo later changes because of a broken file.
+        return dict.fromkeys(PARTS)
 
 
 def old_path(root, values, part):
     return Path(values.get(PARTS[part][0]) or root / part).expanduser()
 
 
-def part_groups(root, values):
-    """Return the parts in order. Those in one group succeed or fail together.
-
-    An old file can have the name of the other new one. Then the part that reads it
-    comes first, and neither may change alone.
-    """
-    if old_path(root, values, WORKFLOW) == root / TAGGER_WORKFLOW:
-        return (WORKFLOW, TAGGER_WORKFLOW), (FOLDERS,)
-    if old_path(root, values, TAGGER_WORKFLOW) == root / WORKFLOW:
-        return (TAGGER_WORKFLOW, WORKFLOW), (FOLDERS,)
-    return (WORKFLOW,), (TAGGER_WORKFLOW,), (FOLDERS,)
-
-
-def read_done(path):
+def reads(root, values, part, other):
+    """Return whether a part's old file is the new file of another part."""
+    if part == other or FOLDERS in (part, other):
+        return False
     try:
-        return set(json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return set()
-    except (OSError, TypeError, ValueError):
-        # The upgrade ran before. Never undo later changes because of a broken list.
-        return set(PARTS)
+        return old_path(root, values, part).resolve() == (root / other).resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
-def read_source(root, values, part):
-    """Return what to write for a part, None for nothing, or the error."""
+def read_old(root, values, part):
+    """Return what to write for a part, or None if there is nothing to take over."""
     if not any(values.get(name) for name in PARTS[part]):
         return None
     if part == FOLDERS:
-        return True
+        return None if (root / FOLDERS).exists() else old_folders(root, values)
     source, target = old_path(root, values, part), root / part
-    if source == target and (part == TAGGER_WORKFLOW or not target.exists()):
+    if source.resolve() == target.resolve() and (
+        part == TAGGER_WORKFLOW or not target.exists()
+    ):
         return None
-    try:
-        workflow = json.loads(source.read_bytes())
-        if not isinstance(workflow, dict) or not isinstance(
-            workflow.get("nodes"), list
-        ):
-            raise ValueError("Expected a canvas workflow")
-        if part == WORKFLOW:
-            take_models(workflow, values)
-    except Exception as error:
-        return error
+    workflow = json.loads(source.read_bytes())
+    if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
+        raise ValueError("Expected a canvas workflow")
+    if part == WORKFLOW:
+        take_models(workflow, values)
     return workflow
 
 
@@ -169,25 +168,25 @@ def take_models(workflow, values):
     )
 
 
-def take_folders(root, values, undo):
+def old_folders(root, values):
     """Use these folders until ComfyUI runs and reports its own."""
     named = [values.get(name) for name in PARTS[FOLDERS]]
-    if not (root / FOLDERS).exists():
-        workspace = configured_workspace(root, values.get("COMFYUI_DIR"))
-        args = parse_launch_args(values.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS) or "")
-        folders = [
+    workspace = configured_workspace(root, values.get("COMFYUI_DIR"))
+    args = parse_launch_args(values.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS) or "")
+    return folder_record(
+        workspace,
+        args,
+        [
             Path(old).expanduser().resolve() if old else default
             for old, default in zip(named, comfy_folders(workspace, args))
-        ]
-        remember_folders(root / FOLDERS, workspace, args, folders)
-        undo.append((root / FOLDERS).unlink)
+        ],
+    )
 
 
-def replace(target, workflow, undo):
+def replace(target, workflow):
     """Write a workflow and keep another one that has the same name."""
     if not target.exists():
         json_new(target, workflow)
-        undo.append(target.unlink)
         return [f"Saved your workflow as {target.name}, which is used from now on."]
     original = target.read_bytes()
     try:
@@ -196,5 +195,4 @@ def replace(target, workflow, undo):
     except ValueError:
         pass  # Keep a broken file as well.
     kept = replace_workflow(target, workflow, original)
-    undo.append(lambda: target.write_bytes(original))
     return [f"Updated {target.name}. The previous file is now {kept.name}."]

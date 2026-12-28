@@ -497,7 +497,7 @@ def replace_workflow(path, value, original):
     """Write a workflow and keep the previous file, which nothing here ever deletes."""
     stem, number = path.name.removesuffix(".local.json"), 1
     while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
-        if kept.read_bytes() == original:
+        if kept.resolve() != path.resolve() and kept.read_bytes() == original:
             break  # An earlier attempt kept it already.
         number += 1
     else:

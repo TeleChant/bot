@@ -27,7 +27,6 @@ from workflow_defaults import (
 WRITERS = (
     (upgrade, "json_new"),
     (upgrade, "write_json"),
-    (upgrade, "remember_folders"),
     (setup_host, "json_replace"),
     (setup_host, "atomic_new"),
 )
@@ -154,26 +153,16 @@ class UpgradeTest(unittest.TestCase):
         mine = b'{"nodes": [], "mine": 1}'
         self.workflow.write_bytes(mine)
         names = {"COMFY_WORKFLOW": str(old)}
-        for module, name in (
-            (setup_host, "json_replace"),  # The change fails.
-            (upgrade, "write_json"),  # The change succeeds, and is restored.
-        ):
-            for _ in range(3):
-                with (
-                    self.subTest(name=name),
-                    patch.object(module, name, side_effect=OSError("disk full")),
-                ):
-                    messages = upgrade_settings(self.root, names)
-                    self.assertIn("Could not take over", messages[0])
-                    files = self.local_files()
-                    files.pop(DONE, None)
-                    self.assertEqual(
-                        files,
-                        {
-                            "workflow.local.json": mine,
-                            "workflow.old-1.local.json": mine,
-                        },
-                    )
+        for _ in range(3):
+            with patch.object(setup_host, "json_replace", side_effect=OSError("full")):
+                messages = upgrade_settings(self.root, names)
+            self.assertIn("Could not take over", messages[0])
+            files = self.local_files()
+            files.pop(DONE)
+            self.assertEqual(
+                files,
+                {"workflow.local.json": mine, "workflow.old-1.local.json": mine},
+            )
         upgrade_settings(self.root, names)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
         kept = self.root / "workflow.old-1.local.json"
@@ -268,7 +257,8 @@ class UpgradeTest(unittest.TestCase):
                 )
                 self.assertEqual(self.local_files(), before)
 
-    def test_a_part_that_cannot_be_written_is_restored_and_tried_again(self):
+    def test_a_failed_write_is_finished_at_the_next_start(self):
+        """A file has its old or its new content, and never something else."""
         old, old_tagger = self.old_files()
         names = {
             "COMFY_WORKFLOW": str(old),
@@ -279,43 +269,155 @@ class UpgradeTest(unittest.TestCase):
             "workflow.local.json": b'{"nodes": [], "mine": 1}',
             "tagger.local.json": b'{"nodes": [], "mine": 2}',
         }
-        for good_calls in range(8):
-            with self.subTest(good_calls=good_calls):
+        new = {
+            "workflow.local.json": self.example,
+            "tagger.local.json": json.loads(old_tagger.read_bytes()),
+        }
+        for stays_full, stop in product((False, True), range(9)):
+            with self.subTest(stop=stop, stays_full=stays_full):
                 for path in self.root.iterdir():
                     path.unlink()
                 for name, data in mine.items():
                     (self.root / name).write_bytes(data)
                 count = iter(range(99))
 
-                def once(real, *args):
-                    if next(count) == good_calls:
+                def full(real, *args):
+                    number = next(count)
+                    if number == stop or (stays_full and number > stop):
                         raise OSError("disk full")
                     return real(*args)
 
                 with ExitStack() as stack:
                     for module, name in WRITERS:
-                        call = partial(once, getattr(module, name))
+                        call = partial(full, getattr(module, name))
                         stack.enter_context(patch.object(module, name, call))
                     messages = upgrade_settings(self.root, names)
-                self.assertGreater(next(count), good_calls)
-                failed = [line for line in messages if "Could not take over" in line]
-                self.assertEqual(len(failed), 1)
-                files = self.local_files()
-                done = json.loads(files.pop(DONE))
-                self.assertEqual(len(done), 2)
+                self.assertGreater(next(count), stop)
+                self.assertIn("Could not take over", " ".join(messages))
                 for name, data in mine.items():
-                    kept = name.replace(".local", ".old-1.local")
-                    if name in done:
-                        self.assertEqual(files[kept], data)
-                    else:
-                        self.assertEqual(files[name], data)
-                if comfy_launch.FOLDERS not in done:
-                    self.assertNotIn(comfy_launch.FOLDERS, files)
+                    current = (self.root / name).read_bytes()
+                    self.assertTrue(current == data or json.loads(current) == new[name])
+                    self.assertIn(data, self.local_files().values())
+                # The old files are not needed any more, unless nothing was saved.
+                if (self.root / DONE).exists():
+                    names = dict.fromkeys(names, str(self.root / "gone"))
                 upgrade_settings(self.root, names)
+                for name, value in new.items():
+                    self.assertEqual(bot.load_workflow(self.root / name), value)
+                    self.assertIn(mine[name], self.local_files().values())
+                self.assertTrue((self.root / comfy_launch.FOLDERS).is_file())
                 self.assertEqual(
-                    set(json.loads((self.root / DONE).read_text())), set(upgrade.PARTS)
+                    json.loads((self.root / DONE).read_text()),
+                    dict.fromkeys(upgrade.PARTS),
                 )
+                names = {
+                    "COMFY_WORKFLOW": str(old),
+                    "COMFY_TAG_WORKFLOW": str(old_tagger),
+                    "COMFY_OUTPUT_DIR": str(self.root),
+                }
+
+    @unittest.skipIf(os.name == "nt", "Needs links")
+    def test_crossed_names_are_recognized_in_every_form(self):
+        old, _ = self.old_files()
+        link = self.root.parent / "link.json"
+        link.symlink_to(self.workflow)
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.root)
+        tags = {"nodes": [], "tags": True}
+        for tagger in (str(self.workflow), "workflow.local.json", str(link)):
+            with self.subTest(tagger=tagger):
+                for path in self.root.iterdir():
+                    path.unlink()
+                self.workflow.write_text(json.dumps(tags))
+                self.upgrade(COMFY_WORKFLOW=str(old), COMFY_TAG_WORKFLOW=tagger)
                 self.assertEqual(bot.load_workflow(self.workflow), self.example)
+                self.assertEqual(bot.load_workflow(self.tagger), tags)
+
+    def test_a_workflow_that_is_repaired_later_is_still_taken_over(self):
+        old, _ = self.old_files()
+        tags = {"nodes": [], "tags": True}
+        self.workflow.write_text(json.dumps(tags))
+        old.write_text("{")
+        names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(self.workflow)}
+        upgrade_settings(self.root, names)
+        self.assertEqual(bot.load_workflow(self.tagger), tags)
+        old.write_text(json.dumps(self.example))
+        upgrade_settings(self.root, names)
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+        self.assertEqual(bot.load_workflow(self.tagger), tags)
+
+    @unittest.skipIf(os.name == "nt", "Needs links")
+    def test_a_link_to_a_kept_file_does_not_lose_it(self):
+        old, _ = self.old_files()
+        kept = self.root / "workflow.old-1.local.json"
+        kept.write_text('{"nodes": [], "only": 1}')
+        self.workflow.symlink_to(kept)
+        self.upgrade(COMFY_WORKFLOW=str(old))
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+        self.assertIn(b'{"nodes": [], "only": 1}', self.local_files().values())
+
+    def test_a_path_of_an_unknown_user_does_not_stop_the_start(self):
+        self.workflow.write_text("mine")
+        names = {"COMFY_WORKFLOW": "~nobody_here/x.json"}
+        for _ in range(2):
+            self.assertIn("Could not", upgrade_settings(self.root, names)[0])
+            self.assertEqual(self.workflow.read_text(), "mine")
+        (self.root / DONE).write_text(json.dumps(dict.fromkeys(upgrade.PARTS)))
+        self.assertEqual(len(upgrade_settings(self.root, names)), 1)
+
+    def test_only_known_parts_are_written(self):
+        (self.root / DONE).write_text('{"other.json": {"nodes": []}}')
+        upgrade_settings(self.root, {})
+        self.assertFalse((self.root / "other.json").exists())
+
+    def test_folders_that_comfyui_reported_since_are_kept(self):
+        names = {"COMFY_OUTPUT_DIR": str(self.root.parent)}
+        folders = self.root / comfy_launch.FOLDERS
+        real = upgrade.write_json
+
+        def fail(path, value):
+            if path == folders:
+                raise OSError("disk full")
+            real(path, value)
+
+        with patch.object(upgrade, "write_json", fail):
+            upgrade_settings(self.root, names)
+        folders.write_text("reported")
+        upgrade_settings(self.root, names)
+        self.assertEqual(folders.read_text(), "reported")
+        self.assertIsNone(json.loads((self.root / DONE).read_text())[folders.name])
+
+    def test_messages_never_contain_a_workflow_or_a_path(self):
+        old, old_tagger = self.old_files()
+        node = bot.prompt_node(self.example, "positive")
+        bot.set_widget(node, "text", "secret prompt")
+        old.write_text(json.dumps(self.example))
+        names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(old_tagger)}
+        for stop in range(8):
+            with self.subTest(stop=stop):
+                for path in self.root.iterdir():
+                    path.unlink()
+                count = iter(range(99))
+
+                def fail(real, *args):
+                    if next(count) == stop:
+                        raise OSError(f"disk full: {args}")
+                    return real(*args)
+
+                with ExitStack() as stack:
+                    for module, name in WRITERS:
+                        call = partial(fail, getattr(module, name))
+                        stack.enter_context(patch.object(module, name, call))
+                    messages = " ".join(upgrade_settings(self.root, names))
+                self.assertNotIn("secret", messages)
+                self.assertNotIn(str(self.root.parent), messages)
+        upgrade_settings(self.root, names)
+        self.assertNotIn("secret", (self.root / DONE).read_text())
+
+    def test_a_full_disk_says_nothing_without_old_settings(self):
+        with patch.object(upgrade, "write_json", side_effect=OSError("disk full")):
+            self.assertEqual(upgrade_settings(self.root, {}), [])
 
     def test_an_interrupted_upgrade_loses_nothing(self):
         """The process ends at any write, before or after it, without cleaning up."""
@@ -350,7 +452,8 @@ class UpgradeTest(unittest.TestCase):
                     self.assertIn(data, self.local_files().values())
                 upgrade_settings(self.root, names)
                 self.assertEqual(
-                    set(json.loads((self.root / DONE).read_text())), set(upgrade.PARTS)
+                    json.loads((self.root / DONE).read_text()),
+                    dict.fromkeys(upgrade.PARTS),
                 )
                 self.assertEqual(bot.load_workflow(self.workflow), self.example)
                 self.assertEqual(
