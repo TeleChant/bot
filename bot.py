@@ -3265,13 +3265,13 @@ class Bot:
                 {"chat_id": self.chat_id, "user_id": user_id},
                 timeout=5,
             )["result"]
-        except OSError as error:
+            return member["status"] in ("administrator", "creator")
+        except (HTTPException, OSError, KeyError, TypeError, ValueError) as error:
             logging.warning(
                 "Could not check Telegram administrator status (%s)",
                 type(error).__name__,
             )
             return False
-        return member["status"] in ("administrator", "creator")
 
     def is_message_admin(self, message):
         return message.get("sender_chat", {}).get(

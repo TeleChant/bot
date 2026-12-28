@@ -66,11 +66,12 @@ class SpoilerTest(unittest.TestCase):
         return {"result": {"message_id": 100 + len(self.sent)}}
 
     def update(self, chat, thread, *, user=ADMIN, data=None, text=None, **fields):
+        """Send a prompt, or press a button on a message that the Bot sent."""
         message = {
             "message_id": 7,
             "message_thread_id": thread,
             "chat": {"id": chat, "type": "supergroup", "is_forum": True},
-            "from": {"id": user},
+            "from": {"id": user} if data is None else {"id": 42, "is_bot": True},
             **fields,
         }
         if data is None:

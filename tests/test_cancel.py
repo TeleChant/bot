@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
+from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
@@ -24,7 +25,7 @@ class CancelTest(unittest.TestCase):
         stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
         stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
-        self.next_id = 100
+        self.next_id, self.on_check = 100, None
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
@@ -43,6 +44,8 @@ class CancelTest(unittest.TestCase):
     def request(self, url, fields=None, **kwargs):
         method = url.rpartition("/")[2]
         if method == "getChatMember":
+            if self.on_check:
+                return self.on_check(fields)
             admin = (fields["chat_id"], fields["user_id"]) in self.admins
             return {"result": {"status": "administrator" if admin else "member"}}
         self.calls.append((method, fields))
@@ -124,6 +127,7 @@ class CancelTest(unittest.TestCase):
             {},
             {"from": {"id": ALICE, "is_bot": True}, "sender_chat": {"id": GROUP}},
             {"from": {"id": ALICE}, "sender_chat": {"id": -500}},
+            {"from": {"id": ALICE, "is_bot": True}},
         ):
             with self.subTest(sender=sender):
                 future, progress = self.submit(**sender)
@@ -131,6 +135,59 @@ class CancelTest(unittest.TestCase):
                 self.assertFalse(future.cancelled())
                 self.assertIsNone(self.press(progress, ADMIN))
                 self.assertTrue(future.cancelled())
+
+    def test_failed_permission_checks_deny_without_losing_the_reply(self):
+        def fail(error):
+            def check(fields):
+                if isinstance(error, Exception):
+                    raise error
+                return error
+
+            return check
+
+        denied = self.groups[GROUP].tr("cancel_denied")
+        for error in (
+            OSError("offline"),
+            IncompleteRead(b""),
+            ValueError("not JSON"),
+            {},
+            {"result": None},
+            {"result": {}},
+        ):
+            with self.subTest(error=repr(error)):
+                future, progress = self.submit(**{"from": {"id": ALICE}})
+                self.on_check = fail(error)
+                with self.assertLogs(level="WARNING"):
+                    self.assertEqual(self.press(progress, ADMIN), denied)
+                self.assertFalse(future.cancelled())
+                self.assertIsNone(self.press(progress, ALICE))
+                self.assertTrue(future.cancelled())
+                self.on_check = None
+
+    def test_job_that_finishes_during_the_permission_check_is_only_closed(self):
+        future, progress = self.submit(**{"from": {"id": ALICE}})
+
+        def finish(fields):
+            future.set_result(None)
+            return {"result": {"status": "administrator"}}
+
+        self.on_check = finish
+        self.assertIsNone(self.press(progress, ADMIN))
+        self.assertFalse(progress.cancelled)
+        self.assertEqual(self.calls[-1][1]["text"], self.groups[GROUP].tr("finished"))
+
+    def test_image_tagging_jobs_belong_to_the_person_who_sent_the_image(self):
+        group = self.groups[GROUP]
+        with (
+            patch.object(bot, "tag_workflow_configured", return_value=True),
+            patch.object(group, "tagging_threshold", return_value=0.35),
+        ):
+            future, progress = self.submit(
+                text="", photo=[{"file_id": "a"}], **{"from": {"id": ALICE}}
+            )
+        self.assertIsNotNone(self.press(progress, BOB))
+        self.assertIsNone(self.press(progress, ALICE))
+        self.assertTrue(future.cancelled())
 
     def test_groups_keep_their_own_permissions_and_jobs(self):
         first, progress = self.submit(**{"from": {"id": ALICE}})
