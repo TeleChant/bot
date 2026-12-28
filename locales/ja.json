@@ -268,6 +268,7 @@
   "upscaler_replaced": "拡大モデル {old} が見つかりません。今回はホストの既定の {new} を使います。",
   "source_model_missing": "この画像のモデル {model} は ComfyUI にありません。「微調整」で別のモデルを選べます。",
   "host_model_missing": "モデル {model} が見つからず、ホストの既定のモデルも使えません。ホスト管理者に ComfyUI へのモデルの追加を依頼するか、設定で別のモデルを選んでください。",
+  "host_upscaler_missing": "拡大モデル {model} が見つからず、ホストの既定の拡大モデルも使えません。ホスト管理者に ComfyUI へのモデルの追加を依頼するか、設定で別のモデルを選んでください。",
   "upscale_model_missing": "有効な拡大モデルが ComfyUI にありません。設定で利用可能なモデルを選ぶか、継承に戻してください。",
   "upscale_model_load_failed": "ComfyUI が拡大モデルを読み込めませんでした。別のモデルを選ぶか、継承に戻してください。",
   "upscale_model_choose": "再描画する前に、グループまたはトピックの設定で拡大モデルを選択してください。"

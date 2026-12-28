@@ -786,23 +786,19 @@ def use_available_models(workflow, progress):
         note("model_replaced", missing[0], checkpoint)
     if upscalers is not None:
         if not tuned:
-            switch = hires_node(workflow, HIRES_SWITCH)
-            # ComfyUI also checks a model that is switched off, but nobody sees it.
-            unused = (
-                switch is not None
-                and switch["type"] == "ComfySwitchNode"
-                and get_widget(switch, "switch") is False
-            )
             for node in upscale_loaders(workflow, include_custom_outputs=True):
                 chosen = get_widget(node, "model_name")
+                if chosen in upscalers:
+                    continue
                 default = host_upscalers.get(node["id"])
-                if chosen not in upscalers and default in upscalers:
-                    set_widget(node, "model_name", default)
-                    if not unused:
-                        note("upscaler_replaced", chosen, default)
+                if default not in upscalers:
+                    raise ComfyError("host_upscaler_missing", model=short_name(chosen))
+                set_widget(node, "model_name", default)
+                note("upscaler_replaced", chosen, default)
         if not set(upscale_names(workflow)).issubset(upscalers):
             raise ComfyError("upscale_model_missing")
-    progress.note = "\n".join(notes)
+    if notes:  # The check of a finished image must not clear them.
+        progress.note = "\n".join(notes)
 
 
 def run_workflow(workflow, progress):
@@ -810,6 +806,7 @@ def run_workflow(workflow, progress):
     start_comfy(progress)
     use_available_models(workflow, progress)
     progress.show(progress.tr("preparing"))
+    progress.check()  # Showing the text can take a while.
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "workflow.json"
         path.write_text(json.dumps(workflow), encoding="utf-8")
@@ -1543,6 +1540,8 @@ def use_current_upscalers(graph, model):
                 name = fallback
             if name:
                 graph[key]["inputs"]["model_name"] = name
+            elif any(name != UPSCALER_PLACEHOLDER for name in current.values()):
+                raise ComfyError("upscale_model_choose")  # There are several.
     apply_upscalers(graph, model)
 
 
@@ -1564,7 +1563,8 @@ def dynamic_upscaler(workflow):
         return names[0]
     if not names:
         # A workflow without a hires branch keeps the installed model here.
-        return (workflow.get("extra") or {}).get(HIRES_UPSCALER)
+        name = (workflow.get("extra") or {}).get(HIRES_UPSCALER)
+        return None if name == UPSCALER_PLACEHOLDER else name
     return None
 
 
@@ -5202,7 +5202,12 @@ class Bot:
                     owner=user_id,
                 )
             else:
-                use_current_upscalers(graph, model)
+                try:
+                    use_current_upscalers(graph, model)
+                except ComfyError as error:
+                    text = self.tr(str(error))
+                    telegram_request(self.api, "sendMessage", {**reply, "text": text})
+                    return
                 for _ in range(4 if action == "again4" else 1):
                     if (
                         self.queue_render(

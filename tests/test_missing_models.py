@@ -156,10 +156,10 @@ class MissingModelsTest(unittest.TestCase):
         expected = self.group.tr("host_model_missing", model="group.safetensors")
         self.assertEqual(self.texts[-1], f"❌ {expected}")
 
-        # The host's own missing upscaler keeps its existing message.
+        # The host's own upscaler can be missing as well.
         self.checkpoints, self.upscalers = ["group.safetensors"], ["other.pth"]
         self.assertFalse(self.run_job(self.group.generation_workflow(33)))
-        expected = self.group.tr("upscale_model_missing")
+        expected = self.group.tr("host_upscaler_missing", model="group.pth")
         self.assertEqual(self.texts[-1], f"❌ {expected}")
 
         # So does a workflow that cannot be read any more.
@@ -212,13 +212,86 @@ class MissingModelsTest(unittest.TestCase):
         self.assertEqual(self.texts[-1], f"❌ {expected}")
         self.assertEqual(json.dumps(graph), before)
 
-    def test_an_upscaler_that_is_switched_off_is_not_mentioned(self):
+    def test_a_replaced_upscaler_is_mentioned_even_if_it_is_switched_off(self):
         self.group.save_generation_settings(direct=False)
         self.upscalers = ["host.pth"]
         workflow = self.group.generation_workflow(33)
         self.assertTrue(self.run_job(workflow))
-        self.assertNotIn("group.pth", "".join(self.texts))
+        note = self.group.tr("upscaler_replaced", old="group.pth", new="host.pth")
+        self.assertIn(note, self.texts[-1])
         self.assertEqual(self.models(workflow)[1], ("host.pth",))
+
+    def test_checking_the_finished_image_keeps_the_note(self):
+        """The output filter runs a second job with the same progress message."""
+        self.checkpoints = ["host.safetensors"]
+        progress = self.progress()
+        tagging = {"1": node("LoadImage", image="a.png")}
+        for workflow in (self.group.generation_workflow(33), tagging):
+            with (
+                patch.object(bot, "ensure_comfy"),
+                patch.object(bot, "comfy_queue", return_value=False),
+                patch.object(bot.tempfile, "TemporaryDirectory", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                bot.run_workflow(workflow, progress)
+        progress.show("done", final=True)
+        note = self.group.tr(
+            "model_replaced", old="group.safetensors", new="host.safetensors"
+        )
+        self.assertEqual(self.texts[-1], f"{note}\n\ndone")
+
+    def test_a_cancel_while_the_text_changes_stops_the_job(self):
+        progress = self.progress()
+        show = progress.show
+
+        def cancel(text, **options):
+            show(text, **options)
+            progress.cancelled = True
+
+        progress.show = cancel
+        with (
+            patch.object(bot, "ensure_comfy"),
+            patch.object(bot, "comfy_queue", return_value=False),
+            patch.object(bot, "comfy") as cli,
+            self.assertRaises(bot.Cancelled),
+        ):
+            bot.run_workflow(self.group.generation_workflow(33), progress)
+        cli.assert_not_called()
+
+    def test_a_reroll_asks_for_a_choice_if_the_workflow_has_several_upscalers(self):
+        self.group.generation_settings.pop("upscale_model")
+        path = self.image("own.pth")
+        workflow = json.loads(self.workflow.read_text())
+        # Two models, and neither belongs to the node of the image.
+        first = bot.hires_node(workflow, 101)
+        second = json.loads(json.dumps(first))
+        first["id"], second["id"] = 301, 302
+        bot.set_widget(second, "model_name", "second.pth")
+        workflow["nodes"].append(second)
+        links = [link for link in workflow["links"] if link[1] == 101]
+        for link, source in zip(links, (301, 302)):
+            link[1] = source
+        self.workflow.write_text(json.dumps(workflow))
+        self.assertEqual(len(bot.upscale_names(workflow)), 2)
+        message = {"message_thread_id": 33, "chat": {"id": -101}, "message_id": 7}
+        for action in ("again", "again4", "hires"):
+            with (
+                self.subTest(action=action),
+                patch.object(bot.Bot, "queue_job") as queue,
+            ):
+                self.texts.clear()
+                self.group.handle_image(action, message, path)
+                queue.assert_not_called()
+                if action != "hires":  # This image has no switch to redraw with.
+                    self.assertEqual(
+                        self.texts, [self.group.tr("upscale_model_choose")]
+                    )
+
+    def test_a_placeholder_is_never_used_as_the_upscaler(self):
+        workflow = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        omit_example_hires(workflow)
+        workflow["extra"][bot.HIRES_UPSCALER] = bot.UPSCALER_PLACEHOLDER
+        self.assertIsNone(bot.dynamic_upscaler(workflow))
 
     def test_one_answer_decides_both_replacing_and_refusing(self):
         """A second lookup could answer differently."""

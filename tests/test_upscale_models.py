@@ -268,7 +268,7 @@ class UpscaleModelsTest(unittest.TestCase):
             patch.object(bot, "ensure_comfy"),
             patch.object(bot, "comfy_queue", return_value=False),
             patch.object(bot, "comfy") as cli,
-            self.assertRaisesRegex(bot.ComfyError, "upscale_model_missing"),
+            self.assertRaisesRegex(bot.ComfyError, "host_upscaler_missing"),
         ):
             bot.run_workflow(workflow, Mock(tr=lambda key, **values: key))
         cli.assert_not_called()

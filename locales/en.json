@@ -268,6 +268,7 @@
   "upscaler_replaced": "Upscaler {old} is missing. This job uses the host's default, {new}.",
   "source_model_missing": "ComfyUI no longer has {model}, the model of this image. Use Tune to choose another model.",
   "host_model_missing": "Model {model} is missing, and the host's default model is not available either. Ask the host operator to install a model in ComfyUI, or choose another model in the settings.",
+  "host_upscaler_missing": "Upscaler {model} is missing, and the host's default upscaler is not available either. Ask the host operator to install a model in ComfyUI, or choose another model in the settings.",
   "upscale_model_missing": "An effective upscale model is missing from ComfyUI. Select an available model or restore inheritance in settings.",
   "upscale_model_load_failed": "ComfyUI could not load the upscale model. Select another model or restore inheritance in settings.",
   "upscale_model_choose": "Choose an upscale model in group or Topic settings before redrawing."
