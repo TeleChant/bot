@@ -214,6 +214,8 @@ COMMAND_RETRY_DELAYS = (1, 3, 10)
 TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
 COPY_TEXT_LIMIT = 256
 TELEGRAM_TEXT_LIMIT = 4096
+# Leave room for the heading and card number.
+FILTER_CARD_LIMIT = TELEGRAM_TEXT_LIMIT - 96
 BASE_PROMPT = "telecomfy_base_prompt"
 TUNE_PROMPT = "telecomfy_verified_prompt"
 TUNE_RESULT = "telecomfy_tuned"
@@ -3343,8 +3345,7 @@ class Bot:
         terms = self.generation_settings.get("content_filter_terms") or []
         text = "\n".join(term for term in terms if isinstance(term, str))
         heading = self.tr("filter_terms")
-        # Leave room for the heading and card number.
-        parts = split_text(text, TELEGRAM_TEXT_LIMIT - 96)
+        parts = split_text(text, FILTER_CARD_LIMIT)
         cards = [f"{heading}\n{self.tr('filter_terms_unset')}"]
         if parts:
             cards = [
@@ -3532,6 +3533,11 @@ class Bot:
             or self.filter_output_enabled()
         ):
             self.tuning.send(reply, "filter_empty")
+            return True
+        # A term split across two cards would become two terms when pasted back.
+        if any(len(split_text(term, FILTER_CARD_LIMIT)) > 1 for term in terms):
+            text = self.tr("filter_term_too_long", limit=FILTER_CARD_LIMIT)
+            self.tuning.request("sendMessage", {**reply, "text": text})
             return True
         if not self.save_generation_settings(
             content_filter_terms=terms,

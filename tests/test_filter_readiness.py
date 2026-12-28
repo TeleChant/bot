@@ -158,6 +158,58 @@ class FilterReadinessTest(unittest.TestCase):
         self.group.save_generation_settings(content_filter_terms=["x" * 9000])
         self.assertEqual("".join(map(self.copied, self.shown_cards())), "x" * 9000)
 
+    def test_edit_rejects_terms_that_would_split_across_cards(self):
+        limit = bot.FILTER_CARD_LIMIT
+        group, prompt = self.group, 90
+        group.save_generation_settings(content_filter_terms=["cat"])
+
+        def reply(text):
+            self.requests.reset_mock()
+            message = {
+                "message_id": 91,
+                "message_thread_id": 17,
+                "chat": {"id": self.chat, "type": "supergroup", "is_forum": True},
+                "from": {"id": self.admin},
+                "reply_to_message": {"message_id": prompt, "from": {"id": 9}},
+            }
+            target = {"chat_id": self.chat, "message_thread_id": 17}
+            self.assertTrue(group.handle_filter_input(message, text, target))
+            return [
+                call.args[1]["text"]
+                for call in self.requests.call_args_list
+                if call.args[0].endswith("/sendMessage")
+            ]
+
+        # The stored form counts: U+FDFA expands to 18 characters and U+20000 uses
+        # two UTF-16 units.
+        for text in (
+            "x" * (limit + 1),
+            "dog\n" + "x" * (limit + 1),
+            "\ufdfa" * (limit // 18 + 1),
+            "\U00020000" * (limit // 2 + 1),
+        ):
+            with self.subTest(text=text[:4]):
+                group.filter_inputs[prompt] = bot.FilterInput(
+                    self.admin,
+                    17,
+                    self.panel,
+                    group.generation_settings.get("content_filter_revision", 0),
+                )
+                before = dict(group.generation_settings)
+                self.assertEqual(
+                    reply(text), [group.tr("filter_term_too_long", limit=limit)]
+                )
+                self.assertEqual(group.generation_settings, before)
+                self.assertEqual(self.load().generation_settings, before)
+                self.assertIn(prompt, group.filter_inputs)
+
+        terms = ["x" * limit, "dog"]
+        reply("\n".join(terms))
+        self.assertEqual(group.generation_settings["content_filter_terms"], terms)
+        self.assertNotIn(prompt, group.filter_inputs)
+        pasted = "\n".join(map(self.copied, self.shown_cards()))
+        self.assertEqual(bot.parse_terms(pasted), terms)
+
     def test_rate_limited_card_resumes_without_skipping_or_repeating(self):
         terms = [f"term {number:04}" for number in range(1200)]
         self.group.save_generation_settings(content_filter_terms=terms)
