@@ -74,19 +74,20 @@ class FilterReadinessTest(unittest.TestCase):
             (Path(bot.__file__).parent / "examples/image-to-text.json").read_bytes()
         )
 
-    def click(self, action, *, group=None, chat=None, actor=None):
+    def click(self, action, *, group=None, chat=None, actor=None, thread=17):
         group = group or self.group
         chat = chat or group.chat_id
         scope = f"{chat:x}:{action}"
         message = {
             "message_id": self.panel,
-            "message_thread_id": 17,
             "chat": {"id": chat, "type": "supergroup", "is_forum": True},
             "from": {"id": 9},
             "reply_markup": {
                 "inline_keyboard": [[{"callback_data": f"filter:{scope}"}]]
             },
         }
+        if thread is not None:
+            message["message_thread_id"] = thread
         group.handle_callback(
             {
                 "id": "filter",
@@ -132,6 +133,35 @@ class FilterReadinessTest(unittest.TestCase):
         (card,) = self.shown_cards(group=self.other)
         self.assertEqual(card["chat_id"], self.other_chat)
         self.assertEqual(self.copied(card), "other group")
+
+    def test_show_terms_follows_the_panel_to_another_topic_or_general(self):
+        for thread in (99, None):
+            with self.subTest(thread=thread):
+                (card,) = self.shown_cards(thread=thread)
+                self.assertEqual(card["chat_id"], self.chat)
+                self.assertEqual(card.get("message_thread_id"), thread)
+
+    def test_show_terms_is_not_redirected_when_the_topic_was_deleted(self):
+        def request(url, fields=None, **kwargs):
+            if url.endswith("/sendMessage"):
+                body = b'{"description": "Bad Request: message thread not found"}'
+                raise HTTPError(url, 400, "Bad Request", {}, io.BytesIO(body))
+            return self.request(url, fields, **kwargs)
+
+        with (
+            patch.object(self.requests, "side_effect", request),
+            self.assertLogs(level="WARNING"),
+        ):
+            (card,) = self.shown_cards(thread=99)
+            self.group.tuning.pump()
+        self.assertEqual((card["chat_id"], card["message_thread_id"]), (self.chat, 99))
+        self.assertEqual(
+            sum(
+                call.args[0].endswith("/sendMessage")
+                for call in self.requests.call_args_list
+            ),
+            1,
+        )
 
     def test_show_terms_requires_admin_and_matching_group(self):
         self.assertEqual(self.shown_cards(actor=99), [])
