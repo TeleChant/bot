@@ -54,6 +54,7 @@ from telegram_api import (
     strip_metadata,
     target,
     telegram_error,
+    telegram_transport,
     upload,
 )
 from telegram_setup import TelegramSetup
@@ -1250,7 +1251,7 @@ def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     tune_data = "tune:" + ":".join(map(str, output_ref or ()))
     if len(tune_data.encode()) > 64:
         tune_data = "tune:"
-    if reply.get("message_thread_id", 0) > 1:
+    if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
     return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
@@ -5042,6 +5043,12 @@ def main():
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
     api = f"https://api.telegram.org/bot{token}"
+    mode = os.environ.get("TELECOMFY_TELEGRAM_TRANSPORT", "urllib")
+    with telegram_transport(mode):
+        run_bot(api, idle, ptb=mode == "ptb")
+
+
+def run_bot(api, idle, *, ptb=False):
     renderer = ThreadPoolExecutor(1)
     command_updates = SimpleQueue()
 
@@ -5081,6 +5088,7 @@ def main():
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
+    command_worker = None
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())  # 重啟時先做完排隊的工作
     while True:
@@ -5089,6 +5097,8 @@ def main():
             command_updates.put(None)
             renderer.shutdown(wait=True)
             host_setup.executor.shutdown(wait=True)
+            if ptb and command_worker is not None:
+                command_worker.join()
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
                 telegram_request(
                     api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -5126,11 +5136,12 @@ def main():
                 for group in groups.values():
                     group.refresh_commands()
                     host_setup.restore_completed_progress(group)
-                threading.Thread(
+                command_worker = threading.Thread(
                     target=run_command_updates,
                     args=(api, command_updates, stopping),
                     daemon=True,
-                ).start()
+                )
+                command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
             poll_timeout = min(
@@ -5168,8 +5179,12 @@ def main():
                 raise SystemExit(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
-            logging.warning("Telegram returned HTTP %s. Retrying shortly.", error.code)
-            time.sleep(5)
+            with error:
+                delay = telegram_error(error)[1] if ptb and error.code == 429 else 5
+            logging.warning(
+                "Telegram returned HTTP %s. Retrying in %s seconds.", error.code, delay
+            )
+            time.sleep(delay)
             continue
         except (OSError, HTTPException, ValueError) as error:
             logging.warning(

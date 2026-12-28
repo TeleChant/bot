@@ -1,0 +1,179 @@
+"""Run PTB's HTTP transport behind TeleComfy's synchronous Telegram API."""
+
+import asyncio
+import io
+import json
+import logging
+from concurrent.futures import wait
+from dataclasses import dataclass, field
+from threading import Lock, Thread
+from urllib.error import HTTPError
+
+from telegram.error import NetworkError
+from telegram.request import HTTPXRequest
+
+
+class TransportError(OSError):
+    delivery_uncertain = True
+
+
+class ResponseError(HTTPError):
+    @property
+    def delivery_uncertain(self):
+        return self.code == 408 or not 400 <= self.code < 500
+
+
+@dataclass
+class BotAPIData:
+    """Provide the payload attributes used by PTB 22.8's HTTPXRequest."""
+
+    fields: dict
+    multipart_data: dict = field(default_factory=dict)
+
+    @property
+    def json_parameters(self):
+        # Telegram form parameters use JSON for structured values and literal
+        # values for strings. Preserve the distinction between null and absent.
+        return {
+            key: value if isinstance(value, str) else json.dumps(value)
+            for key, value in self.fields.items()
+        }
+
+
+def hide_telegram_url(record):
+    # HTTPX logs full URLs at INFO. Telegram embeds the bot token in the path.
+    return "api.telegram.org/" not in record.getMessage()
+
+
+class PtbTransport:
+    def __init__(self, *, poll_options=None, api_options=None):
+        self.poll_options = poll_options or {}
+        self.api_options = api_options or {}
+        self.pending = set()
+        self.lock = Lock()
+        self.accepting = False
+
+    def __enter__(self):
+        self.loop = asyncio.new_event_loop()
+        self.worker = Thread(
+            target=self.loop.run_forever, name="telegram-ptb", daemon=True
+        )
+        logging.getLogger("httpx").addFilter(hide_telegram_url)
+        self.worker.start()
+        try:
+            asyncio.run_coroutine_threadsafe(self.open_clients(), self.loop).result()
+        except BaseException:
+            self.stop_loop()
+            raise
+        self.accepting = True
+        return self
+
+    async def open_clients(self):
+        self.poll = HTTPXRequest(
+            connection_pool_size=1,
+            httpx_kwargs={"follow_redirects": False, **self.poll_options},
+        )
+        try:
+            self.api = HTTPXRequest(
+                connection_pool_size=4,
+                httpx_kwargs={"follow_redirects": False, **self.api_options},
+            )
+            try:
+                await self.poll.initialize()
+                await self.api.initialize()
+            except BaseException:
+                await self.api.shutdown()
+                raise
+        except BaseException:
+            await self.poll.shutdown()
+            raise
+
+    async def close_clients(self):
+        try:
+            await self.poll.shutdown()
+        finally:
+            await self.api.shutdown()
+
+    def stop_loop(self):
+        try:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.worker.join()
+            self.loop.close()
+        finally:
+            logging.getLogger("httpx").removeFilter(hide_telegram_url)
+
+    def __exit__(self, *_):
+        with self.lock:
+            self.accepting = False
+            pending = tuple(self.pending)
+        wait(pending)
+        try:
+            asyncio.run_coroutine_threadsafe(self.close_clients(), self.loop).result()
+        finally:
+            self.stop_loop()
+
+    def run(self, function, *args):
+        with self.lock:
+            if not self.accepting:
+                raise OSError("Telegram transport is closed")
+            future = asyncio.run_coroutine_threadsafe(function(*args), self.loop)
+            self.pending.add(future)
+        try:
+            return future.result()
+        finally:
+            with self.lock:
+                self.pending.discard(future)
+
+    @staticmethod
+    async def exchange(client, url, method, data, timeout):
+        try:
+            code, body = await client.do_request(
+                url=url,
+                method=method,
+                request_data=data,
+                read_timeout=timeout,
+                write_timeout=timeout,
+                connect_timeout=timeout,
+            )
+        except NetworkError:
+            raise TransportError("Telegram network request failed") from None
+        if not 200 <= code < 300:
+            raise ResponseError(
+                "Telegram", code, "Telegram request failed", {}, io.BytesIO(body)
+            )
+        return body
+
+    def request(self, api, method, fields, timeout, files=None):
+        client = self.poll if method == "getUpdates" else self.api
+        data = BotAPIData(fields or {}, files or {}) if fields is not None else None
+        body = self.run(
+            self.exchange,
+            client,
+            f"{api}/{method}",
+            "POST" if data is not None else "GET",
+            data,
+            timeout,
+        )
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            raise TransportError("Telegram returned an invalid response") from None
+        if not isinstance(payload, dict):
+            raise TransportError("Telegram returned an invalid response")
+        if payload.get("ok") is False:
+            code = payload.get("error_code")
+            if type(code) is not int or not 400 <= code < 600:
+                raise TransportError("Telegram returned an invalid error response")
+            raise ResponseError(
+                "Telegram", code, "Telegram request failed", {}, io.BytesIO(body)
+            )
+        if "result" not in payload:
+            raise TransportError("Telegram returned no result")
+        return payload
+
+    def upload(self, api, method, fields, kind, filename, data):
+        files = {kind: (filename, data, "application/octet-stream")}
+        return self.request(api, method, fields, 300, files)
+
+    def download(self, url):
+        return self.run(self.exchange, self.api, url, "GET", None, 60)

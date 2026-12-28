@@ -4,7 +4,9 @@ import io
 import json
 import logging
 import time
+from contextlib import contextmanager
 from http.client import HTTPException
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -12,6 +14,30 @@ from PIL import Image
 
 UPLOAD_RETRY_DELAYS = (5, 15, 30, 60)
 DEFAULT_RETRY_AFTER = 30
+_active_transport = None
+
+
+@contextmanager
+def telegram_transport(mode):
+    if mode == "urllib":
+        yield
+        return
+    if mode != "ptb":
+        raise SystemExit("Set TELECOMFY_TELEGRAM_TRANSPORT to urllib or ptb.")
+
+    from telegram_ptb import PtbTransport
+
+    global _active_transport
+    try:
+        with PtbTransport() as transport:
+            _active_transport = transport
+            yield
+    finally:
+        _active_transport = None
+
+
+def delivery_uncertain(error):
+    return getattr(error, "delivery_uncertain", False)
 
 
 def _request_json(url, fields=None, timeout=30):
@@ -22,10 +48,26 @@ def _request_json(url, fields=None, timeout=30):
 
 
 def request(api, method, fields=None, timeout=30):
+    if (transport := _active_transport) is not None:
+        return transport.request(api, method, fields, timeout)
     return _request_json(f"{api}/{method}", fields, timeout=timeout)
 
 
 def upload(api, method, fields, kind, filename, data):
+    if (transport := _active_transport) is not None:
+        for attempt in range(len(UPLOAD_RETRY_DELAYS) + 1):
+            try:
+                return transport.upload(api, method, fields, kind, filename, data)
+            except HTTPError as error:
+                if error.code != 429 or attempt == len(UPLOAD_RETRY_DELAYS):
+                    raise
+                with error:
+                    _, delay = telegram_error(error)
+                logging.warning(
+                    "Telegram limited an image upload. Retrying in %s seconds.", delay
+                )
+                time.sleep(delay)
+
     boundary = uuid4().hex
     parts = []
     for key, value in fields.items():
@@ -61,9 +103,10 @@ def upload(api, method, fields, kind, filename, data):
 
 def download(api, file_id):
     path = request(api, "getFile", {"file_id": file_id})["result"]["file_path"]
-    with urlopen(
-        f"{api.replace('/bot', '/file/bot', 1)}/{path}", timeout=60
-    ) as response:
+    url = f"{api.replace('/bot', '/file/bot', 1)}/{path}"
+    if (transport := _active_transport) is not None:
+        return transport.download(url)
+    with urlopen(url, timeout=60) as response:
         return response.read()
 
 
