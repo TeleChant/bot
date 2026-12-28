@@ -806,7 +806,15 @@ def tag_workflow_configured():
         return False
     try:
         threshold = get_threshold()
-    except (OSError, KeyError, IndexError, StopIteration, TypeError, ValueError):
+    except (
+        OSError,
+        AttributeError,
+        KeyError,
+        IndexError,
+        StopIteration,
+        TypeError,
+        ValueError,
+    ):
         return False
     return type(threshold) in (int, float) and 0.05 <= threshold <= 1
 
@@ -950,14 +958,18 @@ def startup_issues():
                 optional.append(
                     "No hires upscaler selected. Set COMFY_UPSCALE_MODEL or install one with setup_host.py --upscale."
                 )
-            elif known_upscalers is not None and upscalers - known_upscalers:
+            elif known_upscalers is None:
+                optional.append(
+                    "Selected hires models could not be verified. Start ComfyUI and check its upscaler catalog."
+                )
+            elif upscalers - known_upscalers:
                 names = ", ".join(
                     repr(name) for name in sorted(upscalers - known_upscalers)
                 )
                 optional.append(
                     f"Hires models unavailable: {names}. Select an installed upscaler or run setup_host.py --upscale."
                 )
-        except (KeyError, IndexError, TypeError, ValueError):
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             optional.append(
                 "Hires model wiring could not be read. Check the custom workflow's upscale branch."
             )
@@ -967,14 +979,37 @@ def startup_issues():
                 "Workflow node registration could not be checked while the API is unavailable. Open ComfyUI and check the workflow's nodes."
             )
         else:
-            plain = deepcopy(workflow)
             try:
-                omit_example_hires(plain)
-            except (KeyError, IndexError, TypeError, ValueError):
-                plain = workflow
-            try:
-                regular = startup_node_types(plain, catalog)
-                hires = startup_node_types(workflow, catalog) - regular
+                all_nodes = startup_node_types(workflow, catalog)
+                regular = all_nodes
+                hires = set()
+                switch = hires_node(workflow, HIRES_SWITCH)
+                if switch and switch.get("type") == "ComfySwitchNode":
+                    plain = deepcopy(workflow)
+                    try:
+                        omit_example_hires(plain)
+                    except (
+                        AttributeError,
+                        KeyError,
+                        IndexError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        missing = ", ".join(
+                            repr(name) for name in sorted(all_nodes - catalog.keys())
+                        )
+                        optional.append(
+                            "Hires branch could not be separated. Check the switch and its model links in ComfyUI."
+                            + (
+                                f" Unregistered workflow nodes: {missing}."
+                                if missing
+                                else ""
+                            )
+                        )
+                        regular = set()
+                    else:
+                        regular = startup_node_types(plain, catalog)
+                        hires = all_nodes - regular
                 for issue_list, missing, label in (
                     (required, regular - catalog.keys(), "Generation"),
                     (optional, hires - catalog.keys(), "Hires"),
@@ -5242,7 +5277,14 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    if issues := startup_issues():
+    try:
+        issues = startup_issues()
+    except Exception as error:
+        issues = [
+            f"Startup checks could not finish ({type(error).__name__}). "
+            "Review the workflow and host configuration."
+        ]
+    if issues:
         logging.warning(
             "ComfyUI startup checks (Telegram onboarding remains available):\n%s",
             "\n".join(issues),

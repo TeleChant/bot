@@ -146,6 +146,79 @@ class StartupCheckTest(unittest.TestCase):
             any("MutedNode" in issue or "'Note'" in issue for issue in issues)
         )
 
+    def test_malformed_optional_hires_still_reaches_get_updates(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        catalog = {
+            "CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[]]}}}
+        }
+        for wrong_input in (True, False):
+            with self.subTest(wrong_input=wrong_input):
+                workflow = json.loads(
+                    (EXAMPLES / "text-to-image-hires.json").read_text()
+                )
+                if wrong_input:
+                    bot.hires_node(workflow, 108)["inputs"].append(None)
+                else:
+                    bot.hires_node(workflow, 101)["widgets_values_named"] = ["invalid"]
+                self.workflow.write_text(json.dumps(workflow))
+
+                stop = None
+
+                def register(_signum, handler):
+                    nonlocal stop
+                    stop = handler
+
+                def request(_api, method, fields, **kwargs):
+                    if method == "getMe":
+                        return {"result": {"id": 42, "username": "test"}}
+                    if method == "getWebhookInfo":
+                        return {"result": {"url": ""}}
+                    if method == "getUpdates":
+                        stop()
+                        return {"result": []}
+                    return {"result": True}
+
+                with (
+                    patch.object(bot, "request_json", return_value=catalog),
+                    patch.object(
+                        bot, "telegram_request", side_effect=request
+                    ) as telegram,
+                    patch.object(bot.signal, "signal", register),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "TELEGRAM_BOT_TOKEN": "local-fake",
+                            "TELECOMFY_TELEGRAM_TRANSPORT": "urllib",
+                        },
+                    ),
+                    self.assertLogs(level="INFO") as logs,
+                ):
+                    bot.main()
+                report = next(line for line in logs.output if "startup checks" in line)
+                self.assertIn("Optional: Hires branch could not be separated", report)
+                methods = [call.args[1] for call in telegram.call_args_list]
+                self.assertIn("getMe", methods)
+                self.assertIn("getUpdates", methods)
+
+    def test_offline_configured_upscaler_is_reported_as_optional_pending_verification(
+        self,
+    ):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.workflow.write_bytes((EXAMPLES / "text-to-image-hires.json").read_bytes())
+        with (
+            patch.object(bot, "HIRES_MODEL", "local-upscaler.pth"),
+            patch.object(bot, "request_json", side_effect=TimeoutError),
+        ):
+            issues = bot.startup_issues()
+        self.assertTrue(
+            any(
+                line.startswith("Optional: Selected hires models could not be verified")
+                for line in issues
+            )
+        )
+
     def test_absent_optional_tagger_does_not_restart_group_onboarding(self):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
