@@ -58,7 +58,7 @@ TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工�
 
 一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
 
-將 `COMFY_UPSCALE_MODEL` 設為已安裝的放大模型檔名，即可啟用高清重繪按鈕。
+群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時沿用工作流或主機設定，包括 `COMFY_UPSCALE_MODEL`。放大倍率有獨立控制。
 
 ### 圖片轉文字
 

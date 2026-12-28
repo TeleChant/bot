@@ -4,8 +4,8 @@ CHECKPOINT_PLACEHOLDER = "choose-a-checkpoint.safetensors"
 UPSCALER_PLACEHOLDER = "choose-an-upscaler.pth"
 
 
-def upscale_loaders(workflow):
-    """Resolve the optional hires switch's connected model loaders."""
+def upscale_loaders(workflow, *, include_custom_outputs=False):
+    """Resolve model loaders connected to the hires switch or custom outputs."""
     canvas = "nodes" in workflow
     if canvas:
         kind = "type"
@@ -38,8 +38,14 @@ def upscale_loaders(workflow):
         loaders = [
             node for node in nodes.values() if node.get(kind) == "UpscaleModelLoader"
         ]
-        return loaders if len(loaders) == 1 else []
-    pending, seen, loaders = [upstream(switch).get("on_true")], set(), []
+        if len(loaders) <= 1:
+            return loaders
+        if not include_custom_outputs:
+            return []
+        roots = [key for key, node in nodes.items() if node.get(kind) == "SaveImage"]
+    else:
+        roots = [upstream(switch).get("on_true")]
+    pending, seen, loaders = roots, set(), []
     while pending:
         key = pending.pop()
         if key in seen or key not in nodes:
