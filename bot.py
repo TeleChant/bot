@@ -1546,6 +1546,14 @@ def add_hires(graph, path, model=None):
     return graph
 
 
+def submitter_id(message):
+    """Return who sent a message, or None if Telegram hides the person."""
+    sender = message.get("from") or {}
+    if sender.get("is_bot") or message.get("sender_chat"):
+        return None
+    return sender.get("id")
+
+
 def spoiler_requested(message):
     """A prompt with any spoiler formatting asks for a hidden image."""
     return any(
@@ -1610,10 +1618,11 @@ class Progress:
 
     INTERVAL = 5
 
-    def __init__(self, api, reply, text, tr, *, spoiler=False):
+    def __init__(self, api, reply, text, tr, *, spoiler=False, owner=None):
         self.api = api
         self.tr = tr
         self.spoiler = spoiler  # Read when each photo is sent.
+        self.owner = owner
         self.chat_id = reply["chat_id"]
         self.message_id = None
         self.shown = text
@@ -2732,7 +2741,9 @@ class TunePanels:
                 or draft.prompt_hidden
                 or self.group.spoiler_default(draft.route.source)
             )
-            self.group.queue_image_reply(reply, workflow, job, spoiler=spoiler)
+            self.group.queue_image_reply(
+                reply, workflow, job, spoiler=spoiler, owner=user["id"]
+            )
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
@@ -4745,6 +4756,7 @@ class Bot:
         negative=None,
         verified_positive=(),
         spoiler=False,
+        owner=None,
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -4768,25 +4780,37 @@ class Bot:
             self.tuning.send(reply, str(error))
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
-        self.queue_image_reply(reply, workflow, job, spoiler=spoiler)
+        self.queue_image_reply(reply, workflow, job, spoiler=spoiler, owner=owner)
         return True
 
-    def queue_image_reply(self, reply, workflow, job, *, spoiler=False):
+    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, owner=None):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow):
             job = partial(job, can_upscale=True)
-        self.queue_job(reply, job, workflow, spoiler=spoiler)
+        self.queue_job(reply, job, workflow, spoiler=spoiler, owner=owner)
 
-    def queue_job(self, reply, job, argument, *, spoiler=False):
+    def queue_job(self, reply, job, argument, *, spoiler=False, owner=None):
         waiting = self.idle.pending()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
-        progress = Progress(self.api, reply, text, self.tr, spoiler=spoiler)
+        progress = Progress(
+            self.api, reply, text, self.tr, spoiler=spoiler, owner=owner
+        )
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
         self.running = {
             key: item for key, item in self.running.items() if not item[0].done()
         }
         self.running[progress.message_id] = future, progress
+
+    def controls_job(self, owner, user_id):
+        """The submitter and current group administrators control a job."""
+        return (owner is not None and owner == user_id) or self.is_admin(user_id)
+
+    def cancel_denied(self, message_id, user_id):
+        future, progress = self.running.get(message_id, (None, None))
+        if future is None or future.done():
+            return False
+        return not self.controls_job(progress.owner, user_id)
 
     def cancel(self, message_id):
         future, progress = self.running.get(message_id, (None, None))
@@ -4797,7 +4821,7 @@ class Bot:
         else:
             progress.cancel()
 
-    def handle_image(self, action, message, path):
+    def handle_image(self, action, message, path, user_id=None):
         reply = reply_target(message)
         if path is None:
             telegram_request(
@@ -4842,6 +4866,7 @@ class Bot:
                     negative=negatives.pop() if len(negatives) == 1 else None,
                     verified_positive=verified,
                     spoiler=spoiler,
+                    owner=user_id,
                 )
             else:
                 apply_upscalers(graph, model)
@@ -4852,6 +4877,7 @@ class Bot:
                             reroll(deepcopy(graph)),
                             verified_positive=verified,
                             spoiler=spoiler,
+                            owner=user_id,
                         )
                         is False
                     ):
@@ -5092,6 +5118,7 @@ class Bot:
                         reply,
                         self.describe_and_reply,
                         (image, self.tagging_threshold()),
+                        owner=submitter_id(message),
                     )
             elif command:
                 fields = {"text": self.tr("help")}
@@ -5153,6 +5180,7 @@ class Bot:
                     build_workflow(self.generation_workflow(thread_id), text),
                     fresh_prompt=True,
                     spoiler=spoiler_requested(message),
+                    owner=submitter_id(message),
                 )
         except (
             FileNotFoundError,
@@ -5189,13 +5217,19 @@ class Bot:
             reply = reply_target(message)
             self.tuning.open(message, query["from"], reply, ("callback", query["id"]))
             return
+        answer = {"callback_query_id": query["id"]}
+        denied = (
+            present
+            and action == "cancel"
+            and self.cancel_denied(message["message_id"], query["from"].get("id"))
+        )
+        if denied:
+            answer["text"] = self.tr("cancel_denied")
         try:
-            telegram_request(
-                self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
-            )
+            telegram_request(self.api, "answerCallbackQuery", answer)
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
-        if not present:
+        if not present or denied:
             return
         if session is not None:
             if action == "s" and session.source_image is None:
@@ -5233,7 +5267,9 @@ class Bot:
         if self.room_of(message) == SETTINGS:
             self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
         if action in ("original", "again", "again4", "hires"):
-            self.handle_image(action, message, output_file(value))
+            self.handle_image(
+                action, message, output_file(value), query["from"].get("id")
+            )
         elif action == "cancel":
             self.cancel(message["message_id"])
         elif action == "ask" and value in NUMBERS:
