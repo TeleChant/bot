@@ -24,18 +24,23 @@ API_CONNECTIONS = 16
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
-class SocksHandshake:
-    """Limit a SOCKS handshake, which httpcore runs without a timeout.
+class Attempt:
+    """Follow one request through httpcore's trace events.
 
-    No part of the HTTP request has been sent while the handshake is open.
+    Until the headers of the Telegram request itself start, nothing of it was sent.
+    That includes the tunnel through an HTTP or SOCKS proxy. A SOCKS handshake also
+    gets a time limit here, because httpcore runs it without one.
     """
 
-    def __init__(self):
-        self.open = self.expired = False
+    def __init__(self, limit):
+        self.limit = limit
+        self.connecting = self.handshake = self.expired = False
         self.timer = self.stream = None
 
     async def trace(self, event, info):
-        if event.endswith("connect_tcp.complete"):
+        if event.endswith("connect_tcp.started"):
+            self.connecting = True
+        elif event.endswith("connect_tcp.complete"):
             self.stream = info["return_value"]
         elif event.endswith("setup_socks5_connection.started"):
             task = asyncio.current_task()
@@ -44,16 +49,19 @@ class SocksHandshake:
                 self.expired = True
                 task.cancel()
 
-            self.open = True
-            self.timer = asyncio.get_running_loop().call_later(CONNECT_TIMEOUT, expire)
+            self.handshake = True
+            self.timer = asyncio.get_running_loop().call_later(self.limit, expire)
         elif event.endswith("setup_socks5_connection.complete"):
-            self.open = False
+            self.handshake = False
             self.timer.cancel()
+        elif event.endswith("send_request_headers.started"):
+            if info["request"].method != b"CONNECT":
+                self.connecting = False
 
     async def close(self):
         if self.timer is not None:
             self.timer.cancel()
-        if self.open and self.stream is not None:
+        if self.handshake and self.stream is not None:
             # httpcore forgets this connection without closing it.
             try:
                 await self.stream.aclose()
@@ -63,11 +71,11 @@ class SocksHandshake:
                 )
 
 
-handshake = ContextVar("handshake")
+attempt = ContextVar("attempt")
 
 
-async def watch_handshake(request):
-    request.extensions["trace"] = handshake.get().trace
+async def follow_request(request):
+    request.extensions["trace"] = attempt.get().trace
 
 
 class TransportError(OSError):
@@ -117,6 +125,8 @@ class PtbTransport:
             target=self.loop.run_forever, name="telegram-ptb", daemon=True
         )
         logging.getLogger("httpx").addFilter(hide_telegram_url)
+        # Its DEBUG records contain proxy passwords.
+        logging.getLogger("httpcore").setLevel(logging.INFO)
         self.worker.start()
         try:
             asyncio.run_coroutine_threadsafe(self.open_clients(), self.loop).result()
@@ -133,7 +143,7 @@ class PtbTransport:
             httpx_kwargs={
                 **options,
                 "follow_redirects": False,
-                "event_hooks": {"request": [watch_handshake]},
+                "event_hooks": {"request": [follow_request]},
             },
         )
 
@@ -232,8 +242,9 @@ class PtbTransport:
 
     @staticmethod
     async def exchange(client, url, method, data, timeout):
-        socks = SocksHandshake()
-        handshake.set(socks)
+        connect_timeout = min(timeout, CONNECT_TIMEOUT)
+        current = Attempt(connect_timeout)
+        attempt.set(current)
         try:
             code, body = await client.do_request(
                 url=url,
@@ -241,22 +252,22 @@ class PtbTransport:
                 request_data=data,
                 read_timeout=timeout,
                 write_timeout=timeout,
-                connect_timeout=min(timeout, CONNECT_TIMEOUT),
+                connect_timeout=connect_timeout,
             )
         except asyncio.CancelledError:
-            if not socks.expired:
+            if not current.expired:
                 raise
             raise RequestNotSent("SOCKS proxy timeout") from None
         except Exception as error:
-            if socks.open:  # Broken answers raise errors that HTTPX does not map.
-                raise RequestNotSent("SOCKS proxy error") from None
+            cause = error.__cause__ if isinstance(error, NetworkError) else error
+            # A broken SOCKS answer raises errors that HTTPX does not map.
+            if current.connecting or isinstance(cause, NOT_SENT_ERRORS):
+                raise RequestNotSent(type(cause).__name__) from None
             if not isinstance(error, NetworkError):
                 raise
-            if isinstance(error.__cause__, NOT_SENT_ERRORS):
-                raise RequestNotSent(type(error.__cause__).__name__) from None
             raise TransportError("Telegram network request failed") from None
         finally:
-            await socks.close()
+            await current.close()
         if not 200 <= code < 300:
             raise ResponseError(
                 "Telegram", code, "Telegram request failed", {}, io.BytesIO(body)
