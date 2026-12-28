@@ -4437,7 +4437,7 @@ def main():
                         logging.warning(
                             "Could not refresh group status (%s)", type(error).__name__
                         )
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, HTTPException, RuntimeError, ValueError) as error:
             logging.error("Could not check ComfyUI or update status: %s", error)
         try:
             if not online:
@@ -4511,7 +4511,14 @@ def main():
                     idle.extend()
             except HTTPError as error:
                 logging.error("Could not reply on Telegram (HTTP %s)", error.code)
-            except (KeyError, IndexError, OSError, TypeError, ValueError) as error:
+            except (
+                KeyError,
+                IndexError,
+                OSError,
+                HTTPException,
+                TypeError,
+                ValueError,
+            ) as error:
                 logging.error(
                     "Could not handle Telegram update (%s)", type(error).__name__
                 )

@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from copy import deepcopy
+from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
@@ -64,7 +65,7 @@ class TelegramSetupTest(unittest.TestCase):
             return {"result": {"status": "administrator" if admin else "member"}}
         if method in self.fail_progress:
             code = self.fail_progress.pop(method)
-            if isinstance(code, OSError):
+            if isinstance(code, Exception):
                 raise code
             body = {"description": "rate limited", "parameters": {"retry_after": 10}}
             raise HTTPError(
@@ -345,6 +346,9 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertTrue(self.create_group(-101).start_panel_pending)
 
         with patch.object(bot, "comfy_configured", return_value=True):
+            self.fail_progress["sendMessage"] = IncompleteRead(b"partial")
+            self.start(thread=84)
+            self.assertTrue(self.create_group(-101).start_panel_pending)
             self.start(thread=84)
         self.assertFalse(self.create_group(-101).start_panel_pending)
         self.assertEqual(

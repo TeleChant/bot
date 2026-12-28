@@ -162,7 +162,7 @@ class TelegramSetup:
                 logging.warning(
                     "Could not update host setup progress (HTTP %s)", error.code
                 )
-        except OSError as error:
+        except (OSError, HTTPException, ValueError) as error:
             logging.warning(
                 "Could not update host setup progress (%s)", type(error).__name__
             )
@@ -322,7 +322,7 @@ class TelegramSetup:
                     self.show(start.group, "setup_activation_wait")
                     return
             self.show(start.group, "setup_activation_reply_failed")
-        except (OSError, KeyError, ValueError) as error:
+        except (OSError, HTTPException, KeyError, ValueError) as error:
             logging.warning(
                 "Could not finish group activation (%s)", type(error).__name__
             )
