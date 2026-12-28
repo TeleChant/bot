@@ -66,6 +66,14 @@ from covers import (
     cover_button,
     cover_owner,
 )
+from output_folders import (
+    find_image,
+    group_number,
+    place_prefix,
+    split_output,
+    topic_folder,
+    topic_number,
+)
 from owner import OwnerRegistration
 from telegram_setup import TelegramSetup
 from content_filter import ContentFilter, normalize_term, parse_terms
@@ -154,6 +162,7 @@ WIDGETS = {
     "ImageScale": ["upscale_method", "width", "height", "crop"],
     "UpscaleModelLoader": ["model_name"],
     "ComfySwitchNode": ["switch"],
+    "SaveImage": ["filename_prefix"],
 }
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
@@ -223,6 +232,7 @@ HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 1
 COMMAND_RETRY_DELAYS = (1, 3, 10)
 TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
 COPY_TEXT_LIMIT = 256
+CALLBACK_LIMIT = 64  # In bytes.
 TELEGRAM_TEXT_LIMIT = 4096
 # Leave room for the heading and card number.
 FILTER_CARD_LIMIT = TELEGRAM_TEXT_LIMIT - 96
@@ -1656,7 +1666,7 @@ def send_photo(
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
-    name = path.relative_to(OUTPUT)
+    name = image_button_name(path)
     keyboard = []
     files = []
     try:
@@ -1675,10 +1685,16 @@ def send_photo(
         ) and not is_hires(graph):
             files.append(button(tr("hires"), f"hires:{name}"))
     keyboard.append([*files, button(tr("original"), f"original:{name}")])
+    fits = len(f"original:{name}".encode()) <= CALLBACK_LIMIT
+    if not fits:
+        # Telegram would reject the photo. Only a long prefix in a workflow does this.
+        logging.warning("An image's name is too long for its buttons")
+        keyboard = []
     tune_data = "tune:" + ":".join(map(str, output_ref or ()))
-    if len(tune_data.encode()) > 64:
+    if len(tune_data.encode()) > CALLBACK_LIMIT:
         tune_data = "tune:"
-    if (thread := reply.get("message_thread_id")) is not None and thread > 1:
+    thread = reply.get("message_thread_id")
+    if fits and thread is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
     cover = cover or JobState(False)
     covered = cover.covered
@@ -1700,17 +1716,60 @@ def send_photo(
 
 def output_file(name):
     path = (OUTPUT / name).resolve()
-    return path if path.is_relative_to(OUTPUT) and path.is_file() else None
+    if not path.is_relative_to(OUTPUT):
+        return None
+    if path.is_file():
+        return path
+    # The host can rename a folder, as long as its number stays.
+    place = split_output(name)
+    return find_image(OUTPUT, *place) if place else None
+
+
+def image_button_name(path):
+    """Name an image for its buttons, which can hold only 64 bytes.
+
+    "@" stands for the folder of the topic that the photo was sent to.
+    """
+    name = path.relative_to(OUTPUT).as_posix()
+    place = split_output(name)
+    return f"@{place[2]}" if place else name
+
+
+def place_images(workflow, folder):
+    """Save a job's images in this folder. The workflow file does not change."""
+    if "nodes" in workflow:
+        for node in workflow["nodes"]:
+            if node["type"] == "SaveImage":
+                prefix = get_widget(node, "filename_prefix")
+                if isinstance(prefix, str):
+                    set_widget(node, "filename_prefix", place_prefix(prefix, folder))
+        return
+    for key in graph_nodes(workflow, "SaveImage"):
+        inputs = workflow[key]["inputs"]
+        if isinstance(prefix := inputs.get("filename_prefix"), str):
+            inputs["filename_prefix"] = place_prefix(prefix, folder)
+    for key in graph_nodes(workflow, "LoadImage"):
+        # The source image can be in a folder that was renamed since.
+        inputs = workflow[key]["inputs"]
+        image = inputs.get("image")
+        if isinstance(image, str) and image.endswith(" [output]"):
+            name = image.removesuffix(" [output]")
+            if split_output(name) and (path := output_file(name)) is not None:
+                inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
 
 
 def send_original(api, reply, path):
     # sendPhoto 會壓縮，用 sendDocument 傳原尺寸檔案（上限 50 MB）
+    inside = path.is_relative_to(OUTPUT)
+    place = split_output(path.relative_to(OUTPUT).as_posix()) if inside else None
+    # Topics number their images separately, so tell their downloads apart.
+    name = f"{path.stem} ({place[1]}){path.suffix}" if place else path.name
     upload(
         api,
         "sendDocument",
         reply,
         "document",
-        path.name,
+        name,
         strip_metadata(path.read_bytes()),
     )
 
@@ -2442,9 +2501,10 @@ class TunePanels:
             self.send(reply, "tune_source")
             return
         name, output_ref = self.toolbar(source)
-        if not name or (path := output_file(name)) is None:
+        if not name or (path := self.group.image_file(source, name)) is None:
             self.send(reply, "image_missing")
             return
+        name = path.relative_to(OUTPUT).as_posix()
 
         try:
             graph, base, _ = load_graph_with_base(path)
@@ -3148,6 +3208,9 @@ class Bot:
         self.default_negative = saved.get("default_negative")
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
+        self.topic_names = {
+            int(key): name for key, name in (saved.get("topic_names") or {}).items()
+        }
         self.topic_inputs = {}
         self.filter_inputs = {}
         self.filter_probe = None
@@ -3242,6 +3305,7 @@ class Bot:
                     "default_negative": default_negative,
                     "generation_settings": generation_settings,
                     "topic_settings": topic_settings,
+                    "topic_names": self.topic_names,
                     "language": self.language,
                     "initialized": initialized,
                     "start_panel_pending": start_panel_pending,
@@ -5029,6 +5093,63 @@ class Bot:
         else:
             progress.cancel()
 
+    def note_topic_name(self, message):
+        """Remember a topic's name. Bots can only see it in the messages they get."""
+        thread_id = message.get("message_thread_id")
+        first = message.get("reply_to_message") or {}
+        change = (
+            message.get("forum_topic_edited")
+            or message.get("forum_topic_created")
+            or (thread_id not in self.topic_names and first.get("forum_topic_created"))
+        )
+        name = change.get("name") if change else None
+        if (
+            not isinstance(name, str)
+            or not positive_id(thread_id)
+            or thread_id in self.topic_sessions.sessions
+            or self.topic_names.get(thread_id) == name
+        ):
+            return
+        self.topic_names[thread_id] = name
+        try:
+            self.save_rooms()
+        except OSError as error:
+            logging.warning("Could not save a topic name (%s)", type(error).__name__)
+
+    def output_folder(self, reply):
+        """Return the folder for images of the topic that asked for them."""
+        thread_id = reply.get("message_thread_id")
+
+        def group_name():
+            try:
+                chat = telegram_request(
+                    self.api, "getChat", {"chat_id": self.chat_id}, timeout=5
+                )
+                return str(chat["result"]["title"])
+            except (HTTPException, KeyError, OSError, TypeError, ValueError):
+                return self.tr("output_group")
+
+        def topic_name():
+            if topic_number(thread_id) == 1:
+                return "General"
+            return self.topic_names.get(thread_id) or self.tr("output_topic")
+
+        return topic_folder(OUTPUT, self.chat_id, thread_id, group_name, topic_name)
+
+    def image_file(self, message, name):
+        """Find the image that a button on this message names."""
+        if not name.startswith("@"):
+            return output_file(name)
+        # A forwarded photo would point to another image with the same number.
+        if not self.tuning.own_message(message):
+            return None
+        return find_image(
+            OUTPUT,
+            group_number(self.chat_id),
+            topic_number(message.get("message_thread_id")),
+            name.removeprefix("@"),
+        )
+
     def handle_image(self, action, message, path, user_id=None):
         reply = reply_target(message)
         if path is None:
@@ -5108,6 +5229,7 @@ class Bot:
         self, reply, workflow, progress, *, can_upscale=False, content_filter=None
     ):
         def work():
+            place_images(workflow, self.output_folder(reply))
             paths = render(workflow, progress)
             if content_filter is not None:
                 for path, output_ref in paths:
@@ -5488,7 +5610,10 @@ class Bot:
             self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
         if action in ("original", "again", "again4", "hires"):
             self.handle_image(
-                action, message, output_file(value), query["from"].get("id")
+                action,
+                message,
+                self.image_file(message, value),
+                query["from"].get("id"),
             )
         elif action == "cancel":
             self.cancel(message["message_id"])
@@ -5811,6 +5936,7 @@ def handle_update(
                     {**target(message), "text": group.tr("topic_session_unavailable")},
                 )
             return False
+        group.note_topic_name(message)
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
             if text and not command:
                 reply = reply_target(message)

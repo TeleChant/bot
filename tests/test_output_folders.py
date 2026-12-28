@@ -1,0 +1,535 @@
+import json
+import re
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import Mock, patch
+
+from PIL import Image, PngImagePlugin
+
+import bot
+import output_folders
+import telegram_api
+
+API = "https://telegram.test/api"
+GROUP, OTHER = -1001234567890, -1001234567891
+BOT, ALICE = 42, 7
+TITLES = {GROUP: "畫圖群", OTHER: "畫圖群"}
+
+
+def comfy_save(output, prefix):
+    """Choose the path that ComfyUI's Save Image node would use."""
+    folder = (output / prefix).parent
+    folder.mkdir(parents=True, exist_ok=True)
+    name = Path(prefix).name
+    pattern = re.compile(re.escape(name) + r"_(\d+)_\.png")
+    used = [int(m[1]) for p in folder.iterdir() if (m := pattern.fullmatch(p.name))]
+    return folder / f"{name}_{max(used, default=0) + 1:05}_.png"
+
+
+class NameTest(unittest.TestCase):
+    def test_names_work_on_every_system_and_keep_their_number(self):
+        for name, expected in (
+            ("貓咪", "貓咪 (33)"),
+            ("  Cats   and\ndogs ", "Cats and dogs (33)"),
+            ('a<b>c:d"e/f\\g|h?i*j%year%', "a b c d e f g h i j year (33)"),
+            ("../../etc", "etc (33)"),
+            ("...", "(33)"),
+            ("", "(33)"),
+            (" . ", "(33)"),
+            ("CON", "CON (33)"),
+            ("a (12)", "a (12) (33)"),
+            ("evil\u202egnp.exe", "evilgnp.exe (33)"),
+            ("\x00\ud800x", "x (33)"),
+            ("e\u0301", "\u00e9 (33)"),
+            ("👩‍🎨 art", "👩‍🎨 art (33)"),
+            ("長" * 100, "長" * 40 + " (33)"),
+        ):
+            with self.subTest(name=name):
+                folder = output_folders.folder_name(name, 33)
+                self.assertEqual(folder, expected)
+                self.assertEqual(output_folders.folder_number(folder), 33)
+                self.assertLess(len(folder.encode()), 255)
+                self.assertNotRegex(folder, r'[<>:"/\\|?*%\x00-\x1f]|[ .]$|^[ .]')
+        for name in ("33", "a 33", "a (x)", "a (33) copy", "a(33)", "(33", "(3 3)"):
+            with self.subTest(name=name):
+                self.assertIsNone(output_folders.folder_number(name))
+
+    def test_prefix_always_stays_in_the_folder(self):
+        folder = "TeleComfy/A (1)/B (2)"
+        for prefix, rest in (
+            ("TeleComfy", "TeleComfy"),
+            ("mine/%year%/cat", "mine/%year%/cat"),
+            ("mine\\cat", "mine/cat"),
+            ("../../cat", "cat"),
+            ("a/../../../cat", "cat"),
+            ("/etc/cat", "cat"),
+            ("C:\\x\\cat", "cat"),
+            ("C:cat", "C:cat"),
+            ("", "ComfyUI"),
+            ("..", "ComfyUI"),
+            ("a/..", "ComfyUI"),
+            ("TeleComfy/Old (9)/Name (8)/cat", "cat"),
+            ("TeleComfy/Old (9)/Name (8)/x/../../../cat", "cat"),
+            ("TeleComfy/mine/deep/cat", "TeleComfy/mine/deep/cat"),
+        ):
+            with self.subTest(prefix=prefix):
+                placed = output_folders.place_prefix(prefix, folder)
+                self.assertEqual(placed, f"{folder}/{rest}")
+                # Rerolls start from the placed prefix.
+                self.assertEqual(output_folders.place_prefix(placed, folder), placed)
+
+
+class OutputFolderTest(unittest.TestCase):
+    """Runs real jobs with a fake ComfyUI that numbers files like the real one."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.output = root / "output"
+        self.output.mkdir()
+        self.example = Path(bot.__file__).with_name("examples")
+        for name, value in {
+            "ROOMS_FILE": root / "rooms.json",
+            "WORKFLOW": self.example / "text-to-image-hires.json",
+            "TAG_WORKFLOW": None,
+            "OUTPUT": self.output,
+            "HIRES_MODEL": "upscale.pth",
+            "render": self.render,
+            "upload": self.upload,
+            "comfy_queue": lambda: False,
+        }.items():
+            stack.enter_context(patch.object(bot, name, value))
+        requests = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        self.photos, self.sent, self.files, self.next_id = [], [], [], 100
+        self.title_error = None
+        self.idle = bot.IdleTimer(5)
+        self.renderer = stack.enter_context(ThreadPoolExecutor(1))
+        self.groups = {}
+        for chat in (GROUP, OTHER):
+            group = self.groups[chat] = self.open_group(chat)
+            group.initialized = True
+            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.save_rooms()
+
+    def open_group(self, chat):
+        group = bot.Bot(API, chat, self.idle, self.renderer, SimpleQueue())
+        group.transfers = Mock(submit=lambda send, *args: send(*args))
+        return group
+
+    def request(self, url, fields=None, **kwargs):
+        method = url.rpartition("/")[2]
+        if method == "getChat":
+            if self.title_error:
+                raise self.title_error
+            return {"result": {"title": TITLES[fields["chat_id"]]}}
+        if method == "getChatMember":
+            return {"result": {"status": "member"}}
+        self.sent.append((method, fields))
+        self.next_id += 1
+        return {"result": {"message_id": self.next_id}}
+
+    def render(self, workflow, progress):
+        """Save an image with the prompt that ComfyUI would store in it."""
+        if "nodes" in workflow:
+            saves = [
+                bot.get_widget(node, "filename_prefix")
+                for node in workflow["nodes"]
+                if node["type"] == "SaveImage"
+            ]
+        else:
+            saves = [
+                workflow[key]["inputs"]["filename_prefix"]
+                for key in bot.graph_nodes(workflow, "SaveImage")
+            ]
+        (prefix,) = saves
+        path = comfy_save(self.output, prefix)
+        self.save(path, prefix)
+        return [(path, ("12", 0, 1))]
+
+    def save(self, path, prefix="TeleComfy"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        graph = json.loads(json.dumps(GRAPH))
+        graph["12"]["inputs"]["filename_prefix"] = prefix
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(graph))
+        self.color = getattr(self, "color", 0) + 1  # Every image is different.
+        Image.new("RGB", (8, 8), (self.color, 0, 0)).save(path, pnginfo=info)
+
+    def upload(self, api, method, fields, kind, name, data):
+        if method == "sendDocument":
+            self.files.append((name, fields))
+            return {"result": {}}
+        fields = fields()
+        self.next_id += 1
+        photo = {
+            "message_id": self.next_id,
+            "date": 1,
+            "chat": {"id": fields["chat_id"], "type": "supergroup", "is_forum": True},
+            "from": {"id": BOT, "is_bot": True},
+            "photo": [{"file_id": "a"}],
+            "reply_markup": fields["reply_markup"],
+        }
+        if "message_thread_id" in fields:
+            photo["message_thread_id"] = fields["message_thread_id"]
+        self.photos.append(photo)
+        return {"result": photo}
+
+    def dispatch(self, update):
+        bot.handle_update(update, self.groups, self.open_group, API, "TestBot", BOT)
+        for job in list(self.idle.jobs):
+            job.result(5)
+
+    def prompt(self, chat=GROUP, thread=33, *, topic="貓咪", text="a cat", **fields):
+        message = {
+            "message_id": 5,
+            "date": 1,
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "from": {"id": ALICE},
+            "text": text,
+            **fields,
+        }
+        if thread is not None:
+            message["message_thread_id"] = thread
+            if topic is not None:
+                message["reply_to_message"] = {
+                    "message_id": thread,
+                    "forum_topic_created": {"name": topic},
+                }
+        count = len(self.photos)
+        self.dispatch({"message": message})
+        self.assertEqual(len(self.photos), count + 1)
+        return self.photos[-1]
+
+    def press(self, photo, action):
+        data = next(
+            entry["callback_data"]
+            for row in photo["reply_markup"]["inline_keyboard"]
+            for entry in row
+            if entry["callback_data"].startswith(f"{action}:")
+        )
+        self.sent.clear()
+        self.dispatch(
+            {
+                "callback_query": {
+                    "id": "tap",
+                    "from": {"id": ALICE},
+                    "message": photo,
+                    "data": data,
+                }
+            }
+        )
+        return [
+            fields["text"]
+            for method, fields in self.sent
+            if method == "sendMessage" and "disable_notification" not in fields
+        ]
+
+    def tree(self):
+        return sorted(
+            path.relative_to(self.output).as_posix()
+            for path in self.output.rglob("*")
+            if path.is_file()
+        )
+
+    def test_each_group_and_topic_has_its_own_folder(self):
+        self.prompt()
+        self.prompt()
+        self.prompt(thread=34)  # Another topic with the same name.
+        self.prompt(chat=OTHER)  # Another group with the same names.
+        self.prompt(thread=None)
+        self.assertEqual(
+            self.tree(),
+            sorted(
+                [
+                    "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00001_.png",
+                    "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00002_.png",
+                    "TeleComfy/畫圖群 (1234567890)/貓咪 (34)/TeleComfy_00001_.png",
+                    "TeleComfy/畫圖群 (1234567890)/General (1)/TeleComfy_00001_.png",
+                    "TeleComfy/畫圖群 (1234567891)/貓咪 (33)/TeleComfy_00001_.png",
+                ]
+            ),
+        )
+        for photo in self.photos:
+            for row in photo["reply_markup"]["inline_keyboard"]:
+                for entry in row:
+                    self.assertLessEqual(len(entry["callback_data"].encode()), 64)
+        # The host's workflow file is only read.
+        saved = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+        node = next(n for n in saved["nodes"] if n["type"] == "SaveImage")
+        self.assertEqual(node["widgets_values"], ["TeleComfy"])
+
+    def test_buttons_use_the_image_of_their_own_topic(self):
+        """All four images have the same file name."""
+        photos = [
+            self.prompt(),
+            self.prompt(thread=34),
+            self.prompt(chat=OTHER),
+            self.prompt(thread=None),
+        ]
+        folders = [path.rpartition("/")[0] for path in self.tree()]
+        for photo in photos:
+            chat, thread = photo["chat"]["id"], photo.get("message_thread_id")
+            group, topic = output_folders.group_number(chat), thread or 1
+            with self.subTest(group=group, topic=topic):
+                for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
+                    before = set(self.tree())
+                    self.assertEqual(self.press(photo, action), [])
+                    new = set(self.tree()) - before
+                    self.assertEqual(len(new), count)
+                    for name in new:
+                        self.assertIn(f"({group})/", name)
+                        self.assertIn(f"({topic})/TeleComfy_", name)
+                        self.assertEqual(name.count("/"), 3)
+                self.files.clear()
+                self.assertEqual(self.press(photo, "original"), [])
+                self.assertEqual(self.files[0][0], f"TeleComfy_00001_ ({topic}).png")
+        self.assertEqual({p.rpartition("/")[0] for p in self.tree()}, set(folders))
+
+    def old_photo(self, name, thread=33):
+        """Return a photo that was sent before images had folders."""
+        self.save(self.output / name)
+        photo = json.loads(json.dumps(self.prompt(thread=thread)))
+        for row in photo["reply_markup"]["inline_keyboard"]:
+            for entry in row:
+                action, _, value = entry["callback_data"].partition(":")
+                if action in ("again", "again4", "hires", "original"):
+                    entry["callback_data"] = f"{action}:{name}"
+        return photo
+
+    def test_old_and_new_buttons_work_side_by_side(self):
+        old = self.old_photo("TeleComfy_00001_.png")
+        new = self.photos[-1]
+        used = []
+        real = bot.load_graph_with_base
+
+        def load(path):
+            used.append(path.relative_to(self.output).as_posix())
+            return real(path)
+
+        with patch.object(bot, "load_graph_with_base", load):
+            for photo, name in (
+                (old, "TeleComfy_00001_.png"),
+                (new, "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00001_.png"),
+            ):
+                for action in ("again", "hires"):
+                    used.clear()
+                    self.assertEqual(self.press(photo, action), [])
+                    self.assertEqual(used[0], name)
+        self.press(old, "original")
+        self.assertEqual(self.files[-1][0], "TeleComfy_00001_.png")
+        # Images made from an old one go to the topic's folder.
+        self.assertEqual(
+            [p for p in self.tree() if "/" not in p], ["TeleComfy_00001_.png"]
+        )
+
+    def test_forwarded_photos_never_open_another_image(self):
+        missing = self.groups[GROUP].tr("image_missing")
+        photo = self.prompt()
+        self.prompt(thread=34)
+        self.prompt(chat=OTHER)
+        for chat, thread, changes in (
+            (GROUP, 34, {"from": {"id": ALICE}}),
+            (GROUP, 34, {"forward_origin": {"type": "user"}}),
+            (OTHER, 33, {"from": {"id": ALICE}}),
+            (GROUP, 33, {"sender_chat": {"id": GROUP}}),
+        ):
+            copy = {**photo, "message_thread_id": thread, **changes}
+            copy["chat"] = {**photo["chat"], "id": chat}
+            for action in ("again", "original"):
+                with self.subTest(chat=chat, thread=thread, action=action):
+                    before = self.tree()
+                    self.files.clear()
+                    self.assertEqual(self.press(copy, action), [missing])
+                    self.assertEqual((self.tree(), self.files), (before, []))
+
+    def test_folders_follow_their_number_when_names_change(self):
+        photo = self.prompt()
+        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        with patch.dict(TITLES, {GROUP: "New title"}):
+            edited = {"forum_topic_edited": {"name": "狗狗"}}
+            self.dispatch({"message": {**photo, "photo": None, **edited}})
+            self.prompt(topic="狗狗")
+        self.assertEqual([p.name for p in group.iterdir()], ["貓咪 (33)"])
+
+        # The host renames both folders.
+        (group / "貓咪 (33)").rename(group / "My cats (33)")
+        group.rename(group.with_name("Art (1234567890)"))
+        self.assertEqual(self.press(photo, "again"), [])
+        self.assertEqual(self.press(photo, "original"), [])
+        self.prompt()
+        self.assertEqual(
+            self.tree(),
+            [
+                f"TeleComfy/Art (1234567890)/My cats (33)/TeleComfy_0000{n}_.png"
+                for n in range(1, 5)
+            ],
+        )
+
+    def test_missing_or_ambiguous_images_show_a_notice(self):
+        missing = self.groups[GROUP].tr("image_missing")
+        photo = self.prompt()
+        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        topic = group / "貓咪 (33)"
+        # Another number, no number, and a deleted folder.
+        for name in ("貓咪 (35)", "貓咪"):
+            topic.rename(group / name)
+            self.assertEqual(self.press(photo, "again"), [missing])
+            (group / name).rename(topic)
+        self.assertEqual(self.press(photo, "again"), [])
+
+        # A copy of the folder is harmless, but a different image is not.
+        copy = group / "Copy (33)"
+        copy.mkdir()
+        image = topic / "TeleComfy_00001_.png"
+        (copy / image.name).write_bytes(image.read_bytes())
+        self.assertEqual(self.press(photo, "original"), [])
+        self.save(copy / image.name)
+        self.assertEqual(self.press(photo, "original"), [missing])
+        (copy / image.name).unlink()
+        image.unlink()
+        self.assertEqual(self.press(photo, "original"), [missing])
+
+    def test_button_names_cannot_leave_the_folder(self):
+        photo = self.prompt()
+        self.prompt(thread=34)
+        self.save(self.output / "secret.png")
+        group = self.groups[GROUP]
+        for name in (
+            "@../貓咪 (34)/TeleComfy_00001_.png",
+            "@../../../secret.png",
+            "@/etc/hosts",
+            "@",
+            "@.",
+            "../secret.png",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(group.image_file(photo, name))
+        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        link = self.output / "TeleComfy" / "畫圖群 (1234567890)" / "Link (35)"
+        link.symlink_to(self.output.parent, target_is_directory=True)
+        self.save(self.output.parent / "outside.png")
+        photo["message_thread_id"] = 35
+        self.assertIsNone(group.image_file(photo, "@outside.png"))
+
+    def test_topic_names_come_from_messages_and_survive_a_restart(self):
+        group = self.groups[GROUP]
+        self.prompt(topic=None)  # A reply to someone hides the name.
+        self.assertIn(
+            "話題 (33)" if group.language == "zh-Hant" else "(33)", self.tree()[0]
+        )
+        self.assertEqual(group.topic_names, {})
+        chat = {"id": GROUP, "type": "supergroup", "is_forum": True}
+        service = {"message_id": 34, "message_thread_id": 34, "chat": chat}
+        for change, expected in (
+            ({"forum_topic_created": {"name": "Birds"}}, "Birds"),
+            ({"forum_topic_edited": {}}, "Birds"),  # Only the icon changed.
+            ({"forum_topic_edited": {"name": "Big birds"}}, "Big birds"),
+        ):
+            self.dispatch({"message": {**service, **change, "from": {"id": ALICE}}})
+            self.assertEqual(group.topic_names, {34: expected})
+        self.groups[GROUP] = self.open_group(GROUP)
+        self.prompt(thread=34, topic=None)
+        self.prompt(thread=34, topic="Birds")  # The first name never replaces it.
+        self.assertIn(
+            "TeleComfy/畫圖群 (1234567890)/Big birds (34)/TeleComfy_00002_.png",
+            self.tree(),
+        )
+
+    def test_unavailable_titles_and_failed_saves_do_not_stop_a_job(self):
+        self.title_error = OSError("offline")
+        with (
+            patch.object(self.groups[GROUP], "save_rooms", side_effect=PermissionError),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            self.prompt()
+        self.assertNotIn("貓咪", "".join(logs.output))
+        self.assertRegex(self.tree()[0], r"TeleComfy/\S+ \(1234567890\)/貓咪 \(33\)/")
+
+    def test_custom_prefixes_and_long_names(self):
+        workflow = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+        node = next(n for n in workflow["nodes"] if n["type"] == "SaveImage")
+        custom = self.output.parent / "custom.json"
+        for prefix, buttons in (
+            ("mine/cat", True),
+            ("n" * 43, True),  # original:@ and _00001_.png leave 43 bytes.
+            ("n" * 44, False),
+        ):
+            with self.subTest(prefix=prefix), patch.object(bot, "WORKFLOW", custom):
+                bot.set_widget(node, "filename_prefix", prefix)
+                custom.write_text(json.dumps(workflow), encoding="utf-8")
+                photo = self.prompt()
+                rest = f"貓咪 (33)/{prefix}_00001_.png"
+                self.assertTrue(any(p.endswith(rest) for p in self.tree()))
+                data = [
+                    entry["callback_data"]
+                    for row in photo["reply_markup"]["inline_keyboard"]
+                    for entry in row
+                ]
+                self.assertTrue(all(len(value.encode()) <= 64 for value in data))
+                self.assertEqual(
+                    any(value.startswith("original:@") for value in data), buttons
+                )
+                if buttons:
+                    self.assertEqual(self.press(photo, "again"), [])
+                    rest = f"貓咪 (33)/{prefix}_00002_.png"
+                    self.assertTrue(any(p.endswith(rest) for p in self.tree()))
+
+    def test_source_images_are_found_after_a_rename(self):
+        self.prompt()
+        (name,) = self.tree()
+        topic = (self.output / name).parent
+        topic.rename(topic.with_name("Renamed (33)"))
+        graph = json.loads(json.dumps(GRAPH))
+        graph["20"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": f"{name} [output]"},
+        }
+        graph["21"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": "gone.png [output]"},
+        }
+        self.assertIsNotNone(bot.output_file(name))
+        bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        renamed = name.replace("貓咪 (33)", "Renamed (33)")
+        self.assertEqual(graph["20"]["inputs"]["image"], f"{renamed} [output]")
+        self.assertEqual(graph["21"]["inputs"]["image"], "gone.png [output]")
+
+
+def node(kind, **inputs):
+    return {"class_type": kind, "inputs": inputs}
+
+
+GRAPH = {
+    "4": node("CheckpointLoaderSimple", ckpt_name="a.safetensors"),
+    "5": node("CLIPTextEncode", text="cat", clip=["4", 1]),
+    "7": node("CLIPTextEncode", text="bad", clip=["4", 1]),
+    "6": node(
+        "KSampler",
+        model=["4", 0],
+        positive=["5", 0],
+        negative=["7", 0],
+        latent_image=["10", 0],
+        sampler_name="euler",
+        scheduler="normal",
+        denoise=1,
+        steps=20,
+        cfg=5,
+        seed=7,
+    ),
+    "8": node("VAEDecode", samples=["6", 0], vae=["4", 2]),
+    "10": node("EmptyLatentImage", width=64, height=64, batch_size=1),
+    "11": node("ImageScale", image=["8", 0], width=64, height=64),
+    "12": node("SaveImage", images=["11", 0], filename_prefix="TeleComfy"),
+}
+
+
+if __name__ == "__main__":
+    unittest.main()

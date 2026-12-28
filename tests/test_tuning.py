@@ -1287,6 +1287,30 @@ class TuningTest(unittest.TestCase):
                             self.jobs.call_args.kwargs["spoiler"], default or visible
                         )
 
+    def test_tuning_uses_the_image_in_the_topic_folder(self):
+        """Another topic has a different image with the same file name."""
+        group = self.groups[self.chat]
+        for topic, prompt in ((self.topic, "cat"), (self.other_topic, "dog")):
+            folder = f"TeleComfy/G (101)/T ({topic})"
+            (self.root / folder).mkdir(parents=True)
+            workflow = graph()
+            workflow["5"]["inputs"]["text"] = prompt
+            self.write_png(f"{folder}/a_00001_.png", workflow)
+        for topic, prompt in ((self.topic, "cat"), (self.other_topic, "dog")):
+            with self.subTest(topic=topic):
+                source = self.source("@a_00001_.png", thread=topic, ref=("12", 0, 1))
+                self.button(source, "tune:12:0:1")
+                panel = self.panels[-1]["message_id"]
+                self.assertIn(prompt, self.messages[panel]["text"])
+                self.jobs.reset_mock()
+                self.press(panel, "submit")
+                self.jobs.assert_called_once()
+                reply = self.jobs.call_args.args[0]
+                self.assertEqual(reply["message_thread_id"], topic)
+                self.assertIn(f"/T ({topic})", group.output_folder(reply))
+        self.reply(self.source("@gone.png", native=False), "/tune")
+        self.assertEqual(self.deliveries[-1]["text"], group.tr("image_missing"))
+
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())
         for source in (
