@@ -125,7 +125,7 @@ class GroupNegativeTest(unittest.TestCase):
         self.update(second.chat_id, self.image_topic, text="a cat")
         _, _, workflow = self.jobs.call_args.args
         prompt = bot.prompt_node(workflow, "negative")
-        self.assertEqual(bot.get_widget(prompt, "text"), "shared baseline, force b")
+        self.assertEqual(bot.get_widget(prompt, "text"), "force b, shared baseline")
         self.update(second.chat_id, self.negative_topic, text="Group B")
         self.update(second.chat_id, self.negative_topic, callback="negative:show")
         response = self.requests.call_args.args[1]
@@ -155,7 +155,7 @@ class GroupNegativeTest(unittest.TestCase):
 
         graph = {
             "4": node("CheckpointLoaderSimple", ckpt_name="original.safetensors"),
-            "5": node("CLIPTextEncode", text="landscape"),
+            "5": node("CLIPTextEncode", text="landscape, old positive force"),
             "7": node("CLIPTextEncode", text="stale default, old force"),
             "70": node("CLIPTextEncode", text="stale hires negative"),
             "6": node("KSampler", positive=["5", 0], negative=["7", 0], cfg=5, seed=7),
@@ -167,6 +167,7 @@ class GroupNegativeTest(unittest.TestCase):
             "105": node("KSampler", positive=["5", 0], negative=["70", 0], seed=7),
             "108": node("ComfySwitchNode", switch=False, on_false=["8", 0]),
         }
+        graph["5"]["_meta"] = {bot.BASE_PROMPT: "landscape"}
         graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale default"}
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text("prompt", json.dumps(graph))
@@ -176,7 +177,8 @@ class GroupNegativeTest(unittest.TestCase):
 
         for chat_id, suffix in ((-101, "a"), (-102, "b")):
             with self.subTest(chat_id=chat_id):
-                expected = f"group {suffix}, force {suffix}"
+                self.groups[chat_id].forced_prompts["positive"] = f"positive {suffix}"
+                expected = f"force {suffix}, group {suffix}"
                 self.update(chat_id, self.negative_topic, text=f"group {suffix}")
                 self.update(chat_id, self.image_topic, text="a cat")
                 reply, _, workflow = self.jobs.call_args.args
@@ -188,6 +190,10 @@ class GroupNegativeTest(unittest.TestCase):
                 ):
                     prompt = bot.prompt_node(workflow, "negative", sampler)
                     self.assertEqual(bot.get_widget(prompt, "text"), expected)
+                    positive = bot.prompt_node(workflow, "positive", sampler)
+                    self.assertEqual(
+                        bot.get_widget(positive, "text"), f"positive {suffix}, a cat"
+                    )
                 for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
                     self.jobs.reset_mock()
                     self.update(
@@ -200,6 +206,10 @@ class GroupNegativeTest(unittest.TestCase):
                         reply, _, replay = call.args
                         self.assertEqual(reply["chat_id"], chat_id)
                         self.assertEqual(reply["message_thread_id"], self.image_topic)
+                        self.assertEqual(
+                            replay["5"]["inputs"]["text"],
+                            f"positive {suffix}, landscape",
+                        )
                         self.assertEqual(replay["7"]["inputs"]["text"], expected)
                         self.assertEqual(replay["70"]["inputs"]["text"], expected)
                         self.assertEqual(

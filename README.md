@@ -49,9 +49,9 @@ Open `/topic_settings` in a topic used for generation to see its defaults. Group
 
 ## Workflows
 
-Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts are appended to new generations, rerolls, and hires jobs in that group. Both photos and original images sent to the group omit prompt metadata.
+Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts come first in their respective positive or negative inputs for new generations, rerolls, hires, and tuned images in that group. Both photos and original images sent to the group omit prompt metadata.
 
-Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. Any forced negative prompt configured in the private chat is appended separately.
+Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. The forced negative prompt configured in the private chat comes before the effective negative prompt.
 
 On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.
 
