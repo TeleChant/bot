@@ -1,0 +1,505 @@
+import asyncio
+import json
+import os
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+from urllib.parse import parse_qs
+from unittest.mock import patch
+
+import httpx
+from PIL import Image
+
+import bot
+import telegram_api
+from telegram_ptb import PtbTransport
+from topic_sessions import TopicSession, TopicSessions
+
+API = "https://api.telegram.org/botTEST"
+
+
+def response(result):
+    return httpx.Response(200, json={"ok": True, "result": result})
+
+
+def form(request):
+    return parse_qs(request.content.decode(), keep_blank_values=True)
+
+
+def transport(api_handler, poll_handler=None):
+    if poll_handler is None:
+
+        def poll_handler(request):
+            raise AssertionError("Unexpected request to the polling pool")
+
+    return PtbTransport(
+        api_options={"transport": httpx.MockTransport(api_handler)},
+        poll_options={"transport": httpx.MockTransport(poll_handler)},
+    )
+
+
+class PtbTransportTest(unittest.TestCase):
+    def test_poll_and_worker_requests_use_separate_pools_on_one_loop(self):
+        seen = []
+        entered = threading.Event()
+
+        async def poll(request):
+            nonlocal release
+            release = asyncio.Event()
+            seen.append(("poll", asyncio.get_running_loop(), request.url.path))
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=5)
+            return response([])
+
+        async def send(request):
+            seen.append(("api", asyncio.get_running_loop(), request.url.path))
+            release.set()
+            return response({"message_id": 4})
+
+        release = None
+        with transport(send, poll) as client, ThreadPoolExecutor(1) as worker:
+            pending = worker.submit(
+                client.request, API, "getUpdates", {"offset": 2}, 35
+            )
+            self.assertTrue(entered.wait(5))
+            result = client.request(API, "sendMessage", {"text": "test"}, 3)
+            self.assertEqual(result["result"]["message_id"], 4)
+            self.assertEqual(pending.result(5)["result"], [])
+            loop = client.loop
+            self.assertEqual(
+                seen,
+                [
+                    ("poll", loop, "/botTEST/getUpdates"),
+                    ("api", loop, "/botTEST/sendMessage"),
+                ],
+            )
+        self.assertTrue(loop.is_closed())
+
+    def test_form_markup_scopes_multipart_and_download(self):
+        trace = []
+
+        def receive(request):
+            method = request.url.path.rsplit("/", 1)[-1]
+            if method == "photo.png":
+                self.assertEqual(request.url.path, "/file/botTEST/photos/photo.png")
+                self.assertEqual(request.method, "GET")
+                return httpx.Response(200, content=b"image")
+            if method == "getFile":
+                self.assertEqual(form(request), {"file_id": ["opaque"]})
+                return response({"file_path": "photos/photo.png"})
+            if method == "sendDocument":
+                data = BytesParser(policy=policy.default).parsebytes(
+                    b"Content-Type: "
+                    + request.headers["Content-Type"].encode()
+                    + b"\r\nMIME-Version: 1.0\r\n\r\n"
+                    + request.content
+                )
+                parts = {
+                    part.get_param("name", header="content-disposition"): part
+                    for part in data.iter_parts()
+                }
+                self.assertEqual(parts["document"].get_filename(), "測試.png")
+                self.assertEqual(parts["document"].get_payload(decode=True), b"PNG")
+                self.assertEqual(
+                    parts["document"].get_content_type(), "application/octet-stream"
+                )
+                self.assertEqual(
+                    json.loads(parts["reply_parameters"].get_payload()),
+                    {"message_id": 9},
+                )
+                self.assertEqual(parts["message_thread_id"].get_payload(), "40")
+            else:
+                trace.append(form(request))
+            return response({"message_id": 4})
+
+        with patch("telegram_ptb.PtbTransport", return_value=transport(receive)):
+            with telegram_api.telegram_transport("ptb"):
+                for fields in (
+                    {},
+                    {"message_thread_id": None},
+                    {"message_thread_id": 1},
+                    {"message_thread_id": 40},
+                ):
+                    telegram_api.request(
+                        API,
+                        "sendMessage",
+                        {
+                            "chat_id": -42,
+                            "text": "輸入 CFG",
+                            "reply_markup": telegram_api.force_reply(selective=True),
+                            "reply_parameters": {"message_id": 9},
+                            **fields,
+                        },
+                    )
+                telegram_api.request(
+                    API,
+                    "sendMessage",
+                    {
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [telegram_api.copy_button("複製", "123")]
+                            ]
+                        }
+                    },
+                )
+                telegram_api.upload(
+                    API,
+                    "sendDocument",
+                    {
+                        "chat_id": -42,
+                        "message_thread_id": 40,
+                        "reply_parameters": {"message_id": 9},
+                    },
+                    "document",
+                    "測試.png",
+                    b"PNG",
+                )
+                self.assertEqual(telegram_api.download(API, "opaque"), b"image")
+        self.assertEqual(
+            [item.get("message_thread_id") for item in trace[:4]],
+            [None, ["null"], ["1"], ["40"]],
+        )
+        self.assertEqual(trace[0]["text"], ["輸入 CFG"])
+        self.assertEqual(trace[0]["chat_id"], ["-42"])
+        self.assertEqual(json.loads(trace[0]["reply_parameters"][0]), {"message_id": 9})
+        self.assertEqual(
+            json.loads(trace[0]["reply_markup"][0]),
+            {
+                "force_reply": True,
+                "selective": True,
+            },
+        )
+        self.assertEqual(
+            json.loads(trace[-1]["reply_markup"][0]),
+            {
+                "inline_keyboard": [[{"text": "複製", "copy_text": {"text": "123"}}]],
+            },
+        )
+
+    def test_upload_retries_confirmed_rate_limit_and_never_replays_unknown_delivery(
+        self,
+    ):
+        for failure in ("429", "502", "disconnect", "broken response", "redirect"):
+            with self.subTest(failure=failure):
+                requests = []
+
+                def receive(request):
+                    requests.append(request.url.path)
+                    if len(requests) > 1:
+                        return response(True)
+                    if failure == "429":
+                        return httpx.Response(
+                            429, json={"parameters": {"retry_after": 9}}
+                        )
+                    if failure == "502":
+                        return httpx.Response(502, text="gateway")
+                    if failure == "disconnect":
+                        raise httpx.ReadError(f"failed after send: {request.url}")
+                    if failure == "redirect":
+                        return httpx.Response(
+                            307, headers={"Location": str(request.url)}
+                        )
+                    return httpx.Response(200, content=b"{")
+
+                with (
+                    patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+                    telegram_api.telegram_transport("ptb"),
+                    patch.object(telegram_api.time, "sleep") as sleep,
+                    patch.object(telegram_api, "urlopen") as urllib,
+                ):
+                    args = (
+                        API,
+                        "sendPhoto",
+                        {"chat_id": -42},
+                        "photo",
+                        "image.jpg",
+                        b"JPEG",
+                    )
+                    if failure == "429":
+                        self.assertTrue(telegram_api.upload(*args)["result"])
+                        sleep.assert_called_once_with(9)
+                        self.assertEqual(len(requests), 2)
+                    else:
+                        with self.assertRaises(OSError) as raised:
+                            telegram_api.upload(*args)
+                        self.assertNotIn("botTEST", str(raised.exception))
+                        sleep.assert_not_called()
+                        self.assertEqual(len(requests), 1)
+                        self.assertTrue(
+                            telegram_api.delivery_uncertain(raised.exception)
+                        )
+                    urllib.assert_not_called()
+
+    def test_uncertain_topic_return_is_not_sent_again(self):
+        for failure in ("502", "disconnect", "429"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                visits = []
+
+                def receive(request):
+                    method = request.url.path.rsplit("/", 1)[-1]
+                    visits.append(method)
+                    if method == "editMessageText":
+                        return httpx.Response(
+                            400, json={"description": "message to edit not found"}
+                        )
+                    if failure == "502":
+                        return httpx.Response(502)
+                    if failure == "429":
+                        return httpx.Response(
+                            429, json={"parameters": {"retry_after": 9}}
+                        )
+                    raise httpx.ReadTimeout("maybe sent")
+
+                with (
+                    patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+                    telegram_api.telegram_transport("ptb"),
+                    patch("topic_sessions.time.time", return_value=100),
+                ):
+                    scope = TopicSessions(
+                        API,
+                        -1000000000042,
+                        Path(tmp) / "sessions.json",
+                        telegram_api.request,
+                        lambda key: key,
+                    )
+                    session = TopicSession(40, 41, 5, None, state="returning", panel=8)
+                    scope.tick_session(session, 100)
+                    scope.tick_session(session, 101)
+                self.assertEqual(visits, ["editMessageText", "sendMessage"])
+                if failure == "429":
+                    self.assertEqual(session.return_retry, 109)
+                else:
+                    self.assertEqual(session.state, "closing")
+
+    def test_main_poll_ack_and_shutdown_use_the_same_transport(self):
+        trace = []
+        stop = None
+
+        def register(_signal, handler):
+            nonlocal stop
+            stop = handler
+
+        def dispatch(update, *_args):
+            trace.append(("dispatch", update["update_id"]))
+            stop()
+
+        def api(request):
+            if request.url.path.endswith("/getMe"):
+                return response({"username": "test_bot", "id": 42})
+            if request.url.path.endswith("/getWebhookInfo"):
+                return response({"url": ""})
+            self.assertTrue(
+                request.url.path.endswith(("setMyCommands", "deleteMyCommands"))
+            )
+            return response(True)
+
+        def poll(request):
+            fields = form(request)
+            trace.append(("poll", fields))
+            if len(trace) == 1:
+                return httpx.Response(429, json={"parameters": {"retry_after": 11}})
+            if fields["offset"] == ["0"]:
+                return response([{"update_id": 78}])
+            return response([])
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "TEST", "TELECOMFY_TELEGRAM_TRANSPORT": "ptb"},
+            ),
+            patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+            patch.object(bot, "DIRECTORY", Path(tmp)),
+            patch.object(bot, "comfy_configured", return_value=False),
+            patch.object(bot, "handle_update", side_effect=dispatch),
+            patch.object(bot.signal, "signal", register),
+            patch("telegram_ptb.PtbTransport", return_value=transport(api, poll)),
+            patch.object(telegram_api, "urlopen") as urllib,
+            patch.object(bot.time, "sleep") as sleep,
+            self.assertLogs(level="INFO") as logs,
+        ):
+            bot.main()
+        urllib.assert_not_called()
+        sleep.assert_called_once_with(11)
+        self.assertFalse(any("botTEST" in msg for msg in logs.output))
+        self.assertEqual(
+            trace,
+            [
+                (
+                    "poll",
+                    {
+                        "offset": ["0"],
+                        "timeout": ["25"],
+                        "allowed_updates": ['["message", "callback_query"]'],
+                    },
+                ),
+                (
+                    "poll",
+                    {
+                        "offset": ["0"],
+                        "timeout": ["25"],
+                        "allowed_updates": ['["message", "callback_query"]'],
+                    },
+                ),
+                ("dispatch", 78),
+                ("poll", {"offset": ["79"], "timeout": ["0"], "limit": ["1"]}),
+            ],
+        )
+
+    def test_shutdown_drains_both_file_callbacks_before_acknowledging(self):
+        for route in ("original", "negative"):
+            for gate in ("preparation", "rate limit", "502", "disconnect"):
+                with self.subTest(route=route, gate=gate):
+                    self.check_file_shutdown(route, gate)
+
+    def check_file_shutdown(self, route, gate):
+        blocked, draining, release, ack = (threading.Event() for _ in range(4))
+        original_dispatch = bot.handle_update
+        uploads = []
+        stop = None
+        callback = (
+            "original:shown.png"
+            if route == "original"
+            else f"t:{-42:x}:{40:x}:negative:show"
+        )
+
+        class Executor(ThreadPoolExecutor):
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                if self.is_transfer:
+                    draining.set()
+                super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+            def __init__(self, *args, **kwargs):
+                self.is_transfer = kwargs.get("thread_name_prefix") == "telegram-file"
+                super().__init__(*args, **kwargs)
+
+        def register(_signum, handler):
+            nonlocal stop
+            stop = handler
+
+        def pause():
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("File worker was not released")
+
+        def dispatch(*args):
+            result = original_dispatch(*args)
+            self.assertTrue(blocked.wait(5), "File callback did not reach the gate")
+            stop()
+            return result
+
+        handler_name = (
+            "reply_original" if route == "original" else "send_topic_negative_file"
+        )
+        original_send = getattr(bot.Bot, handler_name)
+
+        def prepare(group, *args):
+            if gate != "rate limit":
+                pause()
+            return original_send(group, *args)
+
+        def backoff(seconds):
+            self.assertEqual(seconds, 9)
+            pause()
+
+        def api(request):
+            method = request.url.path.rsplit("/", 1)[-1]
+            if method == "getMe":
+                return response({"username": "test_bot", "id": 42})
+            if method == "getWebhookInfo":
+                return response({"url": ""})
+            if method == "sendDocument":
+                uploads.append(request.content)
+                if gate == "rate limit" and len(uploads) == 1:
+                    return httpx.Response(429, json={"parameters": {"retry_after": 9}})
+                if gate == "502":
+                    return httpx.Response(502)
+                if gate == "disconnect":
+                    raise httpx.ReadError("Connection interrupted after sending")
+                return response({"message_id": 11})
+            return response(True)
+
+        def poll(request):
+            offset = form(request)["offset"]
+            if offset == ["0"]:
+                return response(
+                    [
+                        {
+                            "update_id": 8,
+                            "callback_query": {
+                                "id": "call",
+                                "from": {"id": 7},
+                                "data": callback,
+                                "message": {
+                                    "chat": {
+                                        "id": -42,
+                                        "type": "supergroup",
+                                        "is_forum": True,
+                                    },
+                                    "message_id": 9,
+                                    "message_thread_id": 40,
+                                    "reply_markup": {
+                                        "inline_keyboard": [
+                                            [{"callback_data": callback}]
+                                        ]
+                                    },
+                                },
+                            },
+                        }
+                    ]
+                )
+            self.assertEqual(offset, ["9"])
+            self.assertEqual(len(uploads), 2 if gate == "rate limit" else 1)
+            ack.set()
+            return response([])
+
+        client = transport(api, poll)
+
+        def verify_drain():
+            try:
+                self.assertTrue(draining.wait(5))
+                self.assertFalse(ack.is_set())
+                self.assertTrue(client.loop.is_running())
+            finally:
+                release.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "rooms.-42.json").write_text(
+                json.dumps({"initialized": True, "default_negative": "甲" * 4100}),
+                encoding="utf-8",
+            )
+            Image.new("RGB", (2, 2)).save(root / "shown.png")
+            with (
+                ThreadPoolExecutor(1) as coordinator,
+                patch.dict(
+                    os.environ,
+                    {
+                        "TELEGRAM_BOT_TOKEN": "TEST",
+                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
+                    },
+                ),
+                patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+                patch.object(bot, "DIRECTORY", root),
+                patch.object(bot, "OUTPUT", root),
+                patch.object(bot, "ThreadPoolExecutor", Executor),
+                patch.object(bot.Bot, handler_name, prepare),
+                patch.object(bot, "comfy_configured", return_value=False),
+                patch.object(bot, "handle_update", side_effect=dispatch),
+                patch.object(bot.signal, "signal", register),
+                patch("telegram_ptb.PtbTransport", return_value=client),
+                patch.object(bot.time, "sleep", side_effect=backoff) as sleep,
+                patch.object(telegram_api, "urlopen") as urllib,
+                self.assertLogs(level="INFO"),
+            ):
+                checked = coordinator.submit(verify_drain)
+                bot.main()
+                checked.result(5)
+            self.assertTrue(ack.is_set())
+            self.assertTrue(client.loop.is_closed())
+            urllib.assert_not_called()
+            self.assertEqual(sleep.call_count, int(gate == "rate limit"))

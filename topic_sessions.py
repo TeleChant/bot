@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 
-from telegram_api import telegram_error
+from telegram_api import delivery_uncertain, telegram_error
 
 START_WINDOW = 5 * 60
 IDLE_WINDOW = 5 * 60
@@ -390,11 +390,15 @@ class TopicSessions:
                 logging.warning(
                     "Temporary Topic %s failed (HTTP %s)", method, error.code
                 )
+                if method == "sendMessage" and delivery_uncertain(error):
+                    return None
                 return retry
         except SEND_ERRORS as error:
             logging.warning(
                 "Temporary Topic %s failed (%s)", method, type(error).__name__
             )
+            if method == "sendMessage" and delivery_uncertain(error):
+                return None
         return RETRY_DELAY
 
     def show_return(self, session):

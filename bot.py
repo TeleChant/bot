@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -54,6 +55,7 @@ from telegram_api import (
     strip_metadata,
     target,
     telegram_error,
+    telegram_transport,
     upload,
 )
 from telegram_setup import TelegramSetup
@@ -1250,7 +1252,7 @@ def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     tune_data = "tune:" + ":".join(map(str, output_ref or ()))
     if len(tune_data.encode()) > 64:
         tune_data = "tune:"
-    if reply.get("message_thread_id", 0) > 1:
+    if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
     return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
@@ -2498,7 +2500,9 @@ class TunePanels:
 
 
 class Bot:
-    def __init__(self, api, chat_id, idle, renderer, command_updates):
+    def __init__(
+        self, api, chat_id, idle, renderer, command_updates, *, transfers=None
+    ):
         self.api = api
         self.chat_id = chat_id
         self.idle = idle
@@ -2506,6 +2510,7 @@ class Bot:
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
+        self.transfers = transfers
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
@@ -3453,9 +3458,13 @@ class Bot:
         if len(negative) <= TELEGRAM_TEXT_LIMIT:
             telegram_request(self.api, "sendMessage", {**reply, "text": negative})
             return
-        threading.Thread(
-            target=self.send_topic_negative_file, args=(reply, negative), daemon=True
-        ).start()
+        self.transfer_file(self.send_topic_negative_file, reply, negative)
+
+    def transfer_file(self, send, *args):
+        if self.transfers is not None:
+            self.transfers.submit(send, *args)
+        else:
+            threading.Thread(target=send, args=args, daemon=True).start()
 
     def send_topic_negative_file(self, reply, negative):
         try:
@@ -4245,9 +4254,7 @@ class Bot:
             )
         elif action == "original":
             # 傳檔會重試等待，放到背景才不會卡住其他按鈕
-            threading.Thread(
-                target=self.reply_original, args=(reply, path), daemon=True
-            ).start()
+            self.transfer_file(self.reply_original, reply, path)
         else:
             graph, verified, tuned = load_graph_with_base(path)
             model, _ = self.upscale_selection(reply.get("message_thread_id"))
@@ -5042,11 +5049,28 @@ def main():
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
     api = f"https://api.telegram.org/bot{token}"
-    renderer = ThreadPoolExecutor(1)
+    mode = os.environ.get("TELECOMFY_TELEGRAM_TRANSPORT", "urllib")
+    with telegram_transport(mode):
+        with ExitStack() as workers:
+            offset = poll_bot(api, idle, workers, ptb=mode == "ptb")
+        if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
+            telegram_request(
+                api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
+            )
+        logging.info("Bot stopped")
+
+
+def poll_bot(api, idle, workers, *, ptb):
+    renderer = workers.enter_context(ThreadPoolExecutor(1))
+    transfers = (
+        workers.enter_context(ThreadPoolExecutor(4, thread_name_prefix="telegram-file"))
+        if ptb
+        else None
+    )
     command_updates = SimpleQueue()
 
     def create_group(chat_id):
-        return Bot(api, chat_id, idle, renderer, command_updates)
+        return Bot(api, chat_id, idle, renderer, command_updates, transfers=transfers)
 
     if ROOMS_FILE.exists():
         chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
@@ -5078,23 +5102,25 @@ def main():
     host_setup = TelegramSetup(
         api, telegram_request, activate, apply_setup_config, DIRECTORY, idle
     )
+    workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
+    command_worker = None
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())  # 重啟時先做完排隊的工作
+
+    def stop_commands():
+        stopping.set()
+        command_updates.put(None)
+        if ptb and command_worker is not None:
+            command_worker.join()
+
+    workers.callback(stop_commands)
     while True:
         if stopping.is_set():
             logging.info("Shutting down with %s jobs remaining", idle.pending())
-            command_updates.put(None)
-            renderer.shutdown(wait=True)
-            host_setup.executor.shutdown(wait=True)
-            if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
-                telegram_request(
-                    api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
-                )
-            logging.info("Bot stopped")
-            return
+            return offset
         try:
             if online:
                 for group in groups.values():
@@ -5126,11 +5152,12 @@ def main():
                 for group in groups.values():
                     group.refresh_commands()
                     host_setup.restore_completed_progress(group)
-                threading.Thread(
+                command_worker = threading.Thread(
                     target=run_command_updates,
                     args=(api, command_updates, stopping),
                     daemon=True,
-                ).start()
+                )
+                command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
             poll_timeout = min(
@@ -5168,8 +5195,12 @@ def main():
                 raise SystemExit(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
-            logging.warning("Telegram returned HTTP %s. Retrying shortly.", error.code)
-            time.sleep(5)
+            with error:
+                delay = telegram_error(error)[1] if ptb and error.code == 429 else 5
+            logging.warning(
+                "Telegram returned HTTP %s. Retrying in %s seconds.", error.code, delay
+            )
+            time.sleep(delay)
             continue
         except (OSError, HTTPException, ValueError) as error:
             logging.warning(
