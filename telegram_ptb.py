@@ -60,6 +60,7 @@ class PtbTransport:
         self.pending = set()
         self.lock = Lock()
         self.accepting = False
+        self.busy = {}  # How many requests use each client.
 
     def __enter__(self):
         self.loop = asyncio.new_event_loop()
@@ -96,6 +97,37 @@ class PtbTransport:
         except BaseException:
             await self.poll.shutdown()
             raise
+
+    async def exchange_shared(self, name, *args):
+        """Use a shared client, and replace it if it could not connect.
+
+        A failed TLS handshake through a proxy permanently occupies a pool slot in
+        httpcore, so an old client could end up with no slots at all.
+        """
+        client = getattr(self, name)
+        self.busy[client] = self.busy.get(client, 0) + 1
+        try:
+            return await self.exchange(client, *args)
+        except RequestNotSent:
+            if getattr(self, name) is client:
+                size, options = (
+                    (1, self.poll_options) if name == "poll" else (4, self.api_options)
+                )
+                fresh = self.new_client(size, options)
+                await fresh.initialize()
+                setattr(self, name, fresh)
+            raise
+        finally:
+            self.busy[client] -= 1
+            if not self.busy[client]:
+                del self.busy[client]
+                if getattr(self, name) is not client:
+                    try:
+                        await client.shutdown()
+                    except Exception as error:
+                        logging.warning(
+                            "Could not close a connection (%s)", type(error).__name__
+                        )
 
     async def close_clients(self):
         try:
@@ -171,11 +203,10 @@ class PtbTransport:
                 )
 
     def request(self, api, method, fields, timeout):
-        client = self.poll if method == "getUpdates" else self.api
         data = BotAPIData(fields) if fields is not None else None
         body = self.run(
-            self.exchange,
-            client,
+            self.exchange_shared,
+            "poll" if method == "getUpdates" else "api",
             f"{api}/{method}",
             "POST" if data is not None else "GET",
             data,
@@ -210,4 +241,4 @@ class PtbTransport:
         )
 
     def download(self, url):
-        return self.run(self.exchange, self.api, url, "GET", None, 60)
+        return self.run(self.exchange_shared, "api", url, "GET", None, 60)

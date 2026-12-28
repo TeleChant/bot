@@ -9,7 +9,7 @@ dependencies = [
     "comfy-cli>=1.33.0",
     "pillow>=10",
     "python-dotenv>=1",
-    "python-telegram-bot==22.8",
+    "python-telegram-bot[socks]==22.8",
 ]
 
 [dependency-groups]
