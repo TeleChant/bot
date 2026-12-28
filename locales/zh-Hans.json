@@ -176,7 +176,7 @@
   "output_group": "群组",
   "output_topic": "话题",
   "image_topic": "请将图片发送到 wd tagger 或你自己创建的话题。",
-  "tagger_disabled": "图片标签功能尚未启用。设置 COMFY_TAG_WORKFLOW 后即可使用。",
+  "tagger_disabled": "图片标签功能尚未启用。请在主机执行 setup_host.py --tagger，或放入自备的 tagger.local.json。",
   "image_prompt": "图片提示词",
   "no_tags": "（未找到标签）",
   "cli_timeout": "comfy CLI 超时，请查看 Bot 日志。",

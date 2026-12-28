@@ -30,7 +30,7 @@ uv run --locked --no-dev bot.py
 
 啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
 
-舊版的其他設定已不再有作用，例如 `COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL` 與 `TELECOMFY_SETUP_ADMINS`。啟動時，若 `workflow.local.json` 或 `tagger.local.json` 還不存在，TeleComfy 會從舊設定指定的檔案複製一份，並沿用原本記錄的模型，再列出可以刪除的設定。`.env` 不會被改寫。
+舊版的其他設定已不再有作用，例如 `COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL` 與 `TELECOMFY_SETUP_ADMINS`。新版第一次啟動時，會把你原本使用的工作流與模型寫進 `workflow.local.json` 和 `tagger.local.json`。已有內容不同的同名檔案會保留為 `workflow.old-1.local.json` 和 `tagger.old-1.local.json`。之後請直接修改新檔案。啟動記錄會列出可以刪除的設定，`.env` 不會被改寫。
 
 重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 
@@ -80,7 +80,7 @@ Bot 啟動時若還沒有主人，會在主機畫面印出 8 位驗證碼和連�
 
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。群組擁有者及管理員可從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA，再按**開機**。所有群組共用這份主機設定，手動開機及自動喚醒皆採用所選方案。已啟動的 ComfyUI 可直接使用。Bot 回覆的圖片會傳到 Telegram。
 
-一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。TeleComfy 會從執行中的 ComfyUI 得知輸入與輸出資料夾，未執行時則依這些參數判斷。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
+一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。TeleComfy 會使用執行中 ComfyUI 回報的輸入與輸出資料夾，ComfyUI 關閉時沿用。第一次回報前依這些參數判斷。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
 
 群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時使用工作流中的模型。放大倍率有獨立控制。
 

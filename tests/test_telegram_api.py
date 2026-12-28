@@ -45,11 +45,14 @@ class TelegramTransportTest(unittest.TestCase):
             )
         )
         requests = self.network(lambda _: next(answers))
-        with patch.object(
-            bot,
-            "urlopen",
-            return_value=io.BytesIO(b'{"queue_running": [], "queue_pending": []}'),
-        ) as comfy:
+        with (
+            patch.object(bot, "use_comfy_folders"),
+            patch.object(
+                bot,
+                "urlopen",
+                return_value=io.BytesIO(b'{"queue_running": [], "queue_pending": []}'),
+            ) as comfy,
+        ):
             self.assertEqual(telegram_api.request(API, "getMe")["result"], {"id": 1})
             self.assertEqual(telegram_api.download(API, "file-5"), b"file bytes")
             self.assertFalse(bot.comfy_queue())

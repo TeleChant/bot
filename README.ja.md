@@ -30,7 +30,7 @@ uv run --locked --no-dev bot.py
 
 起動前に `.env` に `TELEGRAM_BOT_TOKEN` を設定します。既存の ComfyUI や Windows Portable を使う場合は `COMFYUI_DIR` を設定します。未設定なら新規インストール先は TeleComfy 内の `ComfyUI/` です。Telegram からホストへのインストールを実行できるのは [Bot のオーナー](#bot-のオーナー)だけで、実行するグループの管理者権限も必要です。初めてインストールする前にオーナーを登録してください。
 
-`COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL`、`TELECOMFY_SETUP_ADMINS` など、旧バージョンのほかの設定は無効になりました。起動時に `workflow.local.json` または `tagger.local.json` がなければ、以前の設定で指定されたファイルをコピーし、記録済みのモデルを引き継いで、削除できる設定を表示します。`.env` は変更しません。
+`COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL`、`TELECOMFY_SETUP_ADMINS` など、旧バージョンのほかの設定は無効になりました。新しいバージョンの初回起動時に、使用していたワークフローとモデルを `workflow.local.json` と `tagger.local.json` に書き込みます。同じ名前で内容の異なるファイルは `workflow.old-1.local.json` と `tagger.old-1.local.json` として残ります。以後はこれらのファイルを直接変更してください。削除できる設定は起動ログに表示されます。`.env` は変更しません。
 
 再起動するときは、稼働中の Bot を正常に停止し、終了を待ってから同じトークンで起動します。更新を処理してから確認するまでの間に Bot が異常終了すると、Telegram がその更新を再配信することがあります。
 
@@ -80,7 +80,7 @@ uv run --locked --no-dev bot.py
 
 TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。グループのオーナーと管理者は `/start` の **ComfyUI 起動プロファイル**で、自動、Apple Silicon の Mac、または Linux／Windows の AMD か NVIDIA を選び、起動ボタンを押せます。プロファイルはホスト全体に適用され、手動起動と自動起動で共通です。すでに稼働している ComfyUI はそのまま利用します。返信画像は Telegram に送信されます。
 
-通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。入力と出力のフォルダーは起動中の ComfyUI から取得し、停止中はこのオプションから判断します。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
+通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。入力と出力のフォルダーは、起動中の ComfyUI が報告したものを使い、停止中もそのまま使います。初めて報告を受けるまでは、このオプションから判断します。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
 
 グループ設定または `/topic_settings` の「拡大モデル」から、起動中の ComfyUI が認識するモデルを選べます。トピックはグループ設定を継承できます。両方が継承の場合はワークフローのモデルが適用されます。拡大倍率は別項目です。
 

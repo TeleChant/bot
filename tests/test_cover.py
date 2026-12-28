@@ -50,6 +50,7 @@ class CoverTest(unittest.TestCase):
             "render": self.render,
             "upload": self.upload,
             "comfy_queue": lambda: False,
+            "use_comfy_folders": lambda: None,
         }.items():
             stack.enter_context(patch.object(bot, name, value))
         requests = stack.enter_context(

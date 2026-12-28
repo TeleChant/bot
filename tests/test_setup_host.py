@@ -267,6 +267,9 @@ class HostSetupTest(unittest.TestCase):
             plan = setup_host.setup(self.args, root=self.project, preview=True)
             self.assertEqual(plan.items, ())
         download.assert_not_called()
+        kept = self.project / "workflow.old-1.local.json"
+        self.assertEqual(bot.load_workflow(kept), workflow)
+        self.assertFalse((self.project / "workflow.old-2.local.json").exists())
         # Everything else stays, such as an upscaler that the host chose.
         bot.set_widget(loader, "ckpt_name", intact)
         self.assertEqual(bot.load_workflow(self.workflow), workflow)
@@ -294,6 +297,21 @@ class HostSetupTest(unittest.TestCase):
             self.apply()
         self.assertEqual(self.workflow.read_text(), "{}")
         self.assertFalse(list(self.project.glob(".telecomfy-*")))
+        self.assertFalse(list(self.project.glob("workflow.old-*")))
+
+    @unittest.skipIf(os.name == "nt", "Needs links and permissions")
+    def test_links_and_read_only_files_are_respected(self):
+        real = self.root / "real.json"
+        real.write_text("{}")
+        self.workflow.symlink_to(real)
+        setup_host.replace_workflow(self.workflow, {"a": 1}, b"{}")
+        self.assertTrue(self.workflow.is_symlink())
+        self.assertEqual(json.loads(real.read_text()), {"a": 1})
+        real.chmod(0o400)
+        before = sorted(self.project.iterdir())
+        with self.assertRaisesRegex(setup_host.SetupError, "read-only"):
+            setup_host.replace_workflow(self.workflow, {}, real.read_bytes())
+        self.assertEqual(sorted(self.project.iterdir()), before)
 
     def test_removed_settings_do_not_change_what_setup_does(self):
         self.workspace.mkdir()

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
+FOLDERS = "comfy-folders.local.json"
 PROFILE_LABELS = {
     "auto": "launch_auto",
     "mac": "launch_mac",
@@ -63,6 +65,12 @@ class LaunchPlan:
         ]
 
 
+def configured_workspace(root, configured):
+    if not configured or configured == "/path/to/ComfyUI":
+        return root / "ComfyUI"
+    return workspace_path(Path(configured).expanduser().resolve())
+
+
 def workspace_path(path):
     if not (path / "main.py").is_file() and (path / "ComfyUI" / "main.py").is_file():
         return path / "ComfyUI"
@@ -87,6 +95,29 @@ def comfy_folders(workspace, args):
             (chosen.input_directory, "input"),
             (chosen.output_directory, "output"),
         )
+    )
+
+
+def known_folders(path, workspace, args):
+    """Return the folders that ComfyUI last reported for the same setup, or its own."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["for"] == [str(workspace), *args]:
+            return Path(saved["input"]), Path(saved["output"])
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return comfy_folders(workspace, args)
+
+
+def remember_folders(path, workspace, args, folders):
+    """Keep reported folders, because someone else can start ComfyUI with others."""
+    write_json(
+        path,
+        {
+            "for": [str(workspace), *args],
+            "input": str(folders[0]),
+            "output": str(folders[1]),
+        },
     )
 
 
@@ -119,7 +150,7 @@ def load_profile(path):
     return value
 
 
-def save_profile(path, value):
+def write_json(path, value):
     temp = None
     try:
         with NamedTemporaryFile(
@@ -131,6 +162,10 @@ def save_profile(path, value):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def save_profile(path, value):
+    write_json(path, value)
 
 
 def interpreter(workspace, system, env):

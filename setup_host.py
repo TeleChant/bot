@@ -474,6 +474,9 @@ def json_new(path, value):
 
 def json_replace(path, value, original):
     """Replace a file at once if nobody changed it since it was read."""
+    path = path.resolve()  # A link stays a link.
+    if not os.access(path, os.W_OK):
+        raise SetupError(f"{path.name} is read-only.")
     with NamedTemporaryFile(
         "w", dir=path.parent, prefix=".telecomfy-", delete=False, encoding="utf-8"
     ) as file:
@@ -488,6 +491,20 @@ def json_replace(path, value, original):
         finally:
             file.close()
             temp.unlink(missing_ok=True)
+
+
+def replace_workflow(path, value, original):
+    """Write a workflow and keep the previous file under another name."""
+    stem, number = path.name.removesuffix(".local.json"), 1
+    while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
+        number += 1
+    atomic_new(kept, lambda file: file.write(original))
+    try:
+        json_replace(path, value, original)
+    except Exception:
+        kept.unlink()
+        raise
+    return kept
 
 
 def install_tagger(root, assets, node, python, cwd, env, flags):
@@ -779,7 +796,11 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         )
     selected.append(
         f"Save first-image setup in {root}."
-        + (f" Write the models into {WORKFLOW}." if fills_workflow else "")
+        + (
+            f" Write the models into {WORKFLOW} and keep the old file."
+            if fills_workflow
+            else ""
+        )
     )
     updates = {
         "COMFYUI_DIR": (
@@ -845,7 +866,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     if original_workflow is None:
         json_new(workflow_file, workflow)
     elif fills_workflow:
-        json_replace(workflow_file, workflow, original_workflow)
+        replace_workflow(workflow_file, workflow, original_workflow)
     if progress is not None:
         progress("setup_configuring")
     write_env(config, original, updates)

@@ -33,17 +33,21 @@ from dotenv import load_dotenv
 from PIL import Image
 
 from comfy_launch import (
+    DEFAULT_ARGS,
+    FOLDERS,
     PROFILE_LABELS,
     LaunchError,
     comfy_folders,
+    configured_workspace,
     host_profiles,
     interpreter,
+    known_folders,
     launch_environment,
     load_profile,
     parse_launch_args,
+    remember_folders,
     save_profile,
     select_launch,
-    workspace_path,
 )
 from telegram_api import (
     button,
@@ -114,13 +118,7 @@ DIRECTORY = Path(__file__).resolve().parent
 load_dotenv(DIRECTORY / ".env")
 
 
-def comfy_workspace(configured):
-    if not configured or configured == "/path/to/ComfyUI":
-        return DIRECTORY / "ComfyUI"
-    return workspace_path(Path(configured).expanduser().resolve())
-
-
-COMFY_DIR = comfy_workspace(os.environ.get("COMFYUI_DIR"))
+COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
 WORKFLOW = DIRECTORY / "workflow.local.json"
 TAG_WORKFLOW = DIRECTORY / TAGGER_WORKFLOW
 ROOMS_FILE = DIRECTORY / "rooms.json"
@@ -132,10 +130,16 @@ if not COMFY_CLI.is_file():
 COMFY_HOST = "127.0.0.1"
 COMFY_PORT = "8188"
 TIMEOUT = 1800
-COMFY_ARGS = parse_launch_args(
-    os.environ.get("COMFY_LAUNCH_ARGS", "--listen 127.0.0.1 --preview-method auto")
+COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS))
+COMFY_FOLDERS = DIRECTORY / FOLDERS
+INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
+COMFY_RUNNING = False
+# Groups can still have a model that an older setup replaced (#73 removes this).
+OLD_CHECKPOINTS = (
+    CHECKPOINT_PLACEHOLDER,
+    os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT"),
 )
-INPUT, OUTPUT = comfy_folders(COMFY_DIR, COMFY_ARGS)
+OLD_REPLACEMENT = os.environ.get("COMFY_SETUP_CHECKPOINT")
 COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
 COMFY_DIRECT_PROCESS = None
 
@@ -223,7 +227,7 @@ def apply_setup_config(values, idle):
     global COMFY_DIR, COMFY_ARGS, CHECKPOINTS
 
     updated = (
-        comfy_workspace(str(values["COMFYUI_DIR"])),
+        configured_workspace(DIRECTORY, str(values["COMFYUI_DIR"])),
         (
             parse_launch_args(values["COMFY_LAUNCH_ARGS"])
             if "COMFY_LAUNCH_ARGS" in values
@@ -242,15 +246,23 @@ def apply_setup_config(values, idle):
 def use_comfy_folders():
     """Use the folders of the running ComfyUI. The Bot may not have started it."""
     global INPUT, OUTPUT
-    args = COMFY_ARGS
+    known = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
     try:
         info = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/system_stats", timeout=2)
-        running = info["system"]["argv"]
-        if isinstance(running, list) and all(isinstance(arg, str) for arg in running):
-            args = running[1:]
+        args = info["system"]["argv"]
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("Unexpected launch arguments")
+        folders = comfy_folders(COMFY_DIR, args[1:])
     except (HTTPException, OSError, KeyError, TypeError, ValueError):
-        pass
-    INPUT, OUTPUT = comfy_folders(COMFY_DIR, args)
+        folders = known
+    INPUT, OUTPUT = folders
+    if folders != known:
+        try:
+            remember_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, folders)
+        except OSError as error:
+            logging.warning(
+                "Could not save the ComfyUI folders (%s)", type(error).__name__
+            )
 
 
 def load_workflow(path=None):
@@ -480,11 +492,17 @@ def comfy(*args, timeout=120, progress=None, environment=None):
 
 def comfy_queue():
     """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
+    global COMFY_RUNNING
     try:
         queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
-        return bool(queue["queue_running"] or queue["queue_pending"])
+        busy = bool(queue["queue_running"] or queue["queue_pending"])
     except (HTTPException, OSError, KeyError, TypeError, ValueError):
+        COMFY_RUNNING = False
         return None
+    if not COMFY_RUNNING:
+        COMFY_RUNNING = True
+        use_comfy_folders()
+    return busy
 
 
 def post_comfy(path, fields):
@@ -547,7 +565,6 @@ def ensure_comfy():
     deadline = time.monotonic() + (300 if process is not None else 20)
     while True:
         if comfy_queue() is not None:
-            use_comfy_folders()
             return
         if process is not None and process.poll() is not None:
             raise ComfyError("boot_failed")
@@ -684,13 +701,18 @@ def history_result(prompt_id, history):
     }
 
 
-def run_workflow(workflow, progress):
+def start_comfy(progress):
+    """Start ComfyUI if needed. Only then are its folders certain."""
     progress.check()
-    progress.prompt_id = progress.process = None
     if comfy_queue() is None:
         progress.show(progress.tr("booting"))
     ensure_comfy()
     progress.check()
+
+
+def run_workflow(workflow, progress):
+    progress.prompt_id = progress.process = None
+    start_comfy(progress)
     progress.show(progress.tr("preparing"))
     models = upscale_names(workflow)
     if models:
@@ -1060,6 +1082,7 @@ def verify_tagger(threshold):
 def describe(data, threshold, progress):
     """Generate image tags using the optional WDTagger node."""
     path = None
+    start_comfy(progress)
     try:
         # ComfyUI opens the image in another process, including on Windows.
         with tempfile.NamedTemporaryFile(
@@ -1836,6 +1859,14 @@ def checkpoints():
             if path.suffix in (".safetensors", ".ckpt")
             and not path.name.startswith(".")
         )
+        # Extra model folders are unknown until ComfyUI runs.
+        try:
+            node = find_node(load_workflow(), "CheckpointLoaderSimple")
+            current = get_widget(node, "ckpt_name")
+        except (OSError, LookupError, TypeError, ValueError):
+            current = CHECKPOINT_PLACEHOLDER
+        if current not in (*names, CHECKPOINT_PLACEHOLDER):
+            names.append(current)
     return {f"{crc32(name.encode()):08x}": name for name in names}
 
 
@@ -3450,9 +3481,14 @@ class Bot:
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
         for widget, node_type in GENERATION_WIDGETS.items():
-            # A placeholder saved before the installation means the workflow's model.
-            if widget in settings and settings[widget] != CHECKPOINT_PLACEHOLDER:
-                set_widget(find_node(workflow, node_type), widget, settings[widget])
+            value = settings.get(widget)
+            if widget == "ckpt_name":
+                if value in OLD_CHECKPOINTS and OLD_REPLACEMENT:
+                    value = OLD_REPLACEMENT
+                elif value == CHECKPOINT_PLACEHOLDER:
+                    continue  # It was saved before the installation.
+            if widget in settings:
+                set_widget(find_node(workflow, node_type), widget, value)
         model, _ = self.upscale_selection(thread_id)
         apply_upscalers(workflow, model)
         switch = hires_node(workflow, HIRES_SWITCH)
@@ -5085,6 +5121,7 @@ class Bot:
         self, reply, workflow, progress, *, can_upscale=False, content_filter=None
     ):
         def work():
+            start_comfy(progress)
             place_images(workflow, self.output_folder(reply))
             paths = render(workflow, progress)
             if content_filter is not None:

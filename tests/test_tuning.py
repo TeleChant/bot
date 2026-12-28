@@ -60,6 +60,7 @@ class TuningTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(bot, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         workflow = filled_example(self.root)
         stack.enter_context(patch.object(bot, "WORKFLOW", workflow))

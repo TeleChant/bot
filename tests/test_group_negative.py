@@ -26,6 +26,7 @@ class GroupNegativeTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(bot, "start_comfy"))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
         self.template = self.root / "workflow.json"

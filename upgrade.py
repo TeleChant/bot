@@ -3,107 +3,137 @@
 import json
 from pathlib import Path
 
-from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, json_replace
+from comfy_launch import (
+    DEFAULT_ARGS,
+    FOLDERS,
+    comfy_folders,
+    configured_workspace,
+    parse_launch_args,
+    remember_folders,
+)
+from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, replace_workflow
 from workflow_defaults import (
     HIRES_UPSCALER,
-    UPSCALER_PLACEHOLDER,
     fill_models,
-    get_widget,
+    set_widget,
     upscale_loaders,
 )
 
-COPIED = {"COMFY_WORKFLOW": WORKFLOW, "COMFY_TAG_WORKFLOW": TAGGER_WORKFLOW}
 REMOVED = (
-    *COPIED,
+    "COMFY_WORKFLOW",
+    "COMFY_TAG_WORKFLOW",
     "COMFY_UPSCALE_MODEL",
     "COMFY_SETUP_BACKEND",
     "TELECOMFY_SETUP_ADMINS",
     "TELECOMFY_TELEGRAM_TRANSPORT",
-    "COMFY_SETUP_CHECKPOINT",
-    "COMFY_SETUP_MISSING_CHECKPOINT",
     "COMFY_SETUP_UPSCALER",
     "COMFY_INPUT_DIR",
     "COMFY_OUTPUT_DIR",
 )
-# Marks a workflow whose missing checkpoint was replaced, so it happens only once.
-REPLACED = "telecomfy_checkpoint_replaced"
+TAKEN = (
+    "COMFY_WORKFLOW",
+    "COMFY_TAG_WORKFLOW",
+    "COMFY_UPSCALE_MODEL",
+    "COMFY_SETUP_CHECKPOINT",
+    "COMFY_SETUP_UPSCALER",
+    "COMFY_INPUT_DIR",
+    "COMFY_OUTPUT_DIR",
+)
+# Its existence means that the old settings were taken over and never count again.
+DONE = "upgrade.local.json"
 
 
 def upgrade_settings(root, values):
-    """Copy old workflows and models once. Return messages without any values."""
+    """Write what the old version used into this version's files, once.
+
+    Return messages for the host. They contain no paths and no models.
+    """
     names = [name for name in REMOVED if name in values]
-    if not names:
-        return []
-    messages = [
-        f"These settings have no effect any more. You can delete them: {', '.join(names)}."
-    ]
-    for name, target in COPIED.items():
-        if values.get(name):
-            try:
-                messages += copy_workflow(
-                    name, Path(values[name]).expanduser(), root / target
-                )
-            except (OSError, ValueError) as error:
-                messages.append(
-                    f"Could not copy the file in {name} to {target} "
-                    f"({type(error).__name__})."
-                )
-    path = root / WORKFLOW
-    if path.is_file():
-        try:
-            messages += take_models(path, values)
-        except (OSError, LookupError, AttributeError, TypeError, ValueError) as error:
-            messages.append(
-                f"Could not check the models in {WORKFLOW} ({type(error).__name__})."
-            )
+    messages = []
+    if names:
+        messages.append(
+            "These settings have no effect any more. You can delete them: "
+            f"{', '.join(names)}."
+        )
+    if (root / DONE).exists():
+        return messages
+    undo, name = [], DONE
+    files = (
+        ("COMFY_WORKFLOW", root / WORKFLOW, take_models),
+        ("COMFY_TAG_WORKFLOW", root / TAGGER_WORKFLOW, None),
+    )
+    try:
+        for name, target, change in files if any(map(values.get, TAKEN)) else ():
+            source = Path(values[name]).expanduser() if values.get(name) else target
+            if source == target and not target.exists():
+                continue
+            workflow = read_canvas(source)
+            if change is not None:
+                change(workflow, values)
+            messages += replace(target, workflow, undo)
+        name = "COMFY_OUTPUT_DIR"
+        take_folders(root, values, undo)
+        json_new(root / DONE, {"version": 1})
+    except Exception as error:
+        for restore in reversed(undo):
+            restore()
+        messages.append(
+            f"Could not take over the old settings ({type(error).__name__}). Your files "
+            f"did not change. Check {name}, then restart to try again."
+        )
     return messages
 
 
-def copy_workflow(name, source, target):
-    if target.exists():
-        if source.is_file() and source.read_bytes() != target.read_bytes():
-            return [f"{name} is not used. TeleComfy uses {target.name} instead."]
-        return []
-    workflow = json.loads(source.read_text(encoding="utf-8"))
+def read_canvas(path):
+    workflow = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list):
         raise ValueError("Expected a canvas workflow")
-    json_new(target, workflow)
-    return [f"Copied the file in {name} to {target.name}, which is used from now on."]
+    return workflow
 
 
-def take_models(path, values):
-    original = path.read_bytes()
-    workflow = json.loads(original)
-    extra = workflow.get("extra") or {}
-    missing = values.get("COMFY_SETUP_MISSING_CHECKPOINT")
-    missing = (missing,) if missing and not extra.get(REPLACED) else ()
-    replaces = missing and missing[0] in checkpoint_names(workflow)
+def take_models(workflow, values):
     chosen = values.get("COMFY_UPSCALE_MODEL")
+    if chosen:  # It came before every model in the workflow.
+        for node in upscale_loaders(workflow, include_custom_outputs=True):
+            set_widget(node, "model_name", chosen)
+        if HIRES_UPSCALER in (workflow.get("extra") or {}):
+            workflow["extra"][HIRES_UPSCALER] = chosen
+    missing = values.get("COMFY_SETUP_MISSING_CHECKPOINT")
     fill_models(
         workflow,
         checkpoint=values.get("COMFY_SETUP_CHECKPOINT"),
-        missing=missing,
+        missing=(missing,) if missing else (),
         upscaler=chosen or values.get("COMFY_SETUP_UPSCALER"),
     )
-    if replaces and missing[0] not in checkpoint_names(workflow):
-        workflow["extra"] = {**(workflow.get("extra") or {}), REPLACED: True}
-    if workflow != json.loads(original):
-        json_replace(path, workflow, original)
-    used = {
-        get_widget(node, "model_name")
-        for node in upscale_loaders(workflow, include_custom_outputs=True)
-    } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER)}
-    if chosen and used - {chosen, UPSCALER_PLACEHOLDER}:
-        return [
-            f"COMFY_UPSCALE_MODEL is not used. {path.name} has another upscaler. "
-            "Choose the model in the group settings if you want to keep it."
+
+
+def take_folders(root, values, undo):
+    """Use these folders until ComfyUI runs and reports its own."""
+    named = [values.get(name) for name in ("COMFY_INPUT_DIR", "COMFY_OUTPUT_DIR")]
+    if any(named) and not (root / FOLDERS).exists():
+        workspace = configured_workspace(root, values.get("COMFYUI_DIR"))
+        args = parse_launch_args(values.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS) or "")
+        folders = [
+            Path(old).expanduser().resolve() if old else default
+            for old, default in zip(named, comfy_folders(workspace, args))
         ]
-    return []
+        remember_folders(root / FOLDERS, workspace, args, folders)
+        undo.append((root / FOLDERS).unlink)
 
 
-def checkpoint_names(workflow):
-    return [
-        get_widget(node, "ckpt_name")
-        for node in workflow["nodes"]
-        if node["type"] == "CheckpointLoaderSimple"
-    ]
+def replace(target, workflow, undo):
+    """Write a workflow and keep another one that has the same name."""
+    if not target.exists():
+        json_new(target, workflow)
+        undo.append(target.unlink)
+        return [f"Saved your workflow as {target.name}, which is used from now on."]
+    original = target.read_bytes()
+    try:
+        if json.loads(original) == workflow:
+            return []
+    except ValueError:
+        pass  # Keep a broken file as well.
+    kept = replace_workflow(target, workflow, original)
+    undo.append(kept.unlink)
+    undo.append(lambda: target.write_bytes(original))
+    return [f"Updated {target.name}. The previous file is now {kept.name}."]

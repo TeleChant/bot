@@ -176,7 +176,7 @@
   "output_group": "Group",
   "output_topic": "Topic",
   "image_topic": "Send images to wd tagger or to a topic you created.",
-  "tagger_disabled": "Image tagging is disabled. Set COMFY_TAG_WORKFLOW to enable it.",
+  "tagger_disabled": "Image tagging is not set up. Run setup_host.py --tagger on the host, or add your own tagger.local.json.",
   "image_prompt": "Image prompt",
   "no_tags": "(No tags found)",
   "cli_timeout": "comfy CLI timed out. Check the bot log.",

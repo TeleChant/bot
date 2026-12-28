@@ -176,7 +176,7 @@
   "output_group": "グループ",
   "output_topic": "トピック",
   "image_topic": "画像は wd tagger か自分で作ったトピックに送ってください。",
-  "tagger_disabled": "画像タグ付けは無効です。COMFY_TAG_WORKFLOW を設定すると有効になります。",
+  "tagger_disabled": "画像タグ付けは設定されていません。ホストで setup_host.py --tagger を実行するか、独自の tagger.local.json を用意してください。",
   "image_prompt": "画像のプロンプト",
   "no_tags": "（タグが見つかりませんでした）",
   "cli_timeout": "comfy CLI がタイムアウトしました。Bot のログを確認してください。",

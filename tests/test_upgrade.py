@@ -2,6 +2,9 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
+from functools import partial
+from itertools import product
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
@@ -9,14 +12,22 @@ from unittest.mock import Mock, patch
 import bot
 import comfy_launch
 import setup_host
+import upgrade
 from tests.workflows import EXAMPLES, filled_example
-from upgrade import REMOVED, upgrade_settings
+from upgrade import DONE, REMOVED, upgrade_settings
 from workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
     HIRES_UPSCALER,
     UPSCALER_PLACEHOLDER,
     fill_models,
     omit_example_hires,
+)
+
+# Everything that the upgrade writes goes through these.
+WRITERS = (
+    (upgrade, "json_new"),
+    (setup_host, "json_replace"),
+    (setup_host, "atomic_new"),
 )
 
 
@@ -46,15 +57,27 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual(named, {checkpoint, *upscalers})
         return checkpoint, *upscalers
 
-    def test_files_named_by_old_settings_are_copied_once(self):
+    def upgrade(self, **values):
+        """Return the messages of a first upgrade."""
+        (self.root / DONE).unlink(missing_ok=True)
+        return " ".join(upgrade_settings(self.root, values))
+
+    def local_files(self):
+        return {path.name: path.read_bytes() for path in self.root.iterdir()}
+
+    def old_files(self):
         old = self.root.parent / "mine.json"
         old_tagger = self.root.parent / "tagger.json"
         fill_models(self.example, checkpoint="a.safetensors", upscaler="a.pth")
         old.write_text(json.dumps(self.example))
         old_tagger.write_bytes((EXAMPLES / "image-to-text.json").read_bytes())
+        return old, old_tagger
+
+    def test_the_workflows_in_use_are_taken_over_once(self):
+        old, old_tagger = self.old_files()
         before = old.read_bytes(), old_tagger.read_bytes()
-        values = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(old_tagger)}
-        messages = " ".join(upgrade_settings(self.root, values))
+        names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(old_tagger)}
+        messages = self.upgrade(**names)
         self.assertIn("COMFY_WORKFLOW, COMFY_TAG_WORKFLOW", messages)
         self.assertNotIn(str(self.root.parent), messages)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
@@ -63,90 +86,180 @@ class UpgradeTest(unittest.TestCase):
         )
         self.assertEqual((old.read_bytes(), old_tagger.read_bytes()), before)
 
-        # Later edits stay, and the message says which file is used.
-        self.workflow.write_text(json.dumps({**self.example, "version": 9}))
-        edited = self.workflow.read_bytes()
-        messages = " ".join(upgrade_settings(self.root, values))
-        self.assertEqual(self.workflow.read_bytes(), edited)
-        self.assertIn("uses workflow.local.json instead", messages)
+        # Whatever the host does later stays, even deleting a file.
+        self.workflow.write_text("{}")
+        self.tagger.unlink()
+        done = self.local_files()
+        self.assertEqual(len(upgrade_settings(self.root, names)), 1)
+        self.assertEqual(self.local_files(), done)
 
-    def test_files_that_cannot_be_used_are_reported_and_not_copied(self):
-        broken = self.root.parent / "broken.json"
+    def test_other_files_with_the_same_name_are_kept(self):
+        old, old_tagger = self.old_files()
+        self.workflow.write_text('{"nodes": [], "mine": 1}')
+        self.tagger.write_text("broken")
+        taken = self.root / "workflow.old-1.local.json"
+        taken.write_text("earlier")
+        messages = self.upgrade(
+            COMFY_WORKFLOW=str(old), COMFY_TAG_WORKFLOW=str(old_tagger)
+        )
+        self.assertIn("workflow.old-2.local.json", messages)
+        files = self.local_files()
+        self.assertEqual(files["workflow.old-1.local.json"], b"earlier")
+        self.assertEqual(
+            files["workflow.old-2.local.json"], b'{"nodes": [], "mine": 1}'
+        )
+        self.assertEqual(files["tagger.old-1.local.json"], b"broken")
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+
+        # The same content needs no copy.
+        self.workflow.write_text(json.dumps(self.example, indent=9))
+        before = self.local_files()
+        self.upgrade(COMFY_WORKFLOW=str(old), COMFY_TAG_WORKFLOW=str(old_tagger))
+        self.assertEqual(self.local_files(), before)
+
+    def test_a_failure_changes_nothing_and_is_tried_again(self):
+        old, old_tagger = self.old_files()
+        self.workflow.write_text('{"nodes": [], "mine": 1}')
+        before = self.local_files()
+        names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(old_tagger)}
         for text in ("{", "[]", "{}", '{"nodes": 3}', None):
-            with self.subTest(text=text):
-                broken.unlink(missing_ok=True)
+            with self.subTest(tagger=text):
+                old_tagger.unlink(missing_ok=True)
                 if text is not None:
-                    broken.write_text(text)
-                messages = upgrade_settings(self.root, {"COMFY_WORKFLOW": str(broken)})
-                self.assertIn("Could not copy", messages[1])
-                self.assertFalse(self.workflow.exists())
+                    old_tagger.write_text(text)
+                messages = upgrade_settings(self.root, names)
+                self.assertIn("Could not take over", messages[-1])
+                self.assertIn("COMFY_TAG_WORKFLOW", messages[-1])
+                self.assertEqual(self.local_files(), before)
+        old_tagger.write_bytes((EXAMPLES / "image-to-text.json").read_bytes())
+        for module, name in WRITERS:
+            real = getattr(module, name)
+            for good_calls in (0, 1):
+                calls = []
 
-    def test_recorded_models_are_written_into_the_workflow(self):
+                def fail(*args):
+                    calls.append(args)
+                    if len(calls) > good_calls:
+                        raise OSError("disk full")
+                    return real(*args)
+
+                with (
+                    self.subTest(name=name, good_calls=good_calls),
+                    patch.object(module, name, fail),
+                ):
+                    upgrade_settings(self.root, names)
+                    if len(calls) > good_calls:
+                        self.assertEqual(self.local_files(), before)
+                    (self.root / DONE).unlink(missing_ok=True)
+                    for path in self.root.iterdir():
+                        path.unlink()
+                    for path, data in before.items():
+                        (self.root / path).write_bytes(data)
+        upgrade_settings(self.root, names)
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+
+    def test_an_interrupted_upgrade_loses_nothing(self):
+        """The process ends at any write, before or after it, without cleaning up."""
+        old, old_tagger = self.old_files()
+        names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(old_tagger)}
+        mine = {
+            "workflow.local.json": b'{"nodes": [], "mine": 1}',
+            "tagger.local.json": b'{"nodes": [], "mine": 2}',
+        }
+        for stop, after in product(range(6), (False, True)):
+            with self.subTest(stop=stop, after=after):
+                for path in self.root.iterdir():
+                    path.unlink()
+                for name, data in mine.items():
+                    (self.root / name).write_bytes(data)
+                count = iter(range(99))
+
+                def interrupted(real, *args):
+                    last = next(count) == stop
+                    if last and not after:
+                        raise KeyboardInterrupt
+                    real(*args)
+                    if last:
+                        raise KeyboardInterrupt
+
+                with ExitStack() as stack, self.assertRaises(KeyboardInterrupt):
+                    for module, name in WRITERS:
+                        call = partial(interrupted, getattr(module, name))
+                        stack.enter_context(patch.object(module, name, call))
+                    upgrade_settings(self.root, names)
+                for data in mine.values():
+                    self.assertIn(data, self.local_files().values())
+                upgrade_settings(self.root, names)
+                self.assertTrue((self.root / DONE).is_file())
+                self.assertEqual(bot.load_workflow(self.workflow), self.example)
+                self.assertEqual(
+                    bot.load_workflow(self.tagger), json.loads(old_tagger.read_bytes())
+                )
+                for data in mine.values():
+                    self.assertIn(data, self.local_files().values())
+
+    def test_the_models_in_use_are_written_into_the_workflow(self):
+        setup = {
+            "COMFY_SETUP_CHECKPOINT": "setup.safetensors",
+            "COMFY_SETUP_UPSCALER": "setup.pth",
+        }
+        gone = {"COMFY_SETUP_MISSING_CHECKPOINT": "gone.safetensors"}
+        chosen = {"COMFY_UPSCALE_MODEL": "chosen.pth"}
         for current, values, expected in (
             (
                 (CHECKPOINT_PLACEHOLDER, UPSCALER_PLACEHOLDER),
-                {
-                    "COMFY_SETUP_CHECKPOINT": "setup.safetensors",
-                    "COMFY_SETUP_UPSCALER": "setup.pth",
-                },
+                setup,
                 ("setup.safetensors", "setup.pth"),
             ),
             (
                 ("gone.safetensors", UPSCALER_PLACEHOLDER),
-                {
-                    "COMFY_SETUP_CHECKPOINT": "setup.safetensors",
-                    "COMFY_SETUP_MISSING_CHECKPOINT": "gone.safetensors",
-                    "COMFY_SETUP_UPSCALER": "setup.pth",
-                    "COMFY_UPSCALE_MODEL": "chosen.pth",
-                },
+                {**setup, **gone, **chosen},
                 ("setup.safetensors", "chosen.pth"),
             ),
             (
                 ("own.safetensors", "own.pth"),
-                {
-                    "COMFY_SETUP_CHECKPOINT": "setup.safetensors",
-                    "COMFY_SETUP_MISSING_CHECKPOINT": "",
-                    "COMFY_SETUP_UPSCALER": "setup.pth",
-                },
+                {**setup, "COMFY_SETUP_MISSING_CHECKPOINT": ""},
                 ("own.safetensors", "own.pth"),
             ),
+            # This setting came before the model in the workflow.
+            (
+                ("own.safetensors", "own.pth"),
+                {**setup, **gone, **chosen},
+                ("own.safetensors", "chosen.pth"),
+            ),
         ):
-            with self.subTest(current=current):
+            with self.subTest(current=current, values=values):
                 workflow = json.loads(json.dumps(self.example))
                 fill_models(workflow, checkpoint=current[0], upscaler=current[1])
                 self.workflow.write_text(json.dumps(workflow))
-                upgrade_settings(self.root, values)
+                self.upgrade(**values)
                 self.assertEqual(self.models(), expected)
-                done = self.workflow.read_bytes()
-                upgrade_settings(self.root, values)
-                self.assertEqual(self.workflow.read_bytes(), done)
 
-    def test_a_replaced_checkpoint_can_be_chosen_again(self):
-        """The old settings stay in the file, but only count once."""
-        fill_models(self.example, checkpoint="gone.safetensors", upscaler="a.pth")
-        self.workflow.write_text(json.dumps(self.example))
-        values = {
-            "COMFY_SETUP_CHECKPOINT": "setup.safetensors",
-            "COMFY_SETUP_MISSING_CHECKPOINT": "gone.safetensors",
-        }
-        upgrade_settings(self.root, values)
-        workflow = bot.load_workflow(self.workflow)
-        loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-        bot.set_widget(loader, "ckpt_name", "gone.safetensors")
-        self.workflow.write_text(json.dumps(workflow))
-        upgrade_settings(self.root, values)
-        self.assertEqual(self.models()[0], "gone.safetensors")
-
-    def test_another_upscaler_in_the_workflow_is_reported(self):
-        self.workflow.write_bytes(filled_example(self.root, "own.pth").read_bytes())
-        before = self.workflow.read_bytes()
-        [_, message] = upgrade_settings(self.root, {"COMFY_UPSCALE_MODEL": "x.pth"})
-        self.assertIn("another upscaler", message)
-        self.assertNotIn("x.pth", message)
-        self.assertEqual(self.workflow.read_bytes(), before)
-        self.assertEqual(
-            len(upgrade_settings(self.root, {"COMFY_UPSCALE_MODEL": "own.pth"})), 1
-        )
+    def test_groups_keep_a_model_that_an_older_setup_replaced(self):
+        self.workflow.write_bytes(filled_example(self.root).read_bytes())
+        with (
+            patch.object(bot, "WORKFLOW", self.workflow),
+            patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
+            patch.object(
+                bot, "OLD_CHECKPOINTS", (CHECKPOINT_PLACEHOLDER, "gone.safetensors")
+            ),
+            patch.object(bot, "OLD_REPLACEMENT", "setup.safetensors"),
+        ):
+            group = bot.Bot("", -101, None, None, SimpleQueue())
+            for saved, topic, expected in (
+                ("gone.safetensors", None, "setup.safetensors"),
+                (CHECKPOINT_PLACEHOLDER, None, "setup.safetensors"),
+                ("own.safetensors", None, "own.safetensors"),
+                ("own.safetensors", "gone.safetensors", "setup.safetensors"),
+                ("gone.safetensors", "topic.safetensors", "topic.safetensors"),
+            ):
+                with self.subTest(saved=saved, topic=topic):
+                    group.save_generation_settings(ckpt_name=saved)
+                    group.save_topic_settings(42, {"ckpt_name": topic} if topic else {})
+                    active = group.generation_workflow(42)
+                    loader = bot.find_node(active, "CheckpointLoaderSimple")
+                    self.assertEqual(bot.get_widget(loader, "ckpt_name"), expected)
+                    self.assertEqual(group.generation_settings["ckpt_name"], saved)
 
     def test_a_workflow_without_hires_keeps_the_upscaler_for_the_button(self):
         omit_example_hires(self.example)
@@ -172,8 +285,9 @@ class UpgradeTest(unittest.TestCase):
     def test_nothing_happens_without_old_settings(self):
         self.workflow.write_text(json.dumps(self.example))
         before = self.workflow.read_bytes()
-        self.assertEqual(upgrade_settings(self.root, {"COMFYUI_DIR": "/x"}), [])
+        self.assertEqual(self.upgrade(COMFYUI_DIR="/x"), "")
         self.assertEqual(self.workflow.read_bytes(), before)
+        self.assertTrue((self.root / DONE).is_file())
 
     def test_a_broken_workflow_does_not_stop_the_start(self):
         for text in ("{", "[]", '{"nodes": [], "links": []}', '{"nodes": [{}]}'):
@@ -182,8 +296,10 @@ class UpgradeTest(unittest.TestCase):
                 messages = upgrade_settings(
                     self.root, {"COMFY_SETUP_CHECKPOINT": "a.safetensors"}
                 )
-                self.assertIn("Could not check the models", messages[-1])
+                self.assertIn("Could not take over", messages[-1])
                 self.assertEqual(self.workflow.read_text(), text)
+                self.assertEqual(self.upgrade(COMFYUI_DIR="/x"), "")
+                (self.root / DONE).unlink()
 
     def test_the_bot_and_the_installer_both_upgrade_first(self):
         env = {"TELEGRAM_BOT_TOKEN": "x", "COMFY_IDLE_MINUTES": "no"}
@@ -245,37 +361,102 @@ class ComfyFolderTest(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(comfy_launch.comfy_folders(base, args), expected)
 
-    def test_a_running_comfyui_comes_before_the_bots_own_arguments(self):
-        own, running = self.root / "own", self.root / "running"
+    def use_folders(self, answer, args=()):
+        """Return the output and input folders after one look at ComfyUI."""
         with (
             patch.multiple(
                 bot,
                 COMFY_DIR=self.workspace,
-                COMFY_ARGS=["--output-directory", str(own)],
+                COMFY_ARGS=list(args),
+                COMFY_FOLDERS=self.root / "folders.json",
                 INPUT=None,
                 OUTPUT=None,
             ),
+            patch.object(bot, "request_json", side_effect=[answer]),
+        ):
+            bot.use_comfy_folders()
+            return bot.OUTPUT, bot.INPUT
+
+    def test_the_running_comfyui_decides_and_is_remembered(self):
+        own, running = self.root / "own", self.root / "running"
+        args = ["--output-directory", str(own)]
+        inputs = self.workspace / "input"
+        off = OSError("off")
+        report = {"system": {"argv": ["main.py", "--output-directory", str(running)]}}
+        for answer in (off, {"system": {}}, {"system": {"argv": "main.py"}}, {}):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.use_folders(answer, args), (own, inputs))
+        self.assertEqual(self.use_folders(report, args), (running, inputs))
+        # It stays after ComfyUI stops, but not for another configuration.
+        self.assertEqual(self.use_folders(off, args), (running, inputs))
+        self.assertEqual(self.use_folders(off), (self.workspace / "output", inputs))
+        default = {"system": {"argv": ["main.py"]}}
+        self.use_folders(default, args)
+        self.assertEqual(
+            self.use_folders(off, args), (self.workspace / "output", inputs)
+        )
+        (self.root / "folders.json").write_text("{")
+        self.assertEqual(self.use_folders(off, args), (own, inputs))
+        with (
+            patch.object(bot, "remember_folders", side_effect=PermissionError),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.assertEqual(self.use_folders(report, args), (running, inputs))
+
+    def test_the_folders_are_read_whenever_comfyui_appears(self):
+        idle = {"queue_running": [], "queue_pending": []}
+        with (
+            patch.object(bot, "COMFY_RUNNING", False),
+            patch.object(bot, "use_comfy_folders") as look,
             patch.object(bot, "request_json") as api,
         ):
-            for answer, expected in (
-                (
-                    {
-                        "system": {
-                            "argv": ["main.py", "--output-directory", str(running)]
-                        }
-                    },
-                    running,
-                ),
-                ({"system": {"argv": ["main.py"]}}, self.workspace / "output"),
-                ({"system": {}}, own),
-                ({"system": {"argv": "main.py"}}, own),
-                (OSError("off"), own),
+            for answer, looks in (
+                (OSError("off"), 0),
+                (idle, 1),
+                (idle, 1),
+                (OSError("off"), 1),
+                (idle, 2),
             ):
-                with self.subTest(answer=answer):
-                    api.side_effect = [answer]
-                    bot.use_comfy_folders()
-                    self.assertEqual(bot.OUTPUT, expected)
-                    self.assertEqual(bot.INPUT, self.workspace / "input")
+                api.side_effect = [answer]
+                bot.comfy_queue()
+                self.assertEqual(look.call_count, looks)
+
+    def test_jobs_start_comfyui_before_they_use_its_folders(self):
+        right, wrong, used = self.root / "right", self.root / "wrong", []
+        right.mkdir()
+
+        def start(_progress):
+            bot.INPUT = bot.OUTPUT = right
+
+        def tag(name, *_):
+            self.assertTrue((right / name).is_file())
+            return "cat"
+
+        group = bot.Bot("", -101, None, None, SimpleQueue())
+        with (
+            patch.multiple(bot, INPUT=wrong, OUTPUT=wrong),
+            patch.object(bot, "start_comfy", start),
+            patch.object(bot, "tag_image", tag),
+            patch.object(bot, "place_images"),
+            patch.object(bot, "render", side_effect=bot.Cancelled),
+            patch.object(bot.Bot, "output_folder", lambda *_: used.append(bot.OUTPUT)),
+        ):
+            self.assertEqual(bot.describe(b"x", 0.3, Mock()), "cat")
+            bot.OUTPUT = wrong
+            group.render_and_reply({}, {}, Mock())
+        self.assertEqual(used, [right])
+
+    def test_the_old_folders_are_used_until_comfyui_reports(self):
+        root = self.root / "TeleComfy"
+        root.mkdir()
+        old = {"COMFYUI_DIR": str(self.workspace), "COMFY_OUTPUT_DIR": str(self.root)}
+        upgrade_settings(root, old)
+        saved = comfy_launch.known_folders(
+            root / comfy_launch.FOLDERS,
+            self.workspace,
+            comfy_launch.parse_launch_args(comfy_launch.DEFAULT_ARGS),
+        )
+        self.assertEqual(saved, (self.workspace / "input", self.root))
 
     def test_old_folder_settings_have_no_effect(self):
         idle = Mock(pending=Mock(return_value=0))
@@ -283,6 +464,7 @@ class ComfyFolderTest(unittest.TestCase):
         names = ("COMFY_DIR", "COMFY_ARGS", "INPUT", "OUTPUT", "CHECKPOINTS")
         with (
             patch.multiple(bot, **{name: getattr(bot, name) for name in names}),
+            patch.object(bot, "COMFY_FOLDERS", self.root / "folders.json"),
             patch.dict(os.environ, env),
             patch.object(bot, "request_json", side_effect=OSError),
         ):
