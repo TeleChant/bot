@@ -924,6 +924,45 @@ class CoverTest(unittest.TestCase):
                 self.assertIs(self.covers.state(GROUP, photo), sent)
         self.groups[GROUP].generation_settings["spoiler"] = False
 
+    def test_a_press_just_before_an_edit_starts_is_handled_once(self):
+        """The task was already taken, but has not read what is wanted yet."""
+        for start, batch, failure in itertools.product(
+            (False, True), (False, True), (None, (400, "refused"))
+        ):
+            with self.subTest(start=start, batch=batch, failure=failure):
+                self.messages.clear()
+                self.edits.clear()
+                self.groups[GROUP].generation_settings["spoiler"] = start
+                job, progress = self.submit()
+                job.result(5)
+                photo = self.photos()[0]
+                real = self.covers.edit
+
+                def press(covered):
+                    if batch:
+                        self.press_batch(progress, covered)
+                    else:
+                        self.press_state(photo, covered)
+
+                def edit(changed):
+                    self.covers.edit = real
+                    press(not start)
+                    return real(changed)
+
+                self.covers.edit = edit
+                self.failures = [failure] if failure else []
+                press(start)
+                with self.assertLogs(level="WARNING"):
+                    logging.warning("Not every case logs a failure")
+                    self.drain()
+                shown = start if failure else not start
+                self.assertEqual(self.states(), [shown])
+                state = self.covers.state(GROUP, photo["message_id"])
+                self.assertIs(state, shown)
+                self.assertEqual(len(self.edits), 1)
+                self.assertEqual(len(self.notices()), int(failure is not None))
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
     def test_a_failed_press_does_not_grow_the_history(self):
         self.submit(count=2)[0].result(5)
         first, second = self.photos()

@@ -296,8 +296,11 @@ class CoverUpdates:
         return "done" if "message is not modified" in description else "refused"
 
     def edit(self, photo):
+        key = "photo", photo.group.chat_id, photo.message["message_id"]
         with self.changed:
             covered, order = photo.covered, photo.order
+            # This handles the newest press, so a task added just now has nothing to do.
+            self.tasks.pop(key, None)
         outcome = "done"
         try:
             self.request(
