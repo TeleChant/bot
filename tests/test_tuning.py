@@ -1312,6 +1312,37 @@ class TuningTest(unittest.TestCase):
         self.reply(self.source("@gone.png", native=False), "/tune")
         self.assertEqual(self.deliveries[-1]["text"], group.tr("image_missing"))
 
+    def test_tuning_opens_for_an_image_whose_model_is_missing(self):
+        workflow = graph()
+        workflow["4"]["inputs"]["ckpt_name"] = "gone.safetensors"
+        self.write_png("source.png", workflow)
+        self.button(self.source("source.png", ref=("12", 0, 1)), "tune:12:0:1")
+        panel = self.panels[-1]["message_id"]
+        self.assertIn("gone.safetensors", self.messages[panel]["text"])
+        self.press(panel, "menu:ckpt_name")
+        self.press(panel, "pick:ab123456")
+        self.assertIn("preferred.safetensors", self.messages[panel]["text"])
+        self.press(panel, "submit")
+        tuned = self.jobs.call_args.args[2]
+        self.assertEqual(tuned["4"]["inputs"]["ckpt_name"], "preferred.safetensors")
+        with patch.object(
+            bot, "online_checkpoints", return_value=["preferred.safetensors"]
+        ):
+            bot.use_available_models(tuned, Mock())
+
+    def test_tuning_uses_the_upscaler_of_the_current_settings(self):
+        workflow = bot.add_hires(graph(), self.root / "source.png", "gone.pth")
+        self.write_png("source.png", workflow)
+        group = self.groups[self.chat]
+        for setting, expected in ((None, "upscale.pth"), ("new.pth", "new.pth")):
+            with self.subTest(setting=setting):
+                if setting:
+                    group.save_generation_settings(upscale_model=setting)
+                self.button(self.source("source.png", ref=("12", 0, 1)), "tune:12:0:1")
+                self.press(self.panels[-1]["message_id"], "submit")
+                tuned = self.jobs.call_args.args[2]
+                self.assertEqual(bot.upscale_names(tuned), (expected,))
+
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())
         for source in (

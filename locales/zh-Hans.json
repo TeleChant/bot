@@ -264,6 +264,11 @@
   "upscale_inherit": "恢复继承",
   "upscale_catalog_offline": "请先启动 ComfyUI 读取可用模型。仍可恢复继承。",
   "upscale_catalog_empty": "ComfyUI 尚无可用的放大模型。请在主机安装后重新打开菜单。",
+  "model_replaced": "找不到模型 {old}，这次改用主机默认的 {new}。",
+  "upscaler_replaced": "找不到放大模型 {old}，这次改用主机默认的 {new}。",
+  "source_model_missing": "这张图用的模型 {model} 已不在 ComfyUI。可用“微调”改选其他模型。",
+  "host_model_missing": "找不到模型 {model}，主机默认的模型也不能用。请主机管理者在 ComfyUI 安装模型，或到设置改选其他模型。",
+  "host_upscaler_missing": "找不到放大模型 {model}，主机默认的放大模型也不能用。请主机管理者在 ComfyUI 安装模型，或到设置改选其他模型。",
   "upscale_model_missing": "ComfyUI 找不到当前生效的放大模型。请到设置重新选择可用模型或恢复继承。",
   "upscale_model_load_failed": "ComfyUI 无法加载放大模型。请到设置更换模型或恢复继承。",
   "upscale_model_choose": "请先在群组或话题设置选择放大模型，再进行重绘。"

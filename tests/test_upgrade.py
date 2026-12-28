@@ -13,7 +13,7 @@ import bot
 import comfy_launch
 import setup_host
 import upgrade
-from tests.workflows import EXAMPLES, filled_example
+from tests.workflows import EXAMPLES
 from upgrade import DONE, REMOVED, upgrade_settings
 from workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
@@ -571,32 +571,6 @@ class UpgradeTest(unittest.TestCase):
                 self.upgrade(**values)
                 self.assertEqual(self.models(), expected)
 
-    def test_groups_keep_a_model_that_an_older_setup_replaced(self):
-        self.workflow.write_bytes(filled_example(self.root).read_bytes())
-        with (
-            patch.object(bot, "WORKFLOW", self.workflow),
-            patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
-            patch.object(
-                bot, "OLD_CHECKPOINTS", (CHECKPOINT_PLACEHOLDER, "gone.safetensors")
-            ),
-            patch.object(bot, "OLD_REPLACEMENT", "setup.safetensors"),
-        ):
-            group = bot.Bot("", -101, None, None, SimpleQueue())
-            for saved, topic, expected in (
-                ("gone.safetensors", None, "setup.safetensors"),
-                (CHECKPOINT_PLACEHOLDER, None, "setup.safetensors"),
-                ("own.safetensors", None, "own.safetensors"),
-                ("own.safetensors", "gone.safetensors", "setup.safetensors"),
-                ("gone.safetensors", "topic.safetensors", "topic.safetensors"),
-            ):
-                with self.subTest(saved=saved, topic=topic):
-                    group.save_generation_settings(ckpt_name=saved)
-                    group.save_topic_settings(42, {"ckpt_name": topic} if topic else {})
-                    active = group.generation_workflow(42)
-                    loader = bot.find_node(active, "CheckpointLoaderSimple")
-                    self.assertEqual(bot.get_widget(loader, "ckpt_name"), expected)
-                    self.assertEqual(group.generation_settings["ckpt_name"], saved)
-
     def test_a_workflow_without_hires_keeps_the_upscaler_for_the_button(self):
         omit_example_hires(self.example)
         self.workflow.write_text(json.dumps(self.example))
@@ -617,6 +591,22 @@ class UpgradeTest(unittest.TestCase):
             image = {"1": {"class_type": "SaveImage", "inputs": {}}}
             group.queue_image_reply({}, image, Mock())
             self.assertTrue(queue.call_args.args[1].keywords["can_upscale"])
+
+    def test_every_removed_setting_is_listed(self):
+        names = {
+            "COMFY_WORKFLOW",
+            "COMFY_TAG_WORKFLOW",
+            "COMFY_UPSCALE_MODEL",
+            "COMFY_SETUP_BACKEND",
+            "TELECOMFY_SETUP_ADMINS",
+            "TELECOMFY_TELEGRAM_TRANSPORT",
+            "COMFY_SETUP_CHECKPOINT",
+            "COMFY_SETUP_MISSING_CHECKPOINT",
+            "COMFY_SETUP_UPSCALER",
+            "COMFY_INPUT_DIR",
+            "COMFY_OUTPUT_DIR",
+        }
+        self.assertEqual(set(REMOVED), names)
 
     def test_nothing_happens_without_old_settings(self):
         self.workflow.write_text(json.dumps(self.example))

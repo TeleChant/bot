@@ -263,14 +263,16 @@ class UpscaleModelsTest(unittest.TestCase):
         self.set_models()
         workflow = self.groups[-101].generation_workflow(40)
         self.available.remove("topic.pth")
+        self.available.remove("native-a.pth")  # The host's own model is gone too.
         with (
             patch.object(bot, "ensure_comfy"),
             patch.object(bot, "comfy_queue", return_value=False),
             patch.object(bot, "comfy") as cli,
-            self.assertRaisesRegex(bot.ComfyError, "upscale_model_missing"),
+            self.assertRaisesRegex(bot.ComfyError, "host_upscaler_missing"),
         ):
-            bot.run_workflow(workflow, Mock())
+            bot.run_workflow(workflow, Mock(tr=lambda key, **values: key))
         cli.assert_not_called()
+        self.available.append("native-a.pth")
         history = {
             "status": {
                 "status_str": "error",

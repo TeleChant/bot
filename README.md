@@ -84,6 +84,8 @@ On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`,
 
 Use **Upscale model** in the group settings or `/topic_settings` to choose from models recognized by the running ComfyUI. A topic can inherit its group default. With both set to inherit, the bot uses the model in the workflow. Upscale factor has its own control.
 
+If ComfyUI no longer has the checkpoint or upscaler that a group or topic uses, new images use the host's default model, and the progress message names both. The settings do not change, so the model is used again when it comes back. Rerolls and hires keep the source image's checkpoint. If it is missing, use **Tune** to choose another one. They use the upscaler from the current settings. If that one is missing, choose another in the settings.
+
 ### Image folders
 
 Images are saved in ComfyUI's output folder, with one folder for each topic:
