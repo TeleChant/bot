@@ -12,9 +12,15 @@ from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
-from comfy_cli.locking import file_lock
-
-from setup_host import HOST_LOCK, AssetVerificationError, SetupError, SetupPlan, setup
+from setup_host import (
+    HOST_LOCK,
+    AssetVerificationError,
+    SetupCliUnavailable,
+    SetupError,
+    SetupPlan,
+    file_lock,
+    setup,
+)
 from telegram_api import telegram_error
 from topic_sessions import positive_id
 
@@ -51,6 +57,10 @@ class ProgressUpdate:
 
 
 def host_setup(root, plan=None, authorize=None, progress=None):
+    from bot import COMFY_CLI
+
+    if not COMFY_CLI:
+        raise SetupCliUnavailable
     workspace = os.environ.get("COMFYUI_DIR")
     args = Namespace(
         workspace=(
@@ -383,6 +393,8 @@ class TelegramSetup:
             logging.warning("Host setup failed (%s)", detail)
             if isinstance(error, SetupDenied):
                 reason = "setup_denied"
+            elif isinstance(error, SetupCliUnavailable):
+                reason = "setup_needs_cli"
             elif isinstance(error, HostSetupBusy):
                 reason = "setup_failed_busy"
             elif isinstance(error, AssetVerificationError):

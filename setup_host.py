@@ -15,7 +15,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
 
-from comfy_cli.locking import file_lock
 from dotenv import dotenv_values, set_key
 
 from comfy_launch import (
@@ -151,6 +150,21 @@ class SetupError(RuntimeError):
 
 class AssetVerificationError(SetupError):
     pass
+
+
+class SetupCliUnavailable(SetupError):
+    def __init__(self):
+        super().__init__(
+            "Install comfy-cli in the Bot environment with `uv sync --locked`."
+        )
+
+
+def file_lock(*args, **kwargs):
+    try:
+        from comfy_cli.locking import file_lock as acquire
+    except ImportError:
+        raise SetupCliUnavailable from None
+    return acquire(*args, **kwargs)
 
 
 def atomic_new(target, write):
