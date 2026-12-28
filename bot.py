@@ -1717,13 +1717,15 @@ def send_photo(
 
 def output_file(name):
     path = (OUTPUT / name).resolve()
-    if not path.is_relative_to(OUTPUT):
+    if place := split_output(name):
+        if path == OUTPUT / name and path.is_file():
+            return path
+        # The host can rename a folder, as long as its number stays.
+        return find_image(OUTPUT, *place)
+    if not path.is_relative_to(OUTPUT) or not path.is_file():
         return None
-    if path.is_file():
-        return path
-    # The host can rename a folder, as long as its number stays.
-    place = split_output(name)
-    return find_image(OUTPUT, *place) if place else None
+    # An older image must not lead into a topic's folder through a link.
+    return None if split_output(path.relative_to(OUTPUT).as_posix()) else path
 
 
 def image_button_name(path):
@@ -1762,7 +1764,9 @@ def place_images(workflow, folder):
         image = inputs.get("image")
         if isinstance(image, str) and image.endswith(" [output]"):
             name = image.removesuffix(" [output]")
-            if split_output(name) and (path := output_file(name)) is not None:
+            if split_output(name):
+                if (path := output_file(name)) is None:
+                    raise ComfyError("image_missing")
                 inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
 
 
@@ -5493,6 +5497,7 @@ class Bot:
                             {**reply, "text": self.tr("settings_save_failed")},
                         )
                         return
+                    self.note_topic_name(message)
                     self.send_start_panel(message)
                     return
                 elif command == "/settings":

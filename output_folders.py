@@ -12,7 +12,7 @@ import posixpath
 import re
 import time
 import unicodedata
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 
 ROOT = "TeleComfy"
 GENERAL = 1
@@ -86,13 +86,15 @@ def has_links(output, name):
 
 def find_folders(parent, number):
     """Return the folders with this number."""
+    if not same_place(parent, parent.parent):
+        return []
     try:
         return sorted(
             path
             for path in parent.iterdir()
             if folder_number(path.name) == number
-            and path.is_dir()
             and same_place(path, parent)
+            and path.is_dir()
         )
     except (FileNotFoundError, NotADirectoryError):
         return []
@@ -123,13 +125,13 @@ def topic_folder(output, chat_id, thread_id, group_name, topic_name):
 def find_image(output, group, topic, rest):
     """Return the topic's image, or None if different images have this name."""
     found = []
-    if not same_place(output / ROOT, output):
+    if PurePath(rest).is_absolute() or PurePosixPath(rest).is_absolute():
         return None
     for parent in find_folders(output / ROOT, group):
         for folder in find_folders(parent, topic):
             path = folder / rest
             # Any link or ".." on the way makes these differ.
-            if path.is_file() and path.resolve() == folder.resolve() / rest:
+            if path.resolve() == folder.resolve() / rest and path.is_file():
                 found.append(path.resolve())
     # The host may have copied a folder. A changed name can also start a new count.
     if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):

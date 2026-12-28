@@ -416,11 +416,15 @@ class OutputFolderTest(unittest.TestCase):
         photo = self.prompt()
         self.prompt(thread=34)
         self.save(self.output / "secret.png")
+        outside = self.output.parent / "outside.png"
+        self.save(outside)
         group = self.groups[GROUP]
         for name in (
             "@../貓咪 (34)/TeleComfy_00001_.png",
             "@../../../secret.png",
-            "@/etc/hosts",
+            f"@{self.output / 'secret.png'}",
+            f"@{outside}",
+            "@C:/secret.png",
             "@",
             "@.",
             "../secret.png",
@@ -484,6 +488,111 @@ class OutputFolderTest(unittest.TestCase):
                 path.unlink()
                 moved.rename(path)
         self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+
+    def test_old_paths_and_sources_never_follow_links_to_another_topic(self):
+        self.prompt()
+        (name,) = self.tree()
+        cats = (self.output / name).parent
+        linked = cats.with_name("貓咪 (34)")
+        linked.symlink_to(cats, target_is_directory=True)
+        (self.output / "cats").symlink_to(cats, target_is_directory=True)
+        self.save(self.output / "plain" / "old.png")
+        (self.output / "link").symlink_to(self.output / "plain")
+        self.save(self.output / "root.png")
+        for path, found in (
+            (name, name),
+            (name.replace("(33)", "(34)"), None),
+            ("cats/TeleComfy_00001_.png", None),
+            ("root.png", "root.png"),
+            ("plain/old.png", "plain/old.png"),
+            ("link/old.png", "plain/old.png"),  # The host set this up earlier.
+            (name.replace("貓咪", "Renamed"), name),
+        ):
+            with self.subTest(path=path):
+                file = bot.output_file(path)
+                self.assertEqual(
+                    file and file.relative_to(self.output).as_posix(), found
+                )
+
+        graph = json.loads(json.dumps(GRAPH))
+        source = {"image": f"{name.replace('(33)', '(34)')} [output]"}
+        graph["20"] = node("LoadImage", **source)
+        with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
+            bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+
+        # A full path still works if two folders have the same number.
+        copy = cats.with_name("Copy (33)") / "TeleComfy_00001_.png"
+        self.save(copy)
+        for path in (self.output / name, copy):
+            found = bot.output_file(path.relative_to(self.output).as_posix())
+            self.assertEqual(found, path)
+
+    def test_links_are_refused_before_their_content_is_listed(self):
+        self.prompt()
+        (name,) = self.tree()
+        outside = self.output.parent / "away"
+        top = self.output / "TeleComfy"
+        top.rename(outside)
+        top.symlink_to(outside, target_is_directory=True)
+        listed, real = [], Path.iterdir
+
+        def iterdir(path):
+            listed.append(path)
+            return real(path)
+
+        with patch.object(Path, "iterdir", iterdir):
+            self.groups[GROUP].output_folder({"message_thread_id": 33})
+            self.assertIsNone(bot.output_file(name))
+            photo = self.photos[0]
+            found = self.groups[GROUP].image_file(photo, "@TeleComfy_00001_.png")
+            self.assertIsNone(found)
+        self.assertEqual(listed, [])
+
+    def test_a_refused_folder_ends_the_job_with_a_notice(self):
+        group = self.groups[GROUP]
+        folder = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        folder.mkdir(parents=True)
+        outside = self.output.parent / "outside"
+        outside.mkdir()
+        (folder / "貓咪 (33)").symlink_to(outside, target_is_directory=True)
+        with patch.object(bot, "render") as render, self.assertRaises(AssertionError):
+            self.prompt()  # No photo arrives.
+        render.assert_not_called()
+        self.assertTrue(all(job.done() for job in self.idle.jobs))
+        shown = [fields["text"] for method, fields in self.sent if "text" in fields]
+        self.assertEqual(shown[-1], f"❌ {group.tr('output_link')}")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_the_first_start_message_names_its_topic(self):
+        chat = -1001234567899
+        message = {
+            "message_id": 5,
+            "date": 1,
+            "message_thread_id": 33,
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "from": {"id": ALICE},
+            "text": "/start",
+            "reply_to_message": {"forum_topic_created": {"name": "Birds"}},
+        }
+        TITLES[chat] = "New"
+        self.addCleanup(TITLES.pop, chat)
+        status = {"result": {"status": "administrator"}}
+        real = self.request
+
+        def request(url, fields=None, **kwargs):
+            if url.endswith("/getChatMember"):
+                return status
+            if url.endswith("/createForumTopic"):
+                self.next_id += 1
+                return {"result": {"message_thread_id": self.next_id}}
+            return real(url, fields, **kwargs)
+
+        bot.request_json.side_effect = request
+        self.dispatch({"message": message})
+        group = self.groups[chat]
+        self.assertTrue(group.initialized)
+        self.assertEqual(group.topic_names.get(33), "Birds")
+        self.assertEqual(self.open_group(chat).topic_names.get(33), "Birds")
 
     def example_text(self):
         return (self.example / "text-to-image-hires.json").read_text(encoding="utf-8")
