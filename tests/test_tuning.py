@@ -874,6 +874,52 @@ class TuningTest(unittest.TestCase):
                     with self.assertRaisesRegex(bot.ComfyError, f"filter_.*{error}"):
                         group.prepare_render(canvas)
 
+    def test_filter_accepts_choices_that_complete_a_comment_mark(self):
+        from comfy_cli.workflow_to_api import process_dynamic_prompt
+
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_terms=["sunflower"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+        allowed = {
+            "red/{blue|}/green": {"red/blue/green", "red//green"},
+            "sign {http:/|https:/}/example.com": {
+                "sign http://example.com",
+                "sign https://example.com",
+            },
+            "cat {/|/}* dog": {"cat /* dog"},
+            "a{/}{/}{/}b": {"a///b"},
+        }
+        for hires in (False, True):
+            for source in ("typed", "forced", "tuned"):
+                for text, results in (*allowed.items(), ("{sun|sun}flower/{/}x", None)):
+                    with self.subTest(hires=hires, source=source, text=text):
+                        canvas = bot.load_workflow()
+                        control = bot.hires_node(canvas, bot.HIRES_SWITCH)
+                        bot.set_widget(control, "switch", hires)
+                        forced = source == "forced"
+                        group.forced_prompts = {"positive": text} if forced else {}
+                        bot.build_workflow(canvas, "end" if forced else text)
+                        if source == "tuned":
+                            for node in bot.prompt_nodes(canvas, "positive").values():
+                                bot.set_widget(node, "text", text)
+                        bot.apply_group_prompts(canvas, "", group.forced_layers())
+                        if results is None:
+                            with self.assertRaisesRegex(
+                                bot.ComfyError, "filter_prompt_blocked"
+                            ):
+                                group.prepare_render(canvas)
+                            continue
+                        group.prepare_render(canvas)
+                        end = ", end" if forced else ""
+                        for node in bot.prompt_nodes(canvas, "positive").values():
+                            fixed = bot.get_widget(node, "text")
+                            sent = {process_dynamic_prompt(fixed) for _ in range(20)}
+                            self.assertEqual(len(sent), 1)
+                            self.assertIn(sent.pop(), {r + end for r in results})
+
     def test_filter_reads_only_bot_text_in_a_separate_hires_prompt(self):
         group = self.groups[self.chat]
         group.save_generation_settings(

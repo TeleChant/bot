@@ -1284,6 +1284,9 @@ def settle_prompt(text):
 
     sent = process_dynamic_prompt(text)
     settled = re.sub(r"([{}|])", r"\\\1", sent)
+    # A chosen option can complete // or /*. A single choice keeps it from being read
+    # as a comment.
+    settled = re.sub(r"(?<=/)([/*])", r"{\1}", settled)
     if process_dynamic_prompt(settled) != sent:
         raise ValueError("Conversion would change the prompt again")
     return sent, settled
