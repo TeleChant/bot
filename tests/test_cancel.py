@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -29,7 +30,9 @@ class CancelTest(unittest.TestCase):
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        stack.enter_context(
+            patch.object(telegram_api, "_active_transport", FakeTransport(requests))
+        )
         self.groups, self.futures = {}, []
         for chat in (GROUP, OTHER):
             renderer = Mock()

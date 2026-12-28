@@ -16,6 +16,7 @@ from PIL import Image
 
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport
 
 
 class FilterReadinessTest(unittest.TestCase):
@@ -48,7 +49,11 @@ class FilterReadinessTest(unittest.TestCase):
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", self.requests))
+        stack.enter_context(
+            patch.object(
+                telegram_api, "_active_transport", FakeTransport(self.requests)
+            )
+        )
         self.group = self.load()
         self.other = self.load(self.other_chat)
         for group in (self.group, self.other):

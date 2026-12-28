@@ -14,6 +14,7 @@ from PIL import Image, PngImagePlugin
 import bot
 import covers as covers_module
 import telegram_api
+from tests.fake_telegram import FakeTransport
 import topic_sessions
 from tune_graph import MAX_SEED
 
@@ -75,7 +76,11 @@ class TuningTest(unittest.TestCase):
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", self.requests))
+        stack.enter_context(
+            patch.object(
+                telegram_api, "_active_transport", FakeTransport(self.requests)
+            )
+        )
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.now = stack.enter_context(
             patch.object(bot.time, "monotonic", return_value=5000)

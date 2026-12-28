@@ -30,7 +30,7 @@ uv run --locked --no-dev bot.py
 
 Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. The [bot owner](#bot-owner) can install host components from Telegram. To allow other users, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. The owner and each listed user also need administrator access in the requesting group.
 
-To try the PTB transport, set `TELECOMFY_TELEGRAM_TRANSPORT=ptb` in `.env`. To switch back, set it to `urllib` or remove it. Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
+Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
 Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, an authorized administrator can review the packages and download sizes and confirm background installation in General. The bot updates that progress message in place and removes it after activation. On failure, send `/start` again. Pick a language after activation, then create a topic and send a prompt.
 

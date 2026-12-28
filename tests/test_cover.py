@@ -18,6 +18,8 @@ from PIL import Image
 import bot
 import covers
 import telegram_api
+from telegram_ptb import ResponseError, TransportError
+from tests.fake_telegram import FakeTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -53,7 +55,9 @@ class CoverTest(unittest.TestCase):
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        stack.enter_context(
+            patch.object(telegram_api, "_active_transport", FakeTransport(requests))
+        )
         self.lock = threading.Lock()
         self.messages, self.next_id, self.edits, self.answers = {}, 100, [], []
         self.failures, self.on_send, self.on_edit = [], None, None
@@ -518,64 +522,47 @@ class CoverTest(unittest.TestCase):
 
     def test_an_upload_retry_uses_the_latest_choice(self):
         real_upload = telegram_api.upload
-        for transport in ("urllib", "ptb"):
-            with self.subTest(transport=transport):
-                self.messages.clear()
-                sent = []
+        sent = []
 
-                def attempt(fields):
-                    sent.append((fields.get("has_spoiler"), fields["reply_markup"]))
-                    if len(sent) == 1:
-                        raise self.error(API, 429, retry=9)
-                    return {
-                        "ok": True,
-                        "result": self.store(
-                            fields,
-                            photo=[{"file_id": "a"}],
-                            has_media_spoiler=bool(fields.get("has_spoiler")),
-                        ),
-                    }
+        def attempt(fields):
+            sent.append((fields.get("has_spoiler"), fields["reply_markup"]))
+            if len(sent) == 1:
+                raise self.error(API, 429, retry=9)
+            return {
+                "ok": True,
+                "result": self.store(
+                    fields,
+                    photo=[{"file_id": "a"}],
+                    has_media_spoiler=bool(fields.get("has_spoiler")),
+                ),
+            }
 
-                class Transport:
-                    @staticmethod
-                    def upload(api, method, fields, kind, filename, data):
-                        return attempt(fields)
+        class Transport:
+            @staticmethod
+            def upload(api, method, fields, kind, filename, data):
+                return attempt(fields)
 
-                def network(api, method, fields, *_):
-                    return fields
-
-                def open_url(fields, timeout):
-                    return io.BytesIO(json.dumps(attempt(fields)).encode())
-
-                self.render_gate.clear()
-                job, progress = self.submit()
-                with (
-                    patch.object(bot, "upload", real_upload),
-                    patch.object(
-                        telegram_api,
-                        "_active_transport",
-                        Transport if transport == "ptb" else None,
-                    ),
-                    patch.object(telegram_api, "multipart_request", network),
-                    patch.object(telegram_api, "urlopen", open_url),
-                    patch.object(
-                        telegram_api.time,
-                        "sleep",
-                        lambda _: self.press_batch(progress, True),
-                    ),
-                    patch.object(bot, "telegram_request", self.direct),
-                    self.assertLogs(level="WARNING"),
-                ):
-                    self.render_gate.set()
-                    job.result(5)
-                self.assertEqual([state for state, _ in sent], [None, True])
-                for state, markup in sent:
-                    button = markup["inline_keyboard"][-1][-1]["callback_data"]
-                    self.assertTrue(
-                        button.startswith("cover:off" if state else "cover:on")
-                    )
-                self.assertEqual(self.covered(), [True])
-                self.assertEqual(self.edits, [])
+        self.render_gate.clear()
+        job, progress = self.submit()
+        with (
+            patch.object(bot, "upload", real_upload),
+            patch.object(telegram_api, "_active_transport", Transport),
+            patch.object(
+                telegram_api.time,
+                "sleep",
+                lambda _: self.press_batch(progress, True),
+            ),
+            patch.object(bot, "telegram_request", self.direct),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.render_gate.set()
+            job.result(5)
+        self.assertEqual([state for state, _ in sent], [None, True])
+        for state, markup in sent:
+            button = markup["inline_keyboard"][-1][-1]["callback_data"]
+            self.assertTrue(button.startswith("cover:off" if state else "cover:on"))
+        self.assertEqual(self.covered(), [True])
+        self.assertEqual(self.edits, [])
 
     def direct(self, api, method, fields=None, **kwargs):
         return self.request(f"{api}/{method}", fields, **kwargs)
@@ -716,13 +703,20 @@ class CoverTest(unittest.TestCase):
         with patch.object(self.covers, "add_task"):
             self.press(photo["message_id"], message=photo)
 
-    def test_a_failure_notice_survives_server_errors(self):
-        for failures, sent in ((2, 1), (3, 0)):
-            with self.subTest(failures=failures), self.assertLogs(level="WARNING"):
+    def test_a_failure_notice_is_repeated_only_if_it_was_not_sent(self):
+        offline = telegram_api.RequestNotSent("offline")
+        server_error = ResponseError(API, 502, "", {}, io.BytesIO())
+        for errors, sent in (
+            ([offline] * 2, 1),
+            ([offline] * 3, 0),
+            ([TransportError("no answer")], 0),
+            ([server_error], 0),
+        ):
+            with self.subTest(errors=errors), self.assertLogs(level="WARNING"):
                 self.messages.clear()
                 self.submit()[0].result(5)
                 photo = self.photos()[0]["message_id"]
-                errors = [self.error(API, 502) for _ in range(failures)]
+                errors = list(errors)
                 send = bot.telegram_request
 
                 def broken(api, method, fields=None, **kwargs):

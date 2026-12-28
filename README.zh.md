@@ -30,7 +30,7 @@ uv run --locked --no-dev bot.py
 
 啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。[Bot 主人](#bot-主人)可在 Telegram 執行主機安裝。若要允許其他人，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。主人和名單中的使用者也必須是發起群組的管理員。
 
-若要試用 PTB 傳輸，在 `.env` 設定 `TELECOMFY_TELEGRAM_TRANSPORT=ptb`。切回預設時改為 `urllib` 或移除此設定。請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
+重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 
 在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，由獲授權的管理員在 Telegram 核對套件與下載大小後在 General 確認。安裝在背景執行，Bot 在 General 更新同一則進度，啟用後刪除。失敗時可再送出 `/start`。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 

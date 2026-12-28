@@ -4246,10 +4246,7 @@ class Bot:
         self.transfer_file(self.send_topic_negative_file, reply, negative)
 
     def transfer_file(self, send, *args):
-        if self.transfers is not None:
-            self.transfers.submit(send, *args)
-        else:
-            threading.Thread(target=send, args=args, daemon=True).start()
+        self.transfers.submit(send, *args)
 
     def send_topic_negative_file(self, reply, negative):
         try:
@@ -6052,10 +6049,13 @@ def main():
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
     api = f"https://api.telegram.org/bot{token}"
-    mode = os.environ.get("TELECOMFY_TELEGRAM_TRANSPORT", "urllib")
-    with telegram_transport(mode):
+    if "TELECOMFY_TELEGRAM_TRANSPORT" in os.environ:
+        logging.warning(
+            "TELECOMFY_TELEGRAM_TRANSPORT has no effect any more. You can delete it from .env."
+        )
+    with telegram_transport():
         with ExitStack() as workers:
-            offset = poll_bot(api, idle, workers, ptb=mode == "ptb")
+            offset = poll_bot(api, idle, workers)
         if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
             telegram_request(
                 api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -6063,14 +6063,12 @@ def main():
         logging.info("Bot stopped")
 
 
-def poll_bot(api, idle, workers, *, ptb):
+def poll_bot(api, idle, workers):
     # Leaves last, after the jobs that can still send photos.
     covers = workers.enter_context(CoverUpdates(telegram_request))
     renderer = workers.enter_context(ThreadPoolExecutor(1))
-    transfers = (
-        workers.enter_context(ThreadPoolExecutor(4, thread_name_prefix="telegram-file"))
-        if ptb
-        else None
+    transfers = workers.enter_context(
+        ThreadPoolExecutor(4, thread_name_prefix="telegram-file")
     )
     command_updates = SimpleQueue()
     shared_prompts = SharedPrompts(DIRECTORY / "forced-prompts.local.json")
@@ -6139,7 +6137,7 @@ def poll_bot(api, idle, workers, *, ptb):
     def stop_commands():
         stopping.set()
         command_updates.put(None)
-        if ptb and command_worker is not None:
+        if command_worker is not None:
             command_worker.join()
 
     workers.callback(stop_commands)
@@ -6224,7 +6222,7 @@ def poll_bot(api, idle, workers, *, ptb):
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
             with error:
-                delay = telegram_error(error)[1] if ptb and error.code == 429 else 5
+                delay = telegram_error(error)[1] if error.code == 429 else 5
             logging.warning(
                 "Telegram returned HTTP %s. Retrying in %s seconds.", error.code, delay
             )

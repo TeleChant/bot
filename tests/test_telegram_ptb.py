@@ -1,49 +1,35 @@
 import asyncio
-import io
 import json
+import logging
 import os
+import shutil
 import socket
+import ssl
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from queue import SimpleQueue
-from urllib.parse import parse_qs
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
 
 import bot
 import telegram_api
+from tests.fake_telegram import form, response, transport
 from telegram_ptb import PtbTransport, ResponseError, TransportError
 from topic_sessions import TopicSession, TopicSessions
 
 API = "https://api.telegram.org/botTEST"
-
-
-def response(result):
-    return httpx.Response(200, json={"ok": True, "result": result})
-
-
-def form(request):
-    return parse_qs(request.content.decode(), keep_blank_values=True)
-
-
-def transport(api_handler, poll_handler=None):
-    if poll_handler is None:
-
-        def poll_handler(request):
-            raise AssertionError("Unexpected request to the polling pool")
-
-    return PtbTransport(
-        api_options={"transport": httpx.MockTransport(api_handler)},
-        poll_options={"transport": httpx.MockTransport(poll_handler)},
-    )
+# For tests with real connections, which must never reach Telegram.
+LOCAL_API = "https://telegram.test/botTEST"
 
 
 class PtbTransportTest(unittest.TestCase):
@@ -121,7 +107,7 @@ class PtbTransportTest(unittest.TestCase):
             return response({"message_id": 4})
 
         with patch("telegram_ptb.PtbTransport", return_value=transport(receive)):
-            with telegram_api.telegram_transport("ptb"):
+            with telegram_api.telegram_transport():
                 for fields in (
                     {},
                     {"message_thread_id": None},
@@ -211,9 +197,8 @@ class PtbTransportTest(unittest.TestCase):
 
                 with (
                     patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-                    telegram_api.telegram_transport("ptb"),
+                    telegram_api.telegram_transport(),
                     patch.object(telegram_api.time, "sleep") as sleep,
-                    patch.object(telegram_api, "urlopen") as urllib,
                 ):
                     args = (
                         API,
@@ -236,7 +221,6 @@ class PtbTransportTest(unittest.TestCase):
                         self.assertTrue(
                             telegram_api.delivery_uncertain(raised.exception)
                         )
-                    urllib.assert_not_called()
 
     def attempt_upload(self, outcomes, method="sendPhoto", kind="photo"):
         """Play one outcome per request and return bodies, delays, and the result."""
@@ -253,7 +237,7 @@ class PtbTransportTest(unittest.TestCase):
 
         with (
             patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-            telegram_api.telegram_transport("ptb"),
+            telegram_api.telegram_transport(),
             patch.object(telegram_api.time, "sleep") as sleep,
         ):
             try:
@@ -344,7 +328,7 @@ class PtbTransportTest(unittest.TestCase):
                     client = PtbTransport(poll_options={"trust_env": False})
                     with (
                         patch("telegram_ptb.PtbTransport", return_value=client),
-                        telegram_api.telegram_transport("ptb"),
+                        telegram_api.telegram_transport(),
                         patch.object(telegram_api.time, "sleep") as sleep,
                         self.assertLogs(level="WARNING") as logs,
                     ):
@@ -377,6 +361,11 @@ class PtbTransportTest(unittest.TestCase):
             client.request(API, "sendMessage", {"text": "test"}, 3)
         self.assertEqual(len(requests), 1)
 
+    def enter(self, context):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        return stack.enter_context(context)
+
     @contextmanager
     def tcp_server(self, handle):
         """Serve connections until the test ends, without waiting on a missing client."""
@@ -384,23 +373,28 @@ class PtbTransportTest(unittest.TestCase):
             server.settimeout(0.05)
             stopped = threading.Event()
 
+            def answer(connection):
+                with connection:
+                    connection.settimeout(5)
+                    handle(connection)
+
             def serve():
                 while not stopped.is_set():
                     try:
                         connection, _ = server.accept()
                     except TimeoutError:
                         continue
-                    with connection:
-                        connection.settimeout(5)
-                        handle(connection)
+                    answers.append(worker.submit(answer, connection))
 
-            with ThreadPoolExecutor(1) as worker:
+            answers = []
+            with ThreadPoolExecutor(16) as worker:
                 served = worker.submit(serve)
                 try:
                     yield server.getsockname()[1]
                 finally:
                     stopped.set()
-            served.result()
+            for future in (served, *answers):
+                future.result()
 
     def test_real_connection_failures_are_recognized_as_not_sent(self):
         direct = {"trust_env": False}
@@ -440,12 +434,14 @@ class PtbTransportTest(unittest.TestCase):
             )
             with (
                 patch("telegram_ptb.PtbTransport", return_value=client),
-                telegram_api.telegram_transport("ptb"),
+                telegram_api.telegram_transport(),
                 patch.object(telegram_api.time, "sleep"),
                 self.assertLogs(level="WARNING"),
             ):
                 with self.assertRaises(telegram_api.RequestNotSent):
-                    telegram_api.upload(API, "sendPhoto", {}, "photo", "a.jpg", b"JPEG")
+                    telegram_api.upload(
+                        LOCAL_API, "sendPhoto", {}, "photo", "a.jpg", b"JPEG"
+                    )
                 self.assertEqual(seen, [b"CONNECT"] * 5)
                 for _ in range(5):
                     result = telegram_api.request(
@@ -454,8 +450,440 @@ class PtbTransportTest(unittest.TestCase):
                     self.assertEqual(result["result"], 11)
         self.assertEqual(seen[5:], [b"POST"] * 5)
 
+    def test_polling_and_messages_recover_after_failed_proxy_tunnels(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def proxy(connection):
+            with connection.makefile("rb") as stream:
+                line, length = stream.readline(), 0
+                while (header := stream.readline().strip()) != b"":
+                    if header.lower().startswith(b"content-length:"):
+                        length = int(header.split(b":")[1])
+                if line.startswith(b"CONNECT"):
+                    connection.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    stream.read(1)
+                    return
+                stream.read(length)
+                if b"/sendPhoto" in line:
+                    entered.set()
+                    release.wait(5)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        plain = "http://telegram.test/botTEST"
+        with self.tcp_server(proxy) as port, ThreadPoolExecutor(1) as worker:
+            options = {"trust_env": False, "proxy": f"http://127.0.0.1:{port}"}
+            transport = PtbTransport(api_options=options, poll_options=options)
+            pools, new_client = [], transport.new_client
+
+            def record(size, options):
+                pools.append(new_client(size, options))
+                return pools[-1]
+
+            transport.new_client = record
+            with transport as client:
+                slow = worker.submit(client.request, plain, "sendPhoto", {}, 5)
+                self.assertTrue(entered.wait(5))
+                for method in ("getUpdates", "sendMessage"):
+                    for _ in range(6):  # More than either pool has.
+                        with self.assertRaisesRegex(
+                            telegram_api.RequestNotSent, "ConnectError"
+                        ):
+                            client.request(LOCAL_API, method, {}, 3)
+                    result = client.request(plain, method, {}, 3)
+                    self.assertEqual(result["result"], 11)
+                # A request that already runs keeps its connection, even at shutdown.
+                self.assertFalse(slow.done())
+                threading.Timer(0.1, release.set).start()
+            self.assertEqual(slow.result(5)["result"], 11)
+        self.assertEqual(len(pools), 14)  # Two at the start and one per failure.
+        self.assertTrue(all(pool._client.is_closed for pool in pools))
+        self.assertEqual(client.busy, {})
+
+    def test_a_request_with_unknown_delivery_is_not_repeated(self):
+        for error in (
+            httpx.ReadError,
+            httpx.ReadTimeout,
+            httpx.WriteError,
+            ssl.SSLError,
+        ):
+            with self.subTest(error=error.__name__):
+                requests = []
+
+                def receive(request):
+                    requests.append(request)
+                    raise error("maybe sent")
+
+                with transport(receive) as client:
+                    pool = client.api
+                    with self.assertRaises(TransportError):
+                        client.request(API, "sendMessage", {"text": "x"}, 3)
+                    self.assertIs(client.api, pool)
+                self.assertEqual(len(requests), 1)
+
+    @contextmanager
+    def socks_proxy(self):
+        """Offer a SOCKS proxy in the environment. Its mode decides how it behaves."""
+        mode, seen = ["works"], []
+
+        def proxy(connection):
+            seen.append(connection.recv(100)[:1])
+            if mode[0] == "closes":
+                return
+            if mode[0] == "partial":
+                connection.sendall(b"\x05")
+                return
+            if mode[0] == "silent":
+                connection.recv(1)
+                return
+            connection.sendall(b"\x05\x00")
+            connection.recv(300)
+            if mode[0] == "refuses":
+                connection.sendall(b"\x05\x05\x00\x01" + bytes(6))
+                return
+            if mode[0] == "silent later":
+                connection.recv(1)
+                return
+            connection.sendall(b"\x05\x00\x00\x01" + bytes(6))
+            with connection.makefile("rb") as stream:
+                seen.append(stream.readline().split(b"/")[2].split()[0])
+                length = 0
+                while (line := stream.readline().strip()) != b"":
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                stream.read(length)
+            if mode[0] == "loses the answer":
+                return
+            if mode[0] == "slow":
+                time.sleep(0.6)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        clean = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        with self.tcp_server(proxy) as port:
+            clean["ALL_PROXY"] = f"socks5://127.0.0.1:{port}"
+            with (
+                patch.dict(os.environ, clean, clear=True),
+                patch("telegram_ptb.CONNECT_TIMEOUT", 0.3),
+            ):
+                yield mode, seen
+
+    def test_polling_and_messages_recover_after_failed_socks_handshakes(self):
+        url = "http://telegram.test/botTEST"
+        for failure in ("closes", "partial", "refuses", "silent", "silent later"):
+            for method in ("getUpdates", "sendMessage"):
+                with (
+                    self.subTest(failure=failure, method=method),
+                    self.socks_proxy() as (mode, seen),
+                    PtbTransport() as client,
+                ):
+                    mode[0] = failure
+                    for _ in range(2):
+                        with self.assertRaises(telegram_api.RequestNotSent):
+                            client.request(url, method, {}, 5)
+                    self.assertEqual(seen, [b"\x05"] * 2)
+                    mode[0] = "works"
+                    result = client.request(url, method, {}, 5)
+                    self.assertEqual(result["result"], 11)
+                    self.assertEqual(seen[2:], [b"\x05", method.encode()])
+
+    def test_shutdown_does_not_wait_for_a_silent_socks_proxy(self):
+        with self.socks_proxy() as (mode, seen), ThreadPoolExecutor(1) as worker:
+            mode[0] = "silent"
+            with PtbTransport() as client:
+                future = worker.submit(client.request, LOCAL_API, "getUpdates", {}, 35)
+                deadline = time.monotonic() + 5
+                while not seen and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(seen)
+                start = time.monotonic()
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertIsInstance(future.exception(5), telegram_api.RequestNotSent)
+
+    def test_requests_that_reached_telegram_through_socks_are_not_repeated(self):
+        with self.socks_proxy() as (mode, seen), PtbTransport() as client:
+            url, pool = "http://telegram.test/botTEST", client.api
+            mode[0] = "loses the answer"
+            with self.assertRaises(TransportError):
+                client.request(url, "sendMessage", {}, 5)
+            # The limit is only for the handshake, not for a slow answer.
+            mode[0] = "slow"
+            result = client.request(url, "sendDocument", {}, 5)
+            self.assertEqual(result["result"], 11)
+            self.assertIs(client.api, pool)
+        self.assertEqual(seen, [b"\x05", b"sendMessage", b"\x05", b"sendDocument"])
+
+    def test_a_failed_renewal_keeps_the_first_error_and_leaves_nothing_open(self):
+        def refuse(request):
+            raise httpx.ConnectError("no route")
+
+        with transport(refuse) as client:
+            pool, new_client, created = client.api, client.new_client, []
+
+            def record(size, options):
+                created.append(new_client(size, options))
+                return created[-1]
+
+            client.new_client = record
+            with (
+                patch.object(
+                    type(pool), "initialize", AsyncMock(side_effect=RuntimeError)
+                ),
+                self.assertRaisesRegex(telegram_api.RequestNotSent, "ConnectError"),
+                self.assertLogs(level="WARNING"),
+            ):
+                client.request(API, "sendMessage", {}, 3)
+            self.assertIs(client.api, pool)
+            self.assertTrue(created[0]._client.is_closed)
+
+    def test_slow_requests_do_not_hold_up_another_message(self):
+        entered, release = threading.Semaphore(0), threading.Event()
+        self.addCleanup(release.set)
+
+        def server(connection):
+            with connection.makefile("rb") as stream:
+                line = stream.readline()
+                while stream.readline().strip():
+                    pass
+            if b"/slow" in line:
+                entered.release()
+                release.wait(5)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        direct = {"trust_env": False}
+        with (
+            self.tcp_server(server) as port,
+            PtbTransport(api_options=direct, poll_options=direct) as client,
+            ThreadPoolExecutor(8) as worker,
+        ):
+            url = f"http://127.0.0.1:{port}/botTEST"
+            slow = [
+                worker.submit(client.request, url, "slow", None, 5) for _ in range(8)
+            ]
+            for _ in slow:
+                self.assertTrue(entered.acquire(timeout=5))
+            result = client.request(url, "getChat", None, 5)
+            self.assertEqual(result["result"], 11)
+            release.set()
+            self.assertTrue(all(item.result(5) for item in slow))
+
+    @unittest.skipUnless(shutil.which("openssl"), "Needs openssl for a certificate")
+    def test_uploads_are_retried_after_a_failed_proxy_tunnel(self):
+        folder = Path(self.enter(tempfile.TemporaryDirectory()))
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"]
+            + ["-subj", "/CN=telegram.test"]
+            + ["-keyout", folder / "key.pem", "-out", folder / "cert.pem"],
+            check=True,
+            capture_output=True,
+        )
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+        mode, tunnels, uploads = [None], [], []
+
+        def proxy(connection):
+            with connection.makefile("rb", buffering=0) as stream:
+                while stream.readline().strip():
+                    pass
+            tunnels.append(mode[0])
+            failure = mode[0] if len(tunnels) == 1 else None
+            if failure in (b"502 Bad Gateway", b"407 Login"):
+                connection.sendall(
+                    b"HTTP/1.1 " + failure + b"\r\nContent-Length: 0\r\n\r\n"
+                )
+            if failure == "silent":
+                connection.recv(1)
+            if failure not in (None, "loses the answer"):
+                return
+            connection.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            with tls.wrap_socket(connection, server_side=True) as secure:
+                with secure.makefile("rb") as stream:
+                    length = 0
+                    while (line := stream.readline().strip()) != b"":
+                        if line.lower().startswith(b"content-length:"):
+                            length = int(line.split(b":")[1])
+                    uploads.append(stream.read(length))
+                if failure is None:
+                    secure.sendall(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                        b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+                    )
+
+        with self.tcp_server(proxy) as port:
+            options = {
+                "trust_env": False,
+                "proxy": f"http://127.0.0.1:{port}",
+                "verify": False,
+            }
+            for failure in (
+                b"502 Bad Gateway",
+                b"407 Login",
+                "closes",
+                "silent",
+                "loses the answer",
+            ):
+                with self.subTest(failure=failure):
+                    mode[0] = failure
+                    tunnels.clear()
+                    uploads.clear()
+                    client = PtbTransport(api_options=options, poll_options=options)
+                    exchange = client.exchange
+                    client.exchange = lambda *args: exchange(*args[:-1], 0.5)
+                    lost = failure == "loses the answer"
+                    with (
+                        patch("telegram_ptb.PtbTransport", return_value=client),
+                        telegram_api.telegram_transport(),
+                        patch.object(telegram_api.time, "sleep"),
+                        self.assertRaises(TransportError) if lost else nullcontext(),
+                    ):
+                        telegram_api.upload(
+                            LOCAL_API, "sendPhoto", {}, "photo", "a", b"JPEG"
+                        )
+                    self.assertEqual(len(tunnels), 1 if lost else 2)
+                    self.assertEqual(len(uploads), 1)
+
+    def test_a_lost_answer_on_a_reused_connection_is_not_repeated(self):
+        requests = []
+
+        def server(connection):
+            with connection.makefile("rb") as stream:
+                for _ in range(2):
+                    requests.append(stream.readline())
+                    while stream.readline().strip():
+                        pass
+                    if len(requests) == 1:
+                        connection.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 26\r\n\r\n"
+                            b'{"ok": true, "result": 11}'
+                        )
+
+        direct = {"trust_env": False}
+        with (
+            self.tcp_server(server) as port,
+            PtbTransport(api_options=direct, poll_options=direct) as client,
+        ):
+            url = f"http://127.0.0.1:{port}/botTEST"
+            client.request(url, "getChat", None, 5)
+            with self.assertRaises(TransportError):
+                client.request(url, "getChat", None, 5)
+        self.assertEqual(len(requests), 2)
+
+    def test_a_silent_socks_proxy_respects_a_short_limit(self):
+        with self.socks_proxy() as (mode, seen), PtbTransport() as client:
+            mode[0] = "silent"
+            with patch("telegram_ptb.CONNECT_TIMEOUT", 30):
+                start = time.monotonic()
+                with self.assertRaises(telegram_api.RequestNotSent):
+                    client.request(LOCAL_API, "answerCallbackQuery", {}, 0.3)
+                self.assertLess(time.monotonic() - start, 3)
+            self.assertEqual(seen, [b"\x05"])
+
+    def test_proxy_passwords_stay_out_of_debug_logs(self):
+        with (
+            self.socks_proxy() as (mode, seen),
+            self.assertLogs(level="DEBUG") as logs,
+        ):
+            mode[0] = "closes"  # The login is logged as the handshake starts.
+            address = os.environ["ALL_PROXY"].replace("//", "//user:secret@")
+            os.environ["ALL_PROXY"] = address
+            logging.getLogger("telecomfy-test").debug("ready")
+            with (
+                PtbTransport() as client,
+                self.assertRaises(telegram_api.RequestNotSent),
+            ):
+                client.request(LOCAL_API, "getChat", {}, 5)
+        self.assertTrue(seen)
+        self.assertNotIn("secret", "".join(logs.output))
+
+    def test_each_transport_hides_secrets_until_it_ends(self):
+        loggers = [logging.getLogger(n) for n in ("httpx", "httpcore.socks")]
+        before = [list(logger.filters) for logger in loggers]
+        records = [
+            logging.makeLogRecord({"name": "httpx", "msg": f"POST {API}/getMe"}),
+            logging.makeLogRecord({"name": "httpcore.socks", "msg": "secret"}),
+        ]
+        with transport(lambda _: response(True)):
+            with transport(lambda _: response(True)):
+                pass
+            for logger, record in zip(loggers, records):
+                self.assertFalse(logger.filter(record))
+        self.assertEqual([logger.filters for logger in loggers], before)
+
+    def test_a_status_counts_as_an_answer_even_if_the_rest_is_lost(self):
+        """Each fault happens once. Later requests succeed."""
+        fault, requests = [None], []
+
+        def server(connection):
+            with connection.makefile("rb") as stream:
+                line, length = stream.readline(), 0
+                while (header := stream.readline().strip()) != b"":
+                    if header.lower().startswith(b"content-length:"):
+                        length = int(header.split(b":")[1])
+                stream.read(length)
+            requests.append(line)
+            connection.sendall(
+                fault[0]
+                if len(requests) == 1
+                else b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        def cut(code):
+            return b"HTTP/1.1 %d x\r\nContent-Length: 90\r\n\r\n{" % code
+
+        direct = {"trust_env": False}
+        with self.tcp_server(server) as port:
+            url = f"http://127.0.0.1:{port}/botTEST"
+            for answer, code, uncertain in (
+                (cut(401), 401, False),
+                (cut(403), 403, False),
+                (cut(409), 409, False),
+                (cut(429), 429, False),
+                (cut(502), 502, True),
+                (cut(200), None, True),
+                (b"HTTP/1.1 429 x\r\nContent-", None, True),
+                (b"", None, True),
+            ):
+                for upload in (False, True):
+                    with self.subTest(answer=answer, upload=upload):
+                        fault[0] = answer
+                        requests.clear()
+                        client = PtbTransport(api_options=direct, poll_options=direct)
+                        repeated = upload and code == 429
+                        expected = (
+                            nullcontext() if repeated else self.assertRaises(OSError)
+                        )
+                        with (
+                            patch("telegram_ptb.PtbTransport", return_value=client),
+                            telegram_api.telegram_transport(),
+                            patch.object(telegram_api.time, "sleep") as sleep,
+                            expected as raised,
+                        ):
+                            if upload:
+                                telegram_api.upload(
+                                    url, "sendPhoto", {}, "photo", "a", b"JPEG"
+                                )
+                            else:
+                                telegram_api.request(url, "sendMessage", {}, 5)
+                        self.assertEqual(len(requests), 2 if repeated else 1)
+                        if repeated:
+                            sleep.assert_called_once_with(30)
+                            continue
+                        sleep.assert_not_called()
+                        error = raised.exception
+                        self.assertEqual(getattr(error, "code", None), code)
+                        self.assertIs(telegram_api.delivery_uncertain(error), uncertain)
+
     def test_uncertain_topic_return_is_not_sent_again(self):
-        for failure in ("502", "disconnect", "429"):
+        for failure in ("502", "disconnect", "tls", "429"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 visits = []
 
@@ -472,11 +900,13 @@ class PtbTransportTest(unittest.TestCase):
                         return httpx.Response(
                             429, json={"parameters": {"retry_after": 9}}
                         )
+                    if failure == "tls":
+                        raise ssl.SSLError("bad record")
                     raise httpx.ReadTimeout("maybe sent")
 
                 with (
                     patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-                    telegram_api.telegram_transport("ptb"),
+                    telegram_api.telegram_transport(),
                     patch("topic_sessions.time.time", return_value=100),
                 ):
                     scope = TopicSessions(
@@ -494,6 +924,39 @@ class PtbTransportTest(unittest.TestCase):
                     self.assertEqual(session.return_retry, 109)
                 else:
                     self.assertEqual(session.state, "closing")
+
+    def test_a_topic_return_that_was_not_sent_is_sent_later(self):
+        links = []
+
+        def receive(request):
+            if request.url.path.endswith("/editMessageText"):
+                return httpx.Response(
+                    400, json={"description": "message to edit not found"}
+                )
+            links.append(request)
+            if len(links) == 1:
+                raise httpx.ConnectError("offline")
+            return response({"message_id": 9})
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+            telegram_api.telegram_transport(),
+            patch("topic_sessions.time.time", return_value=100),
+        ):
+            scope = TopicSessions(
+                API,
+                -1000000000042,
+                Path(tmp) / "sessions.json",
+                telegram_api.request,
+                lambda key: key,
+            )
+            session = TopicSession(40, 41, 5, None, state="returning", panel=8)
+            scope.tick_session(session, 100)
+            self.assertEqual((session.state, len(links)), ("returning", 1))
+            self.assertGreater(session.return_retry, 100)
+            scope.tick_session(session, session.return_retry)
+            self.assertEqual((session.state, len(links)), ("closing", 2))
 
     def test_main_poll_ack_and_shutdown_use_the_same_transport(self):
         trace = []
@@ -530,7 +993,7 @@ class PtbTransportTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(
                 os.environ,
-                {"TELEGRAM_BOT_TOKEN": "TEST", "TELECOMFY_TELEGRAM_TRANSPORT": "ptb"},
+                {"TELEGRAM_BOT_TOKEN": "TEST"},
             ),
             patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
             patch.object(bot, "DIRECTORY", Path(tmp)),
@@ -538,13 +1001,12 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
             patch("telegram_ptb.PtbTransport", return_value=transport(api, poll)),
-            patch.object(telegram_api, "urlopen") as urllib,
             patch.object(bot.time, "sleep") as sleep,
             self.assertLogs(level="INFO") as logs,
         ):
             bot.main()
-        urllib.assert_not_called()
         sleep.assert_called_once_with(11)
+        self.assertIsNone(telegram_api._active_transport)
         self.assertFalse(any("botTEST" in msg for msg in logs.output))
         self.assertEqual(
             trace,
@@ -702,10 +1164,7 @@ class PtbTransportTest(unittest.TestCase):
                 ThreadPoolExecutor(1) as coordinator,
                 patch.dict(
                     os.environ,
-                    {
-                        "TELEGRAM_BOT_TOKEN": "TEST",
-                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
-                    },
+                    {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
                 patch.object(bot, "DIRECTORY", root),
@@ -717,7 +1176,6 @@ class PtbTransportTest(unittest.TestCase):
                 patch.object(bot.signal, "signal", register),
                 patch("telegram_ptb.PtbTransport", return_value=client),
                 patch.object(bot.time, "sleep", side_effect=backoff) as sleep,
-                patch.object(telegram_api, "urlopen") as urllib,
                 self.assertLogs(level="INFO"),
             ):
                 checked = coordinator.submit(verify_drain)
@@ -725,16 +1183,64 @@ class PtbTransportTest(unittest.TestCase):
                 checked.result(5)
             self.assertTrue(ack.is_set())
             self.assertTrue(client.loop.is_closed())
-            urllib.assert_not_called()
             self.assertEqual(sleep.call_count, int(gate in ("rate limit", "connect")))
 
-    def test_shutdown_and_transport_switch_preserve_unhandled_updates(self):
-        for start_mode, next_mode in (("ptb", "urllib"), ("urllib", "ptb")):
-            for stop_during_poll in (False, True):
-                with self.subTest(start=start_mode, stop_during_poll=stop_during_poll):
-                    self.check_batch_restart(start_mode, next_mode, stop_during_poll)
+    def test_shutdown_waits_for_a_running_command_update(self):
+        started, trace, stop = threading.Event(), [], None
 
-    def check_batch_restart(self, start_mode, next_mode, stop_during_poll):
+        def register(_signal, handler):
+            nonlocal stop
+            stop = handler
+
+        def dispatch(*_):
+            self.assertTrue(started.wait(5))
+            stop()
+
+        async def api(request):
+            if request.url.path.endswith("/getMe"):
+                return response({"username": "test_bot", "id": 42})
+            if request.url.path.endswith("/getWebhookInfo"):
+                return response({"url": ""})
+            started.set()
+            await asyncio.sleep(0.2)
+            trace.append("command")
+            return response(True)
+
+        def poll(request):
+            if form(request)["offset"] == ["0"]:
+                return response([{"update_id": 78}])
+            trace.append("offset")
+            return response([])
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
+            patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+            patch.object(bot, "DIRECTORY", Path(tmp)),
+            patch.object(bot, "comfy_configured", return_value=False),
+            patch.object(bot, "handle_update", side_effect=dispatch),
+            patch.object(bot.signal, "signal", register),
+            patch("telegram_ptb.PtbTransport", return_value=transport(api, poll)),
+            self.assertLogs(level="INFO"),
+        ):
+            bot.main()
+        self.assertEqual(trace, ["command", "offset"])
+
+    def test_a_restart_preserves_unhandled_updates(self):
+        for stop_during_poll in (False, True):
+            with self.subTest(stop_during_poll=stop_during_poll):
+                self.check_batch_restart(stop_during_poll)
+
+    def test_a_removed_transport_setting_is_ignored_and_reported(self):
+        for value in ("urllib", "ptb", "other", ""):
+            with self.subTest(value=value):
+                logs = self.check_batch_restart(
+                    False, {"TELECOMFY_TELEGRAM_TRANSPORT": value}
+                )
+                [line] = [x for x in logs if "TELECOMFY_TELEGRAM_TRANSPORT" in x]
+                self.assertIn("You can delete it", line)
+
+    def check_batch_restart(self, stop_during_poll, old_settings=None):
         pending = [8, 10, 14]
         delivered, polls = [], []
         phase = "before"
@@ -771,19 +1277,13 @@ class PtbTransportTest(unittest.TestCase):
                 return [{"update_id": update_id} for update_id in updates]
             return True
 
-        def ptb_network(request):
+        def network(request):
             fields = {
                 key: int(value[0])
                 for key, value in form(request).items()
                 if key in ("offset", "timeout", "limit")
             }
             return response(server(request.url.path, fields))
-
-        def urllib_network(request, **_):
-            fields = json.loads(request.data) if request.data else {}
-            return io.BytesIO(
-                json.dumps({"result": server(request.full_url, fields)}).encode()
-            )
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -792,32 +1292,29 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
-            self.assertLogs(level="INFO"),
+            self.assertLogs(level="INFO") as logs,
         ):
-            for phase, mode in (("before", start_mode), ("after", next_mode)):
+            for phase in ("before", "after"):
                 with (
                     patch.dict(
                         os.environ,
                         {
+                            **{
+                                key: value
+                                for key, value in os.environ.items()
+                                if key != "TELECOMFY_TELEGRAM_TRANSPORT"
+                            },
                             "TELEGRAM_BOT_TOKEN": "TEST",
-                            "TELECOMFY_TELEGRAM_TRANSPORT": mode,
+                            **(old_settings or {} if phase == "before" else {}),
                         },
+                        clear=True,
                     ),
                     patch(
                         "telegram_ptb.PtbTransport",
-                        return_value=transport(ptb_network, ptb_network),
-                    ) as ptb,
-                    patch.object(
-                        telegram_api, "urlopen", side_effect=urllib_network
-                    ) as urllib,
+                        return_value=transport(network, network),
+                    ),
                 ):
                     bot.main()
-                if mode == "ptb":
-                    ptb.assert_called_once()
-                    urllib.assert_not_called()
-                else:
-                    ptb.assert_not_called()
-                    self.assertTrue(urllib.called)
 
         self.assertFalse(pending)
         expected_polls = [("before", 0, 25)]
@@ -828,6 +1325,7 @@ class PtbTransportTest(unittest.TestCase):
             expected_delivered = [("before", 8), ("before", 10), ("after", 14)]
         self.assertEqual(polls, [*expected_polls, ("after", 0, 25), ("after", 15, 0)])
         self.assertEqual(delivered, expected_delivered)
+        return logs.output
 
     def test_rate_limit_in_group_a_does_not_block_group_b_command_or_button(self):
         chat_a, chat_b, topic = -42, -43, 40
@@ -935,10 +1433,7 @@ class PtbTransportTest(unittest.TestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {
-                        "TELEGRAM_BOT_TOKEN": "TEST",
-                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
-                    },
+                    {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
                 patch.object(bot, "DIRECTORY", root),
@@ -953,11 +1448,9 @@ class PtbTransportTest(unittest.TestCase):
                 patch(
                     "telegram_ptb.PtbTransport", return_value=transport(bot_api, poll)
                 ),
-                patch.object(telegram_api, "urlopen") as urllib,
                 self.assertLogs(level="INFO"),
             ):
                 bot.main()
-            urllib.assert_not_called()
         self.assertEqual(
             calls,
             [
@@ -990,7 +1483,7 @@ class PtbTransportTest(unittest.TestCase):
         updates.put(None)
         with (
             patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-            telegram_api.telegram_transport("ptb"),
+            telegram_api.telegram_transport(),
             self.assertLogs(level="WARNING"),
         ):
             bot.run_command_updates(API, updates, threading.Event())

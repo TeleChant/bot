@@ -7,8 +7,6 @@ import time
 from contextlib import contextmanager
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
-from uuid import uuid4
 
 from PIL import Image
 
@@ -18,13 +16,7 @@ _active_transport = None
 
 
 @contextmanager
-def telegram_transport(mode):
-    if mode == "urllib":
-        yield
-        return
-    if mode != "ptb":
-        raise SystemExit("Set TELECOMFY_TELEGRAM_TRANSPORT to urllib or ptb.")
-
+def telegram_transport():
     from telegram_ptb import PtbTransport
 
     global _active_transport
@@ -39,86 +31,39 @@ def telegram_transport(mode):
 class RequestNotSent(OSError):
     """The connection failed before any part of the HTTP request was sent."""
 
-    # Only uploads retry this failure. Other callers keep their existing handling.
-    delivery_uncertain = True
-
 
 def delivery_uncertain(error):
     return getattr(error, "delivery_uncertain", False)
 
 
-def _request_json(url, fields=None, timeout=30):
-    data = json.dumps(fields).encode() if fields is not None else None
-    request = Request(url, data, {"Content-Type": "application/json"})
-    with urlopen(request, timeout=timeout) as response:
-        return json.load(response)
-
-
 def request(api, method, fields=None, timeout=30):
-    if (transport := _active_transport) is not None:
-        return transport.request(api, method, fields, timeout)
-    return _request_json(f"{api}/{method}", fields, timeout=timeout)
-
-
-def multipart_request(api, method, fields, kind, filename, data):
-    boundary = uuid4().hex
-    parts = []
-    for key, value in fields.items():
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
-            f"{json.dumps(value)}\r\n".encode()
-        )
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n".encode()
-    )
-    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
-    return Request(
-        f"{api}/{method}",
-        b"".join(parts),
-        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
+    return _active_transport.request(api, method, fields, timeout)
 
 
 def upload(api, method, fields, kind, filename, data):
     """Upload a file. A function for `fields` is read again before every attempt."""
     current = fields if callable(fields) else lambda: fields
-    if (transport := _active_transport) is not None:
-        for retry_delay in (*UPLOAD_RETRY_DELAYS, None):
-            try:
-                return transport.upload(api, method, current(), kind, filename, data)
-            except RequestNotSent as error:
-                if retry_delay is None:
-                    raise
-                logging.warning(
-                    "Could not connect for an image upload (%s). Retrying in %s seconds.",
-                    error,
-                    retry_delay,
-                )
-                time.sleep(retry_delay)
-            except HTTPError as error:
-                if error.code != 429 or retry_delay is None:
-                    raise
-                with error:
-                    _, delay = telegram_error(error)
-                logging.warning(
-                    "Telegram limited an image upload. Retrying in %s seconds.", delay
-                )
-                time.sleep(delay)
-
-    for delay in (*UPLOAD_RETRY_DELAYS, None):
+    for retry_delay in (*UPLOAD_RETRY_DELAYS, None):
         try:
-            request = multipart_request(api, method, current(), kind, filename, data)
-            with urlopen(request, timeout=300) as response:
-                return json.load(response)
-        except OSError as error:
-            code = getattr(error, "code", None)  # 只有 HTTPError 有 code，斷線沒有
-            if delay is None or (code and code != 429 and code < 500):
+            return _active_transport.upload(
+                api, method, current(), kind, filename, data
+            )
+        except RequestNotSent as error:
+            if retry_delay is None:
                 raise
             logging.warning(
-                "Image upload failed (%s). Retrying in %s seconds.",
-                code or type(error).__name__,
-                delay,
+                "Could not connect for an image upload (%s). Retrying in %s seconds.",
+                error,
+                retry_delay,
+            )
+            time.sleep(retry_delay)
+        except HTTPError as error:
+            if error.code != 429 or retry_delay is None:
+                raise
+            with error:
+                _, delay = telegram_error(error)
+            logging.warning(
+                "Telegram limited an image upload. Retrying in %s seconds.", delay
             )
             time.sleep(delay)
 
@@ -126,10 +71,7 @@ def upload(api, method, fields, kind, filename, data):
 def download(api, file_id):
     path = request(api, "getFile", {"file_id": file_id})["result"]["file_path"]
     url = f"{api.replace('/bot', '/file/bot', 1)}/{path}"
-    if (transport := _active_transport) is not None:
-        return transport.download(url)
-    with urlopen(url, timeout=60) as response:
-        return response.read()
+    return _active_transport.download(url)
 
 
 def telegram_error(error):

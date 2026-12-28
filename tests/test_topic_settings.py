@@ -7,12 +7,13 @@ from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport
 
 
 class TopicSettingsTest(unittest.TestCase):
@@ -44,7 +45,11 @@ class TopicSettingsTest(unittest.TestCase):
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", self.requests))
+        stack.enter_context(
+            patch.object(
+                telegram_api, "_active_transport", FakeTransport(self.requests)
+            )
+        )
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.groups = {}
         for chat_id, label in ((self.first_chat, "a"), (self.second_chat, "b")):
@@ -394,10 +399,8 @@ class TopicSettingsTest(unittest.TestCase):
             for entry in row
             if entry.get("callback_data", "").endswith(":negative:show")
         )
-        with (
-            patch.object(bot, "upload") as upload,
-            patch.object(bot.threading, "Thread") as thread,
-        ):
+        first.transfers = Mock()
+        with patch.object(bot, "upload") as upload:
             self.update(
                 first.chat_id,
                 self.topic,
@@ -405,9 +408,9 @@ class TopicSettingsTest(unittest.TestCase):
                 callback=callback,
                 keyboard=keyboard,
             )
-            thread.return_value.start.assert_called_once()
-            worker = thread.call_args.kwargs
-            worker["target"](*worker["args"])
+            first.transfers.submit.assert_called_once()
+            send, *args = first.transfers.submit.call_args.args
+            send(*args)
         upload.assert_called_once_with(
             self.api,
             "sendDocument",

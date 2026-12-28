@@ -16,6 +16,7 @@ from PIL import Image, PngImagePlugin
 import bot
 import output_folders
 import telegram_api
+from tests.fake_telegram import FakeTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -1001234567890, -1001234567891
@@ -119,7 +120,9 @@ class OutputFolderTest(unittest.TestCase):
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        stack.enter_context(
+            patch.object(telegram_api, "_active_transport", FakeTransport(requests))
+        )
         self.photos, self.sent, self.files, self.next_id = [], [], [], 100
         self.title_error = None
         self.idle = bot.IdleTimer(5)

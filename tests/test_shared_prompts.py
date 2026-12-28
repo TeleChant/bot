@@ -407,7 +407,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
             bot.ExitStack() as workers,
             self.assertRaises(Stop),
         ):
-            bot.poll_bot(API, Mock(), workers, ptb=False)
+            bot.poll_bot(API, Mock(), workers)
         self.assertEqual(created[0].forced_prompts, {"negative": "nsfw"})
 
 

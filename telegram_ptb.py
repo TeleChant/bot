@@ -5,6 +5,7 @@ import io
 import json
 import logging
 from concurrent.futures import wait
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock, Thread
 from urllib.error import HTTPError
@@ -16,9 +17,69 @@ from telegram.request import HTTPXRequest
 from telegram_api import RequestNotSent
 
 CONNECT_TIMEOUT = 30
+# More than the threads that send messages and files at the same time.
+API_CONNECTIONS = 16
+FILTERED_LOGGERS = ("httpx", "httpcore.socks")
 # HTTPX raises these before it writes any part of the HTTP request. This holds for
 # HTTP/1.1 without redirects. Recheck it before enabling HTTP/2 or following redirects.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+class Attempt:
+    """Follow one request through httpcore's trace events.
+
+    Until the headers of the Telegram request itself start, nothing of it was sent.
+    That includes the tunnel through an HTTP or SOCKS proxy. A SOCKS handshake also
+    gets a time limit here, because httpcore runs it without one.
+    """
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.connecting = self.handshake = self.expired = False
+        self.timer = self.stream = self.status = None
+
+    async def trace(self, event, info):
+        if event.endswith("connect_tcp.started"):
+            self.connecting = True
+        elif event.endswith("connect_tcp.complete"):
+            self.stream = info["return_value"]
+        elif event.endswith("setup_socks5_connection.started"):
+            task = asyncio.current_task()
+
+            def expire():
+                self.expired = True
+                task.cancel()
+
+            self.handshake = True
+            self.timer = asyncio.get_running_loop().call_later(self.limit, expire)
+        elif event.endswith("setup_socks5_connection.complete"):
+            self.handshake = False
+            self.timer.cancel()
+        elif event.endswith("send_request_headers.started"):
+            if info["request"].method != b"CONNECT":
+                self.connecting = False
+        elif event.endswith("receive_response_headers.complete"):
+            if not self.connecting:
+                self.status = info["return_value"][1]
+
+    async def close(self):
+        if self.timer is not None:
+            self.timer.cancel()
+        if self.handshake and self.stream is not None:
+            # httpcore forgets this connection without closing it.
+            try:
+                await self.stream.aclose()
+            except Exception as error:
+                logging.warning(
+                    "Could not close a connection (%s)", type(error).__name__
+                )
+
+
+attempt = ContextVar("attempt")
+
+
+async def follow_request(request):
+    request.extensions["trace"] = attempt.get().trace
 
 
 class TransportError(OSError):
@@ -50,7 +111,11 @@ class BotAPIData:
 
 def hide_telegram_url(record):
     # HTTPX logs full URLs at INFO. Telegram embeds the bot token in the path.
-    return "api.telegram.org/" not in record.getMessage()
+    # The SOCKS records of httpcore contain the proxy password.
+    return (
+        record.name != "httpcore.socks"
+        and "api.telegram.org/" not in record.getMessage()
+    )
 
 
 class PtbTransport:
@@ -60,13 +125,17 @@ class PtbTransport:
         self.pending = set()
         self.lock = Lock()
         self.accepting = False
+        self.busy = {}  # How many requests use each client.
+        # A logger keeps one copy of a function, so each transport adds its own.
+        self.log_filter = lambda record: hide_telegram_url(record)
 
     def __enter__(self):
         self.loop = asyncio.new_event_loop()
         self.worker = Thread(
             target=self.loop.run_forever, name="telegram-ptb", daemon=True
         )
-        logging.getLogger("httpx").addFilter(hide_telegram_url)
+        for name in FILTERED_LOGGERS:
+            logging.getLogger(name).addFilter(self.log_filter)
         self.worker.start()
         try:
             asyncio.run_coroutine_threadsafe(self.open_clients(), self.loop).result()
@@ -80,13 +149,17 @@ class PtbTransport:
     def new_client(size, options):
         return HTTPXRequest(
             connection_pool_size=size,
-            httpx_kwargs={**options, "follow_redirects": False},
+            httpx_kwargs={
+                **options,
+                "follow_redirects": False,
+                "event_hooks": {"request": [follow_request]},
+            },
         )
 
     async def open_clients(self):
         self.poll = self.new_client(1, self.poll_options)
         try:
-            self.api = self.new_client(4, self.api_options)
+            self.api = self.new_client(API_CONNECTIONS, self.api_options)
             try:
                 await self.poll.initialize()
                 await self.api.initialize()
@@ -96,6 +169,49 @@ class PtbTransport:
         except BaseException:
             await self.poll.shutdown()
             raise
+
+    async def exchange_shared(self, name, *args):
+        """Use a shared client, and replace it if it could not connect.
+
+        A failed TLS handshake through a proxy permanently occupies a pool slot in
+        httpcore, so an old client could end up with no slots at all.
+        """
+        client = getattr(self, name)
+        self.busy[client] = self.busy.get(client, 0) + 1
+        try:
+            return await self.exchange(client, *args)
+        except RequestNotSent:
+            if getattr(self, name) is client:
+                await self.replace_client(name)
+            raise
+        finally:
+            self.busy[client] -= 1
+            if not self.busy[client]:
+                del self.busy[client]
+                if getattr(self, name) is not client:
+                    await self.close_client(client)
+
+    async def replace_client(self, name):
+        fresh = (
+            self.new_client(1, self.poll_options)
+            if name == "poll"
+            else self.new_client(API_CONNECTIONS, self.api_options)
+        )
+        try:
+            await fresh.initialize()
+        except Exception as error:
+            logging.warning("Could not renew connections (%s)", type(error).__name__)
+            await self.close_client(fresh)
+        else:
+            setattr(self, name, fresh)
+
+    @staticmethod
+    async def close_client(client):
+        try:
+            await client.shutdown()
+        except Exception as error:
+            # Telegram may already have the request, so keep its result.
+            logging.warning("Could not close a connection (%s)", type(error).__name__)
 
     async def close_clients(self):
         try:
@@ -109,7 +225,8 @@ class PtbTransport:
             self.worker.join()
             self.loop.close()
         finally:
-            logging.getLogger("httpx").removeFilter(hide_telegram_url)
+            for name in FILTERED_LOGGERS:
+                logging.getLogger(name).removeFilter(self.log_filter)
 
     def __exit__(self, *_):
         with self.lock:
@@ -135,6 +252,9 @@ class PtbTransport:
 
     @staticmethod
     async def exchange(client, url, method, data, timeout):
+        connect_timeout = min(timeout, CONNECT_TIMEOUT)
+        current = Attempt(connect_timeout)
+        attempt.set(current)
         try:
             code, body = await client.do_request(
                 url=url,
@@ -142,12 +262,26 @@ class PtbTransport:
                 request_data=data,
                 read_timeout=timeout,
                 write_timeout=timeout,
-                connect_timeout=min(timeout, CONNECT_TIMEOUT),
+                connect_timeout=connect_timeout,
             )
-        except NetworkError as error:
-            if isinstance(error.__cause__, NOT_SENT_ERRORS):
-                raise RequestNotSent(type(error.__cause__).__name__) from None
-            raise TransportError("Telegram network request failed") from None
+        except asyncio.CancelledError:
+            if not current.expired:
+                raise
+            raise RequestNotSent("SOCKS proxy timeout") from None
+        except Exception as error:
+            cause = error.__cause__ if isinstance(error, NetworkError) else error
+            # A broken SOCKS answer raises errors that HTTPX does not map.
+            if current.connecting or isinstance(cause, NOT_SENT_ERRORS):
+                raise RequestNotSent(type(cause).__name__) from None
+            if current.status is not None and not 200 <= current.status < 300:
+                # The status is an answer, even if the rest of it was lost.
+                code, body = current.status, b""
+            elif not isinstance(error, (NetworkError, OSError)):
+                raise
+            else:  # HTTPX does not map every error, such as ssl.SSLError.
+                raise TransportError("Telegram network request failed") from None
+        finally:
+            await current.close()
         if not 200 <= code < 300:
             raise ResponseError(
                 "Telegram", code, "Telegram request failed", {}, io.BytesIO(body)
@@ -162,20 +296,13 @@ class PtbTransport:
             await client.initialize()
             return await self.exchange(client, url, "POST", data, timeout)
         finally:
-            try:
-                await client.shutdown()
-            except Exception as error:
-                # Telegram may already have the file, so keep the upload result.
-                logging.warning(
-                    "Could not close an upload connection (%s)", type(error).__name__
-                )
+            await self.close_client(client)
 
     def request(self, api, method, fields, timeout):
-        client = self.poll if method == "getUpdates" else self.api
         data = BotAPIData(fields) if fields is not None else None
         body = self.run(
-            self.exchange,
-            client,
+            self.exchange_shared,
+            "poll" if method == "getUpdates" else "api",
             f"{api}/{method}",
             "POST" if data is not None else "GET",
             data,
@@ -210,4 +337,4 @@ class PtbTransport:
         )
 
     def download(self, url):
-        return self.run(self.exchange, self.api, url, "GET", None, 60)
+        return self.run(self.exchange_shared, "api", url, "GET", None, 60)
