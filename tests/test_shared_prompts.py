@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -20,7 +21,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.path = self.root / "forced-prompts.local.json"
         stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
-        self.sent = []
+        self.sent, self.owner, self.next_id = [], OWNER, 50
         stack.enter_context(
             patch.object(bot, "telegram_request", side_effect=self.telegram)
         )
@@ -32,7 +33,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
             group.save_forced_prompts({"negative": f"group {chat}"})
         self.shared = bot.SharedPrompts(self.path)
         self.settings = bot.PrivatePromptSettings(
-            API, self.groups, self.shared, lambda user: user == OWNER
+            API, self.groups, self.shared, lambda user: user == self.owner
         )
 
     def telegram(self, api, method, fields=None, **kwargs):
@@ -43,7 +44,8 @@ class SharedPromptSettingsTest(unittest.TestCase):
             return {"result": {"title": f"Room {fields['chat_id']}"}}
         if method == "sendMessage":
             self.sent.append(fields)
-        return {"result": {"message_id": 50 + len(self.sent)}}
+        self.next_id += 1
+        return {"result": {"message_id": self.next_id}}
 
     def update(self, user, *, text=None, data=None, reply=None):
         self.sent.clear()
@@ -154,20 +156,31 @@ class SharedPromptSettingsTest(unittest.TestCase):
 
     def test_merging_drops_only_exact_terms_already_sent_by_an_earlier_layer(self):
         for layers, expected in (
-            (("NSFW", "nsfw", "cat,  NsFw ,dog"), "NSFW, cat, dog"),
+            (("NSFW", "nsfw", "cat,  NsFw , dog"), "NSFW, cat, dog"),
             (("NSFW", "", None, "nsfw"), "NSFW"),
             (("a, b", "b, a"), "a, b"),
             (("a, a", "b, b, a"), "a, a, b, b"),
-            (
-                ("nsfw", "(nsfw:1.2), (nsfw, cat), [nsfw], nsfw hat"),
-                "nsfw, (nsfw:1.2), (nsfw, cat), [nsfw], nsfw hat",
-            ),
-            (("(a, b)", "a, (A, b), b"), "(a, b), a, b"),
-            (("cat \\(a, b\\)", "b\\), b"), "cat \\(a, b\\), b"),
-            (("nsfw", "(cat, nsfw"), "nsfw, (cat, nsfw"),
-            (("nsfw", "cat), nsfw"), "nsfw, cat)"),
+            (("red hat", "red  hat, RED HAT"), "red hat, red  hat"),
             (("nsfw", "a\nb,,c"), "nsfw, a\nb,,c"),
-            (("nsfw", "a\nnsfw，b"), "nsfw, a, b"),
+            (("nsfw", "a\nnsfw，b\nc"), "nsfw, a\nb\nc"),
+            (("nsfw", "nsfw,,"), "nsfw"),
+            # Weighted and bracketed terms never match, even when they are identical.
+            (
+                ("nsfw, (hat:1.2)", "(nsfw:1.2), (hat:1.2), [nsfw], nsfw hat"),
+                "nsfw, (hat:1.2), (nsfw:1.2), (hat:1.2), [nsfw], nsfw hat",
+            ),
+            (("(a, b)", "a, (A, b), b"), "(a, b), a, (A, b), b"),
+            (("cat \\(big\\)", "Cat \\(big\\), b"), "cat \\(big\\), b"),
+            (("blue", "{red, blue, green|white}"), "blue, {red, blue, green|white}"),
+            (("{a|b}", "{a|b}, a"), "{a|b}, {a|b}, a"),
+            (("blue", "{a|{blue, b}}, blue, c"), "blue, {a|{blue, b}}, c"),
+            # Uncertain text is left alone and does not affect later layers.
+            (("nsfw", "(cat], nsfw, dog:1.2)"), "nsfw, (cat], nsfw, dog:1.2)"),
+            (("nsfw", "(cat, nsfw"), "nsfw, (cat, nsfw"),
+            (("nsfw", "cat), nsfw"), "nsfw, cat), nsfw"),
+            (("nsfw", "cat // x\nnsfw\ndog"), "nsfw, cat // x\nnsfw\ndog"),
+            (("nsfw", "/* a */ nsfw, b"), "nsfw, /* a */ nsfw, b"),
+            (("a // nsfw", "nsfw, b"), "a // nsfw, nsfw, b"),
             ((), ""),
         ):
             with self.subTest(layers=layers):
@@ -212,6 +225,9 @@ class SharedPromptSettingsTest(unittest.TestCase):
         ):
             (reply,) = self.edit(OWNER, "negative", "all", "-")
         self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
+        with self.assertLogs(level="WARNING"):
+            (reply,) = self.edit(OWNER, "negative", "all", "\ud800")
+        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
         self.assertEqual(self.shared.forced_prompts, {"negative": "nsfw"})
         self.assertEqual(
             bot.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
@@ -226,6 +242,12 @@ class SharedPromptSettingsTest(unittest.TestCase):
             b"[]",
             b'{"negative": 3}',
             b'{"other": "x"}',
+            b'{"negative": "\\ud800"}',
+            b'{"negative": "a", "negative": "b"}',
+            b"null",
+            b'"ab"',
+            b"[1]",
+            b'[["negative", ""]]',
         ):
             with self.subTest(content=content):
                 self.path.write_bytes(content)
@@ -233,6 +255,42 @@ class SharedPromptSettingsTest(unittest.TestCase):
                     bot.SharedPrompts(self.path)
                 self.assertIn(self.path.name, str(raised.exception))
                 self.assertEqual(self.path.read_bytes(), content)
+
+    @unittest.skipIf(os.name == "nt", "Creating links can require extra rights")
+    def test_symbolic_links_are_followed_and_never_replaced(self):
+        target = self.root / "elsewhere" / "prompts.json"
+        self.path.symlink_to(target)
+        with self.assertRaises(SystemExit):
+            bot.SharedPrompts(self.path)
+        target.parent.mkdir()
+        target.write_text('{"negative": "blurry"}', encoding="utf-8")
+        shared = bot.SharedPrompts(self.path)
+        shared.save_forced_prompts({"negative": "hat"})
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(json.loads(target.read_text()), {"negative": "hat"})
+        self.assertEqual(bot.SharedPrompts(self.path).prompt("negative"), "hat")
+
+    def test_replies_to_earlier_prompts_or_after_losing_ownership_change_nothing(self):
+        self.admins.add((GROUP, OWNER))
+        self.update(OWNER, data="force:negative:all")
+        earlier = self.settings.pending[OWNER][2]
+        self.update(OWNER, data=f"force:negative:{GROUP}")
+        current = self.settings.pending[OWNER][2]
+        self.assertNotEqual(earlier, current)
+        self.assertEqual(self.update(OWNER, text="wrong place", reply=earlier), [])
+        self.assertEqual(self.shared.forced_prompts, {})
+        self.update(OWNER, text="hat", reply=current)
+        self.assertEqual(self.groups[GROUP].forced_prompts["negative"], "hat")
+        self.assertFalse(self.path.exists())
+
+        self.update(OWNER, data="force:negative:all")
+        prompt = self.settings.pending[OWNER][2]
+        self.owner = ADMIN
+        (reply,) = self.update(OWNER, text="-", reply=prompt)
+        self.assertEqual(reply["text"], translate("en", "forced_denied"))
+        self.assertFalse(self.path.exists())
+        self.edit(ADMIN, "negative", "all", "-")
+        self.assertEqual(self.shared.forced_prompts, {"negative": ""})
 
     def test_groups_receive_the_shared_prompts_from_the_poll_loop(self):
         self.shared.save_forced_prompts({"negative": "nsfw"})

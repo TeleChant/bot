@@ -407,34 +407,54 @@ def tidy_prompt(text):
     return ", ".join(tag for tag in tags if tag)
 
 
-def prompt_terms(text):
-    """Split at commas and line breaks that are outside unescaped brackets."""
-    terms, start, depth = [], 0, 0
-    for match in re.finditer(r"\\.|[(\[]|[)\]]|[,，、\r\n]", text, re.DOTALL):
+def prompt_parts(text):
+    """Split into (term, separator, key) at commas and line breaks outside brackets.
+
+    A term with brackets has no key because it can carry weights or random choices.
+    Return None if comments or unmatched brackets make the boundaries uncertain.
+    """
+    if re.search(r"//|/\*|\*/", text):
+        return None
+    parts, open_brackets = [], []
+    start, bracketed = 0, False
+    for match in re.finditer(r"\\.|[(\[{)\]}]|[,，、\r\n]|\Z", text, re.DOTALL):
         mark = match[0]
-        if mark in "([":
-            depth += 1
-        elif mark in ")]":
-            depth = max(0, depth - 1)
-        elif not depth and not mark.startswith("\\"):
-            terms.append(text[start : match.start()])
-            start = match.end()
-    terms.append(text[start:])
-    return [term for term in map(str.strip, terms) if term]
+        if mark.startswith("\\"):
+            continue
+        if mark and mark in "([{":
+            open_brackets.append(mark)
+            bracketed = True
+        elif mark and mark in ")]}":
+            if not open_brackets or open_brackets.pop() + mark not in (
+                "()",
+                "[]",
+                "{}",
+            ):
+                return None
+        elif not open_brackets:
+            term = text[start : match.start()]
+            key = None if bracketed else term.strip().casefold() or None
+            parts.append((term, mark, key))
+            start, bracketed = match.end(), False
+    return None if open_brackets else parts
 
 
 def merge_prompts(layers):
     """Join layers in order, dropping terms that an earlier layer already has."""
     sent, merged = set(), []
     for text in filter(None, layers):
-        terms = {term: " ".join(term.split()).casefold() for term in prompt_terms(text)}
-        if not sent.isdisjoint(terms.values()):
-            text = ", ".join(
-                term for term in prompt_terms(text) if terms[term] not in sent
-            )
+        parts = prompt_parts(text) or []
+        keys = {key for _, _, key in parts if key is not None}
+        if not sent.isdisjoint(keys):
+            kept = [part for part in parts if part[2] not in sent]
+            text = "".join(term + separator for term, separator, _ in kept).strip()
+            if not any(term.strip() for term, _, _ in kept):
+                text = ""
+            elif parts[-1][2] in sent:
+                text = re.sub(r"[,，、\s]+\Z", "", text)
         if text:
             merged.append(text)
-        sent.update(terms.values())
+        sent |= keys
     return ", ".join(merged)
 
 
@@ -2804,22 +2824,29 @@ class SharedPrompts:
         self.language = DEFAULT_LANGUAGE
         self.forced_prompts = {}
         try:
-            saved = json.loads(path.read_bytes())
+            saved = json.loads(path.read_bytes(), object_pairs_hook=self.unique_keys)
             if (
                 not isinstance(saved, dict)
-                or not saved.keys() <= {"positive", "negative"}
+                or not saved.keys() <= self.DEFAULTS.keys()
                 or not all(isinstance(text, str) for text in saved.values())
             ):
                 raise ValueError("Unexpected forced prompts")
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError, RecursionError):
+            "".join(saved.values()).encode()  # Reject text that cannot be saved again.
+        except (OSError, ValueError, RecursionError) as error:
+            if isinstance(error, FileNotFoundError) and not path.is_symlink():
+                return
             # These prompts can restrict content, so never continue without them.
             raise SystemExit(
                 f"Could not read the forced prompts for all groups in {path}. "
                 "Restore the file, or delete it to return to the defaults, then restart."
             ) from None
         self.forced_prompts = saved
+
+    @staticmethod
+    def unique_keys(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Repeated key")
+        return dict(pairs)
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
@@ -2840,11 +2867,12 @@ class SharedPrompts:
         return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
+        path = self.path.resolve()  # Keep a symbolic link and update its target.
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
-                dir=self.path.parent,
+                dir=path.parent,
                 prefix=".telecomfy-",
                 encoding="utf-8",
                 delete=False,
@@ -2853,7 +2881,7 @@ class SharedPrompts:
                 json.dump(prompts, file, ensure_ascii=False, indent=2)
                 file.flush()
                 os.fsync(file.fileno())
-            temporary.replace(self.path)
+            temporary.replace(path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -5353,7 +5381,7 @@ class PrivatePromptSettings:
         }
         try:
             group.save_forced_prompts(prompts)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             logging.warning(
                 "Could not save forced prompts for chat %s (%s)",
                 chat_id,

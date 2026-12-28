@@ -52,6 +52,13 @@ class GroupNegativeTest(unittest.TestCase):
                 bot, "checkpoints", return_value={"test": "group-a.safetensors"}
             )
         )
+        for name in (
+            "SETUP_CHECKPOINT",
+            "SETUP_MISSING_CHECKPOINT",
+            "SETUP_UPSCALER",
+            "HIRES_MODEL",
+        ):
+            stack.enter_context(patch.object(bot, name, None))
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
@@ -298,10 +305,9 @@ class GroupNegativeTest(unittest.TestCase):
                 self.assertEqual(json.dumps(queued), frozen)
                 self.update(group.chat_id, self.image_topic, text="a cat")
                 workflow = self.jobs.call_args.args[2]
-                for sampler in (
-                    bot.find_node(workflow, "KSampler"),
-                    bot.hires_node(workflow, bot.HIRES_SAMPLER),
-                ):
+                hires = bot.hires_node(workflow, bot.HIRES_SAMPLER)
+                self.assertIsNotNone(hires)
+                for sampler in (bot.find_node(workflow, "KSampler"), hires):
                     for side, text in (
                         ("positive", f"{positive}a cat"),
                         ("negative", f"{negative}{baseline}"),
