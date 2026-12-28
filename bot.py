@@ -949,17 +949,42 @@ def is_hires(graph):
     )
 
 
-def upscale_names(workflow):
-    return tuple(
-        dict.fromkeys(
-            (
-                get_widget(node, "model_name")
-                if "nodes" in workflow
-                else node["inputs"]["model_name"]
-            )
-            for node in upscale_loaders(workflow, include_custom_outputs=True)
-        )
+def upscale_assignments(workflow):
+    canvas = "nodes" in workflow
+    loaders = {
+        id(node) for node in upscale_loaders(workflow, include_custom_outputs=True)
+    }
+    nodes = (
+        ((str(node["id"]), node) for node in workflow["nodes"])
+        if canvas
+        else workflow.items()
     )
+    return {
+        key: get_widget(node, "model_name") if canvas else node["inputs"]["model_name"]
+        for key, node in nodes
+        if id(node) in loaders
+    }
+
+
+def upscale_names(workflow):
+    return tuple(dict.fromkeys(upscale_assignments(workflow).values()))
+
+
+def restore_hires_upscalers(graph, template):
+    """Resolve inherited loaders against the current workflow, not the old image."""
+    current = {
+        key: SETUP_UPSCALER if name == UPSCALER_PLACEHOLDER else name
+        for key, name in upscale_assignments(template).items()
+    }
+    fallback = dynamic_upscaler(template)
+    has_current = any(current.values()) or fallback is not None
+    for key, original in upscale_assignments(graph).items():
+        name = current.get(key) or fallback
+        if not name and not has_current and original != UPSCALER_PLACEHOLDER:
+            name = original
+        if not name:
+            raise ComfyError("upscale_model_choose")
+        graph[key]["inputs"]["model_name"] = name
 
 
 def apply_upscalers(workflow, model):
@@ -3869,13 +3894,15 @@ class Bot:
                     if tuned
                     else set()
                 )
-                if (
-                    not model
-                    and str(HIRES_SWITCH) not in graph
-                    and not upscale_names(graph)
-                ):
-                    model = dynamic_upscaler(load_workflow())
                 try:
+                    if not model:
+                        template = load_workflow()
+                        if str(HIRES_SWITCH) in graph:
+                            restore_hires_upscalers(graph, template)
+                        else:
+                            model = dynamic_upscaler(template)
+                            if not model:
+                                raise ComfyError("upscale_model_choose")
                     workflow = add_hires(graph, path, model)
                 except ComfyError as error:
                     request_json(
