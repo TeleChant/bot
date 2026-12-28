@@ -418,6 +418,27 @@ class TuningTest(unittest.TestCase):
                     else:
                         self.assertIn("cat", panel)
 
+    def test_tuning_keeps_a_hidden_source_hidden_and_uses_the_topic_default(self):
+        group = self.groups[self.chat]
+        self.write_png("blank.png", None)
+        for hidden, default, expected in (
+            (False, False, False),
+            (True, False, True),
+            (False, True, True),
+        ):
+            with self.subTest(hidden=hidden, default=default):
+                group.save_topic_settings(self.topic, {"spoiler": default})
+                source = self.source("blank.png", native=False)
+                if hidden:
+                    source["has_media_spoiler"] = True
+                self.reply(source, "/tune@TestBot")
+                panel_id = self.panels[-1]["message_id"]
+                self.press(panel_id, "defaults")
+                self.enter(panel_id, "positive", "cat")
+                self.enter(panel_id, "negative", "-")
+                self.press(panel_id, "submit")
+                self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
+
     def test_tuning_applies_shared_prompts_without_showing_them(self):
         group = self.groups[self.chat]
         group.shared_prompts = bot.SharedPrompts(self.root / "shared.local.json")

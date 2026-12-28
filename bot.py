@@ -169,6 +169,7 @@ TOPIC_FIELDS = {
     "direct": "direct",
     "negative": "topic_negative",
     "upscale_model": "upscale_model",
+    "spoiler": "spoiler",
 }
 TOPIC_CONTROLS = {
     "model": "ckpt_name",
@@ -179,6 +180,7 @@ TOPIC_CONTROLS = {
     "clear": "negative",
     "chat_mode": "chat_mode",
     "um": "upscale_model",
+    "spoiler": "spoiler",
 }
 SAMPLERS = [
     "euler",
@@ -1544,7 +1546,16 @@ def add_hires(graph, path, model=None):
     return graph
 
 
-def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
+def spoiler_requested(message):
+    """A prompt with any spoiler formatting asks for a hidden image."""
+    return any(
+        entity.get("type") == "spoiler" for entity in message.get("entities") or ()
+    )
+
+
+def send_photo(
+    api, reply, path, tr, output_ref=None, *, can_upscale=False, spoiler=False
+):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
     name = path.relative_to(OUTPUT)
@@ -1572,6 +1583,8 @@ def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
+    if spoiler:
+        fields["has_spoiler"] = True
     return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
 
 
@@ -1597,9 +1610,10 @@ class Progress:
 
     INTERVAL = 5
 
-    def __init__(self, api, reply, text, tr):
+    def __init__(self, api, reply, text, tr, *, spoiler=False):
         self.api = api
         self.tr = tr
+        self.spoiler = spoiler  # Read when each photo is sent.
         self.chat_id = reply["chat_id"]
         self.message_id = None
         self.shown = text
@@ -1997,6 +2011,7 @@ class TuneDraft:
     template: dict | None = None
     prompt_id: int | None = None
     field: str | None = None
+    spoiler: bool = False
 
 
 @dataclass(frozen=True)
@@ -2294,7 +2309,12 @@ class TunePanels:
                 plan.values.copy() if plan is not None else dict.fromkeys(TUNE_FIELDS)
             )
             draft = TuneDraft(
-                route, name, plan, values, plan is not None and plan.batch
+                route,
+                name,
+                plan,
+                values,
+                plan is not None and plan.batch,
+                spoiler=source.get("has_media_spoiler") is True,
             )
             return self.view(token, draft)
 
@@ -2706,7 +2726,8 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            self.group.queue_image_reply(reply, workflow, job)
+            spoiler = draft.spoiler or self.group.spoiler_default(draft.route.source)
+            self.group.queue_image_reply(reply, workflow, job, spoiler=spoiler)
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
@@ -3394,6 +3415,19 @@ class Bot:
             return (SETUP_UPSCALER,), "upscale_source_setup"
         return (), "upscale_source_none"
 
+    def spoiler_default(self, thread_id=None):
+        settings = {**self.generation_settings, **self.topic_overrides(thread_id)}
+        return settings.get("spoiler") is True
+
+    def spoiler_entry(self, thread_id=None):
+        enabled = self.spoiler_default(thread_id)
+        return [
+            button(
+                f"{self.tr('spoiler')}: {self.tr('on' if enabled else 'off')}",
+                f"spoiler:{'off' if enabled else 'on'}",
+            )
+        ]
+
     def upscale_entry(self, thread_id):
         names, source = self.upscale_effective(thread_id)
         value = ", ".join(names)[:80] if names else self.tr("none")
@@ -3457,6 +3491,7 @@ class Bot:
         text, keyboard = settings_view(self.tr, self.generation_workflow(), page)
         if page == "main":
             keyboard.insert(-1, self.upscale_entry(None))
+            keyboard.insert(-1, self.spoiler_entry())
             keyboard.append(
                 [button(self.tr("filter_title"), f"filter:{self.chat_id:x}:menu")]
             )
@@ -3815,6 +3850,7 @@ class Bot:
             if page == "main":
                 text = heading
                 keyboard.append(self.upscale_entry(thread_id))
+                keyboard.append(self.spoiler_entry(thread_id))
                 keyboard.extend(
                     (
                         [button(self.tr("topic_chat_enable"), "chat_mode:on")],
@@ -4212,7 +4248,7 @@ class Bot:
                 settings[field] = float(value)
             elif action == "sampler":
                 settings[field] = value
-            elif action == "direct" and value in ("on", "off"):
+            elif action in ("direct", "spoiler") and value in ("on", "off"):
                 settings[field] = value == "on"
             elif action == "clear" and value == "negative":
                 settings[field] = ""
@@ -4698,7 +4734,9 @@ class Bot:
         fresh_prompt=False,
         negative=None,
         verified_positive=(),
+        spoiler=False,
     ):
+        """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
         if negative is None:
             negative = tidy_prompt(
@@ -4719,19 +4757,20 @@ class Bot:
         except ComfyError as error:
             self.tuning.send(reply, str(error))
             return False
-        self.queue_image_reply(reply, workflow, job)
+        spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
+        self.queue_image_reply(reply, workflow, job, spoiler=spoiler)
         return True
 
-    def queue_image_reply(self, reply, workflow, job):
+    def queue_image_reply(self, reply, workflow, job, *, spoiler=False):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow):
             job = partial(job, can_upscale=True)
-        self.queue_job(reply, job, workflow)
+        self.queue_job(reply, job, workflow, spoiler=spoiler)
 
-    def queue_job(self, reply, job, argument):
+    def queue_job(self, reply, job, argument, *, spoiler=False):
         waiting = self.idle.pending()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
-        progress = Progress(self.api, reply, text, self.tr)
+        progress = Progress(self.api, reply, text, self.tr, spoiler=spoiler)
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
         self.running = {
@@ -4759,6 +4798,7 @@ class Bot:
             self.transfer_file(self.reply_original, reply, path)
         else:
             graph, verified, tuned = load_graph_with_base(path)
+            spoiler = message.get("has_media_spoiler") is True
             model, _ = self.upscale_selection(reply.get("message_thread_id"))
             if action == "hires":
                 negatives = (
@@ -4791,13 +4831,17 @@ class Bot:
                     workflow,
                     negative=negatives.pop() if len(negatives) == 1 else None,
                     verified_positive=verified,
+                    spoiler=spoiler,
                 )
             else:
                 apply_upscalers(graph, model)
                 for _ in range(4 if action == "again4" else 1):
                     if (
                         self.queue_render(
-                            reply, reroll(deepcopy(graph)), verified_positive=verified
+                            reply,
+                            reroll(deepcopy(graph)),
+                            verified_positive=verified,
+                            spoiler=spoiler,
                         )
                         is False
                     ):
@@ -4856,6 +4900,7 @@ class Bot:
                         self.tr,
                         output_ref,
                         can_upscale=can_upscale,
+                        spoiler=progress.spoiler,
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
@@ -5097,6 +5142,7 @@ class Bot:
                     reply,
                     build_workflow(self.generation_workflow(thread_id), text),
                     fresh_prompt=True,
+                    spoiler=spoiler_requested(message),
                 )
         except (
             FileNotFoundError,
@@ -5168,6 +5214,7 @@ class Bot:
             "size",
             "scale",
             "direct",
+            "spoiler",
             "um",
             "threshold",
         ) or (action == "power" and value in ("on", "off"))
@@ -5235,7 +5282,15 @@ class Bot:
             self.edit(message["message_id"], heading, keyboard)
         elif action == "menu" and value == "language":
             self.edit(message["message_id"], *self.language_view(from_settings=True))
-        elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
+        elif action in (
+            "menu",
+            "model",
+            "sampler",
+            "size",
+            "scale",
+            "direct",
+            "spoiler",
+        ):
             if action != "menu":
                 self.asking = None
                 if action == "model":
@@ -5248,6 +5303,8 @@ class Bot:
                     changes = {"sampler_name": value}
                 elif action == "direct":
                     changes = {"direct": value == "on"}
+                elif action == "spoiler":
+                    changes = {"spoiler": value == "on"}
                 else:
                     workflow = self.generation_workflow()
                     if action == "size":

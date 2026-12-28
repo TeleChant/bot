@@ -104,6 +104,7 @@
   "sampler": "Sampler",
   "size": "Resolution",
   "scale": "Upscale",
+  "spoiler": "Hide images as spoilers",
   "direct": "Direct hires",
   "on": "On",
   "off": "Off",

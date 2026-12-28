@@ -54,6 +54,12 @@ The code is valid for 10 minutes and works once. Restarting the bot or entering 
 
 The owner's numeric Telegram user ID is stored in `owner.local.json`. On macOS and Linux, only the system user running the bot can read or change it. On Windows, access follows the permissions of the TeleComfy folder. To register again, stop the bot, delete this file, and restart the bot. If the file is damaged, owner access is disabled and registration stays closed until you restore or delete the file and restart.
 
+### Spoilers
+
+Administrators can turn on **Hide images as spoilers** in the group's `settings` topic or in `/topic_settings`. A topic can use its own choice or inherit the group's. New images are then covered until someone taps them. The setting is off by default.
+
+To hide the images from one prompt, apply Telegram's spoiler formatting to any part of it, for example `||a red hat||`. Rerolls, hires, and tuned images stay hidden if the source image is hidden or the current default is on. Telegram cannot hide files, so images from the **Send original** button are not covered.
+
 ## Workflows
 
 Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts come first in their respective positive or negative inputs for new generations, rerolls, hires, and tuned images in that group. Both photos and original images sent to the group omit prompt metadata.

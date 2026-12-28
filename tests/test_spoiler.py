@@ -1,0 +1,238 @@
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import Mock, patch
+
+from PIL import Image, PngImagePlugin
+
+import bot
+import telegram_api
+
+API = "https://telegram.test/api"
+GROUP, OTHER = -101, -102
+ADMIN, MEMBER = 8, 9
+SETTINGS, TOPIC, SECOND_TOPIC = 17, 33, 34
+
+
+class SpoilerTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        for name, value in {
+            "WORKFLOW": Path(bot.__file__).with_name("examples")
+            / "text-to-image-hires.json",
+            "TAG_WORKFLOW": None,
+            "ROOMS_FILE": self.root / "rooms.json",
+            "OUTPUT": self.root,
+            "HIRES_MODEL": "upscale.pth",
+            "SETUP_CHECKPOINT": None,
+            "SETUP_MISSING_CHECKPOINT": None,
+            "SETUP_UPSCALER": None,
+        }.items():
+            stack.enter_context(patch.object(bot, name, value))
+        self.sent = []
+        requests = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.groups = {}
+        for chat in (GROUP, OTHER):
+            group = self.groups[chat] = self.open_group(chat)
+            group.initialized = True
+            group.rooms = {bot.SETTINGS: {"thread": SETTINGS}}
+            group.save_rooms()
+            group.initialize_generation_settings()
+
+    def open_group(self, chat):
+        return bot.Bot(API, chat, None, None, SimpleQueue())
+
+    def request(self, url, fields=None, **kwargs):
+        if url.endswith("/getChatMember"):
+            admin = fields["user_id"] == ADMIN
+            return {"result": {"status": "administrator" if admin else "member"}}
+        self.sent.append((url.rpartition("/")[2], fields))
+        return {"result": {"message_id": 100 + len(self.sent)}}
+
+    def update(self, chat, thread, *, user=ADMIN, data=None, text=None, **fields):
+        message = {
+            "message_id": 7,
+            "message_thread_id": thread,
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "from": {"id": user},
+            **fields,
+        }
+        if data is None:
+            update = {"message": {**message, "text": text}}
+        else:
+            message["reply_markup"] = {"inline_keyboard": [[{"callback_data": data}]]}
+            update = {
+                "callback_query": {
+                    "id": "tap",
+                    "from": {"id": user},
+                    "message": message,
+                    "data": data,
+                }
+            }
+        bot.handle_update(update, self.groups, self.open_group, API, "TestBot", 42)
+
+    def topic_button(self, chat, thread, prefix):
+        view = self.groups[chat].topic_settings_view(thread)
+        for page in ("main", "inherit"):
+            view = self.groups[chat].topic_settings_view(thread, page)
+            for row in view["reply_markup"]["inline_keyboard"]:
+                for entry in row:
+                    data = entry["callback_data"].split(":", 3)[3]
+                    if data.startswith(prefix):
+                        return entry["callback_data"]
+        self.fail(f"No {prefix} button")
+
+    def generated(self, chat=GROUP, thread=TOPIC, *, text="a cat", **fields):
+        """Submit a prompt or press an image button and return the queued states."""
+        self.jobs.reset_mock()
+        self.update(chat, thread, text=text, **fields)
+        self.assertTrue(self.jobs.called)
+        return [call.kwargs["spoiler"] for call in self.jobs.call_args_list]
+
+    def test_defaults_are_off_and_scoped_to_their_group_and_topic(self):
+        first, second = self.groups.values()
+        before = second.rooms_file.read_bytes()
+        self.assertEqual(self.generated(), [False])
+        self.update(GROUP, SETTINGS, data="spoiler:on", user=MEMBER)
+        self.assertEqual(self.generated(), [False])
+        self.update(GROUP, SETTINGS, data="spoiler:on")
+        self.assertEqual(self.generated(), [True])
+        self.assertEqual(self.generated(OTHER), [False])
+
+        member = self.topic_button(GROUP, TOPIC, "spoiler:off")
+        self.update(GROUP, TOPIC, data=member, user=MEMBER)
+        self.assertEqual(self.generated(), [True])
+        self.update(GROUP, TOPIC, data=self.topic_button(GROUP, TOPIC, "spoiler:off"))
+        self.assertEqual(self.generated(), [False])
+        self.assertEqual(self.generated(thread=SECOND_TOPIC), [True])
+        self.assertEqual(second.rooms_file.read_bytes(), before)
+
+        self.groups[GROUP] = first = self.open_group(GROUP)
+        self.assertEqual(self.generated(), [False])
+        reset = self.topic_button(GROUP, TOPIC, "inherit:spoiler")
+        self.update(GROUP, TOPIC, data=reset)
+        self.assertEqual(first.topic_overrides(TOPIC), {})
+        self.assertEqual(self.generated(), [True])
+        self.update(GROUP, SETTINGS, data="spoiler:off")
+        self.assertEqual(self.generated(), [False])
+        with (
+            patch.object(first, "save_rooms", side_effect=PermissionError),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.update(GROUP, SETTINGS, data="spoiler:on")
+        self.assertEqual(self.generated(), [False])
+
+    def test_spoiler_formatting_hides_one_job_and_leaves_its_prompt_alone(self):
+        def prompt():
+            workflow = self.jobs.call_args.args[2]
+            node = bot.prompt_node(workflow, "positive")
+            return bot.get_widget(node, "text"), workflow["extra"]
+
+        self.assertEqual(self.generated(text="Red Hat, cat"), [False])
+        plain = prompt()
+        for kind, offset, length, expected in (
+            ("spoiler", 0, 12, True),
+            ("spoiler", 4, 3, True),
+            ("bold", 0, 12, False),
+        ):
+            with self.subTest(kind=kind, length=length):
+                entity = {"type": kind, "offset": offset, "length": length}
+                self.assertEqual(
+                    self.generated(text="Red Hat, cat", entities=[entity]), [expected]
+                )
+                self.assertEqual(prompt(), plain)
+        self.assertEqual(self.generated(), [False])
+
+    def test_rerenders_keep_a_hidden_source_hidden(self):
+        workflow = {
+            "4": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": "a.safetensors"},
+            },
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "cat"}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "bad"}},
+            "6": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["4", 0],
+                    "positive": ["5", 0],
+                    "negative": ["7", 0],
+                    "latent_image": ["10", 0],
+                    "sampler_name": "euler",
+                    "scheduler": "normal",
+                    "denoise": 1,
+                    "steps": 20,
+                    "cfg": 5,
+                    "seed": 7,
+                },
+            },
+            "8": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["6", 0], "vae": ["4", 2]},
+            },
+            "10": {
+                "class_type": "EmptyLatentImage",
+                "inputs": {"width": 64, "height": 64, "batch_size": 1},
+            },
+            "11": {
+                "class_type": "ImageScale",
+                "inputs": {"image": ["8", 0], "width": 64, "height": 64},
+            },
+            "12": {"class_type": "SaveImage", "inputs": {"images": ["11", 0]}},
+        }
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(workflow))
+        Image.new("RGB", (8, 8)).save(self.root / "a.png", pnginfo=metadata)
+        for default in (False, True):
+            self.groups[GROUP].save_generation_settings(spoiler=default)
+            for source in ({}, {"has_media_spoiler": True}):
+                for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
+                    with self.subTest(default=default, source=source, action=action):
+                        self.assertEqual(
+                            self.generated(data=f"{action}:a.png", **source),
+                            [default or bool(source)] * count,
+                        )
+
+    def test_photos_use_the_state_when_they_are_sent(self):
+        paths = []
+        for number in range(3):
+            path = self.root / f"{number}.png"
+            Image.new("RGB", (8, 8)).save(path)
+            paths.append((path, None))
+        progress = Mock(spoiler=False, message_id=1)
+        uploads = []
+
+        def upload(api, method, fields, *_):
+            uploads.append((method, fields.get("has_spoiler")))
+            progress.spoiler = len(uploads) == 1
+            return {"result": {"message_id": 1}}
+
+        reply = {"chat_id": GROUP, "reply_parameters": {"message_id": 7}}
+        with (
+            patch.object(bot, "render", return_value=paths),
+            patch.object(bot, "upload", upload),
+        ):
+            self.groups[GROUP].render_and_reply(reply, {}, progress)
+            bot.send_original(API, reply, paths[0][0])
+        self.assertEqual(
+            uploads,
+            [
+                ("sendPhoto", None),
+                ("sendPhoto", True),
+                ("sendPhoto", None),
+                ("sendDocument", None),
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
