@@ -124,7 +124,10 @@ class CoverUpdates:
             if photo is None:
                 self.forget_old_photos()
                 photo = self.photos[key] = Photo(group, message)
-                photo.shown = message.get("has_media_spoiler") is True
+                # An old press can carry an old message, so trust what we know first.
+                photo.shown = self.latest.get(
+                    key, message.get("has_media_spoiler") is True
+                )
                 photo.expires = time.monotonic() + UNCLAIMED_SECONDS
             self.want(photo, covered)
 
@@ -176,6 +179,12 @@ class CoverUpdates:
             photo.group,
             lambda: self.edit(photo),
         )
+
+    def restore(self, photo):
+        """After a failure, go back to what the photo really shows."""
+        key = photo.group.chat_id, photo.message["message_id"]
+        if key in self.latest:
+            self.latest[key] = photo.shown
 
     def add_task(self, key, group, run):
         task = self.tasks.get(key)
@@ -246,7 +255,7 @@ class CoverUpdates:
             self.active = None
             photo = self.photos.get(ready[1:])
             if failed and photo is not None and ready not in self.tasks:
-                self.latest[ready[1:]] = photo.shown
+                self.restore(photo)
                 self.notify(photo.group, photo.message, photo.order)
             if delay is not None and ready not in self.tasks:
                 # Go behind the tasks of other groups.
@@ -310,8 +319,7 @@ class CoverUpdates:
                 return RETRY_DELAY
             if outcome != "done":
                 logging.warning("Could not change a photo after a press")
-                key = photo.group.chat_id, photo.message["message_id"]
-                self.latest[key] = photo.shown
+                self.restore(photo)
                 self.notify(photo.group, photo.message, order)
         return None
 

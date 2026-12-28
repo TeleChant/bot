@@ -828,6 +828,83 @@ class CoverTest(unittest.TestCase):
         self.assertIs(self.covers.state(GROUP, photo["message_id"]), True)
         self.assertEqual((self.covered(), self.notices()), ([True], []))
 
+    def test_a_late_second_press_that_fails_keeps_the_real_state(self):
+        """The second press still carries the photo as it was before the first."""
+        for start, failure in itertools.product(
+            (False, True),
+            ([(400, "refused")], [(429, "", 1)] * 9, [RuntimeError("bug")] * 3),
+        ):
+            with self.subTest(start=start, failure=failure[0]):
+                self.messages.clear()
+                self.groups[GROUP].generation_settings["spoiler"] = start
+                self.submit()[0].result(5)
+                old = json.loads(json.dumps(self.photos()[0]))
+                self.press_state(old, not start)
+                self.assertEqual(self.covered(), [not start])
+                self.now += covers.UNCLAIMED_SECONDS + covers.KEEP_SECONDS
+                self.groups[GROUP].forget_jobs()
+                self.covers.forget_old_photos()
+                self.assertEqual(self.covers.photos, {})
+                self.failures = list(failure)
+                with self.assertLogs(level="WARNING"):
+                    self.press_state(old, not start)
+                    for _ in range(12):
+                        self.drain()
+                        self.now += 1
+                self.failures = []
+                self.assertEqual(self.states(), [not start])
+                state = self.covers.state(GROUP, old["message_id"])
+                self.assertIs(state, not start)
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
+    def test_an_internal_error_restores_the_real_state(self):
+        self.submit()[0].result(5)
+        photo = self.photos()[0]
+        with (
+            patch.object(self.covers, "edit", side_effect=RuntimeError("bug")),
+            self.assertLogs(level="ERROR"),
+        ):
+            self.press_state(photo, True)
+            self.assertTrue(self.covers.step())
+        self.assertIs(self.covers.state(GROUP, photo["message_id"]), False)
+        self.assertEqual(self.states(), [False])
+        self.drain()
+        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")])
+
+    def test_a_failed_press_does_not_grow_the_history(self):
+        self.submit(count=2)[0].result(5)
+        first, second = self.photos()
+        for failure in ((400, "refused"), None):
+            with (
+                self.subTest(failure=failure),
+                patch.object(covers, "RECENT_PRESSES", 1),
+            ):
+                self.covers.latest.clear()
+                self.failures = [failure] if failure else []
+                real = self.covers.edit
+
+                def broken(photo):
+                    raise RuntimeError("bug")
+
+                if failure is None:
+                    self.covers.edit = broken
+                self.press_state(first, True)
+                task = self.covers.edit
+
+                def crowd_out(photo):
+                    self.covers.edit = real
+                    self.covers.latest.clear()
+                    self.covers.latest[GROUP, second["message_id"]] = True
+                    return task(photo)
+
+                self.covers.edit = crowd_out
+                with self.assertLogs(level="WARNING"):
+                    self.assertTrue(self.covers.step())
+                self.assertEqual(
+                    dict(self.covers.latest), {(GROUP, second["message_id"]): True}
+                )
+                self.drain()
+
     def test_the_progress_button_recovers_from_failed_updates(self):
         for failures in (
             [self.error(API, 502)] * 2,
