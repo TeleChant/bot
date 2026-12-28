@@ -58,7 +58,7 @@ TeleComfy submits workflows to ComfyUI at `127.0.0.1:8188` with [Comfy CLI](http
 
 On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`, then for an active ComfyUI environment. On [Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows), set `COMFYUI_DIR` to the bundle root or the inner `ComfyUI` folder. TeleComfy checks the GPU backend in the bundled Python and starts the portable build with it. Use `COMFY_LAUNCH_ARGS` in `.env` for local launch flags. Automatic idle shutdown applies to CLI-managed servers and portable processes started by the current TeleComfy process.
 
-Set `COMFY_UPSCALE_MODEL` to an installed upscaler filename for the high-resolution redraw button.
+Use **Upscale model** in the group settings or `/topic_settings` to choose from models recognized by the running ComfyUI. A topic can inherit its group default. With both set to inherit, the bot uses the workflow or host settings, including `COMFY_UPSCALE_MODEL`. Upscale factor has its own control.
 
 ### Image to text
 

@@ -197,5 +197,20 @@
   "setup_failed_asset": "モデルまたはファイルが不完全か、検証に失敗しました。/start を再送してください。",
   "setup_failed_download": "ダウンロードが中断されたか、配布元に接続できません。/start を再送してください。",
   "setup_activation_wait": "グループは有効です。Telegram が言語メニューの送信を制限したため、再送します。",
-  "setup_activation_reply_failed": "グループは有効です。/start を送信して言語メニューを開き直してください。"
+  "setup_activation_reply_failed": "グループは有効です。/start を送信して言語メニューを開き直してください。",
+  "upscale_model": "拡大モデル",
+  "upscale_source": "設定元：{value}",
+  "upscale_source_topic": "トピック",
+  "upscale_source_group": "グループ",
+  "upscale_source_host": "ホスト",
+  "upscale_source_workflow": "ワークフロー",
+  "upscale_source_workflow_setup": "ワークフローとホストのセットアップ",
+  "upscale_source_setup": "ホストのセットアップ",
+  "upscale_source_none": "未設定",
+  "upscale_inherit": "継承に戻す",
+  "upscale_catalog_offline": "ComfyUI を起動すると利用可能なモデルを確認できます。継承に戻すことは可能です。",
+  "upscale_catalog_empty": "利用可能な拡大モデルがありません。ホストに追加してメニューを開き直してください。",
+  "upscale_model_missing": "有効な拡大モデルが ComfyUI にありません。設定で利用可能なモデルを選ぶか、継承に戻してください。",
+  "upscale_model_load_failed": "ComfyUI が拡大モデルを読み込めませんでした。別のモデルを選ぶか、継承に戻してください。",
+  "upscale_model_choose": "再描画する前に、グループまたはトピックの設定で拡大モデルを選択してください。"
 }

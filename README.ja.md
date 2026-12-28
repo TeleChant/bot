@@ -58,7 +58,7 @@ TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0
 
 通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
 
-`COMFY_UPSCALE_MODEL` にインストール済みの拡大モデルのファイル名を設定すると、高解像度での再描画ボタンが使えます。
+グループ設定または `/topic_settings` の「拡大モデル」から、起動中の ComfyUI が認識するモデルを選べます。トピックはグループ設定を継承できます。両方が継承の場合はワークフローまたは `COMFY_UPSCALE_MODEL` などのホスト設定が適用されます。拡大倍率は別項目です。
 
 ### 画像からテキスト
 

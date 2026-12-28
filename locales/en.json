@@ -197,5 +197,20 @@
   "setup_failed_asset": "A model or asset was incomplete or failed verification. Send /start to retry.",
   "setup_failed_download": "The download was interrupted or the provider is unavailable. Send /start to retry.",
   "setup_activation_wait": "The group is enabled. Telegram delayed its language menu. The bot will retry.",
-  "setup_activation_reply_failed": "The group is enabled. Send /start to reopen the language menu."
+  "setup_activation_reply_failed": "The group is enabled. Send /start to reopen the language menu.",
+  "upscale_model": "Upscale model",
+  "upscale_source": "Source: {value}",
+  "upscale_source_topic": "Topic",
+  "upscale_source_group": "Group",
+  "upscale_source_host": "Host",
+  "upscale_source_workflow": "Workflow",
+  "upscale_source_workflow_setup": "Workflow and host setup",
+  "upscale_source_setup": "Host setup",
+  "upscale_source_none": "Unconfigured",
+  "upscale_inherit": "Restore inheritance",
+  "upscale_catalog_offline": "Start ComfyUI to load the available models. You can still restore inheritance.",
+  "upscale_catalog_empty": "ComfyUI has no upscale models. Add one on the host, then reopen this menu.",
+  "upscale_model_missing": "An effective upscale model is missing from ComfyUI. Select an available model or restore inheritance in settings.",
+  "upscale_model_load_failed": "ComfyUI could not load the upscale model. Select another model or restore inheritance in settings.",
+  "upscale_model_choose": "Choose an upscale model in group or Topic settings before redrawing."
 }

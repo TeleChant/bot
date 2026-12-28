@@ -197,5 +197,20 @@
   "setup_failed_asset": "模型或資產不完整，或未通過完整性驗證。請送出 /start 重試。",
   "setup_failed_download": "下載中斷或來源暫時無法連線。請送出 /start 重試。",
   "setup_activation_wait": "群組已啟用。Telegram 暫緩語言選單，Bot 會重送。",
-  "setup_activation_reply_failed": "群組已啟用。請送出 /start 重新開啟語言選單。"
+  "setup_activation_reply_failed": "群組已啟用。請送出 /start 重新開啟語言選單。",
+  "upscale_model": "放大模型",
+  "upscale_source": "來源：{value}",
+  "upscale_source_topic": "話題",
+  "upscale_source_group": "群組",
+  "upscale_source_host": "主機",
+  "upscale_source_workflow": "工作流",
+  "upscale_source_workflow_setup": "工作流與主機安裝",
+  "upscale_source_setup": "主機安裝",
+  "upscale_source_none": "未設定",
+  "upscale_inherit": "恢復繼承",
+  "upscale_catalog_offline": "請先啟動 ComfyUI 讀取可用模型。仍可恢復繼承。",
+  "upscale_catalog_empty": "ComfyUI 尚無可用的放大模型。請在主機安裝後重開選單。",
+  "upscale_model_missing": "ComfyUI 找不到目前生效的放大模型。請到設定重新選擇可用模型或恢復繼承。",
+  "upscale_model_load_failed": "ComfyUI 無法載入放大模型。請到設定改選其他模型或恢復繼承。",
+  "upscale_model_choose": "請先在群組或話題設定選擇放大模型，再進行重繪。"
 }

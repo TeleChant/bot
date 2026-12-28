@@ -17,6 +17,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import partial
+from hashlib import blake2s
 from math import ceil
 from http.client import HTTPException
 from pathlib import Path
@@ -147,6 +149,7 @@ TOPIC_FIELDS = {
     "batch_size": "batch_size",
     "direct": "direct",
     "negative": "topic_negative",
+    "upscale_model": "upscale_model",
 }
 TOPIC_CONTROLS = {
     "model": "ckpt_name",
@@ -156,6 +159,7 @@ TOPIC_CONTROLS = {
     "direct": "direct",
     "clear": "negative",
     "chat_mode": "chat_mode",
+    "um": "upscale_model",
 }
 SAMPLERS = [
     "euler",
@@ -664,6 +668,8 @@ def history_result(prompt_id, history):
             detail.get("node_type"),
             detail.get("exception_type"),
         )
+        if detail.get("node_type") == "UpscaleModelLoader":
+            raise ComfyError("upscale_model_load_failed")
         raise ComfyError("generation_failed")
     outputs = {
         str(OUTPUT / image["subfolder"] / image["filename"]): (
@@ -690,6 +696,11 @@ def run_workflow(workflow, progress):
     ensure_comfy()
     progress.check()
     progress.show(progress.tr("preparing"))
+    models = upscale_names(workflow)
+    if models:
+        available = online_upscalers()
+        if available is not None and not set(models).issubset(available):
+            raise ComfyError("upscale_model_missing")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "workflow.json"
         path.write_text(json.dumps(workflow), encoding="utf-8")
@@ -730,6 +741,20 @@ def run_workflow(workflow, progress):
     if not envelope["ok"]:
         error = envelope["error"]
         logging.error("comfy CLI failed (%s)", error["code"])  # 錯誤訊息可能帶有提示詞
+        if models and progress.prompt_id:
+            try:
+                history = request_json(
+                    f"http://{COMFY_HOST}:{COMFY_PORT}/history/{progress.prompt_id}",
+                    timeout=5,
+                )
+                status = history[progress.prompt_id]["status"]
+            except (HTTPException, OSError, KeyError, TypeError, ValueError):
+                pass
+            else:
+                if status.get("status_str") == "error":
+                    return history_result(
+                        progress.prompt_id, history[progress.prompt_id]
+                    )
         raise ComfyError("generation_failed")
     return envelope["data"]
 
@@ -924,7 +949,48 @@ def is_hires(graph):
     )
 
 
-def add_hires(graph, path):
+def upscale_names(workflow):
+    return tuple(
+        dict.fromkeys(
+            (
+                get_widget(node, "model_name")
+                if "nodes" in workflow
+                else node["inputs"]["model_name"]
+            )
+            for node in upscale_loaders(workflow, include_custom_outputs=True)
+        )
+    )
+
+
+def apply_upscalers(workflow, model):
+    for loader in upscale_loaders(workflow, include_custom_outputs=True):
+        if "nodes" in workflow:
+            current = get_widget(loader, "model_name")
+            name = model or (
+                SETUP_UPSCALER if current == UPSCALER_PLACEHOLDER else None
+            )
+            if name:
+                set_widget(loader, "model_name", name)
+        else:
+            inputs = loader["inputs"]
+            if name := model or (
+                SETUP_UPSCALER if inputs["model_name"] == UPSCALER_PLACEHOLDER else None
+            ):
+                inputs["model_name"] = name
+
+
+def dynamic_upscaler(workflow):
+    names = tuple(
+        name for name in upscale_names(workflow) if name != UPSCALER_PLACEHOLDER
+    )
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        return SETUP_UPSCALER
+    return None
+
+
+def add_hires(graph, path, model=None):
     """從單張的 seed 或批次中選取的原圖開始重繪。"""
     [latent] = graph_nodes(graph, "EmptyLatentImage")
     size = graph[latent]["inputs"]
@@ -938,13 +1004,7 @@ def add_hires(graph, path):
     else:
         selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
-        if HIRES_MODEL or SETUP_UPSCALER:
-            for loader in upscale_loaders(graph):
-                if (
-                    HIRES_MODEL
-                    or loader["inputs"]["model_name"] == UPSCALER_PLACEHOLDER
-                ):
-                    loader["inputs"]["model_name"] = HIRES_MODEL or SETUP_UPSCALER
+        apply_upscalers(graph, model or HIRES_MODEL)
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
         if selected is not None:
             graph["102"]["inputs"]["image"] = selected
@@ -966,7 +1026,10 @@ def add_hires(graph, path):
         graph[key] = {"class_type": name, "inputs": inputs}
         return [key, 0]
 
-    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL or SETUP_UPSCALER)
+    name = model or HIRES_MODEL or dynamic_upscaler(graph)
+    if not name:
+        raise ComfyError("upscale_model_choose")
+    model = add("101", "UpscaleModelLoader", model_name=name)
     image = add(
         "102",
         "ImageUpscaleWithModel",
@@ -1033,7 +1096,7 @@ def upload(api, method, fields, kind, filename, data):
             time.sleep(delay)
 
 
-def send_photo(api, reply, path, tr, output_ref=None):
+def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     with Image.open(path) as image:
         image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
@@ -1054,7 +1117,7 @@ def send_photo(api, reply, path, tr, output_ref=None):
             ]
         )
         if (
-            HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph
+            can_upscale or HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph
         ) and not is_hires(graph):
             files.append(button(tr("hires"), f"hires:{name}"))
     keyboard.append([*files, button(tr("original"), f"original:{name}")])
@@ -1258,6 +1321,31 @@ def checkpoints():
         if SETUP_CHECKPOINT and SETUP_CHECKPOINT not in names:
             names.append(SETUP_CHECKPOINT)
     return {f"{crc32(name.encode()):08x}": name for name in names}
+
+
+def online_upscalers():
+    try:
+        info = request_json(
+            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/UpscaleModelLoader",
+            timeout=5,
+        )
+        entry = info["UpscaleModelLoader"]["input"]["required"]["model_name"]
+        names = entry[0] if isinstance(entry[0], list) else entry[1]["options"]
+        if isinstance(names, list) and all(isinstance(name, str) for name in names):
+            return tuple(dict.fromkeys(names))
+    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return None
+
+
+def upscaler_id(name):
+    return blake2s(name.encode(), digest_size=8).hexdigest()
+
+
+def selected_upscaler(key):
+    return next(
+        (name for name in online_upscalers() or () if upscaler_id(name) == key), None
+    )
 
 
 def all_samplers():
@@ -2176,9 +2264,10 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            self.group.queue_job(
-                self.reply(draft), self.group.render_and_reply, workflow
-            )
+            reply = self.reply(draft)
+            model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
+            apply_upscalers(workflow, model)
+            self.group.queue_image_reply(reply, workflow)
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
@@ -2682,17 +2771,14 @@ class Bot:
                 SETUP_MISSING_CHECKPOINT and selected == SETUP_MISSING_CHECKPOINT
             ):
                 set_widget(checkpoint, "ckpt_name", SETUP_CHECKPOINT)
-        upscalers = upscale_loaders(workflow)
-        if HIRES_MODEL or SETUP_UPSCALER:
-            for upscaler in upscalers:
-                if (
-                    HIRES_MODEL
-                    or get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
-                ):
-                    set_widget(upscaler, "model_name", HIRES_MODEL or SETUP_UPSCALER)
-        elif SETUP_CHECKPOINT and any(
-            get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
-            for upscaler in upscalers
+        model, _ = self.upscale_selection(thread_id)
+        apply_upscalers(workflow, model)
+        switch = hires_node(workflow, HIRES_SWITCH)
+        if (
+            SETUP_CHECKPOINT
+            and switch
+            and switch["type"] == "ComfySwitchNode"
+            and UPSCALER_PLACEHOLDER in upscale_names(workflow)
         ):
             omit_example_hires(workflow)
         if "size" in settings:
@@ -2727,8 +2813,94 @@ class Bot:
         self.generation_settings = settings
         return True
 
+    def upscale_selection(self, thread_id=None):
+        if model := self.topic_overrides(thread_id).get("upscale_model"):
+            return model, "upscale_source_topic"
+        if model := self.generation_settings.get("upscale_model"):
+            return model, "upscale_source_group"
+        return HIRES_MODEL, "upscale_source_host" if HIRES_MODEL else None
+
+    def upscale_effective(self, thread_id):
+        selected, source = self.upscale_selection(thread_id)
+        if selected:
+            return (selected,), source
+        names = upscale_names(load_workflow())
+        native = tuple(name for name in names if name != UPSCALER_PLACEHOLDER)
+        if native:
+            if UPSCALER_PLACEHOLDER in names and SETUP_UPSCALER:
+                return (
+                    tuple(dict.fromkeys((*native, SETUP_UPSCALER))),
+                    "upscale_source_workflow_setup",
+                )
+            return native, "upscale_source_workflow"
+        if SETUP_UPSCALER:
+            return (SETUP_UPSCALER,), "upscale_source_setup"
+        return (), "upscale_source_none"
+
+    def upscale_entry(self, thread_id):
+        names, source = self.upscale_effective(thread_id)
+        value = ", ".join(names)[:80] if names else self.tr("none")
+        return [
+            button(
+                f"{self.tr('upscale_model')} · {value} ({self.tr(source)})",
+                "menu:upscale",
+            )
+        ]
+
+    def upscale_view(self, thread_id, page):
+        effective, source = self.upscale_effective(thread_id)
+        models = online_upscalers()
+        text = "\n".join(
+            (
+                self.tr("upscale_model"),
+                self.tr(
+                    "current", value=", ".join(effective)[:1200] or self.tr("none")
+                ),
+                self.tr("upscale_source", value=self.tr(source)),
+            )
+        )
+        if models is None:
+            text += "\n\n" + self.tr("upscale_catalog_offline")
+        elif effective and not set(effective).issubset(models):
+            text += "\n\n" + self.tr("upscale_model_missing")
+        elif not models:
+            text += "\n\n" + self.tr("upscale_catalog_empty")
+        keyboard = []
+        if models:
+            pages = (len(models) + PAGE_SIZE - 1) // PAGE_SIZE
+            page = min(max(page, 0), pages - 1)
+            keyboard = [
+                [button(name[:80], "um:" + upscaler_id(name), name in effective)]
+                for name in models[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
+            ]
+            turn = []
+            if page:
+                turn.append(button(self.tr("previous"), f"menu:upscale:{page - 1}"))
+            if page + 1 < pages:
+                turn.append(button(self.tr("next"), f"menu:upscale:{page + 1}"))
+            if turn:
+                keyboard.append(turn)
+        own = (
+            self.topic_overrides(thread_id)
+            if thread_id is not None
+            else self.generation_settings
+        )
+        if own.get("upscale_model"):
+            action = "inherit:upscale_model" if thread_id is not None else "um:inherit"
+            keyboard.append([button(self.tr("upscale_inherit"), action)])
+        keyboard.append([button(self.tr("back"), "menu:main")])
+        return text, keyboard
+
     def settings_view(self, page="main"):
-        return settings_view(self.tr, self.generation_workflow(), page)
+        menu, _, number = page.partition(":")
+        if menu == "upscale":
+            return self.upscale_view(
+                None, int(number) if number.isascii() and number.isdecimal() else 0
+            )
+        text, keyboard = settings_view(self.tr, self.generation_workflow(), page)
+        if page == "main":
+            keyboard.insert(-1, self.upscale_entry(None))
+        return text, keyboard
 
     def topic_settings_view(self, thread_id, page="main", *, workspace=None):
         chat_only = thread_id in self.chat_only_topics
@@ -2763,6 +2935,9 @@ class Bot:
             text = self.tr("topic_inherit")
         elif page == "negative":
             text, keyboard = self.topic_negative_view(thread_id)
+        elif page == "upscale" or page.startswith("upscale:"):
+            number = page.partition(":")[2]
+            text, keyboard = self.upscale_view(thread_id, int(number) if number else 0)
         else:
             text, keyboard = settings_view(
                 self.tr, self.generation_workflow(thread_id), page
@@ -2774,6 +2949,7 @@ class Bot:
             keyboard = [row for row in keyboard if row]
             if page == "main":
                 text = heading
+                keyboard.append(self.upscale_entry(thread_id))
                 keyboard.extend(
                     (
                         [button(self.tr("topic_chat_enable"), "chat_mode:on")],
@@ -3040,10 +3216,13 @@ class Bot:
                 "sampler",
                 "size",
                 "scale",
+                "upscale",
                 "inherit",
                 "negative",
             ) and not (
-                menu == "sampler" and menu_page.isascii() and menu_page.isdecimal()
+                menu in ("sampler", "upscale")
+                and menu_page.isascii()
+                and menu_page.isdecimal()
             ):
                 return
             if not record_activity():
@@ -3115,6 +3294,8 @@ class Bot:
                     return
                 if field == "negative":
                     page = "negative"
+                elif field == "upscale_model":
+                    page = "upscale"
                 if version != self.topic_version(thread_id, field):
                     if page == "main" and action == "inherit":
                         page = "inherit"
@@ -3147,6 +3328,19 @@ class Bot:
                     self.edit(
                         message["message_id"],
                         fields["text"],
+                        fields["reply_markup"]["inline_keyboard"],
+                    )
+                    return
+            elif action == "um":
+                if name := selected_upscaler(value):
+                    settings[field] = name
+                else:
+                    fields = self.topic_settings_view(
+                        thread_id, "upscale", workspace=workspace
+                    )
+                    self.edit(
+                        message["message_id"],
+                        self.tr("upscale_model_missing") + "\n\n" + fields["text"],
                         fields["reply_markup"]["inline_keyboard"],
                     )
                     return
@@ -3616,7 +3810,18 @@ class Bot:
             record_base=proven,
             verified_positive=verified_positive,
         )
-        self.queue_job(reply, self.render_and_reply, workflow)
+        self.queue_image_reply(reply, workflow)
+
+    def queue_image_reply(self, reply, workflow):
+        thread = reply.get("message_thread_id")
+        preferred, _ = self.upscale_selection(thread)
+        using_hires = preferred or dynamic_upscaler(workflow)
+        job = (
+            partial(self.render_and_reply, can_upscale=True)
+            if using_hires
+            else self.render_and_reply
+        )
+        self.queue_job(reply, job, workflow)
 
     def queue_job(self, reply, job, argument):
         waiting = self.idle.pending()
@@ -3654,23 +3859,38 @@ class Bot:
             ).start()
         else:
             graph, verified, tuned = load_graph_with_base(path)
+            model, _ = self.upscale_selection(reply.get("message_thread_id"))
             if action == "hires":
-                if HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph:
-                    negatives = (
-                        {
-                            verified.get(graph[key]["inputs"]["negative"][0])
-                            for key in graph_nodes(graph, "KSampler")
-                        }
-                        if tuned
-                        else set()
+                negatives = (
+                    {
+                        verified.get(graph[key]["inputs"]["negative"][0])
+                        for key in graph_nodes(graph, "KSampler")
+                    }
+                    if tuned
+                    else set()
+                )
+                if (
+                    not model
+                    and str(HIRES_SWITCH) not in graph
+                    and not upscale_names(graph)
+                ):
+                    model = dynamic_upscaler(load_workflow())
+                try:
+                    workflow = add_hires(graph, path, model)
+                except ComfyError as error:
+                    request_json(
+                        f"{self.api}/sendMessage",
+                        {**reply, "text": self.tr(str(error))},
                     )
-                    self.queue_render(
-                        reply,
-                        add_hires(graph, path),
-                        negative=negatives.pop() if len(negatives) == 1 else None,
-                        verified_positive=verified,
-                    )
+                    return
+                self.queue_render(
+                    reply,
+                    workflow,
+                    negative=negatives.pop() if len(negatives) == 1 else None,
+                    verified_positive=verified,
+                )
             else:
+                apply_upscalers(graph, model)
                 for _ in range(4 if action == "again4" else 1):
                     self.queue_render(
                         reply, reroll(deepcopy(graph)), verified_positive=verified
@@ -3685,14 +3905,21 @@ class Bot:
                 getattr(error, "code", type(error).__name__),
             )
 
-    def render_and_reply(self, reply, workflow, progress):
+    def render_and_reply(self, reply, workflow, progress, *, can_upscale=False):
         def work():
             paths = render(workflow, progress)
             progress.show(self.tr("uploading"), final=True)
             sent = 0
             for path, output_ref in paths:
                 try:
-                    send_photo(self.api, reply, path, self.tr, output_ref)
+                    send_photo(
+                        self.api,
+                        reply,
+                        path,
+                        self.tr,
+                        output_ref,
+                        can_upscale=can_upscale,
+                    )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
                         "Telegram photo delivery failed (%s)",
@@ -3990,6 +4217,7 @@ class Bot:
             "size",
             "scale",
             "direct",
+            "um",
             "threshold",
         ) or (action == "power" and value in ("on", "off"))
         if changes_settings and not self.is_admin(query["from"].get("id")):
@@ -4034,6 +4262,24 @@ class Bot:
             )
             if changed:
                 self.refresh_commands()
+        elif action == "um":
+            if not self.tuning.own_message(message):
+                return
+            if value == "inherit":
+                name = None
+            elif not (name := selected_upscaler(value)):
+                heading, keyboard = self.settings_view("upscale")
+                self.edit(
+                    message["message_id"],
+                    self.tr("upscale_model_missing") + "\n\n" + heading,
+                    keyboard,
+                )
+                return
+            saved = self.save_generation_settings(upscale_model=name)
+            heading, keyboard = self.settings_view("upscale")
+            if not saved:
+                heading = self.tr("settings_save_failed") + "\n\n" + heading
+            self.edit(message["message_id"], heading, keyboard)
         elif action == "menu" and value == "language":
             self.edit(message["message_id"], *self.language_view(from_settings=True))
         elif action in ("menu", "model", "sampler", "size", "scale", "direct"):
