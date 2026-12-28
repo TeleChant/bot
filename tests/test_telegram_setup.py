@@ -37,6 +37,7 @@ class TelegramSetupTest(unittest.TestCase):
             lambda *args: True,
             self.root,
             None,
+            lambda user_id: False,
         )
         self.addCleanup(self.route.executor.shutdown)
         self.addCleanup(self.pending.set)
@@ -329,6 +330,7 @@ class TelegramSetupTest(unittest.TestCase):
             lambda *args: True,
             self.root,
             None,
+            lambda user_id: False,
         )
         self.addCleanup(self.route.executor.shutdown)
         with patch.object(bot, "comfy_configured", return_value=True):
@@ -384,6 +386,7 @@ class TelegramSetupTest(unittest.TestCase):
             lambda *args: True,
             self.root,
             None,
+            lambda user_id: False,
         )
         self.addCleanup(self.route.executor.shutdown)
         self.route.restore_completed_progress(self.create_group(-102))

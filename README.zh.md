@@ -28,7 +28,7 @@ cd TeleComfy
 uv run --locked --no-dev bot.py
 ```
 
-啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。若允許在 Telegram 執行安裝，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。名單中的使用者也必須是發起群組的管理員。
+啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。[Bot 主人](#bot-主人)可在 Telegram 執行主機安裝。若要允許其他人，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。主人和名單中的使用者也必須是發起群組的管理員。
 
 若要試用 PTB 傳輸，在 `.env` 設定 `TELECOMFY_TELEGRAM_TRANSPORT=ptb`。切回預設時改為 `urllib` 或移除此設定。請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 
@@ -45,6 +45,14 @@ uv run --locked --no-dev bot.py
 切換前已提交的工作會繼續執行並回傳結果。純聊天期間，這些訊息上的按鈕按下後也不會有任何回應。
 
 在可生圖的自建話題用 `/topic_settings` 查看生效預設。群組管理員可逐欄修改或恢復繼承群組設定。將話題負向提示詞設為 `-` 可明確清空，群組強制詞仍會套用。
+
+### Bot 主人
+
+Bot 啟動時若還沒有主人，會在主機畫面印出 8 位驗證碼和連結。私訊 Bot 輸入驗證碼，或開啟連結並按 **Start**。第一位輸入正確驗證碼的人會成為主人，可在 Telegram 執行主機安裝。沒有主人時，生圖和群組設定照常使用。
+
+驗證碼 10 分鐘內有效，只能使用一次。重啟 Bot 或累計輸錯 5 次就會失效。過期後把舊驗證碼傳給 Bot，再點「要求新的驗證碼」。新驗證碼只會顯示在主機。若登記前一直有人輸錯，請用 BotFather 的 **Allowed users** 限制使用者，再重啟 Bot。若 Bot 在背景執行，請到主機輸出的位置查看，例如 `bot.log`，並避免讓其他人讀取該檔案。
+
+主人的 Telegram 數字 ID 存在 `owner.local.json`。在 macOS 和 Linux，只有執行 Bot 的系統使用者可以讀寫。Windows 依 TeleComfy 資料夾的權限。要重新登記時，先停止 Bot、刪除該檔案，再重新啟動。檔案毀損時會停用主人權限，也不開放登記。請還原或刪除該檔案後重啟。
 
 ## 工作流
 

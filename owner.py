@@ -1,0 +1,188 @@
+"""Register the Telegram account that owns this Bot with a one-time code."""
+
+import json
+import logging
+import os
+import secrets
+import time
+from threading import Lock
+
+from setup_host import atomic_new
+from telegram_api import button
+from topic_sessions import positive_id
+from translations import translate, user_language
+
+ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # Without 0/O and 1/I/L.
+CODE_LENGTH = 8
+CODE_MINUTES = 10
+MAX_FAILURES = 5
+
+
+class OwnerRegistration:
+    def __init__(self, api, request, path):
+        self.api = api
+        self.request = request
+        self.path = path
+        self.lock = Lock()
+        self.username = None
+        self.code = None
+        self.deadlines = (0, 0)
+        self.failures = 0
+        self.load()
+
+    def load(self):
+        """Read the owner. An unreadable record disables registration."""
+        self.owner = None
+        self.available = False
+        try:
+            if os.name != "nt" and self.path.stat().st_mode & 0o077:
+                self.path.chmod(0o600)
+            owner = json.loads(self.path.read_bytes())["owner_id"]
+            if not positive_id(owner):
+                raise ValueError("Invalid owner ID")
+        except FileNotFoundError:
+            if not self.path.is_symlink():
+                self.available = True
+                return
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        else:
+            self.owner = owner
+            return
+        print(
+            f"Could not read the Bot owner record {self.path}. Owner access is disabled "
+            "and registration stays closed. Restore the file, or delete it and restart "
+            "the Bot to register again.",
+            flush=True,
+        )
+
+    def is_owner(self, user_id):
+        return self.owner is not None and user_id == self.owner
+
+    def open(self, username):
+        self.username = username
+        if self.available:
+            self.issue()
+
+    def issue(self):
+        """Print a new code. It must not reach logs, errors, or Telegram."""
+        self.code = "".join(secrets.choice(ALPHABET) for _ in range(CODE_LENGTH))
+        seconds = CODE_MINUTES * 60
+        # A monotonic clock can stop during sleep. The wall clock can move back.
+        self.deadlines = (time.time() + seconds, time.monotonic() + seconds)
+        self.failures = 0
+        until = time.strftime("%H:%M:%S", time.localtime(self.deadlines[0]))
+        print(
+            f"Bot owner code (valid until {until}): send {self.code} to "
+            f"@{self.username} in a private chat, or open "
+            f"https://t.me/{self.username}?start={self.code}",
+            flush=True,
+        )
+
+    def expired(self):
+        wall, monotonic = self.deadlines
+        return time.time() >= wall or time.monotonic() >= monotonic
+
+    def claim(self, user_id, text):
+        """Check one attempt and return the reply key."""
+        with self.lock:
+            if self.is_owner(user_id):
+                return "owner_already"
+            if not self.available:
+                return "owner_code_invalid"
+            if self.expired():
+                return "owner_code_expired"
+            if not text.isascii() or not secrets.compare_digest(
+                text.upper(), self.code
+            ):
+                self.failures += 1
+                if self.failures < MAX_FAILURES:
+                    return "owner_code_invalid"
+                self.issue()
+                return "owner_code_replaced"
+            self.code = None
+            record = json.dumps({"owner_id": user_id}).encode() + b"\n"
+            try:
+                # This never replaces an existing record, even from another process.
+                atomic_new(self.path, lambda file: file.write(record))
+            except OSError as error:
+                logging.warning(
+                    "Could not finish saving the Bot owner (%s)", type(error).__name__
+                )
+            self.load()
+            if self.is_owner(user_id):
+                return "owner_registered"
+            if not self.available:
+                return "owner_code_invalid"
+            self.issue()
+            return "owner_save_failed"
+
+    def renew(self):
+        with self.lock:
+            if not self.available:
+                return "owner_code_invalid"
+            if not self.expired():
+                return "owner_code_current"
+            self.issue()
+            return "owner_code_printed"
+
+    def handle_update(self, update):
+        """Handle private registration input and leave everything else alone."""
+        query = update.get("callback_query")
+        message = (query.get("message") if query else update.get("message")) or {}
+        sender = (query or message).get("from") or {}
+        chat = message.get("chat") or {}
+        user_id = sender.get("id")
+        if (
+            chat.get("type") != "private"
+            or not positive_id(user_id)
+            or user_id != chat.get("id")
+            or sender.get("is_bot")
+            or message.get("sender_chat")
+            or message.get("message_thread_id") is not None
+        ):
+            return False
+        if query:
+            if query.get("data") != "owner:new":
+                return False
+            key = self.renew()
+        else:
+            text = self.attempt(message)
+            if text is None:
+                return False
+            key = self.claim(user_id, text)
+        language = user_language(sender.get("language_code"))
+        fields = {"chat_id": user_id, "text": translate(language, key)}
+        if key == "owner_code_expired":
+            label = translate(language, "owner_code_new")
+            fields["reply_markup"] = {"inline_keyboard": [[button(label, "owner:new")]]}
+        try:
+            if query:
+                self.request(
+                    self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
+                )
+        except OSError:
+            pass  # The answer only stops the button's progress indicator.
+        self.request(self.api, "sendMessage", fields)
+        return True
+
+    def attempt(self, message):
+        """Return the submitted code, or None for unrelated private messages."""
+        # Replies belong to prompt editing, even if they look like a code.
+        if message.get("reply_to_message"):
+            return None
+        text = message.get("text", "").strip()
+        command, _, payload = text.partition(" ")
+        name, _, addressed = command.partition("@")
+        if name == "/start" and payload.strip():
+            if addressed and addressed.casefold() != (self.username or "").casefold():
+                return None
+            return payload.strip()
+        if (
+            self.available
+            and len(text) == CODE_LENGTH
+            and text.isascii()
+            and text.isalnum()
+        ):
+            return text
+        return None

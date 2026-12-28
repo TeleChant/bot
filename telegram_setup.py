@@ -90,13 +90,14 @@ def host_setup(root, plan=None, authorize=None, progress=None):
 
 
 class TelegramSetup:
-    def __init__(self, api, request, activate, apply_config, root, idle):
+    def __init__(self, api, request, activate, apply_config, root, idle, is_owner):
         self.api = api
         self.request = request
         self.activate = activate
         self.apply_config = apply_config
         self.root = root
         self.idle = idle
+        self.is_owner = is_owner
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="host-setup")
         self.offers = {}
         self.panels = {}
@@ -192,11 +193,14 @@ class TelegramSetup:
     def allowed(self, start):
         return (
             start.owner is not None
-            and str(start.owner)
-            in {
-                value.strip()
-                for value in os.environ.get("TELECOMFY_SETUP_ADMINS", "").split(",")
-            }
+            and (
+                self.is_owner(start.owner)
+                or str(start.owner)
+                in {
+                    value.strip()
+                    for value in os.environ.get("TELECOMFY_SETUP_ADMINS", "").split(",")
+                }
+            )
             and start.group.is_admin(start.owner)
         )
 

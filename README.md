@@ -28,7 +28,7 @@ cd TeleComfy
 uv run --locked --no-dev bot.py
 ```
 
-Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. To allow installation from Telegram, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. Each listed user also needs administrator access in the requesting group.
+Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. The [bot owner](#bot-owner) can install host components from Telegram. To allow other users, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. The owner and each listed user also need administrator access in the requesting group.
 
 To try the PTB transport, set `TELECOMFY_TELEGRAM_TRANSPORT=ptb` in `.env`. To switch back, set it to `urllib` or remove it. Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
@@ -45,6 +45,14 @@ Group owners and administrators can toggle **Chat-only mode** in the temporary s
 Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
 
 Open `/topic_settings` in a topic used for generation to see its defaults. Group administrators can change individual fields or restore inheritance from the group. Enter `-` for the topic negative prompt to use an empty value. Group forced prompts still apply.
+
+### Bot owner
+
+If no owner is registered when the bot starts, it prints an eight-character code and a link on the host. Send the code to the bot in a private chat, or open the link and press **Start**. The first person to submit the correct code becomes the owner and can install host components from Telegram. Image generation and group settings work without an owner.
+
+The code is valid for 10 minutes and works once. Restarting the bot or entering five wrong codes invalidates it. If it has expired, send it to the bot and select **Request a new code**. New codes appear only on the host. If other people keep entering wrong codes before you register, limit access with **Allowed users** in BotFather and restart the bot. When the bot runs in the background, look for the code wherever its output goes, such as `bot.log`. Keep that file private.
+
+The owner's numeric Telegram user ID is stored in `owner.local.json`. On macOS and Linux, only the system user running the bot can read or change it. On Windows, access follows the permissions of the TeleComfy folder. To register again, stop the bot, delete this file, and restart the bot. If the file is damaged, owner access is disabled and registration stays closed until you restore or delete the file and restart.
 
 ## Workflows
 
