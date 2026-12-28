@@ -601,9 +601,12 @@ class TuningTest(unittest.TestCase):
                     patch.object(bot, "tag_image", side_effect=responses) as tag,
                     patch.object(bot, "send_photo") as upload,
                 ):
-                    upload.side_effect = lambda *args, **kwargs: self.assertEqual(
-                        tag.call_count, 2
-                    )
+
+                    def send(*args, **kwargs):
+                        self.assertEqual(tag.call_count, 2)
+                        return {"result": {}}
+
+                    upload.side_effect = send
                     job(reply, workflow, progress)
                 self.assertEqual(
                     [call.args[1] for call in tag.call_args_list], [0.55, 0.55]
@@ -1435,7 +1438,7 @@ class TuningTest(unittest.TestCase):
                 for row in keyboard["inline_keyboard"]
                 for entry in row
             },
-            {"again", "again4", "hires", "original", "tune"},
+            {"again", "again4", "hires", "original", "tune", "cover"},
         )
         source = self.source("canvas.png")
         source["reply_markup"] = keyboard

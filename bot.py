@@ -1643,8 +1643,49 @@ def spoiler_requested(message):
     )
 
 
+def cover_button(tr, covered, owner):
+    """Name the submitter in the button, so permissions survive a restart."""
+    return button(
+        tr("uncover" if covered else "cover"),
+        f"cover:{'off' if covered else 'on'}:{owner or ''}",
+    )
+
+
+def cover_fields(message, covered, tr):
+    """Edit a sent photo in place, keeping its file and other buttons."""
+    keyboard = [
+        [
+            (
+                cover_button(tr, covered, entry["callback_data"].split(":")[2])
+                if entry.get("callback_data", "").startswith("cover:")
+                else entry
+            )
+            for entry in row
+        ]
+        for row in message["reply_markup"]["inline_keyboard"]
+    ]
+    return {
+        "chat_id": message["chat"]["id"],
+        "message_id": message["message_id"],
+        "media": {
+            "type": "photo",
+            "media": message["photo"][-1]["file_id"],
+            "has_spoiler": covered,
+        },
+        "reply_markup": {"inline_keyboard": keyboard},
+    }
+
+
 def send_photo(
-    api, reply, path, tr, output_ref=None, *, can_upscale=False, spoiler=False
+    api,
+    reply,
+    path,
+    tr,
+    output_ref=None,
+    *,
+    can_upscale=False,
+    spoiler=False,
+    owner=None,
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
@@ -1672,6 +1713,7 @@ def send_photo(
         tune_data = "tune:"
     if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
+    keyboard.append([cover_button(tr, spoiler, owner)])
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
     if spoiler:
         fields["has_spoiler"] = True
@@ -1700,10 +1742,14 @@ class Progress:
 
     INTERVAL = 5
 
-    def __init__(self, api, reply, text, tr, *, spoiler=False, owner=None):
+    def __init__(self, api, reply, text, tr, *, spoiler=None, owner=None):
         self.api = api
         self.tr = tr
-        self.spoiler = spoiler  # Read when each photo is sent.
+        self.spoiler = spoiler  # Read when each photo is sent. None hides the button.
+        self.lock = threading.Lock()  # Guards spoiler and photos.
+        self.photos = []  # Sent photos that already match spoiler.
+        self.sending = False
+        self.closed = None
         self.owner = owner
         self.chat_id = reply["chat_id"]
         self.message_id = None
@@ -1739,7 +1785,50 @@ class Progress:
             )
 
     def keyboard(self):
-        return {"inline_keyboard": [[button(self.tr("cancel"), "cancel:")]]}
+        keyboard = []
+        if not self.sending:
+            keyboard.append([button(self.tr("cancel"), "cancel:")])
+        if self.spoiler is not None:
+            state, change = ("on", "off") if self.spoiler else ("off", "on")
+            label = f"{self.tr('spoiler')}: {self.tr(state)}"
+            keyboard.append([button(label, f"cover:{change}")])
+        return {"inline_keyboard": keyboard}
+
+    def set_cover(self, covered):
+        """Change the job and return the sent photos that need the same change."""
+        with self.lock:
+            self.spoiler = covered
+            return self.photos.copy()
+
+    def add_photo(self, message, covered):
+        """Hand over a sent photo once it matches the current choice.
+
+        Until then only this worker edits it. Return False if an edit fails.
+        """
+        attempts = 0
+        failed = False
+        while True:
+            with self.lock:
+                wanted = self.spoiler
+                if failed or covered == wanted:
+                    self.photos.append(message)
+                    return not failed
+            try:
+                telegram_request(
+                    self.api, "editMessageMedia", cover_fields(message, wanted, self.tr)
+                )
+                covered = wanted
+            except HTTPError as error:
+                description, delay = telegram_error(error)
+                if error.code == 429 and attempts < 3:
+                    attempts += 1
+                    time.sleep(delay)
+                elif "message is not modified" in description:
+                    covered = wanted
+                else:
+                    failed = True
+            except (HTTPException, OSError, KeyError, TypeError, ValueError):
+                failed = True
 
     def check(self):
         if self.cancelled:
@@ -1758,12 +1847,19 @@ class Progress:
         post_comfy("interrupt", {"prompt_id": self.prompt_id})
 
     def show(self, text, final=False):
+        if final:
+            self.closed = time.monotonic()
         if self.message_id and text != self.shown:
-            markup = {} if final else {"reply_markup": self.keyboard()}
-            self.call(
-                "editMessageText",
-                {"message_id": self.message_id, "text": text, **markup},
-            )
+            while True:
+                covered = self.spoiler
+                markup = {} if final else {"reply_markup": self.keyboard()}
+                self.call(
+                    "editMessageText",
+                    {"message_id": self.message_id, "text": text, **markup},
+                )
+                # A press during this request may have been drawn over.
+                if final or covered == self.spoiler:
+                    break
             self.shown, self.edited = text, time.monotonic()
 
     def on_event(self, event):
@@ -1799,6 +1895,7 @@ class Progress:
             self.show(text)
 
     def close(self):
+        self.closed = time.monotonic()
         if self.message_id:
             self.call("deleteMessage", {"message_id": self.message_id})
 
@@ -2209,7 +2306,11 @@ class TunePanels:
                     )["result"]
                 except HTTPError as error:
                     with error:
-                        if method == "editMessageText" and error.code == 400:
+                        if error.code == 400 and method in (
+                            "editMessageText",
+                            "editMessageMedia",
+                            "editMessageReplyMarkup",
+                        ):
                             description, _ = telegram_error(error)
                             if description.startswith(
                                 "bad request: message is not modified"
@@ -4880,7 +4981,7 @@ class Bot:
             job = partial(job, can_upscale=True)
         self.queue_job(reply, job, workflow, spoiler=spoiler, owner=owner)
 
-    def queue_job(self, reply, job, argument, *, spoiler=False, owner=None):
+    def queue_job(self, reply, job, argument, *, spoiler=None, owner=None):
         waiting = self.idle.pending()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
         progress = Progress(
@@ -4888,14 +4989,67 @@ class Bot:
         )
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
+        # A press can arrive just after a job ends, so remember it a little longer.
+        recent = time.monotonic() - 60
         self.running = {
-            key: item for key, item in self.running.items() if not item[0].done()
+            key: item
+            for key, item in self.running.items()
+            if not item[0].done() or (item[1].closed or 0) > recent
         }
         self.running[progress.message_id] = future, progress
 
     def controls_job(self, owner, user_id):
         """The submitter and current group administrators control a job."""
         return (owner is not None and owner == user_id) or self.is_admin(user_id)
+
+    def handle_cover(self, query, value):
+        """Hide or show a job's images, or one photo that was already sent."""
+        message = query["message"]
+        user_id = query["from"].get("id")
+        change, _, owner = value.partition(":")
+        _, progress = self.running.get(message["message_id"], (None, None))
+        failures = []
+
+        def edit_photo(photo):
+            self.tuning.request(
+                "editMessageMedia",
+                lambda: cover_fields(photo, change == "on", self.tr),
+                failure=lambda: failures.append(photo),
+            )
+
+        notice = None
+        if message.get("photo"):
+            owner = int(owner) if owner.isdecimal() else None
+            if not self.tuning.own_message(message) or not self.controls_job(
+                owner, user_id
+            ):
+                notice = "cover_denied"
+            else:
+                edit_photo(message)
+        elif progress is None:
+            notice = "finished"
+        elif not self.controls_job(progress.owner, user_id):
+            notice = "cover_denied"
+        else:
+            photos = progress.set_cover(change == "on")
+            self.tuning.request(
+                "editMessageReplyMarkup",
+                lambda: {
+                    "chat_id": self.chat_id,
+                    "message_id": progress.message_id,
+                    "reply_markup": progress.keyboard(),
+                },
+                valid=lambda: progress.closed is None,
+            )
+            for photo in photos:
+                edit_photo(photo)
+        answer = {"callback_query_id": query["id"]}
+        if notice := notice or ("cover_failed" if failures else None):
+            answer["text"] = self.tr(notice)
+        try:
+            telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
+        except OSError:
+            pass  # The change is already made or waiting for a rate limit.
 
     def cancel_denied(self, message_id, user_id):
         future, progress = self.running.get(message_id, (None, None))
@@ -5020,18 +5174,21 @@ class Bot:
                     if content_filter.matches(tags):
                         return self.tr("filter_image_blocked")
                 progress.check()
-            progress.show(self.tr("uploading"), final=True)
-            sent = 0
+            progress.sending = True  # Too late to cancel, but not to hide.
+            progress.show(self.tr("uploading"))
+            sent, unchanged = 0, False
             for path, output_ref in paths:
+                covered = progress.spoiler
                 try:
-                    send_photo(
+                    result = send_photo(
                         self.api,
                         reply,
                         path,
                         self.tr,
                         output_ref,
                         can_upscale=can_upscale,
-                        spoiler=progress.spoiler,
+                        spoiler=covered,
+                        owner=progress.owner,
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
@@ -5040,10 +5197,14 @@ class Bot:
                     )
                 else:
                     sent += 1
+                    if not progress.add_photo(result["result"], covered):
+                        unchanged = True
             if sent == 0:
                 return self.tr("telegram_failed")
             if sent < len(paths):
                 return self.tr("telegram_partial", sent=sent, total=len(paths))
+            if unchanged:
+                return self.tr("cover_failed")
 
         self.finish(work, reply, progress)
 
@@ -5311,6 +5472,9 @@ class Bot:
             self.tuning.answer(query)
             reply = reply_target(message)
             self.tuning.open(message, query["from"], reply, ("callback", query["id"]))
+            return
+        if present and session is None and action == "cover":
+            self.handle_cover(query, value)
             return
         answer = {"callback_query_id": query["id"]}
         denied = (

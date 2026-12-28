@@ -58,7 +58,9 @@ The owner's numeric Telegram user ID is stored in `owner.local.json`. On macOS a
 
 Administrators can turn on **Hide images as spoilers** in the group's `settings` topic or in `/topic_settings`. A topic can use its own choice or inherit the group's. New images are then covered until someone taps them. The setting is off by default.
 
-To hide the images from one prompt, apply Telegram's spoiler formatting to any part of it, for example `||a red hat||`. Rerolls, hires, and tuned images stay hidden if the source image is hidden or the current default is on. Telegram cannot hide files, so images from the **Send original** button are not covered.
+To hide the images from one prompt, apply Telegram's spoiler formatting to any part of it, for example `||a red hat||`. While a job is queued or running, use the **Hide images as spoilers** button on its progress message to change all of its images. Each finished photo has its own **Hide** or **Show** button. Only the person who submitted the job or a group administrator can use these buttons. If the submitter cannot be identified, only administrators can.
+
+Rerolls, hires, and tuned images stay hidden if the source image is hidden or the current default is on. Telegram cannot hide files, so images from the **Send original** button are not covered.
 
 ## Workflows
 
