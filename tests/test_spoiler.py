@@ -17,6 +17,7 @@ import bot
 import covers
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 from telegram_ptb import PtbTransport
 
 API = "https://telegram.test/api"
@@ -31,15 +32,10 @@ class SpoilerTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         for name, value in {
-            "WORKFLOW": Path(bot.__file__).with_name("examples")
-            / "text-to-image-hires.json",
-            "TAG_WORKFLOW": None,
+            "WORKFLOW": filled_example(self.root),
+            "TAG_WORKFLOW": Path("no-tagger.json"),
             "ROOMS_FILE": self.root / "rooms.json",
             "OUTPUT": self.root,
-            "HIRES_MODEL": "upscale.pth",
-            "SETUP_CHECKPOINT": None,
-            "SETUP_MISSING_CHECKPOINT": None,
-            "SETUP_UPSCALER": None,
         }.items():
             stack.enter_context(patch.object(bot, name, value))
         self.sent = []

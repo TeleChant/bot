@@ -17,7 +17,9 @@ from dotenv import dotenv_values
 
 import bot
 import setup_host
-from workflow_defaults import CHECKPOINT_PLACEHOLDER
+from tests.workflows import filled_example
+from upgrade import REMOVED
+from workflow_defaults import CHECKPOINT_PLACEHOLDER, fill_models
 
 
 class HostSetupTest(unittest.TestCase):
@@ -97,7 +99,6 @@ class HostSetupTest(unittest.TestCase):
         )
         custom = self.project / "examples" / "text-to-image-hires.json"
         shutil.copyfile(custom, self.workflow)
-        original = self.workflow.read_bytes()
 
         with (
             patch.object(
@@ -111,11 +112,14 @@ class HostSetupTest(unittest.TestCase):
             self.apply()
         download.assert_not_called()
         install.assert_not_called()
-        self.assertEqual(self.workflow.read_bytes(), original)
+        # Only the example's placeholder changes, in both places that name a model.
+        expected = bot.load_workflow(custom)
+        loader = bot.find_node(expected, "CheckpointLoaderSimple")
+        loader["widgets_values"] = [chosen]
+        loader["widgets_values_named"]["ckpt_name"] = chosen
+        self.assertEqual(bot.load_workflow(self.workflow), expected)
         config = dotenv_values(self.config)
-        self.assertEqual(config["COMFY_SETUP_CHECKPOINT"], chosen)
-        self.assertEqual(config["COMFY_OUTPUT_DIR"], self.catalog["output"])
-        self.assertEqual(config["COMFY_INPUT_DIR"], self.catalog["input"])
+        self.assertEqual(set(config), {"TELEGRAM_BOT_TOKEN", "COMFYUI_DIR"})
         self.assertEqual(config["TELEGRAM_BOT_TOKEN"], "fake-local-token")
         self.assertNotIn("fake-local-token", str(console.call_args_list))
 
@@ -146,7 +150,6 @@ class HostSetupTest(unittest.TestCase):
         self.assertIn("--cpu", inspect.call_args.args[1])
         config = dotenv_values(self.config)
         self.assertIn("--cpu", config["COMFY_LAUNCH_ARGS"])
-        self.assertEqual(config["COMFY_SETUP_CHECKPOINT"], setup_host.CHECKPOINT.name)
         workflow = bot.load_workflow(self.workflow)
         self.assertIsNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
         self.assertEqual(
@@ -198,13 +201,14 @@ class HostSetupTest(unittest.TestCase):
             setup_host.atomic_new(target, lambda file: file.write(b"different"))
         self.assertEqual(target.read_bytes(), data)
 
-    def test_group_topic_choices_override_setup_and_only_placeholder_falls_back(self):
-        example = self.project / "examples" / "text-to-image-hires.json"
+    def test_group_and_topic_choices_override_the_workflow(self):
+        workflow = filled_example(self.root)
+        canvas = bot.load_workflow(workflow)
+        fill_models(canvas, checkpoint="host.safetensors")
+        workflow.write_text(json.dumps(canvas))
         with (
             patch.object(bot, "ROOMS_FILE", self.project / "rooms.json"),
-            patch.object(bot, "WORKFLOW", example),
-            patch.object(bot, "SETUP_CHECKPOINT", "host.safetensors"),
-            patch.object(bot, "HIRES_MODEL", None),
+            patch.object(bot, "WORKFLOW", workflow),
         ):
             a = bot.Bot("", -101, None, None, SimpleQueue())
             b = bot.Bot("", -102, None, None, SimpleQueue())
@@ -218,82 +222,100 @@ class HostSetupTest(unittest.TestCase):
                 (b, 42, "host.safetensors"),
                 (b, 43, "host.safetensors"),
             ):
-                workflow = group.generation_workflow(thread)
-                self.assertIsNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
-                self.assertEqual(
-                    bot.get_widget(
-                        bot.find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name"
-                    ),
-                    expected,
-                )
+                active = group.generation_workflow(thread)
+                loader = bot.find_node(active, "CheckpointLoaderSimple")
+                self.assertEqual(bot.get_widget(loader, "ckpt_name"), expected)
+                self.assertEqual(bot.upscale_names(active), ("upscale.pth",))
             self.assertEqual(b.topic_overrides(42)["ckpt_name"], CHECKPOINT_PLACEHOLDER)
-            with patch.object(bot, "HIRES_MODEL", "upscaler from setup.safetensors"):
-                workflow = b.generation_workflow(42)
-                self.assertEqual(
-                    bot.get_widget(bot.hires_node(workflow, 101), "model_name"),
-                    "upscaler from setup.safetensors",
-                )
 
-    def test_missing_configured_model_can_fall_back_to_intact_shared_checkpoint(self):
+    def test_a_workflow_without_an_upscaler_runs_without_hires(self):
+        example = self.project / "examples" / "text-to-image-hires.json"
+        with (
+            patch.object(bot, "ROOMS_FILE", self.project / "rooms.json"),
+            patch.object(bot, "WORKFLOW", example),
+        ):
+            group = bot.Bot("", -101, None, None, SimpleQueue())
+            active = group.generation_workflow(42)
+            self.assertIsNone(bot.hires_node(active, bot.HIRES_SWITCH))
+            group.save_generation_settings(upscale_model="chosen.pth")
+            active = group.generation_workflow(42)
+            self.assertEqual(bot.upscale_names(active), ("chosen.pth",))
+
+    def test_a_missing_model_in_the_workflow_is_replaced_by_setup(self):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
         intact = self.existing_checkpoint()
         bad = self.root / "short.safetensors"
         bad.write_bytes((self.root / "shared.safetensors").read_bytes()[:-40])
         self.catalog["loaders"]["checkpoints"]["a-short.safetensors"] = str(bad)
-        workflow = bot.load_workflow(
-            self.project / "examples" / "text-to-image-hires.json"
-        )
-        bot.set_widget(
-            bot.find_node(workflow, "CheckpointLoaderSimple"),
-            "ckpt_name",
-            "old.safetensors",
-        )
+        workflow = bot.load_workflow(filled_example(self.root, "own.pth"))
+        loader = bot.find_node(workflow, "CheckpointLoaderSimple")
+        bot.set_widget(loader, "ckpt_name", "old.safetensors")
         self.workflow.write_text(json.dumps(workflow))
-        unchanged = self.workflow.read_bytes()
+        self.args.upscale = True
         with (
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
             ),
             patch.object(setup_host, "install_asset") as download,
             patch("builtins.print"),
+            patch.dict(os.environ, clear=True),
         ):
+            plan = setup_host.setup(self.args, root=self.project, preview=True)
+            self.assertEqual(plan.items, ("Models in the TeleComfy workflow",))
             self.apply()
-            self.args.checkpoint = intact
-            self.apply()
+            plan = setup_host.setup(self.args, root=self.project, preview=True)
+            self.assertEqual(plan.items, ())
         download.assert_not_called()
-        config = dotenv_values(self.config)
-        self.assertEqual(config["COMFY_SETUP_CHECKPOINT"], intact)
-        self.assertEqual(config["COMFY_SETUP_MISSING_CHECKPOINT"], "old.safetensors")
-        self.assertEqual(self.workflow.read_bytes(), unchanged)
+        # Everything else stays, such as an upscaler that the host chose.
+        bot.set_widget(loader, "ckpt_name", intact)
+        self.assertEqual(bot.load_workflow(self.workflow), workflow)
+
+    def test_an_edit_of_the_workflow_during_setup_is_kept(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        shutil.copyfile(
+            self.project / "examples/text-to-image-hires.json", self.workflow
+        )
+        self.args.upscale = True
         with (
-            patch.object(bot, "ROOMS_FILE", self.project / "rooms.json"),
-            patch.object(bot, "WORKFLOW", self.workflow),
-            patch.object(bot, "SETUP_CHECKPOINT", intact),
             patch.object(
-                bot,
-                "SETUP_MISSING_CHECKPOINT",
-                config["COMFY_SETUP_MISSING_CHECKPOINT"],
+                setup_host, "inspect_workspace", return_value=self.inspection()
             ),
+            patch.object(
+                setup_host,
+                "install_asset",
+                side_effect=lambda *_: self.workflow.write_text("{}"),
+            ),
+            patch("builtins.print"),
+            self.assertRaisesRegex(setup_host.SetupError, "changed during setup"),
         ):
-            a = bot.Bot("", -101, None, None, SimpleQueue())
-            b = bot.Bot("", -102, None, None, SimpleQueue())
-            a.save_generation_settings(ckpt_name="old.safetensors")
-            a.save_topic_settings(42, {"ckpt_name": "topic-a.safetensors"})
-            b.save_generation_settings(ckpt_name="group-b.safetensors")
-            for group, thread, expected in (
-                (a, 43, intact),
-                (a, 42, "topic-a.safetensors"),
-                (b, 43, "group-b.safetensors"),
+            self.apply()
+        self.assertEqual(self.workflow.read_text(), "{}")
+        self.assertFalse(list(self.project.glob(".telecomfy-*")))
+
+    def test_removed_settings_do_not_change_what_setup_does(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        results = []
+        removed = {name: "/nowhere" for name in REMOVED}
+        for env in ({}, removed):
+            for path in (self.workflow, self.config):
+                path.unlink(missing_ok=True)
+            with (
+                patch.object(
+                    setup_host, "inspect_workspace", return_value=self.inspection()
+                ),
+                patch.dict(os.environ, env, clear=True),
+                patch("builtins.print"),
             ):
-                actual = group.generation_workflow(thread)
-                self.assertEqual(
-                    bot.get_widget(
-                        bot.find_node(actual, "CheckpointLoaderSimple"), "ckpt_name"
-                    ),
-                    expected,
-                )
-            self.assertEqual(a.generation_settings["ckpt_name"], "old.safetensors")
+                updates = setup_host.setup(self.args, root=self.project)
+            results.append(
+                (updates, self.workflow.read_bytes(), self.config.read_bytes())
+            )
+        self.assertEqual(*results)
 
     def test_hires_uses_connected_loader_with_a_nonstandard_id(self):
         example = self.project / "examples" / "text-to-image-hires.json"
@@ -307,9 +329,11 @@ class HostSetupTest(unittest.TestCase):
         with (
             patch.object(bot, "WORKFLOW", self.workflow),
             patch.object(bot, "ROOMS_FILE", self.project / "rooms.json"),
-            patch.object(bot, "HIRES_MODEL", "selected-upscaler.safetensors"),
         ):
             group = bot.Bot("", -101, None, None, SimpleQueue())
+            group.save_generation_settings(
+                upscale_model="selected-upscaler.safetensors"
+            )
             active = group.generation_workflow(42)
         self.assertEqual(bot.hires_node(active, 101)["type"], "PreviewImage")
         [loader] = setup_host.upscale_loaders(active)
@@ -337,10 +361,8 @@ class HostSetupTest(unittest.TestCase):
             [asset for asset, _ in tagger.call_args.args[1]],
             list(setup_host.TAGGER_ASSETS),
         )
-        config = dotenv_values(self.config)
-        self.assertEqual(config["COMFY_SETUP_UPSCALER"], setup_host.UPSCALER.name)
-        self.assertNotIn("COMFY_UPSCALE_MODEL", config)
-        self.assertTrue(Path(config["COMFY_TAG_WORKFLOW"]).is_file())
+        self.assertEqual(set(dotenv_values(self.config)), {"COMFYUI_DIR"})
+        self.assertTrue((self.project / setup_host.TAGGER_WORKFLOW).is_file())
         workflow = bot.load_workflow(self.workflow)
         self.assertEqual(
             bot.get_widget(bot.hires_node(workflow, 101), "model_name"),
@@ -352,15 +374,12 @@ class HostSetupTest(unittest.TestCase):
     ):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
-        checkpoint = self.existing_checkpoint()
+        self.existing_checkpoint()
         self.args.tagger = True
         shutil.copytree(setup_host.ROOT / "custom_nodes", self.project / "custom_nodes")
-        custom_tagger = self.project / "my-tagger.json"
+        custom_tagger = self.project / setup_host.TAGGER_WORKFLOW
         custom_tagger.write_text('{"existing": true}')
-        self.config.write_text(
-            f"COMFY_TAG_WORKFLOW={custom_tagger}\n"
-            "TELEGRAM_BOT_TOKEN=synthetic-local-token\n"
-        )
+        self.config.write_text("TELEGRAM_BOT_TOKEN=synthetic-local-token\n")
         data = (b"pinned upstream weights", b"name,category\nexample,0\n")
         local_weights = b"compatible locally saved weights"
         assets = tuple(
@@ -426,12 +445,6 @@ class HostSetupTest(unittest.TestCase):
                     call.args[0][0] == str(self.inspection()[0])
                     for call in dependency_probes
                 )
-            )
-            self.assertEqual(
-                dotenv_values(self.config)["COMFY_SETUP_CHECKPOINT"], checkpoint
-            )
-            self.assertEqual(
-                dotenv_values(self.config)["COMFY_TAG_WORKFLOW"], str(custom_tagger)
             )
             self.assertEqual(
                 dotenv_values(self.config)["TELEGRAM_BOT_TOKEN"],
@@ -518,7 +531,6 @@ class HostSetupTest(unittest.TestCase):
             bot.set_widget(node, "model_name", name)
             self.catalog["loaders"]["upscale_models"][name] = str(self.root / name)
         self.workflow.write_text(json.dumps(workflow))
-        unchanged = self.workflow.read_bytes()
         self.args.upscale = True
         with (
             patch.object(
@@ -529,9 +541,9 @@ class HostSetupTest(unittest.TestCase):
         ):
             self.apply()
         download.assert_not_called()
-        self.assertNotIn("COMFY_UPSCALE_MODEL", dotenv_values(self.config))
-        self.assertFalse(dotenv_values(self.config)["COMFY_SETUP_UPSCALER"])
-        self.assertEqual(self.workflow.read_bytes(), unchanged)
+        self.assertEqual(set(dotenv_values(self.config)), {"COMFYUI_DIR"})
+        fill_models(workflow, checkpoint="library/shared.safetensors")
+        self.assertEqual(bot.load_workflow(self.workflow), workflow)
         with (
             patch.object(bot, "WORKFLOW", self.workflow),
             patch.object(bot, "ROOMS_FILE", self.project / "rooms.json"),

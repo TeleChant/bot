@@ -68,7 +68,7 @@ def host_setup(root, plan=None, authorize=None, progress=None):
             if workspace and workspace != "/path/to/ComfyUI"
             else root / "ComfyUI"
         ),
-        backend=os.environ.get("COMFY_SETUP_BACKEND") or None,
+        backend=None,
         checkpoint=None,
         upscale=os.environ.get("COMFY_SETUP_WITH_UPSCALE") == "1",
         tagger=os.environ.get("COMFY_SETUP_WITH_TAGGER") == "1",
@@ -193,14 +193,7 @@ class TelegramSetup:
     def allowed(self, start):
         return (
             start.owner is not None
-            and (
-                self.is_owner(start.owner)
-                or str(start.owner)
-                in {
-                    value.strip()
-                    for value in os.environ.get("TELECOMFY_SETUP_ADMINS", "").split(",")
-                }
-            )
+            and self.is_owner(start.owner)
             and start.group.is_admin(start.owner)
         )
 

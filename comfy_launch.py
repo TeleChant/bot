@@ -1,5 +1,6 @@
 """Select a ComfyUI launch plan for the local installation."""
 
+import argparse
 import json
 import os
 import platform
@@ -66,6 +67,27 @@ def workspace_path(path):
     if not (path / "main.py").is_file() and (path / "ComfyUI" / "main.py").is_file():
         return path / "ComfyUI"
     return path
+
+
+def comfy_folders(workspace, args):
+    """Return the input and output folders that ComfyUI uses with these arguments."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    for name in ("base", "input", "output"):
+        parser.add_argument(f"--{name}-directory")
+    try:
+        chosen, _ = parser.parse_known_args(args)
+    except (argparse.ArgumentError, SystemExit):
+        chosen = parser.parse_args([])  # ComfyUI does not start with these.
+    bundle = workspace.parent
+    start = bundle if (bundle / "python_embeded").is_dir() else workspace
+    base = start / chosen.base_directory if chosen.base_directory else workspace
+    return tuple(
+        (start / folder if folder else base / name).resolve()
+        for folder, name in (
+            (chosen.input_directory, "input"),
+            (chosen.output_directory, "output"),
+        )
+    )
 
 
 def host_profiles(system, machine):

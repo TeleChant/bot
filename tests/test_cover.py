@@ -45,7 +45,7 @@ class CoverTest(unittest.TestCase):
         for name, value in {
             "ROOMS_FILE": self.root / "rooms.json",
             "WORKFLOW": workflow,
-            "TAG_WORKFLOW": None,
+            "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.root,
             "render": self.render,
             "upload": self.upload,

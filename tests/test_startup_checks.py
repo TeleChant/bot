@@ -8,6 +8,7 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 import bot
+from tests.workflows import filled_example
 import telegram_setup
 from setup_host import SetupCliUnavailable, file_lock
 
@@ -32,10 +33,6 @@ class StartupCheckTest(unittest.TestCase):
                 CHECKPOINTS=self.workspace / "models/checkpoints",
                 WORKFLOW=self.workflow,
                 TAG_WORKFLOW=self.tag_workflow,
-                SETUP_CHECKPOINT=None,
-                SETUP_MISSING_CHECKPOINT=None,
-                SETUP_UPSCALER=None,
-                HIRES_MODEL=None,
             )
         )
 
@@ -77,7 +74,7 @@ class StartupCheckTest(unittest.TestCase):
         for fragment in (
             "uv sync --locked",
             "COMFYUI_DIR",
-            "COMFY_WORKFLOW",
+            "workflow.local.json",
             "No checkpoint",
             "Optional: WDTagger",
             "/start",
@@ -204,11 +201,9 @@ class StartupCheckTest(unittest.TestCase):
     ):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
-        self.workflow.write_bytes((EXAMPLES / "text-to-image-hires.json").read_bytes())
-        with (
-            patch.object(bot, "HIRES_MODEL", "local-upscaler.pth"),
-            patch.object(bot, "request_json", side_effect=TimeoutError),
-        ):
+        filled = filled_example(self.root, "local-upscaler.pth")
+        self.workflow.write_bytes(filled.read_bytes())
+        with patch.object(bot, "request_json", side_effect=TimeoutError):
             issues = bot.startup_issues()
         self.assertTrue(
             any(

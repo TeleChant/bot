@@ -43,10 +43,7 @@ class UpscaleModelsTest(unittest.TestCase):
                 WORKFLOW=self.workflow,
                 ROOMS_FILE=self.root / "rooms.json",
                 OUTPUT=self.root,
-                TAG_WORKFLOW=None,
-                HIRES_MODEL=None,
-                SETUP_UPSCALER="setup.pth",
-                SETUP_CHECKPOINT=None,
+                TAG_WORKFLOW=Path("no-tagger.json"),
             )
         )
         self.available = [

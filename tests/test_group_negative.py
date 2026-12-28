@@ -12,6 +12,7 @@ from PIL import Image, PngImagePlugin
 import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 
 
 class GroupNegativeTest(unittest.TestCase):
@@ -28,8 +29,7 @@ class GroupNegativeTest(unittest.TestCase):
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
         self.template = self.root / "workflow.json"
-        example = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
-        workflow = bot.load_workflow(example)
+        workflow = bot.load_workflow(filled_example(self.root))
         bot.set_widget(bot.prompt_node(workflow, "negative"), "text", "shared baseline")
         self.template.write_text(json.dumps(workflow), encoding="utf-8")
         self.template_bytes = self.template.read_bytes()
@@ -53,13 +53,6 @@ class GroupNegativeTest(unittest.TestCase):
                 bot, "checkpoints", return_value={"test": "group-a.safetensors"}
             )
         )
-        for name in (
-            "SETUP_CHECKPOINT",
-            "SETUP_MISSING_CHECKPOINT",
-            "SETUP_UPSCALER",
-            "HIRES_MODEL",
-        ):
-            stack.enter_context(patch.object(bot, name, None))
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
@@ -321,22 +314,21 @@ class GroupNegativeTest(unittest.TestCase):
                     ):
                         prompt = bot.prompt_node(workflow, side, sampler)
                         self.assertEqual(bot.get_widget(prompt, "text"), text)
-                with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-                    for action in ("hires", "again"):
-                        self.jobs.reset_mock()
-                        self.update(
-                            group.chat_id,
-                            self.image_topic,
-                            callback=f"{action}:layers.png",
-                        )
-                        self.assertEqual(self.jobs.call_count, 1)
-                        replay = self.jobs.call_args.args[2]
-                        self.assertEqual(
-                            replay["5"]["inputs"]["text"], f"{positive}landscape"
-                        )
-                        self.assertEqual(
-                            replay["7"]["inputs"]["text"], f"{negative}{baseline}"
-                        )
+                for action in ("hires", "again"):
+                    self.jobs.reset_mock()
+                    self.update(
+                        group.chat_id,
+                        self.image_topic,
+                        callback=f"{action}:layers.png",
+                    )
+                    self.assertEqual(self.jobs.call_count, 1)
+                    replay = self.jobs.call_args.args[2]
+                    self.assertEqual(
+                        replay["5"]["inputs"]["text"], f"{positive}landscape"
+                    )
+                    self.assertEqual(
+                        replay["7"]["inputs"]["text"], f"{negative}{baseline}"
+                    )
                 save_image(replay)
 
     def test_forced_layers_reach_separate_hires_prompts(self):

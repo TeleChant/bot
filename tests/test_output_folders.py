@@ -17,6 +17,7 @@ import bot
 import output_folders
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -1001234567890, -1001234567891
@@ -108,10 +109,9 @@ class OutputFolderTest(unittest.TestCase):
         self.example = Path(bot.__file__).with_name("examples")
         for name, value in {
             "ROOMS_FILE": root / "rooms.json",
-            "WORKFLOW": self.example / "text-to-image-hires.json",
-            "TAG_WORKFLOW": None,
+            "WORKFLOW": filled_example(root),
+            "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.output,
-            "HIRES_MODEL": "upscale.pth",
             "render": self.render,
             "upload": self.upload,
             "comfy_queue": lambda: False,

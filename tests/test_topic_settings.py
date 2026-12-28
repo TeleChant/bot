@@ -14,6 +14,7 @@ from PIL import Image, PngImagePlugin
 import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 
 
 class TopicSettingsTest(unittest.TestCase):
@@ -30,11 +31,9 @@ class TopicSettingsTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.workflow = (
-            Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
-        )
+        self.workflow = filled_example(self.root)
         stack.enter_context(patch.object(bot, "WORKFLOW", self.workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
         stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
         stack.enter_context(patch.object(bot, "OUTPUT", self.root))
         stack.enter_context(

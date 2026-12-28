@@ -24,7 +24,7 @@ class CancelTest(unittest.TestCase):
         workflow = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
         stack.enter_context(patch.object(bot, "ROOMS_FILE", root / "rooms.json"))
         stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
         self.next_id, self.on_check = 100, None
         requests = stack.enter_context(

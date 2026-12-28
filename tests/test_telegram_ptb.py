@@ -1238,7 +1238,7 @@ class PtbTransportTest(unittest.TestCase):
                     False, {"TELECOMFY_TELEGRAM_TRANSPORT": value}
                 )
                 [line] = [x for x in logs if "TELECOMFY_TELEGRAM_TRANSPORT" in x]
-                self.assertIn("You can delete it", line)
+                self.assertIn("You can delete them", line)
 
     def check_batch_restart(self, stop_during_poll, old_settings=None):
         pending = [8, 10, 14]
