@@ -12,7 +12,7 @@ from comfy_launch import (
     folder_record,
     write_json,
 )
-from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, replace_workflow
+from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, keep_copy, replace_workflow
 from workflow_defaults import (
     HIRES_UPSCALER,
     fill_models,
@@ -55,7 +55,15 @@ def upgrade_settings(root, values):
     stop then needs no undo: the next start continues with what was saved.
     Return messages for the host. They contain no paths and no models.
     """
-    state, messages, unfinished = read_state(root / DONE), [], set()
+    try:
+        keep_other_files(root)
+        state = read_state(root / DONE)
+    except OSError as error:
+        return [
+            f"Could not check the upgrade from an older version ({type(error).__name__}). "
+            f"Nothing changed. Make {DONE} and {FOLDERS} readable, then restart."
+        ]
+    messages, unfinished = [], set()
 
     def failed(part, error, then):
         unfinished.add(part)
@@ -92,7 +100,7 @@ def upgrade_settings(root, values):
             continue
         try:
             if part == FOLDERS:
-                if not (root / FOLDERS).exists():  # ComfyUI can have reported since.
+                if not has_folders(root):  # ComfyUI can have reported since.
                     write_json(root / FOLDERS, content)
             else:
                 messages += replace(root / part, content)
@@ -109,6 +117,33 @@ def upgrade_settings(root, values):
     return messages
 
 
+def keep_other_files(root):
+    """Keep copies of files of the user that have the names of these two files."""
+    path = root / FOLDERS
+    if path.exists() and not has_folders(root):
+        original = path.read_bytes()
+        if original.strip() not in (b"", b"{}"):
+            keep_copy(path, original)
+    path = root / DONE
+    if path.exists():
+        original = path.read_bytes()
+        try:
+            content = json.loads(original)
+        except ValueError:
+            return  # Nothing writes this file then. See read_state.
+        if isinstance(content, dict) and content and not content.keys() & PARTS.keys():
+            keep_copy(path, original)
+
+
+def has_folders(root):
+    """Return whether the file of the folders is there and has this format."""
+    try:
+        content = json.loads((root / FOLDERS).read_bytes())
+    except (FileNotFoundError, ValueError):
+        return False
+    return valid(FOLDERS, content) is not None
+
+
 def read_state(path):
     """Return the saved state, with every part finished if the file is damaged.
 
@@ -118,7 +153,7 @@ def read_state(path):
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except ValueError:
         state = None
     if not isinstance(state, dict):
         return dict.fromkeys(PARTS)
@@ -135,7 +170,10 @@ def valid(part, content):
 
 
 def unfinished_upgrade(root):
-    return any(read_state(root / DONE).values())
+    try:
+        return any(read_state(root / DONE).values())
+    except OSError:
+        return True
 
 
 def old_path(root, values, part):
@@ -157,7 +195,7 @@ def read_old(root, values, part):
     if not any(values.get(name) for name in PARTS[part]):
         return None
     if part == FOLDERS:
-        return None if (root / FOLDERS).exists() else old_folders(root, values)
+        return None if has_folders(root) else old_folders(root, values)
     source, target = old_path(root, values, part), root / part
     if source.resolve() == target.resolve() and (
         part == TAGGER_WORKFLOW or not target.exists()

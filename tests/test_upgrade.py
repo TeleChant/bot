@@ -369,6 +369,52 @@ class UpgradeTest(unittest.TestCase):
             bot.load_workflow(self.tagger), json.loads(old_tagger.read_bytes())
         )
 
+    def test_old_files_with_the_names_of_the_records_are_kept(self):
+        fill_models(self.example, checkpoint="a.safetensors", upscaler="a.pth")
+        content = json.dumps(self.example).encode()
+        for name in (DONE, comfy_launch.FOLDERS):
+            with self.subTest(name=name):
+                for path in self.root.iterdir():
+                    path.unlink()
+                source = self.root / name
+                source.write_bytes(content)
+                names = {
+                    "COMFY_WORKFLOW": str(source),
+                    "COMFY_OUTPUT_DIR": str(self.root),
+                }
+                for _ in range(2):
+                    upgrade_settings(self.root, names)
+                    self.assertEqual(bot.load_workflow(self.workflow), self.example)
+                    kept = [data for data in self.local_files().values()]
+                    self.assertEqual(kept.count(content), 1)
+        # Any other content that is not a record of the folders is kept as well.
+        source.write_bytes(b"[1]")
+        (self.root / DONE).unlink()
+        upgrade_settings(self.root, {"COMFY_OUTPUT_DIR": str(self.root)})
+        self.assertIn(b"[1]", self.local_files().values())
+        self.assertNotEqual(source.read_bytes(), b"[1]")
+
+    def test_a_record_that_cannot_be_read_is_not_a_finished_upgrade(self):
+        old, _ = self.old_files()
+        self.workflow.write_text("mine")
+        record = self.root / DONE
+        record.write_text("{}")
+        real = Path.read_bytes
+
+        def denied(path):
+            if path == record:
+                raise PermissionError("denied")
+            return real(path)
+
+        names = {"COMFY_WORKFLOW": str(old)}
+        with patch.object(Path, "read_bytes", denied):
+            [message] = upgrade_settings(self.root, names)
+        self.assertIn("Could not check the upgrade", message)
+        self.assertNotIn("delete", message)
+        self.assertEqual(self.workflow.read_text(), "mine")
+        upgrade_settings(self.root, names)
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+
     def test_a_path_of_an_unknown_user_does_not_stop_the_start(self):
         self.workflow.write_text("mine")
         names = {"COMFY_WORKFLOW": "~nobody_here/x.json"}
@@ -395,9 +441,10 @@ class UpgradeTest(unittest.TestCase):
 
         with patch.object(upgrade, "write_json", fail):
             upgrade_settings(self.root, names)
-        folders.write_text("reported")
+        reported = json.dumps({"for": [], "input": "/new", "output": "/new"})
+        folders.write_text(reported)
         upgrade_settings(self.root, names)
-        self.assertEqual(folders.read_text(), "reported")
+        self.assertEqual(folders.read_text(), reported)
         self.assertIsNone(json.loads((self.root / DONE).read_text())[folders.name])
 
     def test_messages_never_contain_a_workflow_or_a_path(self):

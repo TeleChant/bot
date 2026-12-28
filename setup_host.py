@@ -505,8 +505,8 @@ def json_replace(path, value, original):
             temp.unlink(missing_ok=True)
 
 
-def replace_workflow(path, value, original):
-    """Write a workflow and keep the previous file, which nothing here ever deletes."""
+def keep_copy(path, original):
+    """Keep a file under another name. Nothing here ever deletes it."""
     stem, number = path.name.removesuffix(".local.json"), 1
     while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
         if kept.read_bytes() == original:
@@ -514,6 +514,12 @@ def replace_workflow(path, value, original):
         number += 1
     else:
         atomic_new(kept, lambda file: file.write(original))
+    return kept
+
+
+def replace_workflow(path, value, original):
+    """Write a workflow and keep the previous file."""
+    kept = keep_copy(path, original)
     json_replace(path, value, original)
     return kept
 
@@ -618,6 +624,11 @@ def asset_label(asset):
 
 
 def setup(args, root=ROOT, *, preview=False, progress=None):
+    from upgrade import unfinished_upgrade
+
+    if unfinished_upgrade(root):
+        # What is left to write would replace the models that are chosen here.
+        raise SetupError("The upgrade is not finished. Restart TeleComfy first.")
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
     values = read_settings(config)
@@ -745,11 +756,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     }
     # The workflow also names the upscaler for the Hires button.
     selected_upscalers = {
-        get_widget(node, "model_name") for node in upscale_loaders(workflow)
+        get_widget(node, "model_name")
+        for node in upscale_loaders(workflow, include_custom_outputs=True)
     } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER, UPSCALER_PLACEHOLDER)}
-    if args.upscale and selected_upscalers - available_upscalers - {
-        UPSCALER_PLACEHOLDER
-    }:
+    if selected_upscalers - available_upscalers - {UPSCALER_PLACEHOLDER}:
         raise SetupError(
             "The configured upscaler is not on this workspace's loader list."
         )
@@ -923,14 +933,12 @@ def main():
         help="Confirm the advertised host installation (automation)",
     )
     args = parser.parse_args()
-    from upgrade import unfinished_upgrade, upgrade_settings
+    from upgrade import upgrade_settings
 
     try:
         with file_lock(HOST_LOCK, timeout=0):
             for message in upgrade_settings(ROOT, read_settings(ROOT / ".env")):
                 print(message)
-            if unfinished_upgrade(ROOT):
-                raise SetupError("Finish the upgrade first. See the messages above.")
             setup(args)
     except (
         SetupError,

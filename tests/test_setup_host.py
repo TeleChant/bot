@@ -337,27 +337,15 @@ class HostSetupTest(unittest.TestCase):
                 kept = list(self.project.glob("workflow.old-*"))
                 self.assertEqual([path.read_bytes() for path in kept], [b"old"])
 
-    def test_the_command_stops_while_an_upgrade_is_unfinished(self):
+    def test_setup_stops_while_an_upgrade_is_unfinished(self):
         """The saved workflow would replace the model that setup chooses now."""
         state = self.project / "upgrade.local.json"
         content = {"nodes": [], "links": []}
-        with (
-            patch.object(setup_host, "ROOT", self.project),
-            patch.object(setup_host, "HOST_LOCK", self.root / "lock"),
-            patch.object(setup_host, "setup") as setup,
-            patch("sys.argv", ["setup_host.py"]),
-            patch("builtins.print"),
-            patch.dict(os.environ, clear=True),
-        ):
-            state.write_text(json.dumps({"workflow.local.json": content}))
-            with (
-                patch("upgrade.json_new", side_effect=OSError("disk full")),
-                self.assertRaisesRegex(SystemExit, "Finish the upgrade first"),
-            ):
-                setup_host.main()
-            setup.assert_not_called()
-            setup_host.main()
-            setup.assert_called_once()
+        state.write_text(json.dumps({"workflow.local.json": content}))
+        for preview in (True, False):
+            with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
+                setup_host.setup(self.args, root=self.project, preview=preview)
+        self.assertFalse(self.workflow.exists())
 
     def test_the_installer_reads_settings_like_the_bot(self):
         self.config.write_text("BASE=/file\nCOMFYUI_DIR=${BASE}/ComfyUI\n")
@@ -378,12 +366,44 @@ class HostSetupTest(unittest.TestCase):
             ),
             patch("builtins.print"),
         ):
-            self.args.upscale = True
+            for self.args.upscale in (True, False):
+                with self.assertRaisesRegex(setup_host.SetupError, "upscaler"):
+                    self.apply()
+                self.assertEqual(self.workflow.read_bytes(), content)
+
+    def test_every_upscaler_of_a_custom_workflow_is_checked(self):
+        """Generation checks all of them too, also without the usual hires switch."""
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        workflow = json.loads(filled_example(self.root, "here.pth").read_bytes())
+        switch = bot.hires_node(workflow, bot.HIRES_SWITCH)
+        on_true = next(s["link"] for s in switch["inputs"] if s["name"] == "on_true")
+        source = next(link[1:3] for link in workflow["links"] if link[0] == on_true)
+        # The picture comes straight from the second pass, without the switch.
+        for link in workflow["links"]:
+            if link[1] == switch["id"]:
+                link[1:3] = source
+        workflow["nodes"].remove(switch)
+        first = bot.hires_node(workflow, 101)
+        second = {**deepcopy(first), "id": 202}
+        bot.set_widget(second, "model_name", "gone.pth")
+        workflow["nodes"].append(second)
+        [*_, link] = [link for link in workflow["links"] if link[1] == first["id"]]
+        link[1] = second["id"]
+        self.assertEqual(set(bot.upscale_names(workflow)), {"here.pth", "gone.pth"})
+        self.workflow.write_text(json.dumps(workflow))
+        models = self.catalog["loaders"]["upscale_models"]
+        models["here.pth"] = str(self.root / "here.pth")
+        with (
+            patch.object(
+                setup_host, "inspect_workspace", return_value=self.inspection()
+            ),
+            patch("builtins.print"),
+        ):
             with self.assertRaisesRegex(setup_host.SetupError, "upscaler"):
                 self.apply()
-            self.assertEqual(self.workflow.read_bytes(), content)
-            # Without the option, it does not hold back the base.
-            self.args.upscale = False
+            models["gone.pth"] = str(self.root / "gone.pth")
             self.apply()
 
     def test_removed_settings_do_not_change_what_setup_does(self):
