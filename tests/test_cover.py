@@ -216,7 +216,13 @@ class CoverTest(unittest.TestCase):
             }
         )
         self.assertEqual(len(self.answers), 1)
-        return self.answers[0]
+        answer = self.answers[0]
+        chat = message["chat"]["id"]
+        states = {self.groups[chat].tr(f"cover_{x}"): x == "on" for x in ("on", "off")}
+        if answer in states:  # A batch press tells its result. That is no failure.
+            self.told = states[answer]
+            return None
+        return answer
 
     def drain(self):
         """Run every update that is due now."""
@@ -506,6 +512,72 @@ class CoverTest(unittest.TestCase):
             self.drain()
         self.assertEqual((self.notices(), self.photos()), ([failed], []))
 
+    def test_a_slow_upload_does_not_undo_a_later_press(self):
+        """Telegram shows the photo long before its upload returns."""
+        for last in (False, True):
+            with self.subTest(last=last):
+                self.messages.clear()
+                self.render_gate.clear()
+                job, progress = self.submit()
+
+                def during_send(message):
+                    self.press_batch(progress, not last)
+                    self.press_state(message, not last)
+                    self.press_state(message, last)
+                    self.drain()
+                    self.now += 600
+                    self.submit_photo_press()
+                    self.drain()
+
+                self.on_send = during_send
+                self.render_gate.set()
+                job.result(5)
+                self.on_send = None
+                self.assertEqual(self.covered(), [last])
+        # Photos that no job claims are forgotten later.
+        self.now += covers.UNCLAIMED_SECONDS + covers.KEEP_SECONDS
+        self.groups[GROUP].forget_jobs()
+        self.covers.forget_old_photos()
+        self.assertEqual(self.covers.photos, {})
+
+    def submit_photo_press(self):
+        """Press another photo, which also forgets old ones."""
+        photo = {
+            "message_id": 9000,
+            "message_thread_id": TOPIC,
+            "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+            "from": {"id": 42},
+            "photo": [{"file_id": "other"}],
+            "reply_markup": {
+                "inline_keyboard": [[covers.cover_button(str, False, ALICE)]]
+            },
+        }
+        with patch.object(self.covers, "add_task"):
+            self.press(9000, message=photo)
+
+    def test_a_failure_notice_survives_server_errors(self):
+        for failures, sent in ((2, 1), (3, 0)):
+            with self.subTest(failures=failures), self.assertLogs(level="WARNING"):
+                self.messages.clear()
+                self.submit()[0].result(5)
+                photo = self.photos()[0]["message_id"]
+                errors = [self.error(API, 502) for _ in range(failures)]
+                send = bot.telegram_request
+
+                def broken(api, method, fields=None, **kwargs):
+                    if method == "sendMessage" and errors:
+                        raise errors.pop()
+                    return send(api, method, fields, **kwargs)
+
+                self.failures = [(400, "refused")]
+                with patch.object(bot, "telegram_request", broken):
+                    self.press(photo)
+                    for _ in range(10):
+                        self.drain()
+                        self.now += 1
+                self.assertEqual(len(self.notices()), sent)
+                self.assertEqual((errors, self.covers.tasks), ([], {}))
+
     def test_a_rate_limit_only_delays_its_own_group(self):
         self.submit()[0].result(5)
         self.submit(chat=OTHER)[0].result(5)
@@ -640,7 +712,7 @@ class CoverTest(unittest.TestCase):
                         calls.append(fields)
                         if len(calls) > 1:
                             return
-                        self.now += covers.KEEP_SECONDS + 1
+                        self.now += covers.UNCLAIMED_SECONDS + 1
                         self.groups[GROUP].forget_jobs()
                         self.press_state(other, True)
                         if during:
@@ -667,7 +739,7 @@ class CoverTest(unittest.TestCase):
                     # A refusal that came before the next press was worth a notice.
                     refused = not during and failure == (400, "refused")
                     self.assertEqual(len(self.notices()), int(refused))
-                    self.now += covers.KEEP_SECONDS + 1
+                    self.now += covers.UNCLAIMED_SECONDS + 1
                     self.covers.forget_old_photos()
                     self.assertEqual(self.covers.photos, {})
 
@@ -710,6 +782,8 @@ class CoverTest(unittest.TestCase):
             self.press_state(first, True)
             updates.stop()
         self.assertEqual(self.states(), [True, True])
+        # Both failures were reported.
+        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")] * 2)
 
     def test_the_progress_button_recovers_from_failed_updates(self):
         for failures in (
@@ -734,6 +808,33 @@ class CoverTest(unittest.TestCase):
                 job.result(5)
                 self.assertEqual(self.covered(), [False])
 
+        # If the button never updates, pressing it again still switches back.
+        for start in (False, True):
+            self.messages.clear()
+            self.groups[GROUP].generation_settings["spoiler"] = start
+            self.render_gate.clear()
+            job, progress = self.submit()
+            self.assertTrue(self.rendering.wait(5))
+            before = self.buttons(self.messages[progress])
+            for number in range(1, 5):
+                with self.subTest(start=start, press=number):
+                    self.button_failures = [self.error(API, 502) for _ in range(6)]
+                    self.press(progress)
+                    self.assertIs(self.told, start ^ (number % 2 == 1))
+                    for _ in range(15):
+                        self.drain()
+                        self.now += 1
+                    self.assertEqual(self.button_failures, [])
+                    self.assertEqual(self.buttons(self.messages[progress]), before)
+            # Two quick presses of the same button ask for the same thing.
+            for _ in range(2):
+                self.press(progress)
+                self.assertIs(self.told, not start)
+            self.render_gate.set()
+            job.result(5)
+            self.assertEqual(self.covered(), [not start])
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
         # Updates end with the job, or when they never succeed.
         self.render_gate.clear()
         job, progress = self.submit()
@@ -752,10 +853,16 @@ class CoverTest(unittest.TestCase):
     def test_an_inaccessible_photo_shows_a_notice(self):
         self.submit()[0].result(5)
         chat = {"id": GROUP, "type": "supergroup", "is_forum": True}
-        for chat_only in (set(), {99}):
+        for chat_only, thread in ((set(), None), ({99}, None), ({99}, 99), (set(), 98)):
+            message = {"message_id": 9, "date": 0, "chat": chat}
+            if thread is not None:
+                message["message_thread_id"] = thread
             with (
-                self.subTest(chat_only=chat_only),
+                self.subTest(chat_only=chat_only, thread=thread),
                 patch.object(self.groups[GROUP], "chat_only_topics", chat_only),
+                patch.object(
+                    self.groups[GROUP], "is_unresolved_topic", lambda topic: topic == 98
+                ),
             ):
                 self.answers.clear()
                 self.dispatch(
@@ -763,7 +870,7 @@ class CoverTest(unittest.TestCase):
                         "callback_query": {
                             "id": "tap",
                             "from": {"id": ALICE},
-                            "message": {"message_id": 9, "date": 0, "chat": chat},
+                            "message": message,
                             "data": f"cover:on:{ALICE}:",
                         }
                     }
@@ -805,7 +912,7 @@ class CoverTest(unittest.TestCase):
         self.assertLess(REAL_MONOTONIC() - started, 1)
         release.set()
         updates.stop()
-        self.assertEqual(self.covered(), [True] * 3)
+        self.assertEqual(self.states(), [True] * 3)
 
     def test_buttons_name_the_submitter(self):
         for data, owner in (

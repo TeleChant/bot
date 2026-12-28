@@ -18,8 +18,10 @@ RETRY_DELAY = 2
 MAX_FAILURES = 3
 MAX_RATE_LIMITS = 5
 STOP_SECONDS = 20
-# A press can arrive after a job ends, or before its photo is handed over.
+# A press can arrive a little after a job ends.
 KEEP_SECONDS = 60
+# A slow upload can report a photo long after people can press its button.
+UNCLAIMED_SECONDS = 30 * 60
 
 
 def cover_button(tr, covered, owner):
@@ -63,6 +65,7 @@ class Task:
 class Notice:
     group: object
     message: dict
+    failures: int = 0
     limits: int = 0
 
 
@@ -73,6 +76,7 @@ class JobState:
     covered: bool
     order: int = 0
     failures: int = 0  # Failed updates of the progress button since the last press.
+    outdated: bool = False  # The progress button may show an older choice.
     photos: list = field(default_factory=list)
 
 
@@ -100,15 +104,21 @@ class CoverUpdates:
     # Called by the polling and sending threads. None of these use the network.
 
     def set_job(self, group, progress, covered):
+        """Record a choice for all images of a job and return it."""
         with self.changed:
             self.order += 1
             job = progress.cover
+            if job.outdated and covered == job.covered:
+                # The button still offers the choice that was already made.
+                covered = not covered
             job.covered, job.order, job.failures = covered, self.order, 0
+            job.outdated = False
             for photo in job.photos:
                 self.want(photo, covered)
             self.add_task(
                 ("buttons", id(progress)), group, lambda: self.draw(group, progress)
             )
+            return covered
 
     def set_photo(self, group, message, covered):
         with self.changed:
@@ -118,7 +128,7 @@ class CoverUpdates:
             if photo is None:
                 self.forget_old_photos()
                 photo = self.photos[key] = Photo(group, message)
-                photo.expires = time.monotonic() + KEEP_SECONDS
+                photo.expires = time.monotonic() + UNCLAIMED_SECONDS
             self.want(photo, covered)
 
     def add_photo(self, group, message, job, sent):
@@ -219,18 +229,22 @@ class CoverUpdates:
             task = self.tasks.pop(ready)
             self.served[task.group.chat_id] = now
             self.active = ready
+        failed = False
         try:
             delay = task.run()
         except Exception as error:  # One task must not stop the others.
             logging.error("A photo update failed (%s)", type(error).__name__)
-            delay = None
+            delay, failed = None, True
         with self.changed:
             self.active = None
+            photo = self.photos.get(ready[1:])
+            if failed and photo is not None:
+                self.notify(photo.group, photo.message, photo.order)
             if delay is not None and ready not in self.tasks:
                 # Go behind the tasks of other groups.
                 self.tasks[ready] = task
                 task.due = time.monotonic() + delay
-            elif photo := self.photos.get(ready[1:]):
+            elif photo is not None:
                 self.release(photo)
         return True
 
@@ -295,10 +309,13 @@ class CoverUpdates:
         with self.changed:
             order = job.order
         try:
-            return None if progress.draw_buttons() else 0.1
+            if not progress.draw_buttons():
+                return 0.1
+            outcome = "done"
         except Exception as error:
             outcome = self.failure(group, error)
         with self.changed:
+            job.outdated = outcome != "done"
             if job.order != order:
                 return 0
             if outcome not in ("limited", "retry") or job.failures >= MAX_RATE_LIMITS:
@@ -325,6 +342,9 @@ class CoverUpdates:
             if outcome == "limited" and notice.limits < MAX_RATE_LIMITS:
                 notice.limits += 1
                 return 0
+            if outcome == "retry" and notice.failures < MAX_FAILURES - 1:
+                notice.failures += 1
+                return RETRY_DELAY
             logging.warning("Could not report a failed change")
         return None
 

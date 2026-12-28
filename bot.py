@@ -4987,7 +4987,8 @@ class Bot:
         elif not self.controls_job(progress.owner, user_id):
             notice = "cover_denied"
         else:
-            self.covers.set_job(self, progress, covered)
+            covered = self.covers.set_job(self, progress, covered)
+            notice = "cover_on" if covered else "cover_off"
         answer = {"callback_query_id": query["id"]}
         if notice:
             answer["text"] = self.tr(notice)
@@ -5855,16 +5856,15 @@ def handle_update(
                 return
             group.bot_id = bot_id
             thread_id = message.get("message_thread_id")
+            if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
+                group.handle_callback(query)  # Only shows a notice.
+                return False
             if group.is_unresolved_topic(thread_id):
                 return False
             if thread_id in group.topic_sessions.sessions:
                 group.handle_callback(query)
                 return False
-            if (
-                message.get("date") == 0
-                and group.chat_only_topics
-                and not query.get("data", "").startswith("cover:")
-            ):
+            if message.get("date") == 0 and group.chat_only_topics:
                 return
             if thread_id in group.chat_only_topics and not query.get(
                 "data", ""
