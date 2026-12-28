@@ -3105,7 +3105,6 @@ class Bot:
         if (
             scope != f"{self.chat_id:x}"
             or message.get("chat", {}).get("id") != self.chat_id
-            or self.room_of(message) != SETTINGS
             or not self.tuning.own_message(message)
             or not self.is_admin(user_id)
         ):
