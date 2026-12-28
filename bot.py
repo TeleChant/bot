@@ -421,7 +421,7 @@ def prompt_parts(text):
         return []
     parts, open_brackets = [], []
     start, plain = 0, True
-    token = r"\\.|[(\[{)\]}]|\r\n|[,，、\r\n]|\Z"
+    token = r"\\.?|[(\[{)\]}]|\r\n|[,，、\r\n]|\Z"
     for match in re.finditer(token, text, re.DOTALL):
         mark = match[0]
         if mark.startswith("\\"):
@@ -2833,6 +2833,8 @@ class SharedPrompts:
         self.language = DEFAULT_LANGUAGE
         self.forced_prompts = {}
         try:
+            if path.is_symlink():
+                raise ValueError("Links are not supported")
             saved = json.loads(path.read_bytes(), object_pairs_hook=self.unique_keys)
             if (
                 not isinstance(saved, dict)
@@ -2841,13 +2843,14 @@ class SharedPrompts:
             ):
                 raise ValueError("Unexpected forced prompts")
             "".join(saved.values()).encode()  # Reject text that cannot be saved again.
-        except (OSError, ValueError, RecursionError) as error:
-            if isinstance(error, FileNotFoundError) and not path.is_symlink():
-                return
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
             # These prompts can restrict content, so never continue without them.
             raise SystemExit(
                 f"Could not read the forced prompts for all groups in {path}. "
-                "Restore the file, or delete it to return to the defaults, then restart."
+                "Restore it as a regular file, or delete it to return to the defaults, "
+                "then restart."
             ) from None
         self.forced_prompts = saved
 
@@ -2876,15 +2879,13 @@ class SharedPrompts:
         return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
-        try:
-            path = self.path.resolve()  # Keep a symbolic link and update its target.
-        except RuntimeError as error:  # Python versions before 3.13 raise for loops.
-            raise OSError("The forced prompts file is a link loop") from error
+        if self.path.is_symlink():
+            raise OSError("The forced prompts file must be a regular file")
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
-                dir=path.parent,
+                dir=self.path.parent,
                 prefix=".telecomfy-",
                 encoding="utf-8",
                 delete=False,
@@ -2893,7 +2894,7 @@ class SharedPrompts:
                 json.dump(prompts, file, ensure_ascii=False, indent=2)
                 file.flush()
                 os.fsync(file.fileno())
-            temporary.replace(path)
+            temporary.replace(self.path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -5389,7 +5390,8 @@ class PrivatePromptSettings:
             return
         prompts = {
             **group.forced_prompts,
-            side: "" if text == "-" else tidy_prompt(text),
+            # Remove comments first. Tidying joins lines, which would extend them.
+            side: "" if text == "-" else tidy_prompt(PROMPT_COMMENT.sub("", text)),
         }
         try:
             group.save_forced_prompts(prompts)

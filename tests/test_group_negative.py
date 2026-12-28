@@ -318,11 +318,13 @@ class GroupNegativeTest(unittest.TestCase):
                         self.assertEqual(bot.get_widget(prompt, "text"), text)
                 with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
                     for action in ("hires", "again"):
+                        self.jobs.reset_mock()
                         self.update(
                             group.chat_id,
                             self.image_topic,
                             callback=f"{action}:layers.png",
                         )
+                        self.assertEqual(self.jobs.call_count, 1)
                         replay = self.jobs.call_args.args[2]
                         self.assertEqual(
                             replay["5"]["inputs"]["text"], f"{positive}landscape"

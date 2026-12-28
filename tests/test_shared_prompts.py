@@ -189,6 +189,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
             # Only parsed separators are removed.
             (("blue", "hat\\,, blue"), "blue, hat\\,"),
             (("hat\\,", "hat\\,, hat"), "hat\\,, hat\\,, hat"),
+            (("hat\\", "hat\\"), "hat\\, hat\\"),
             (("blue", "hat\r\nblue\r\ndog"), "blue, hat\r\ndog"),
             (("blue", "hat,, blue"), "blue, hat"),
             (("",), ""),
@@ -285,27 +286,48 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), content)
 
     @unittest.skipIf(os.name == "nt", "Creating links can require extra rights")
-    def test_symbolic_links_are_followed_and_never_replaced(self):
-        target = self.root / "elsewhere" / "prompts.json"
-        self.path.symlink_to(target)
-        with self.assertRaises(SystemExit):
-            bot.SharedPrompts(self.path)
-        target.parent.mkdir()
-        target.write_text('{"negative": "blurry"}', encoding="utf-8")
-        shared = bot.SharedPrompts(self.path)
-        shared.save_forced_prompts({"negative": "hat"})
-        self.assertTrue(self.path.is_symlink())
-        self.assertEqual(json.loads(target.read_text()), {"negative": "hat"})
-        self.assertEqual(bot.SharedPrompts(self.path).prompt("negative"), "hat")
+    def test_symbolic_links_stop_startup_and_fail_saves(self):
+        target = self.root / "target.json"
+        self.shared.save_forced_prompts({"negative": "hat"})
+        self.path.rename(target)
+        for kind in ("valid", "dangling", "loop"):
+            with self.subTest(kind=kind):
+                self.path.unlink(missing_ok=True)
+                if kind != "valid":
+                    target.unlink(missing_ok=True)
+                self.path.symlink_to(self.path if kind == "loop" else target)
+                before = target.read_bytes() if target.exists() else None
+                with self.assertRaises(SystemExit):
+                    bot.SharedPrompts(self.path)
+                with self.assertLogs(level="WARNING"):
+                    (reply,) = self.edit(OWNER, "negative", "all", "-")
+                self.assertEqual(
+                    reply["text"], translate("zh-Hant", "forced_save_failed")
+                )
+                self.assertEqual(self.shared.prompt("negative"), "hat")
+                self.assertTrue(self.path.is_symlink())
+                after = target.read_bytes() if target.exists() else None
+                self.assertEqual(after, before)
+                self.assertEqual(list(self.root.glob(".telecomfy-*")), [])
 
-        # A link that breaks while the bot runs is a failed save, not a crash.
-        self.settings.shared = shared
-        target.unlink()
-        target.symlink_to(self.path)
-        with self.assertLogs(level="WARNING"):
-            (reply,) = self.edit(OWNER, "negative", "all", "-")
-        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
-        self.assertEqual(shared.prompt("negative"), "hat")
+    def test_edited_prompts_keep_everything_outside_comments_when_sent(self):
+        for typed, saved in (
+            ("{a|b // note\n}, Sharp", "{a|b, }, sharp"),
+            ("sharp // x\nstyle", "sharp, style"),
+            ("sharp, /* a\nb */ style", "sharp, style"),
+            ("see http://x.y\nstyle", "see http:, style"),
+            ("// only", ""),
+        ):
+            for chat, user in (("all", OWNER), (GROUP, ADMIN)):
+                with self.subTest(typed=typed, chat=chat):
+                    self.edit(user, "positive", chat, typed)
+                    target = self.shared if chat == "all" else self.groups[GROUP]
+                    self.assertEqual(target.prompt("positive"), saved)
+                    for _ in range(20):  # The conversion picks options at random.
+                        sent = process_dynamic_prompt(bot.merge_prompts([saved], "cat"))
+                        self.assertTrue(sent.endswith("cat"))
+                        self.assertEqual("sharp" in sent, "sharp" in typed.lower())
+                        self.assertEqual("style" in sent, "style" in typed)
 
     def test_replies_to_earlier_prompts_or_after_losing_ownership_change_nothing(self):
         self.admins.add((GROUP, OWNER))
