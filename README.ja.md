@@ -25,18 +25,14 @@ Bot の運用や画像の生成・共有にあたっては、適用される法�
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv run --locked --no-dev setup_host.py --workspace /path/to/ComfyUI
-```
-
-確認する前に、使用するパスとダウンロード内容、容量を確認してください。`--workspace` で既存の ComfyUI や Windows Portable のフォルダーを指定できます。新規インストールは Apple Silicon、Linux の AMD／NVIDIA、Windows の NVIDIA に対応します。Windows の AMD では公式 ROCm Portable を指定してください。GPU を検出できない場合は、表示された `--backend` を指定します。CPU も明示的に指定できますが、生成は低速です。
-
-高画質化には `--upscale`、画像のタグ付けには `--tagger` を追加してください。互換性のあるチェックポイントがすでにあれば再利用します。既定の SDXL は約 6.94 GB で、動作に十分なメモリが必要です。`.env` に `TELEGRAM_BOT_TOKEN` を設定してから起動します。
-
-```sh
 uv run --locked --no-dev bot.py
 ```
 
-Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。General に `/start@YourBotUsername` を送信し、言語を選びます。グループにトピックを作成し、最初のプロンプトを送信してください。
+起動前に `.env` に `TELEGRAM_BOT_TOKEN` を設定します。既存の ComfyUI や Windows Portable を使う場合は `COMFYUI_DIR` を設定します。未設定なら新規インストール先は TeleComfy 内の `ComfyUI/` です。Telegram からのインストールを許可する場合は、ホスト上の `TELECOMFY_SETUP_ADMINS` に Telegram の数値ユーザー ID をカンマ区切りで設定します。許可された利用者には、実行するグループの管理者権限も必要です。
+
+グループのトピック機能を有効にして、Bot にトピックの管理権限を付与します。General で `/start@YourBotUsername` を送信します。環境が整っていればグループをそのまま有効にします。不足がある場合、許可された管理者が Telegram でパッケージとダウンロードサイズを確認すると、バックグラウンドでインストールが始まります。Bot は General の同じ進捗メッセージを更新し、有効化後に削除します。失敗時は `/start` を再送できます。有効化後に言語を選び、トピックを作成してプロンプトを送信します。
+
+標準の SDXL チェックポイントは約 6.94 GB で、実行には十分なメモリが必要です。拡大機能や WDTagger を追加するには、起動前にホストで `COMFY_SETUP_WITH_UPSCALE=1` または `COMFY_SETUP_WITH_TAGGER=1` を設定します。新規インストールは Apple Silicon、Linux AMD／NVIDIA、Windows NVIDIA に対応します。Windows AMD では `COMFYUI_DIR` に公式 ROCm Portable を指定してください。自動検出で決まらない場合は、ホストで `COMFY_SETUP_BACKEND` を `mac`、`nvidia`、`amd`、`cpu` のいずれかに設定できます。CPU での生成には時間がかかる場合があります。
 
 `/start` はグループごとに一度だけ実行すれば十分です。操作用トピックと画像生成・タグ付け設定はグループごとに管理されます。言語は `/settings` で変更できます。ComfyUI の実行エンジン、生成キュー、起動・停止はすべてのグループで共有されます。
 

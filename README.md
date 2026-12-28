@@ -25,18 +25,14 @@ Follow applicable laws when deploying the bot and when generating or sharing ima
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv run --locked --no-dev setup_host.py --workspace /path/to/ComfyUI
-```
-
-Review the paths, downloads and sizes before confirming. Use `--workspace` to point to your current ComfyUI checkout or Windows Portable folder. For a new installation, setup supports Apple Silicon, Linux AMD/NVIDIA and Windows NVIDIA. For Windows AMD, point to the official ROCm Portable bundle. If the GPU is unknown, use the listed `--backend` choices. CPU setup is available explicitly and can be slow.
-
-Add `--upscale` for high-resolution redraw and `--tagger` for image tagging. A compatible installed checkpoint is reused when available. The bundled SDXL download is about 6.94 GB and requires enough memory to run SDXL. Set `TELEGRAM_BOT_TOKEN` in `.env`, then run:
-
-```sh
 uv run --locked --no-dev bot.py
 ```
 
-Enable Topics in your group and add the bot as an admin with permission to manage topics. In General, send `/start@YourBotUsername` and pick a language. Create a topic in the group and send your first prompt.
+Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. To allow installation from Telegram, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. Each listed user also needs administrator access in the requesting group.
+
+Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, an authorized administrator can review the packages and download sizes and confirm background installation in General. The bot updates that progress message in place and removes it after activation. On failure, send `/start` again. Pick a language after activation, then create a topic and send a prompt.
+
+The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. Set `COMFY_SETUP_WITH_UPSCALE=1` or `COMFY_SETUP_WITH_TAGGER=1` on the host before starting the bot to include those optional components. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, set `COMFY_SETUP_BACKEND` to `mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 

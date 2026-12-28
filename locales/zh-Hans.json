@@ -183,5 +183,14 @@
   "tune_hint_steps": "请回复 1 到 150 的 Steps。",
   "tune_hint_cfg": "请回复 0 到 30 的 CFG。",
   "tune_hint_seed": "请回复 0 到 18446744073709551615 的整数 Seed。",
-  "tune_hint_size": "请回复宽 × 高。两边均须为 64 到 4096 之间的 8 的倍数。"
+  "tune_hint_size": "请回复宽 × 高。两边均须为 64 到 4096 之间的 8 的倍数。",
+  "setup_checking": "正在检查主机的 ComfyUI 和首图所需项目。",
+  "setup_busy": "主机正在检查或安装中，请稍后重新发送 /start。",
+  "setup_denied": "安装需要主机授权，且操作者必须是此群组的管理员。",
+  "setup_offer": "主机需要准备以下项目（下载项目列出大小）：\n{items}",
+  "setup_confirm": "在主机安装",
+  "setup_installing": "正在后台安装已确认的 ComfyUI 软件包和模型。",
+  "setup_progress": "正在准备 {item}…",
+  "setup_configuring": "正在保存首图设置…",
+  "setup_failed": "主机设置未能完成。请重新发送 /start。若问题持续，请主机管理员查看安装日志。"
 }

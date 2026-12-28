@@ -40,6 +40,7 @@ from comfy_launch import (
     select_launch,
     workspace_path,
 )
+from telegram_setup import TelegramSetup
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -65,9 +66,15 @@ from tune_graph import (
 
 DIRECTORY = Path(__file__).resolve().parent
 load_dotenv(DIRECTORY / ".env")
-COMFY_DIR = workspace_path(
-    Path(os.environ.get("COMFYUI_DIR", ".")).expanduser().resolve()
-)
+
+
+def comfy_workspace(configured):
+    if not configured or configured == "/path/to/ComfyUI":
+        return DIRECTORY / "ComfyUI"
+    return workspace_path(Path(configured).expanduser().resolve())
+
+
+COMFY_DIR = comfy_workspace(os.environ.get("COMFYUI_DIR"))
 WORKFLOW = Path(
     os.environ.get("COMFY_WORKFLOW") or DIRECTORY / "workflow.local.json"
 ).expanduser()
@@ -193,6 +200,84 @@ TUNE_PROMPT_FIELDS = ("positive", "negative")
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
 TUNE_PAGED_FIELDS = (*TUNE_PROMPT_FIELDS, *TUNE_OPTION_FIELDS)
 TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
+
+
+def comfy_configured():
+    return (
+        COMFY_CLI
+        and (COMFY_DIR / "main.py").is_file()
+        and WORKFLOW.is_file()
+        and (TAG_WORKFLOW is None or TAG_WORKFLOW.is_file())
+    )
+
+
+def apply_setup_config(values, idle):
+    global COMFY_DIR, COMFY_ARGS, INPUT, OUTPUT, CHECKPOINTS
+    global TAG_WORKFLOW, SETUP_CHECKPOINT, SETUP_MISSING_CHECKPOINT, SETUP_UPSCALER
+
+    workspace = comfy_workspace(str(values["COMFYUI_DIR"]))
+    tag = values["COMFY_TAG_WORKFLOW"]
+    tag_workflow = Path(tag).expanduser() if tag else None
+    inputs = (
+        Path(
+            values.get("COMFY_INPUT_DIR")
+            or os.environ.get("COMFY_INPUT_DIR")
+            or workspace / "input"
+        )
+        .expanduser()
+        .resolve()
+    )
+    outputs = (
+        Path(
+            values.get("COMFY_OUTPUT_DIR")
+            or os.environ.get("COMFY_OUTPUT_DIR")
+            or workspace / "output"
+        )
+        .expanduser()
+        .resolve()
+    )
+    args = (
+        parse_launch_args(values["COMFY_LAUNCH_ARGS"])
+        if "COMFY_LAUNCH_ARGS" in values
+        else COMFY_ARGS
+    )
+    current = (
+        COMFY_DIR,
+        TAG_WORKFLOW,
+        INPUT,
+        OUTPUT,
+        COMFY_ARGS,
+        SETUP_CHECKPOINT,
+        SETUP_MISSING_CHECKPOINT,
+        SETUP_UPSCALER,
+    )
+    updated = (
+        workspace,
+        tag_workflow,
+        inputs,
+        outputs,
+        args,
+        values["COMFY_SETUP_CHECKPOINT"],
+        values["COMFY_SETUP_MISSING_CHECKPOINT"],
+        values["COMFY_SETUP_UPSCALER"],
+    )
+    if updated != current and idle.pending():
+        return False
+    (
+        COMFY_DIR,
+        TAG_WORKFLOW,
+        INPUT,
+        OUTPUT,
+        COMFY_ARGS,
+        SETUP_CHECKPOINT,
+        SETUP_MISSING_CHECKPOINT,
+        SETUP_UPSCALER,
+    ) = updated
+    CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
+    os.environ.update(
+        {key: str(value) for key, value in values.items() if value is not None}
+    )
+    return True
 
 
 def load_workflow(path=None):
@@ -4085,7 +4170,9 @@ class PrivatePromptSettings:
         return True
 
 
-def handle_update(update, groups, create_group, api, username, bot_id=None):
+def handle_update(
+    update, groups, create_group, api, username, bot_id=None, host_setup=None
+):
     if "message" in update:
         message = update["message"]
         chat = message["chat"]
@@ -4139,6 +4226,20 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
                 else:
                     group.tuning.handle_input(message, text, reply, session)
             return False
+        if (
+            host_setup is not None
+            and command == "/start"
+            and (not group.initialized or not comfy_configured())
+        ):
+            host_setup.begin(
+                group,
+                message,
+                {
+                    **target(message),
+                    "reply_parameters": {"message_id": message["message_id"]},
+                },
+            )
+            return False
         if thread_id in group.chat_only_topics:
             reply = {
                 **target(message),
@@ -4167,6 +4268,9 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
         return True
     elif "callback_query" in update:
         query = update["callback_query"]
+        if host_setup is not None and query.get("data", "").startswith("host-setup:"):
+            host_setup.confirm(query)
+            return False
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
@@ -4193,6 +4297,8 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
+    if not COMFY_CLI:
+        raise SystemExit("Install comfy-cli in the active Python environment.")
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
@@ -4200,16 +4306,6 @@ def main():
         raise SystemExit(
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
-    if not os.environ.get("COMFYUI_DIR") or not (COMFY_DIR / "main.py").is_file():
-        raise SystemExit("Set COMFYUI_DIR in .env to your ComfyUI checkout.")
-    if not COMFY_CLI:
-        raise SystemExit("Install comfy-cli in the active Python environment.")
-    if not WORKFLOW.is_file():
-        if os.environ.get("COMFY_WORKFLOW"):
-            raise SystemExit("COMFY_WORKFLOW does not point to an existing workflow.")
-        shutil.copyfile(DIRECTORY / "examples" / "text-to-image-hires.json", WORKFLOW)
-    if TAG_WORKFLOW is not None and not TAG_WORKFLOW.is_file():
-        raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
     api = f"https://api.telegram.org/bot{token}"
     renderer = ThreadPoolExecutor(1)
     command_updates = SimpleQueue()
@@ -4229,8 +4325,21 @@ def main():
     for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
         chat_id = int(path.stem.removeprefix("rooms."))
         group = groups[chat_id] = create_group(chat_id)
-        if group.initialized:
+        if group.initialized and comfy_configured():
             group.initialize_generation_settings()
+
+    def activate(group, message):
+        group = groups.get(group.chat_id, group)
+        try:
+            group.handle_message(message, "/start")
+        finally:
+            if group.rooms:
+                groups[group.chat_id] = group
+        return group.initialized
+
+    host_setup = TelegramSetup(
+        api, request_json, activate, apply_setup_config, DIRECTORY, idle
+    )
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
@@ -4241,6 +4350,7 @@ def main():
             logging.info("Shutting down with %s jobs remaining", idle.pending())
             command_updates.put(None)
             renderer.shutdown(wait=True)
+            host_setup.executor.shutdown(wait=True)
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
                 request_json(
                     f"{api}/getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -4252,8 +4362,11 @@ def main():
                 for group in groups.values():
                     group.topic_sessions.tick()
                     group.tuning.prune()
-            idle.check()
             if online:
+                host_setup.tick()
+            if comfy_configured():
+                idle.check()
+            if online and comfy_configured():
                 for group in groups.values():
                     group.tuning.pump()
                     try:
@@ -4293,7 +4406,9 @@ def main():
                 f"{api}/getUpdates",
                 {
                     "offset": offset,
-                    "timeout": min(25, poll_timeout),
+                    "timeout": min(
+                        2 if host_setup.job or host_setup.progress else 25, poll_timeout
+                    ),
                     "allowed_updates": ["message", "callback_query"],
                 },
                 timeout=35,
@@ -4321,6 +4436,7 @@ def main():
                     api,
                     profile["username"],
                     profile["id"],
+                    host_setup,
                 ):
                     idle.extend()
             except HTTPError as error:

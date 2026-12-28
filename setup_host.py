@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from math import prod
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
 
+from comfy_cli.locking import file_lock
 from dotenv import dotenv_values, set_key
 
 from comfy_launch import (
@@ -39,6 +40,7 @@ CLI_VERSION = "1.33.0"
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 NODE_NAME = "telecomfy_wd_tagger"
 TAGGER_WORKFLOW = "tagger.local.json"
+HOST_LOCK = Path(gettempdir()) / "telecomfy-host-setup.lock"
 
 REMOTE = "https://huggingface.co"
 
@@ -55,7 +57,9 @@ class Asset:
 
     @property
     def url(self):
-        return f"{REMOTE}/{self.repo}/resolve/{self.revision}/{self.source}"
+        return (
+            f"{REMOTE}/{self.repo}/resolve/{self.revision}/{self.source}?download=true"
+        )
 
 
 CHECKPOINT = Asset(
@@ -508,7 +512,17 @@ def confirm(lines, yes):
         raise SetupError("Setup left unchanged.")
 
 
-def setup(args, root=ROOT):
+@dataclass(frozen=True)
+class SetupPlan:
+    items: tuple
+    updates: dict
+
+
+def asset_label(asset):
+    return f"{asset.name} ({asset.size:,} bytes)"
+
+
+def setup(args, root=ROOT, *, preview=False, progress=None):
     from bot import find_node, get_widget, set_widget
 
     config = root / ".env"
@@ -531,6 +545,12 @@ def setup(args, root=ROOT):
         )
     if config.is_symlink():
         raise SetupError("Use a regular .env file in this TeleComfy installation.")
+    template = root / "examples" / "text-to-image-hires.json"
+    workflow_file = Path(
+        values.get("COMFY_WORKFLOW") or root / "workflow.local.json"
+    ).expanduser()
+    if values.get("COMFY_WORKFLOW") and not workflow_file.is_file():
+        raise SetupError("The configured COMFY_WORKFLOW is missing.")
     marker = workspace.parent / f".{workspace.name}.telecomfy-install.json"
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
@@ -577,6 +597,11 @@ def setup(args, root=ROOT):
                 *([UPSCALER] if args.upscale else []),
                 *(TAGGER_ASSETS if args.tagger else ()),
             ]
+            engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
+            if preview:
+                return SetupPlan(
+                    (engine, *(asset_label(asset) for asset in planned)), {}
+                )
             confirm(
                 [
                     *lines,
@@ -592,6 +617,8 @@ def setup(args, root=ROOT):
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
+            if progress is not None:
+                progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
             install_comfy(workspace, backend, restore=workspace.exists())
 
     python, cwd, process_env, catalog = inspected or inspect_workspace(workspace, flags)
@@ -607,12 +634,6 @@ def setup(args, root=ROOT):
             or safetensors_header(Path(path)) is not None
         )
     }
-    template = root / "examples" / "text-to-image-hires.json"
-    workflow_file = Path(
-        values.get("COMFY_WORKFLOW") or root / "workflow.local.json"
-    ).expanduser()
-    if values.get("COMFY_WORKFLOW") and not workflow_file.is_file():
-        raise SetupError("The configured COMFY_WORKFLOW is missing.")
     workflow = json.loads(
         (workflow_file if workflow_file.exists() else template).read_text(
             encoding="utf-8"
@@ -730,25 +751,6 @@ def setup(args, root=ROOT):
     selected.append(
         f"Save first-image setup in {root} and preserve existing workflow files."
     )
-    confirm(selected, confirmed)
-    for asset, target in todo:
-        install_asset(asset, target)
-    if tagger is not None:
-        install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
-        tag_path = Path(tag_workflow).expanduser()
-        if not tag_path.exists():
-            if values.get("COMFY_TAG_WORKFLOW"):
-                raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
-            json_new(
-                tag_path,
-                json.loads(
-                    (root / "examples" / "image-to-text.json").read_text(
-                        encoding="utf-8"
-                    )
-                ),
-            )
-    if not workflow_file.exists():
-        json_new(workflow_file, workflow)
     updates = {
         "COMFYUI_DIR": (
             requested if configured and configured != "/path/to/ComfyUI" else workspace
@@ -771,6 +773,56 @@ def setup(args, root=ROOT):
             values.get("COMFY_LAUNCH_ARGS")
             or "--listen 127.0.0.1 --preview-method auto"
         ) + " --cpu"
+    if preview:
+        items = [asset_label(asset) for asset, _ in [*todo, *tagger_files]]
+        if tagger is not None:
+            entry = tagger / "__init__.py"
+            if not (
+                entry.is_file()
+                and Path(tag_workflow).is_file()
+                and subprocess.run(
+                    [str(python), "-s", "-c", "import timm"],
+                    cwd=cwd,
+                    env=process_env,
+                    capture_output=True,
+                    timeout=90,
+                ).returncode
+                == 0
+            ):
+                items.append("WDTagger node / dependencies (sizes vary)")
+        if marker.is_file():
+            items.append("TeleComfy installation configuration")
+        if not workflow_file.exists():
+            items.append("TeleComfy default workflow")
+        if missing_checkpoint and values.get("COMFY_SETUP_CHECKPOINT") != checkpoint:
+            items.append("TeleComfy checkpoint fallback")
+        return SetupPlan(tuple(items), updates)
+
+    confirm(selected, confirmed)
+    for asset, target in todo:
+        if progress is not None:
+            progress("setup_progress", item=asset_label(asset))
+        install_asset(asset, target)
+    if tagger is not None:
+        if progress is not None:
+            progress("setup_progress", item="WDTagger")
+        install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
+        tag_path = Path(tag_workflow).expanduser()
+        if not tag_path.exists():
+            if values.get("COMFY_TAG_WORKFLOW"):
+                raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
+            json_new(
+                tag_path,
+                json.loads(
+                    (root / "examples" / "image-to-text.json").read_text(
+                        encoding="utf-8"
+                    )
+                ),
+            )
+    if not workflow_file.exists():
+        json_new(workflow_file, workflow)
+    if progress is not None:
+        progress("setup_configuring")
     write_env(config, original, updates)
     marker.unlink(missing_ok=True)
     print(
@@ -780,6 +832,7 @@ def setup(args, root=ROOT):
         print(
             "Restart ComfyUI when convenient if it was running before WDTagger was installed."
         )
+    return updates
 
 
 def main():
@@ -808,9 +861,7 @@ def main():
     )
     args = parser.parse_args()
     try:
-        from comfy_cli.locking import file_lock
-
-        with file_lock(ROOT / ".env.setup.lock"):
+        with file_lock(HOST_LOCK, timeout=0):
             setup(args)
     except (
         SetupError,
