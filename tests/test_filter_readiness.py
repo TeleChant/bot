@@ -1,6 +1,8 @@
+import html
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -93,6 +95,90 @@ class FilterReadinessTest(unittest.TestCase):
                 "data": f"filter:{scope}",
             }
         )
+
+    def shown_cards(self, action="show", **options):
+        self.requests.reset_mock()
+        self.click(action, **options)
+        return [
+            call.args[1]
+            for call in self.requests.call_args_list
+            if call.args[0].endswith("/sendMessage")
+        ]
+
+    def copied(self, card):
+        self.assertEqual(card["parse_mode"], "HTML")
+        text = html.unescape(re.sub(r"</?pre>", "", card["text"]))
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        return html.unescape(re.search(r"<pre>(.*)</pre>", card["text"], re.S)[1])
+
+    def test_show_terms_uses_copyable_card_in_original_topic_without_changes(self):
+        terms = ["zebra", "後製字樣", "two words", "a & <b>"]
+        self.group.save_generation_settings(
+            content_filter_terms=terms, content_filter_enabled=True
+        )
+        self.other.save_generation_settings(content_filter_terms=["other group"])
+        before = dict(self.group.generation_settings)
+        rooms = bot.group_rooms_file(self.chat).read_bytes()
+        _, keyboard = self.group.filter_view()
+        self.assertIn(
+            f"filter:{self.chat:x}:show",
+            [entry["callback_data"] for row in keyboard for entry in row],
+        )
+        (card,) = self.shown_cards()
+        self.assertEqual((card["chat_id"], card["message_thread_id"]), (self.chat, 17))
+        self.assertEqual(self.copied(card), "\n".join(terms))
+        self.assertEqual(self.group.generation_settings, before)
+        self.assertEqual(bot.group_rooms_file(self.chat).read_bytes(), rooms)
+        (card,) = self.shown_cards(group=self.other)
+        self.assertEqual(card["chat_id"], self.other_chat)
+        self.assertEqual(self.copied(card), "other group")
+
+    def test_show_terms_requires_admin_and_matching_group(self):
+        self.assertEqual(self.shown_cards(actor=99), [])
+        self.assertEqual(self.shown_cards(chat=self.other_chat), [])
+
+    def test_show_empty_terms_says_not_set(self):
+        self.group.save_generation_settings(content_filter_terms=[])
+        (card,) = self.shown_cards()
+        self.assertIn(self.group.tr("filter_terms_unset"), card["text"])
+        self.assertNotIn("<pre>", card["text"])
+
+    def test_long_terms_continue_in_order_and_paste_back(self):
+        for terms in (
+            [f"term {number:04}" for number in range(1200)],
+            [chr(0x20000 + number) * 9 for number in range(600)],
+        ):
+            with self.subTest(first=terms[0]):
+                self.group.save_generation_settings(content_filter_terms=terms)
+                cards = self.shown_cards()
+                self.assertGreater(len(cards), 1)
+                pasted = "\n".join(map(self.copied, cards))
+                self.assertEqual(pasted, "\n".join(terms))
+                self.assertEqual(bot.parse_terms(pasted), terms)
+        self.group.save_generation_settings(content_filter_terms=["x" * 9000])
+        self.assertEqual("".join(map(self.copied, self.shown_cards())), "x" * 9000)
+
+    def test_rate_limited_card_resumes_without_skipping_or_repeating(self):
+        terms = [f"term {number:04}" for number in range(1200)]
+        self.group.save_generation_settings(content_filter_terms=terms)
+        delivered, attempts = [], 0
+
+        def request(url, fields=None, **kwargs):
+            nonlocal attempts
+            if url.endswith("/sendMessage"):
+                attempts += 1
+                if attempts == 2:
+                    body = b'{"parameters": {"retry_after": 7}}'
+                    raise HTTPError(url, 429, "Limited", {}, io.BytesIO(body))
+                delivered.append(fields)
+            return self.request(url, fields, **kwargs)
+
+        with patch.object(self.requests, "side_effect", request):
+            self.click("show")
+            self.assertEqual(len(delivered), 1)
+            self.group.tuning.not_before = 0
+            self.group.tuning.pump()
+        self.assertEqual("\n".join(map(self.copied, delivered)), "\n".join(terms))
 
     def test_filter_back_cancels_only_matching_input_even_when_delete_fails(self):
         for legacy in (False, True):
