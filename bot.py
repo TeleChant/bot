@@ -2011,7 +2011,8 @@ class TuneDraft:
     template: dict | None = None
     prompt_id: int | None = None
     field: str | None = None
-    spoiler: bool = False
+    source_hidden: bool = False
+    prompt_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -2314,7 +2315,7 @@ class TunePanels:
                 plan,
                 values,
                 plan is not None and plan.batch,
-                spoiler=source.get("has_media_spoiler") is True,
+                source_hidden=source.get("has_media_spoiler") is True,
             )
             return self.view(token, draft)
 
@@ -2726,7 +2727,11 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            spoiler = draft.spoiler or self.group.spoiler_default(draft.route.source)
+            spoiler = (
+                draft.source_hidden
+                or draft.prompt_hidden
+                or self.group.spoiler_default(draft.route.source)
+            )
             self.group.queue_image_reply(reply, workflow, job, spoiler=spoiler)
             return
         if action == "cancel":
@@ -2840,6 +2845,11 @@ class TunePanels:
                 prompt_id=None,
                 field=None,
                 page="main",
+                prompt_hidden=(
+                    spoiler_requested(message)
+                    if draft.field == "positive"
+                    else draft.prompt_hidden
+                ),
             )
             self.publish(
                 token,

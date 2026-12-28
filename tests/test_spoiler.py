@@ -1,15 +1,20 @@
+import io
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
+import httpx
 from PIL import Image, PngImagePlugin
 
 import bot
 import telegram_api
+from telegram_ptb import PtbTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -101, -102
@@ -39,6 +44,7 @@ class SpoilerTest(unittest.TestCase):
             patch.object(bot, "request_json", side_effect=self.request)
         )
         stack.enter_context(patch.object(telegram_api, "_request_json", requests))
+        self.queue_job = bot.Bot.queue_job
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.groups = {}
         for chat in (GROUP, OTHER):
@@ -232,6 +238,55 @@ class SpoilerTest(unittest.TestCase):
                 ("sendDocument", None),
             ],
         )
+
+    def test_queued_choice_reaches_telegram_after_the_default_changes(self):
+        path = self.root / "a.png"
+        Image.new("RGB", (8, 8)).save(path)
+        group = self.groups[GROUP]
+        group.idle = bot.IdleTimer(5)
+        started, uploads = threading.Event(), []
+
+        def network(request):
+            uploads.append(request.content)
+            return httpx.Response(200, json={"ok": True, "result": {}})
+
+        def open_url(request, timeout):
+            uploads.append(request.data)
+            return io.BytesIO(b'{"ok": true, "result": {}}')
+
+        client = PtbTransport(
+            api_options={"transport": httpx.MockTransport(network)},
+            poll_options={"trust_env": False},
+        )
+        with (
+            client,
+            patch.object(bot.Bot, "queue_job", self.queue_job),
+            patch.object(bot, "render", return_value=[(path, None)]),
+            patch.object(telegram_api, "urlopen", open_url),
+        ):
+            for transport in (None, client):
+                for hidden in (True, False):
+                    started.clear()
+                    group.generation_settings["spoiler"] = hidden
+                    with ThreadPoolExecutor(1) as group.renderer:
+                        group.renderer.submit(started.wait, 5)
+                        self.update(GROUP, TOPIC, text="a cat")
+                        group.generation_settings["spoiler"] = not hidden
+                        with (
+                            patch.object(telegram_api, "_active_transport", transport),
+                            patch.object(bot, "telegram_request", self.telegram),
+                        ):
+                            started.set()
+                            group.idle.jobs[-1].result(5)
+                    with self.subTest(ptb=transport is not None, hidden=hidden):
+                        body = uploads.pop()
+                        self.assertEqual(body.count(b'name="photo"'), 1)
+                        self.assertEqual(b'name="has_spoiler"' in body, hidden)
+        self.assertEqual(uploads, [])
+
+    @staticmethod
+    def telegram(api, method, fields=None, **kwargs):
+        return {"result": {"message_id": 1}}
 
 
 if __name__ == "__main__":

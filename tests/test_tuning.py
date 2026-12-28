@@ -230,18 +230,20 @@ class TuningTest(unittest.TestCase):
     def press(self, panel, action, *, user=alice):
         self.button(self.messages[panel], ":" + action, user=user)
 
-    def reply(self, quoted, text, *, user=alice, chat=chat, thread=None):
+    def reply(self, quoted, text, *, user=alice, chat=chat, thread=None, **fields):
         self.next_id += 1
         thread = quoted["message_thread_id"] if thread is None else thread
         message = self.message(chat, thread, self.next_id, user)
-        self.update(message={**message, "text": text, "reply_to_message": quoted})
+        self.update(
+            message={**message, "text": text, "reply_to_message": quoted, **fields}
+        )
         return message["message_id"]
 
-    def enter(self, panel, field, text, *, user=alice):
+    def enter(self, panel, field, text, *, user=alice, **fields):
         if field in ("positive", "negative"):
             self.press(panel, "menu:" + field, user=user)
         self.press(panel, "ask:" + field, user=user)
-        self.reply(self.deliveries[-1], text, user=user)
+        self.reply(self.deliveries[-1], text, user=user, **fields)
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))
@@ -438,6 +440,60 @@ class TuningTest(unittest.TestCase):
                 self.enter(panel_id, "negative", "-")
                 self.press(panel_id, "submit")
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
+
+    def test_spoiler_formatting_on_a_tuned_prompt_hides_the_image(self):
+        self.write_png("blank.png", None)
+
+        def spoiler(offset, length):
+            return [{"type": "spoiler", "offset": offset, "length": length}]
+
+        whole, part = spoiler(0, 7), spoiler(4, 3)
+        for name, hidden_source, inputs, expected in (
+            ("whole", False, [("positive", whole)], True),
+            ("part", False, [("positive", part)], True),
+            ("other formatting", False, [("positive", [{"type": "bold"}])], False),
+            ("entered again", False, [("positive", whole), ("positive", [])], False),
+            ("hidden source", True, [("positive", whole), ("positive", [])], True),
+            ("negative", False, [("positive", []), ("negative", whole)], False),
+            ("later field", False, [("positive", whole), ("steps", [])], True),
+        ):
+            with self.subTest(name=name):
+                source = self.source("blank.png", native=False)
+                if hidden_source:
+                    source["has_media_spoiler"] = True
+                self.reply(source, "/tune@TestBot")
+                panel_id = self.panels[-1]["message_id"]
+                self.press(panel_id, "defaults")
+                self.enter(panel_id, "negative", "-")
+                for field, entities in inputs:
+                    text = "30" if field == "steps" else "red hat"
+                    self.enter(panel_id, field, text, entities=entities)
+                self.press(panel_id, "submit")
+                self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
+                prompt = bot.prompt_node(self.jobs.call_args.args[2], "positive")
+                self.assertTrue(bot.get_widget(prompt, "text").endswith("red hat"))
+
+    def test_failed_panel_update_keeps_the_previous_spoiler_choice(self):
+        self.write_png("blank.png", None)
+        entities = [{"type": "spoiler", "offset": 0, "length": 3}]
+        for first, second in ((entities, []), ([], entities)):
+            with self.subTest(first=bool(first)):
+                self.reply(self.source("blank.png", native=False), "/tune@TestBot")
+                panel_id = self.panels[-1]["message_id"]
+                self.press(panel_id, "defaults")
+                self.enter(panel_id, "negative", "-")
+                self.enter(panel_id, "positive", "cat", entities=first)
+                self.press(panel_id, "menu:positive")
+                self.press(panel_id, "ask:positive")
+                prompt = self.deliveries[-1]
+                self.edit_errors = [(403, False)]
+                self.reply(prompt, "dog", entities=second)
+                self.assertEqual(self.edit_errors, [])
+                (draft,) = self.groups[self.chat].tuning.drafts.values()
+                self.assertEqual(draft.values["positive"], "cat")
+                self.press(panel_id, "menu:main")
+                self.press(panel_id, "submit")
+                self.assertIs(self.jobs.call_args.kwargs["spoiler"], bool(first))
 
     def test_tuning_applies_shared_prompts_without_showing_them(self):
         group = self.groups[self.chat]
