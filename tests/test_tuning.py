@@ -418,6 +418,29 @@ class TuningTest(unittest.TestCase):
                     else:
                         self.assertIn("cat", panel)
 
+    def test_tuning_applies_shared_prompts_without_showing_them(self):
+        group = self.groups[self.chat]
+        group.shared_prompts = bot.SharedPrompts(self.root / "shared.local.json")
+        group.shared_prompts.save_forced_prompts(
+            {"positive": "bot-force", "negative": "bot-negative"}
+        )
+        self.write_png("blank.png", None)
+        self.reply(self.source("blank.png", native=False), "/tune@TestBot")
+        panel_id = self.panels[-1]["message_id"]
+        self.press(panel_id, "defaults")
+        self.enter(panel_id, "positive", "new cat")
+        self.enter(panel_id, "negative", "-")
+        for panel in self.panels:
+            self.assertNotIn("bot-", panel["text"])
+        self.press(panel_id, "submit")
+        workflow = self.jobs.call_args.args[2]
+        for side, text in (
+            ("positive", "bot-force, current-force, new cat"),
+            ("negative", "bot-negative, current-negative"),
+        ):
+            prompt = bot.prompt_node(workflow, side)
+            self.assertEqual(bot.get_widget(prompt, "text"), text)
+
     def test_rerender_does_not_promote_legacy_positive(self):
         group = self.groups[self.chat]
         for marker in ({}, {bot.BASE_PROMPT: "legacy base"}):
@@ -462,6 +485,12 @@ class TuningTest(unittest.TestCase):
             generate("unrelated")
             self.jobs.assert_not_called()
             del group.forced_prompts["positive"]
+            shared = bot.SharedPrompts(self.root / "shared.local.json")
+            shared.save_forced_prompts({"positive": "blocked subject"})
+            group.shared_prompts = shared
+            generate("unrelated")
+            self.jobs.assert_not_called()
+            shared.save_forced_prompts({"negative": "blocked subject"})
             generate("approved")
             reply, job, workflow = self.jobs.call_args.args
             group.save_generation_settings(

@@ -68,7 +68,7 @@ from topic_sessions import (
     forum_message_link,
     positive_id,
 )
-from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+from translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 from workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
     UPSCALER_PLACEHOLDER,
@@ -2551,7 +2551,7 @@ class TunePanels:
         apply_group_prompts(
             workflow,
             values["negative"],
-            self.group.forced_prompts,
+            self.group.combined_forced_prompts(),
             record_base=("positive", "negative"),
         )
         return workflow
@@ -2759,9 +2759,69 @@ class TunePanels:
         return False
 
 
+class SharedPrompts:
+    """Forced prompts that the Bot owner applies to every group."""
+
+    def __init__(self, path):
+        self.path = path
+        self.language = DEFAULT_LANGUAGE
+        self.forced_prompts = {}
+        try:
+            saved = json.loads(path.read_bytes())
+            if (
+                not isinstance(saved, dict)
+                or not saved.keys() <= {"positive", "negative"}
+                or not all(isinstance(text, str) for text in saved.values())
+            ):
+                raise ValueError("Unexpected forced prompts")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            # These prompts can restrict content, so never continue without them.
+            raise SystemExit(
+                f"Could not read the forced prompts for all groups in {path}. "
+                "Restore the file, or delete it to remove these prompts, then restart."
+            ) from None
+        self.forced_prompts = saved
+
+    def tr(self, key, **values):
+        return translate(self.language, key, **values)
+
+    def forced_title(self):
+        return self.tr("forced_all")
+
+    def save_forced_prompts(self, prompts):
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=self.path.parent,
+                prefix=".telecomfy-",
+                encoding="utf-8",
+                delete=False,
+            ) as file:
+                temporary = Path(file.name)
+                json.dump(prompts, file, ensure_ascii=False, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.forced_prompts = prompts
+
+
 class Bot:
     def __init__(
-        self, api, chat_id, idle, renderer, command_updates, *, transfers=None
+        self,
+        api,
+        chat_id,
+        idle,
+        renderer,
+        command_updates,
+        *,
+        transfers=None,
+        shared_prompts=None,
     ):
         self.api = api
         self.chat_id = chat_id
@@ -2771,6 +2831,7 @@ class Bot:
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
         self.transfers = transfers
+        self.shared_prompts = shared_prompts
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
@@ -2891,6 +2952,23 @@ class Bot:
             encoding="utf-8",
         )
         temporary.replace(self.rooms_file)
+
+    def forced_title(self):
+        return self.tr("forced_group", chat_id=self.chat_id)
+
+    def save_forced_prompts(self, prompts):
+        self.save_rooms(forced_prompts=prompts)
+        self.forced_prompts = prompts
+
+    def combined_forced_prompts(self):
+        """Put the prompts for all groups before this group's own prompts."""
+        shared = self.shared_prompts.forced_prompts if self.shared_prompts else {}
+        return {
+            side: ", ".join(
+                filter(None, (shared.get(side), self.forced_prompts.get(side)))
+            )
+            for side in ("positive", "negative")
+        }
 
     def save_start_progress(self, message_id):
         try:
@@ -4526,7 +4604,7 @@ class Bot:
         apply_group_prompts(
             workflow,
             negative,
-            self.forced_prompts,
+            self.combined_forced_prompts(),
             record_base=proven,
             verified_positive=verified_positive,
         )
@@ -5089,9 +5167,11 @@ class Bot:
 
 
 class PrivatePromptSettings:
-    def __init__(self, api, groups):
+    def __init__(self, api, groups, shared, is_owner):
         self.api = api
         self.groups = groups
+        self.shared = shared
+        self.is_owner = is_owner
         self.pending = {}
 
     def send(self, user_id, text, reply_markup=None):
@@ -5101,6 +5181,8 @@ class PrivatePromptSettings:
         return telegram_request(self.api, "sendMessage", fields)["result"]
 
     def authorized_group(self, chat_id, user_id):
+        if chat_id == "all":
+            return self.shared if self.is_owner(user_id) else None
         group = self.groups.get(chat_id)
         if group is None or not group.initialized:
             return
@@ -5115,6 +5197,10 @@ class PrivatePromptSettings:
     def show_groups(self, user_id):
         self.pending.pop(user_id, None)
         keyboard = []
+        language = DEFAULT_LANGUAGE
+        if self.is_owner(user_id):
+            language = self.shared.language
+            keyboard.append([button(self.shared.tr("forced_all"), "force:group:all")])
         for chat_id in self.groups:
             group = self.authorized_group(chat_id, user_id)
             if group is None:
@@ -5131,7 +5217,7 @@ class PrivatePromptSettings:
         if keyboard:
             self.send(
                 user_id,
-                translate(DEFAULT_LANGUAGE, "forced_groups"),
+                translate(language, "forced_groups"),
                 {
                     "inline_keyboard": keyboard,
                 },
@@ -5139,12 +5225,14 @@ class PrivatePromptSettings:
         else:
             self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_no_groups"))
 
-    def show_group(self, user_id, group, notice=None):
-        text = group.tr("forced_group", chat_id=group.chat_id)
+    def show_group(self, user_id, chat_id, group, notice=None):
+        text = group.forced_title()
+        if group is not self.shared and any(self.shared.forced_prompts.values()):
+            text += f"\n{group.tr('forced_shared_note')}"
         if notice:
             text = f"{group.tr(notice)}\n\n{text}"
         keyboard = [
-            [button(group.tr(f"forced_{side}"), f"force:{side}:{group.chat_id}")]
+            [button(group.tr(f"forced_{side}"), f"force:{side}:{chat_id}")]
             for side in ("positive", "negative")
         ]
         keyboard.append([button(group.tr("back"), "force:groups")])
@@ -5164,18 +5252,21 @@ class PrivatePromptSettings:
             self.show_groups(user_id)
             return
         action, _, chat = data.removeprefix("force:").partition(":")
-        if (
-            action not in ("group", "positive", "negative")
-            or not chat.removeprefix("-").isdecimal()
-        ):
+        if action not in ("group", "positive", "negative"):
+            return
+        if chat == "all":
+            chat_id = chat
+        elif chat.removeprefix("-").isdecimal():
+            chat_id = int(chat)
+        else:
             return
         self.pending.pop(user_id, None)
-        group = self.authorized_group(int(chat), user_id)
+        group = self.authorized_group(chat_id, user_id)
         if group is None:
             self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
             return
         if action == "group":
-            self.show_group(user_id, group)
+            self.show_group(user_id, chat_id, group)
             return
         text = group.forced_prompts.get(action) or group.tr("none")
         for start in range(0, len(text), 2000):
@@ -5183,10 +5274,10 @@ class PrivatePromptSettings:
         instructions = group.tr(f"forced_{action}_edit")
         prompt = self.send(
             user_id,
-            f"{group.tr('forced_group', chat_id=group.chat_id)}\n\n{instructions}",
+            f"{group.forced_title()}\n\n{instructions}",
             force_reply(),
         )
-        self.pending[user_id] = group.chat_id, action, prompt["message_id"]
+        self.pending[user_id] = chat_id, action, prompt["message_id"]
 
     def handle_message(self, user_id, message):
         text = message.get("text", "").strip()
@@ -5209,7 +5300,7 @@ class PrivatePromptSettings:
             side: "" if text == "-" else tidy_prompt(text),
         }
         try:
-            group.save_rooms(forced_prompts=prompts)
+            group.save_forced_prompts(prompts)
         except OSError as error:
             logging.warning(
                 "Could not save forced prompts for chat %s (%s)",
@@ -5218,9 +5309,8 @@ class PrivatePromptSettings:
             )
             self.send(user_id, group.tr("forced_save_failed"))
             return
-        group.forced_prompts = prompts
         self.pending.pop(user_id, None)
-        self.show_group(user_id, group, "forced_saved")
+        self.show_group(user_id, chat_id, group, "forced_saved")
 
     def handle_update(self, update):
         query = update.get("callback_query")
@@ -5230,8 +5320,11 @@ class PrivatePromptSettings:
         if message.get("message_thread_id") is not None:
             return True
         sender = query if query else message
-        user_id = sender.get("from", {}).get("id")
+        user = sender.get("from", {})
+        user_id = user.get("id")
         if user_id is not None and user_id == message["chat"]["id"]:
+            if self.is_owner(user_id):
+                self.shared.language = user_language(user.get("language_code"))
             if query:
                 self.handle_callback(user_id, query)
             else:
@@ -5403,9 +5496,18 @@ def poll_bot(api, idle, workers, *, ptb):
         else None
     )
     command_updates = SimpleQueue()
+    shared_prompts = SharedPrompts(DIRECTORY / "forced-prompts.local.json")
 
     def create_group(chat_id):
-        return Bot(api, chat_id, idle, renderer, command_updates, transfers=transfers)
+        return Bot(
+            api,
+            chat_id,
+            idle,
+            renderer,
+            command_updates,
+            transfers=transfers,
+            shared_prompts=shared_prompts,
+        )
 
     if ROOMS_FILE.exists():
         chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
@@ -5447,7 +5549,9 @@ def poll_bot(api, idle, workers, *, ptb):
         registration.is_owner,
     )
     workers.enter_context(host_setup.executor)
-    private_prompts = PrivatePromptSettings(api, groups)
+    private_prompts = PrivatePromptSettings(
+        api, groups, shared_prompts, registration.is_owner
+    )
     offset = 0
     online = False
     command_worker = None

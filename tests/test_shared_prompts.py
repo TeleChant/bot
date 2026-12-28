@@ -1,0 +1,198 @@
+import json
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import bot
+from translations import translate
+
+API = "https://telegram.test/api"
+OWNER, ADMIN = 7, 8
+GROUP, OTHER = -101, -102
+
+
+class SharedPromptSettingsTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.path = self.root / "forced-prompts.local.json"
+        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
+        self.sent = []
+        stack.enter_context(
+            patch.object(bot, "telegram_request", side_effect=self.telegram)
+        )
+        self.admins = {(GROUP, ADMIN), (OTHER, OWNER)}
+        self.groups = {}
+        for chat in (GROUP, OTHER):
+            group = self.groups[chat] = bot.Bot(API, chat, None, None, None)
+            group.initialized = True
+            group.save_forced_prompts({"negative": f"group {chat}"})
+        self.shared = bot.SharedPrompts(self.path)
+        self.settings = bot.PrivatePromptSettings(
+            API, self.groups, self.shared, lambda user: user == OWNER
+        )
+
+    def telegram(self, api, method, fields=None, **kwargs):
+        if method == "getChatMember":
+            admin = (fields["chat_id"], fields["user_id"]) in self.admins
+            return {"result": {"status": "administrator" if admin else "member"}}
+        if method == "getChat":
+            return {"result": {"title": f"Room {fields['chat_id']}"}}
+        if method == "sendMessage":
+            self.sent.append(fields)
+        return {"result": {"message_id": 50 + len(self.sent)}}
+
+    def update(self, user, *, text=None, data=None, reply=None):
+        self.sent.clear()
+        message = {"message_id": 5, "chat": {"id": user, "type": "private"}}
+        sender = {"id": user, "language_code": "zh-hant"}
+        if data is not None:
+            update = {
+                "callback_query": {
+                    "id": "tap",
+                    "from": sender,
+                    "message": message,
+                    "data": data,
+                }
+            }
+        else:
+            message.update({"from": sender, "text": text})
+            if reply:
+                message["reply_to_message"] = {"message_id": reply}
+            update = {"message": message}
+        self.assertTrue(self.settings.handle_update(update))
+        return self.sent
+
+    @staticmethod
+    def buttons(fields):
+        return [
+            entry["callback_data"]
+            for row in fields.get("reply_markup", {}).get("inline_keyboard", [])
+            for entry in row
+        ]
+
+    def edit(self, user, side, chat, text):
+        self.update(user, data=f"force:{side}:{chat}")
+        prompt = self.settings.pending[user][2]
+        return self.update(user, text=text, reply=prompt)
+
+    def test_owner_edits_and_clears_prompts_for_all_groups(self):
+        (menu,) = self.update(OWNER, text="/start")
+        self.assertEqual(
+            self.buttons(menu), ["force:group:all", f"force:group:{OTHER}"]
+        )
+        (screen,) = self.update(OWNER, data="force:group:all")
+        self.assertIn(translate("zh-Hant", "forced_all"), screen["text"])
+        self.assertNotIn(translate("zh-Hant", "forced_shared_note"), screen["text"])
+        self.assertEqual(
+            self.buttons(screen),
+            ["force:positive:all", "force:negative:all", "force:groups"],
+        )
+        before = [group.rooms_file.read_bytes() for group in self.groups.values()]
+        for side, text, saved in (
+            ("positive", "Best Quality，\n masterpiece", "best quality, masterpiece"),
+            ("negative", "NSFW", "nsfw"),
+            ("positive", "-", ""),
+        ):
+            with self.subTest(side=side, text=text):
+                (screen,) = self.edit(OWNER, side, "all", text)
+                self.assertIn(translate("zh-Hant", "forced_saved"), screen["text"])
+                self.assertEqual(self.shared.forced_prompts[side], saved)
+                self.assertEqual(
+                    bot.SharedPrompts(self.path).forced_prompts,
+                    self.shared.forced_prompts,
+                )
+        self.assertEqual(
+            [group.rooms_file.read_bytes() for group in self.groups.values()], before
+        )
+        self.assertEqual([item.name for item in self.root.glob(".telecomfy-*")], [])
+        shown = self.update(OWNER, data="force:negative:all")
+        self.assertEqual(shown[0]["text"], "nsfw")
+
+    def test_other_administrators_cannot_see_or_change_shared_prompts(self):
+        self.shared.save_forced_prompts({"negative": "secret term"})
+        before = self.path.read_bytes()
+        (menu,) = self.update(ADMIN, text="/start")
+        self.assertEqual(self.buttons(menu), [f"force:group:{GROUP}"])
+        self.assertEqual(menu["text"], translate("en", "forced_groups"))
+        for data in ("force:group:all", "force:positive:all", "force:negative:all"):
+            (reply,) = self.update(ADMIN, data=data)
+            self.assertEqual(reply["text"], translate("en", "forced_denied"))
+            self.assertNotIn(ADMIN, self.settings.pending)
+        self.settings.pending[ADMIN] = ("all", "negative", 4)
+        (reply,) = self.update(ADMIN, text="-", reply=4)
+        self.assertEqual(reply["text"], translate("en", "forced_denied"))
+        self.assertEqual(self.path.read_bytes(), before)
+
+        group = self.groups[GROUP]
+        note = group.tr("forced_shared_note")
+        (screen,) = self.update(ADMIN, data=f"force:group:{GROUP}")
+        self.assertIn(note, screen["text"])
+        for fields in (
+            screen,
+            *self.update(ADMIN, data=f"force:negative:{GROUP}"),
+            *self.edit(ADMIN, "negative", GROUP, "group edit"),
+        ):
+            self.assertNotIn("secret term", json.dumps(fields))
+        self.assertEqual(group.forced_prompts, {"negative": "group edit"})
+        self.assertEqual(self.path.read_bytes(), before)
+        self.shared.save_forced_prompts({"positive": "", "negative": ""})
+        (screen,) = self.update(ADMIN, data=f"force:group:{GROUP}")
+        self.assertNotIn(note, screen["text"])
+
+    def test_failed_save_keeps_the_current_prompts(self):
+        self.shared.save_forced_prompts({"negative": "nsfw"})
+        with (
+            patch.object(Path, "replace", side_effect=PermissionError),
+            self.assertLogs(level="WARNING"),
+        ):
+            (reply,) = self.edit(OWNER, "negative", "all", "-")
+        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
+        self.assertEqual(self.shared.forced_prompts, {"negative": "nsfw"})
+        self.assertEqual(
+            bot.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
+        )
+        self.assertEqual(list(self.root.glob(".telecomfy-*")), [])
+
+    def test_damaged_file_stops_startup_instead_of_dropping_prompts(self):
+        for content in (
+            b"",
+            b"{",
+            b"\xff",
+            b"[]",
+            b'{"negative": 3}',
+            b'{"other": "x"}',
+        ):
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                with self.assertRaises(SystemExit) as raised:
+                    bot.SharedPrompts(self.path)
+                self.assertIn(self.path.name, str(raised.exception))
+                self.assertEqual(self.path.read_bytes(), content)
+
+    def test_groups_receive_the_shared_prompts_from_the_poll_loop(self):
+        self.shared.save_forced_prompts({"negative": "nsfw"})
+        created = []
+
+        class Stop(Exception):
+            pass
+
+        def create(*args, **kwargs):
+            created.append(kwargs["shared_prompts"])
+            raise Stop
+
+        with (
+            patch.object(bot, "DIRECTORY", self.root),
+            patch.object(bot, "Bot", create),
+            bot.ExitStack() as workers,
+            self.assertRaises(Stop),
+        ):
+            bot.poll_bot(API, Mock(), workers, ptb=False)
+        self.assertEqual(created[0].forced_prompts, {"negative": "nsfw"})
+
+
+if __name__ == "__main__":
+    unittest.main()

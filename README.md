@@ -58,6 +58,8 @@ The owner's numeric Telegram user ID is stored in `owner.local.json`. On macOS a
 
 Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts come first in their respective positive or negative inputs for new generations, rerolls, hires, and tuned images in that group. Both photos and original images sent to the group omit prompt metadata.
 
+The [bot owner](#bot-owner) also sees **All groups** in this private menu. Forced prompts set there apply to every group and come before the group's own forced prompts. Group administrators see that such prompts exist, but cannot view or change them. They are stored in `forced-prompts.local.json`. If this file is damaged, the bot stops at startup until you restore or delete it.
+
 Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. The forced negative prompt configured in the private chat comes before the effective negative prompt.
 
 Host setup prepares `workflow.local.json` with the selected checkpoint. The first image can be generated with the base workflow. Selecting an upscaler during initial setup also includes the example's optional high-resolution pass. For a manual setup, start with the [example workflow](examples/text-to-image-hires.json) and configure the model names.

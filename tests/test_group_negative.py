@@ -228,6 +228,96 @@ class GroupNegativeTest(unittest.TestCase):
                             self.assertEqual(replay["10"]["inputs"]["batch_size"], 1)
         self.assertEqual(self.template.read_bytes(), self.template_bytes)
 
+    def test_shared_prompts_come_first_and_never_stack_on_replayed_images(self):
+        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        first, second = self.groups.values()
+        for group in (first, second):
+            group.shared_prompts = shared
+        first.forced_prompts = {"positive": "group pos", "negative": "group neg"}
+        second.forced_prompts = {}
+
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "4": node("CheckpointLoaderSimple", ckpt_name="original.safetensors"),
+            "5": node("CLIPTextEncode", text="old bot, old group, landscape"),
+            "7": node("CLIPTextEncode", text="old bot, old group, stale default"),
+            "6": node(
+                "KSampler",
+                model=["4", 0],
+                positive=["5", 0],
+                negative=["7", 0],
+                latent_image=["10", 0],
+                sampler_name="euler",
+                scheduler="normal",
+                denoise=1,
+                steps=20,
+                cfg=5,
+                seed=7,
+            ),
+            "8": node("VAEDecode", samples=["6", 0], vae=["4", 2]),
+            "10": node("EmptyLatentImage", width=64, height=64, batch_size=1),
+            "11": node("ImageScale", image=["8", 0], width=64, height=64),
+            "12": node("SaveImage", images=["11", 0]),
+        }
+        graph["5"]["_meta"] = {bot.BASE_PROMPT: "landscape"}
+        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale default"}
+
+        def save_image(value):
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("prompt", json.dumps(value))
+            Image.new("RGB", (8, 8)).save(self.root / "layers.png", pnginfo=metadata)
+
+        save_image(graph)
+        baseline = "shared baseline"
+        # Each round replays the image from the round before it.
+        for prompts, group, positive, negative in (
+            (
+                {"positive": "bot pos", "negative": "bot neg"},
+                first,
+                "bot pos, group pos, ",
+                "bot neg, group neg, ",
+            ),
+            ({"positive": "bot new"}, first, "bot new, group pos, ", "group neg, "),
+            ({"positive": "", "negative": "bot neg"}, second, "", "bot neg, "),
+            ({}, second, "", ""),
+            ({"positive": "bot pos"}, second, "bot pos, ", ""),
+            ({}, first, "group pos, ", "group neg, "),
+        ):
+            with self.subTest(prompts=prompts, chat=group.chat_id):
+                queued = [call.args[2] for call in self.jobs.call_args_list]
+                frozen = json.dumps(queued)
+                shared.save_forced_prompts(prompts)
+                self.assertEqual(json.dumps(queued), frozen)
+                self.update(group.chat_id, self.image_topic, text="a cat")
+                workflow = self.jobs.call_args.args[2]
+                for sampler in (
+                    bot.find_node(workflow, "KSampler"),
+                    bot.hires_node(workflow, bot.HIRES_SAMPLER),
+                ):
+                    for side, text in (
+                        ("positive", f"{positive}a cat"),
+                        ("negative", f"{negative}{baseline}"),
+                    ):
+                        prompt = bot.prompt_node(workflow, side, sampler)
+                        self.assertEqual(bot.get_widget(prompt, "text"), text)
+                with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+                    for action in ("hires", "again"):
+                        self.update(
+                            group.chat_id,
+                            self.image_topic,
+                            callback=f"{action}:layers.png",
+                        )
+                        replay = self.jobs.call_args.args[2]
+                        self.assertEqual(
+                            replay["5"]["inputs"]["text"], f"{positive}landscape"
+                        )
+                        self.assertEqual(
+                            replay["7"]["inputs"]["text"], f"{negative}{baseline}"
+                        )
+                save_image(replay)
+
     def test_first_start_and_upgrade_seed_defaults_without_resetting_existing_values(
         self,
     ):

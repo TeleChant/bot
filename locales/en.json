@@ -115,6 +115,8 @@
   "forced_groups": "Choose a group to manage its forced prompts.",
   "forced_no_groups": "There are no initialized groups you can manage.",
   "forced_denied": "You cannot manage prompts for this group.",
+  "forced_all": "All groups",
+  "forced_shared_note": "The bot owner also sets forced prompts for all groups. They come first.",
   "forced_group": "Forced prompts for group {chat_id}",
   "forced_positive": "Forced positive prompt",
   "forced_negative": "Forced negative prompt",
