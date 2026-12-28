@@ -8,6 +8,8 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 import bot
+from tests.workflows import filled_example
+from workflow_defaults import fill_models
 import telegram_setup
 from setup_host import SetupCliUnavailable, file_lock
 
@@ -32,10 +34,6 @@ class StartupCheckTest(unittest.TestCase):
                 CHECKPOINTS=self.workspace / "models/checkpoints",
                 WORKFLOW=self.workflow,
                 TAG_WORKFLOW=self.tag_workflow,
-                SETUP_CHECKPOINT=None,
-                SETUP_MISSING_CHECKPOINT=None,
-                SETUP_UPSCALER=None,
-                HIRES_MODEL=None,
             )
         )
 
@@ -77,7 +75,7 @@ class StartupCheckTest(unittest.TestCase):
         for fragment in (
             "uv sync --locked",
             "COMFYUI_DIR",
-            "COMFY_WORKFLOW",
+            "workflow.local.json",
             "No checkpoint",
             "Optional: WDTagger",
             "/start",
@@ -204,11 +202,9 @@ class StartupCheckTest(unittest.TestCase):
     ):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
-        self.workflow.write_bytes((EXAMPLES / "text-to-image-hires.json").read_bytes())
-        with (
-            patch.object(bot, "HIRES_MODEL", "local-upscaler.pth"),
-            patch.object(bot, "request_json", side_effect=TimeoutError),
-        ):
+        filled = filled_example(self.root, "local-upscaler.pth")
+        self.workflow.write_bytes(filled.read_bytes())
+        with patch.object(bot, "request_json", side_effect=TimeoutError):
             issues = bot.startup_issues()
         self.assertTrue(
             any(
@@ -216,6 +212,29 @@ class StartupCheckTest(unittest.TestCase):
                 for line in issues
             )
         )
+
+    def test_the_workflows_checkpoint_is_offered_while_comfyui_is_off(self):
+        """It can be in an extra model folder, which only ComfyUI knows."""
+        folder = self.workspace / "models/checkpoints"
+        folder.mkdir(parents=True)
+        (folder / "a.safetensors").touch()
+        workflow = json.loads(filled_example(self.root).read_bytes())
+        for name, expected in (
+            ("extra/b.safetensors", {"a.safetensors", "extra/b.safetensors"}),
+            ("a.safetensors", {"a.safetensors"}),
+            (None, {"a.safetensors"}),
+        ):
+            with (
+                self.subTest(name=name),
+                patch.object(bot, "online_checkpoints", return_value=None),
+            ):
+                active = json.loads(json.dumps(workflow))
+                fill_models(active, checkpoint=name)
+                self.workflow.write_text(json.dumps(active))
+                self.assertEqual(set(bot.checkpoints().values()), expected)
+        self.workflow.write_text("{")
+        with patch.object(bot, "online_checkpoints", return_value=None):
+            self.assertEqual(set(bot.checkpoints().values()), {"a.safetensors"})
 
     def test_absent_optional_tagger_does_not_restart_group_onboarding(self):
         self.workspace.mkdir()

@@ -33,16 +33,21 @@ from dotenv import load_dotenv
 from PIL import Image
 
 from comfy_launch import (
+    DEFAULT_ARGS,
+    FOLDERS,
     PROFILE_LABELS,
     LaunchError,
+    comfy_folders,
+    configured_workspace,
     host_profiles,
     interpreter,
+    known_folders,
     launch_environment,
     load_profile,
     parse_launch_args,
+    remember_folders,
     save_profile,
     select_launch,
-    workspace_path,
 )
 from telegram_api import (
     button,
@@ -77,7 +82,9 @@ from output_folders import (
     topic_number,
 )
 from owner import OwnerRegistration
+from setup_host import TAGGER_WORKFLOW
 from telegram_setup import TelegramSetup
+from upgrade import upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
 from topic_sessions import (
     TopicSession,
@@ -88,8 +95,13 @@ from topic_sessions import (
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 from workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
+    HIRES_NODES,
+    HIRES_UPSCALER,
     UPSCALER_PLACEHOLDER,
+    find_node,
+    get_widget,
     omit_example_hires,
+    set_widget,
     upscale_loaders,
 )
 from tune_graph import (
@@ -106,33 +118,11 @@ DIRECTORY = Path(__file__).resolve().parent
 load_dotenv(DIRECTORY / ".env")
 
 
-def comfy_workspace(configured):
-    if not configured or configured == "/path/to/ComfyUI":
-        return DIRECTORY / "ComfyUI"
-    return workspace_path(Path(configured).expanduser().resolve())
-
-
-COMFY_DIR = comfy_workspace(os.environ.get("COMFYUI_DIR"))
-WORKFLOW = Path(
-    os.environ.get("COMFY_WORKFLOW") or DIRECTORY / "workflow.local.json"
-).expanduser()
-TAG_WORKFLOW = (
-    Path(os.environ["COMFY_TAG_WORKFLOW"]).expanduser()
-    if os.environ.get("COMFY_TAG_WORKFLOW")
-    else None
-)
+COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
+WORKFLOW = DIRECTORY / "workflow.local.json"
+TAG_WORKFLOW = DIRECTORY / TAGGER_WORKFLOW
 ROOMS_FILE = DIRECTORY / "rooms.json"
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
-OUTPUT = (
-    Path(os.environ.get("COMFY_OUTPUT_DIR") or COMFY_DIR / "output")
-    .expanduser()
-    .resolve()
-)
-INPUT = (
-    Path(os.environ.get("COMFY_INPUT_DIR") or COMFY_DIR / "input")
-    .expanduser()
-    .resolve()
-)
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
 COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
 if not COMFY_CLI.is_file():
@@ -140,32 +130,19 @@ if not COMFY_CLI.is_file():
 COMFY_HOST = "127.0.0.1"
 COMFY_PORT = "8188"
 TIMEOUT = 1800
-COMFY_ARGS = parse_launch_args(
-    os.environ.get("COMFY_LAUNCH_ARGS", "--listen 127.0.0.1 --preview-method auto")
+COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS))
+COMFY_FOLDERS = DIRECTORY / FOLDERS
+INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
+COMFY_RUNNING = False
+# Groups can still have a model that an older setup replaced (#73 removes this).
+OLD_CHECKPOINTS = (
+    CHECKPOINT_PLACEHOLDER,
+    os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT"),
 )
+OLD_REPLACEMENT = os.environ.get("COMFY_SETUP_CHECKPOINT")
 COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
 COMFY_DIRECT_PROCESS = None
 
-# 各節點 widgets_values 的欄位順序
-WIDGETS = {
-    "WDTagger": ["threshold"],
-    "CheckpointLoaderSimple": ["ckpt_name"],
-    "CLIPTextEncode": ["text"],
-    "KSampler": [
-        "seed",
-        "control_after_generate",
-        "steps",
-        "cfg",
-        "sampler_name",
-        "scheduler",
-        "denoise",
-    ],
-    "EmptyLatentImage": ["width", "height", "batch_size"],
-    "ImageScale": ["upscale_method", "width", "height", "crop"],
-    "UpscaleModelLoader": ["model_name"],
-    "ComfySwitchNode": ["switch"],
-    "SaveImage": ["filename_prefix"],
-}
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
     "CFG": ("KSampler", "cfg", float, 1, 30, "4–8"),
@@ -225,12 +202,7 @@ SCALES = ["1", "1.5", "2", "3", "4"]
 
 # 高清重繪：放大後用低強度重畫補細節，再用放大模型輸出成重繪尺寸的 2 倍
 HIRES_SCALE, HIRES_DENOISE = 1.5, 0.4
-HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
-SETUP_UPSCALER = os.environ.get("COMFY_SETUP_UPSCALER")
-SETUP_CHECKPOINT = os.environ.get("COMFY_SETUP_CHECKPOINT")
-SETUP_MISSING_CHECKPOINT = os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT")
-# IDs used by workflows with a direct high-resolution pass.
-HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
+HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = 103, 105, 108
 COMMAND_RETRY_DELAYS = (1, 3, 10)
 TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
 COPY_TEXT_LIMIT = 256
@@ -252,129 +224,49 @@ def comfy_configured():
 
 
 def apply_setup_config(values, idle):
-    global COMFY_DIR, COMFY_ARGS, INPUT, OUTPUT, CHECKPOINTS
-    global TAG_WORKFLOW, SETUP_CHECKPOINT, SETUP_MISSING_CHECKPOINT, SETUP_UPSCALER
+    global COMFY_DIR, COMFY_ARGS, CHECKPOINTS
 
-    workspace = comfy_workspace(str(values["COMFYUI_DIR"]))
-    tag = values["COMFY_TAG_WORKFLOW"]
-    tag_workflow = Path(tag).expanduser() if tag else None
-    inputs = (
-        Path(
-            values.get("COMFY_INPUT_DIR")
-            or os.environ.get("COMFY_INPUT_DIR")
-            or workspace / "input"
-        )
-        .expanduser()
-        .resolve()
-    )
-    outputs = (
-        Path(
-            values.get("COMFY_OUTPUT_DIR")
-            or os.environ.get("COMFY_OUTPUT_DIR")
-            or workspace / "output"
-        )
-        .expanduser()
-        .resolve()
-    )
-    args = (
-        parse_launch_args(values["COMFY_LAUNCH_ARGS"])
-        if "COMFY_LAUNCH_ARGS" in values
-        else COMFY_ARGS
-    )
-    current = (
-        COMFY_DIR,
-        TAG_WORKFLOW,
-        INPUT,
-        OUTPUT,
-        COMFY_ARGS,
-        SETUP_CHECKPOINT,
-        SETUP_MISSING_CHECKPOINT,
-        SETUP_UPSCALER,
-    )
     updated = (
-        workspace,
-        tag_workflow,
-        inputs,
-        outputs,
-        args,
-        values["COMFY_SETUP_CHECKPOINT"],
-        values["COMFY_SETUP_MISSING_CHECKPOINT"],
-        values["COMFY_SETUP_UPSCALER"],
+        configured_workspace(DIRECTORY, str(values["COMFYUI_DIR"])),
+        (
+            parse_launch_args(values["COMFY_LAUNCH_ARGS"])
+            if "COMFY_LAUNCH_ARGS" in values
+            else COMFY_ARGS
+        ),
     )
-    if updated != current and idle.pending():
+    if updated != (COMFY_DIR, COMFY_ARGS) and idle.pending():
         return False
-    (
-        COMFY_DIR,
-        TAG_WORKFLOW,
-        INPUT,
-        OUTPUT,
-        COMFY_ARGS,
-        SETUP_CHECKPOINT,
-        SETUP_MISSING_CHECKPOINT,
-        SETUP_UPSCALER,
-    ) = updated
+    COMFY_DIR, COMFY_ARGS = updated
     CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
-    os.environ.update(
-        {key: str(value) for key, value in values.items() if value is not None}
-    )
+    use_comfy_folders()
+    os.environ.update({key: str(value) for key, value in values.items()})
     return True
+
+
+def use_comfy_folders():
+    """Use the folders of the running ComfyUI. The Bot may not have started it."""
+    global INPUT, OUTPUT
+    known = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
+    try:
+        info = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/system_stats", timeout=2)
+        args = info["system"]["argv"]
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("Unexpected launch arguments")
+        folders = comfy_folders(COMFY_DIR, args[1:])
+    except (HTTPException, OSError, KeyError, TypeError, ValueError):
+        folders = known
+    INPUT, OUTPUT = folders
+    if folders != known:
+        try:
+            remember_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, folders)
+        except OSError as error:
+            logging.warning(
+                "Could not save the ComfyUI folders (%s)", type(error).__name__
+            )
 
 
 def load_workflow(path=None):
     return json.loads((path or WORKFLOW).read_text(encoding="utf-8"))
-
-
-def find_node(workflow, name):
-    nodes = [
-        node
-        for node in workflow["nodes"]
-        if node["type"] == name and node["id"] not in HIRES_NODES
-    ]
-    if len(nodes) != 1:
-        raise ValueError(f"工作流應該只有一個 {name} 節點")
-    return nodes[0]
-
-
-def named_widgets(node, values):
-    # Comfy CLI uses named values when the map covers the saved widget layout.
-    named = node.get("widgets_values_named")
-    if isinstance(named, dict):
-        positional = {
-            key
-            for key, value in zip(WIDGETS[node["type"]], values)
-            if value is not None and key != "control_after_generate"
-        }
-        if positional and all(named.get(key) is not None for key in positional):
-            return named
-    return {}
-
-
-def get_widget(node, name):
-    values = node["widgets_values"]
-    if isinstance(values, dict):
-        return values[name]
-    if (
-        name != "control_after_generate"
-        and (named := named_widgets(node, values)).get(name) is not None
-    ):
-        return named[name]
-    return values[WIDGETS[node["type"]].index(name)]
-
-
-def set_widget(node, name, value):
-    """新版 ComfyUI 同時存 widgets_values 與 widgets_values_named，網頁讀後者，兩份都要改。"""
-    values = node["widgets_values"]
-    if isinstance(values, dict):
-        values[name] = value
-    else:
-        named = named_widgets(node, values)
-        index = WIDGETS[node["type"]].index(name)
-        values.extend([None] * max(0, index + 1 - len(values)))
-        values[index] = value
-        if named:
-            named[name] = value
-        else:
-            node.pop("widgets_values_named", None)
 
 
 def hires_node(workflow, node_id):
@@ -600,11 +492,17 @@ def comfy(*args, timeout=120, progress=None, environment=None):
 
 def comfy_queue():
     """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
+    global COMFY_RUNNING
     try:
         queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
-        return bool(queue["queue_running"] or queue["queue_pending"])
+        busy = bool(queue["queue_running"] or queue["queue_pending"])
     except (HTTPException, OSError, KeyError, TypeError, ValueError):
+        COMFY_RUNNING = False
         return None
+    if not COMFY_RUNNING:
+        COMFY_RUNNING = True
+        use_comfy_folders()
+    return busy
 
 
 def post_comfy(path, fields):
@@ -622,6 +520,7 @@ def post_comfy(path, fields):
 def ensure_comfy():
     global COMFY_DIRECT_PROCESS
     if comfy_queue() is not None:
+        use_comfy_folders()
         return
     try:
         plan = select_launch(
@@ -802,13 +701,18 @@ def history_result(prompt_id, history):
     }
 
 
-def run_workflow(workflow, progress):
+def start_comfy(progress):
+    """Start ComfyUI if needed. Only then are its folders certain."""
     progress.check()
-    progress.prompt_id = progress.process = None
     if comfy_queue() is None:
         progress.show(progress.tr("booting"))
     ensure_comfy()
     progress.check()
+
+
+def run_workflow(workflow, progress):
+    progress.prompt_id = progress.process = None
+    start_comfy(progress)
     progress.show(progress.tr("preparing"))
     models = upscale_names(workflow)
     if models:
@@ -901,8 +805,6 @@ def get_threshold():
 
 
 def tag_workflow_configured():
-    if TAG_WORKFLOW is None:
-        return False
     try:
         threshold = get_threshold()
     except (
@@ -965,7 +867,7 @@ def startup_issues():
         )
     if not installed:
         required.append(
-            "ComfyUI workspace missing. Set COMFYUI_DIR to its workspace, or run the authorized group /start setup."
+            "ComfyUI workspace missing. Set COMFYUI_DIR to its workspace, or let the Bot owner send /start in a group."
         )
     else:
         try:
@@ -985,11 +887,11 @@ def startup_issues():
     except (OSError, KeyError, TypeError, ValueError):
         workflow = None
         required.append(
-            "Generation workflow is missing or unreadable. Set COMFY_WORKFLOW to a valid ComfyUI canvas JSON, or use /start to prepare the default."
+            "Generation workflow is missing or unreadable. Restore workflow.local.json, or use /start to prepare the default."
         )
 
     catalog = None
-    if installed and (workflow is not None or TAG_WORKFLOW is not None):
+    if installed and (workflow is not None or TAG_WORKFLOW.is_file()):
         try:
             info = request_json(
                 f"http://{COMFY_HOST}:{COMFY_PORT}/object_info", timeout=2
@@ -1018,11 +920,6 @@ def startup_issues():
                 "Generation workflow has no usable checkpoint selection. Set the model in its CheckpointLoaderSimple node."
             )
         else:
-            if SETUP_CHECKPOINT and checkpoint in (
-                CHECKPOINT_PLACEHOLDER,
-                SETUP_MISSING_CHECKPOINT,
-            ):
-                checkpoint = SETUP_CHECKPOINT
             known = startup_model_catalog(
                 catalog, "CheckpointLoaderSimple", "ckpt_name"
             )
@@ -1038,24 +935,15 @@ def startup_issues():
                 )
 
         try:
-            loaders = upscale_names(workflow)
-            upscalers = (
-                {HIRES_MODEL}
-                if HIRES_MODEL
-                else {
-                    SETUP_UPSCALER if name == UPSCALER_PLACEHOLDER else name
-                    for name in loaders
-                }
-            )
-            upscalers.discard(None)
-            if not upscalers and SETUP_UPSCALER:
-                upscalers.add(SETUP_UPSCALER)
+            upscalers = set(upscale_names(workflow)) - {UPSCALER_PLACEHOLDER}
+            if not upscalers and (default := dynamic_upscaler(workflow)):
+                upscalers.add(default)
             known_upscalers = startup_model_catalog(
                 catalog, "UpscaleModelLoader", "model_name"
             )
             if not upscalers:
                 optional.append(
-                    "No hires upscaler selected. Set COMFY_UPSCALE_MODEL or install one with setup_host.py --upscale."
+                    "No hires upscaler selected. Choose one in the group settings or install one with setup_host.py --upscale."
                 )
             elif known_upscalers is None:
                 optional.append(
@@ -1132,7 +1020,7 @@ def startup_issues():
 
     if not tag_workflow_configured():
         optional.append(
-            "WDTagger workflow is missing or invalid. Run setup_host.py --tagger or correct COMFY_TAG_WORKFLOW."
+            "WDTagger workflow is missing or invalid. Run setup_host.py --tagger or correct tagger.local.json."
         )
     elif catalog is None:
         optional.append(
@@ -1194,6 +1082,7 @@ def verify_tagger(threshold):
 def describe(data, threshold, progress):
     """Generate image tags using the optional WDTagger node."""
     path = None
+    start_comfy(progress)
     try:
         # ComfyUI opens the image in another process, including on Windows.
         with tempfile.NamedTemporaryFile(
@@ -1533,7 +1422,7 @@ def upscale_names(workflow):
 def restore_hires_upscalers(graph, template):
     """Resolve inherited loaders against the current workflow, not the old image."""
     current = {
-        key: SETUP_UPSCALER if name == UPSCALER_PLACEHOLDER else name
+        key: None if name == UPSCALER_PLACEHOLDER else name
         for key, name in upscale_assignments(template).items()
     }
     fallback = dynamic_upscaler(template)
@@ -1548,20 +1437,13 @@ def restore_hires_upscalers(graph, template):
 
 
 def apply_upscalers(workflow, model):
+    if not model:
+        return
     for loader in upscale_loaders(workflow, include_custom_outputs=True):
         if "nodes" in workflow:
-            current = get_widget(loader, "model_name")
-            name = model or (
-                SETUP_UPSCALER if current == UPSCALER_PLACEHOLDER else None
-            )
-            if name:
-                set_widget(loader, "model_name", name)
+            set_widget(loader, "model_name", model)
         else:
-            inputs = loader["inputs"]
-            if name := model or (
-                SETUP_UPSCALER if inputs["model_name"] == UPSCALER_PLACEHOLDER else None
-            ):
-                inputs["model_name"] = name
+            loader["inputs"]["model_name"] = model
 
 
 def dynamic_upscaler(workflow):
@@ -1571,8 +1453,17 @@ def dynamic_upscaler(workflow):
     if len(names) == 1:
         return names[0]
     if not names:
-        return SETUP_UPSCALER
+        # A workflow without a hires branch keeps the installed model here.
+        return (workflow.get("extra") or {}).get(HIRES_UPSCALER)
     return None
+
+
+def host_upscaler():
+    """Return the upscaler of the host's workflow, even for an image without one."""
+    try:
+        return dynamic_upscaler(load_workflow())
+    except (OSError, LookupError, TypeError, ValueError):
+        return None
 
 
 def add_hires(graph, path, model=None):
@@ -1589,7 +1480,7 @@ def add_hires(graph, path, model=None):
     else:
         selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
-        apply_upscalers(graph, model or HIRES_MODEL)
+        apply_upscalers(graph, model)
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
         if selected is not None:
             graph["102"]["inputs"]["image"] = selected
@@ -1611,7 +1502,7 @@ def add_hires(graph, path, model=None):
         graph[key] = {"class_type": name, "inputs": inputs}
         return [key, 0]
 
-    name = model or HIRES_MODEL or dynamic_upscaler(graph)
+    name = model or dynamic_upscaler(graph)
     if not name:
         raise ComfyError("upscale_model_choose")
     model = add("101", "UpscaleModelLoader", model_name=name)
@@ -1682,9 +1573,7 @@ def send_photo(
                 button(tr("again4"), f"again4:{name}"),
             ]
         )
-        if (
-            can_upscale or HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph
-        ) and not is_hires(graph):
+        if (can_upscale or str(HIRES_SWITCH) in graph) and not is_hires(graph):
             files.append(button(tr("hires"), f"hires:{name}"))
     keyboard.append([*files, button(tr("original"), f"original:{name}")])
     fits = len(f"original:{name}".encode()) <= CALLBACK_LIMIT
@@ -1970,8 +1859,14 @@ def checkpoints():
             if path.suffix in (".safetensors", ".ckpt")
             and not path.name.startswith(".")
         )
-        if SETUP_CHECKPOINT and SETUP_CHECKPOINT not in names:
-            names.append(SETUP_CHECKPOINT)
+        # Extra model folders are unknown until ComfyUI runs.
+        try:
+            node = find_node(load_workflow(), "CheckpointLoaderSimple")
+            current = get_widget(node, "ckpt_name")
+        except (OSError, LookupError, TypeError, ValueError):
+            current = CHECKPOINT_PLACEHOLDER
+        if current not in (*names, CHECKPOINT_PLACEHOLDER):
+            names.append(current)
     return {f"{crc32(name.encode()):08x}": name for name in names}
 
 
@@ -2259,7 +2154,6 @@ class FilterProbe:
     owner: int
     panel: int
     revision: int
-    workflow: Path
     future: Future[None]
 
 
@@ -3222,7 +3116,7 @@ class Bot:
         self.topic_inputs = {}
         self.filter_inputs = {}
         self.filter_probe = None
-        self.verified_filter_workflow = None
+        self.filter_verified = False
         self.topic_panels = {}
         self.bot_id = None
         self.topic_sessions = TopicSessions(
@@ -3507,7 +3401,7 @@ class Bot:
                     )
                 if negative is None:
                     negative = self.get_default_negative(workflow)
-            if TAG_WORKFLOW is not None and "tag_threshold" not in settings:
+            if TAG_WORKFLOW.is_file() and "tag_threshold" not in settings:
                 try:
                     settings["tag_threshold"] = get_threshold()
                 except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
@@ -3587,21 +3481,19 @@ class Bot:
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
         for widget, node_type in GENERATION_WIDGETS.items():
+            value = settings.get(widget)
+            if widget == "ckpt_name":
+                if value in OLD_CHECKPOINTS and OLD_REPLACEMENT:
+                    value = OLD_REPLACEMENT
+                elif value == CHECKPOINT_PLACEHOLDER:
+                    continue  # It was saved before the installation.
             if widget in settings:
-                set_widget(find_node(workflow, node_type), widget, settings[widget])
-        if SETUP_CHECKPOINT:
-            checkpoint = find_node(workflow, "CheckpointLoaderSimple")
-            selected = get_widget(checkpoint, "ckpt_name")
-            if selected == CHECKPOINT_PLACEHOLDER or (
-                SETUP_MISSING_CHECKPOINT and selected == SETUP_MISSING_CHECKPOINT
-            ):
-                set_widget(checkpoint, "ckpt_name", SETUP_CHECKPOINT)
+                set_widget(find_node(workflow, node_type), widget, value)
         model, _ = self.upscale_selection(thread_id)
         apply_upscalers(workflow, model)
         switch = hires_node(workflow, HIRES_SWITCH)
         if (
-            SETUP_CHECKPOINT
-            and switch
+            switch
             and switch["type"] == "ComfySwitchNode"
             and UPSCALER_PLACEHOLDER in upscale_names(workflow)
         ):
@@ -3643,23 +3535,18 @@ class Bot:
             return model, "upscale_source_topic"
         if model := self.generation_settings.get("upscale_model"):
             return model, "upscale_source_group"
-        return HIRES_MODEL, "upscale_source_host" if HIRES_MODEL else None
+        return None, None
 
     def upscale_effective(self, thread_id):
         selected, source = self.upscale_selection(thread_id)
         if selected:
             return (selected,), source
-        names = upscale_names(load_workflow())
-        native = tuple(name for name in names if name != UPSCALER_PLACEHOLDER)
-        if native:
-            if UPSCALER_PLACEHOLDER in names and SETUP_UPSCALER:
-                return (
-                    tuple(dict.fromkeys((*native, SETUP_UPSCALER))),
-                    "upscale_source_workflow_setup",
-                )
-            return native, "upscale_source_workflow"
-        if SETUP_UPSCALER:
-            return (SETUP_UPSCALER,), "upscale_source_setup"
+        workflow = load_workflow()
+        names = set(upscale_names(workflow)) - {UPSCALER_PLACEHOLDER}
+        if not names and (default := dynamic_upscaler(workflow)):
+            names = {default}
+        if names:
+            return tuple(sorted(names)), "upscale_source_workflow"
         return (), "upscale_source_none"
 
     def spoiler_default(self, thread_id=None):
@@ -3768,7 +3655,7 @@ class Bot:
             if status is None:
                 status = (
                     "filter_probe_ready"
-                    if self.verified_filter_workflow == TAG_WORKFLOW
+                    if self.filter_verified
                     else "filter_probe_available"
                 )
         text = "\n".join(
@@ -3924,7 +3811,6 @@ class Bot:
                             user_id,
                             message["message_id"],
                             self.generation_settings.get("content_filter_revision", 0),
-                            TAG_WORKFLOW,
                             future,
                         )
         elif action == "image-off":
@@ -3945,19 +3831,16 @@ class Bot:
         try:
             probe.future.result()
         except Exception as error:
-            self.verified_filter_workflow = None
+            self.filter_verified = False
             logging.warning("Output tagger check failed (%s)", type(error).__name__)
             note = "filter_probe_failed"
         else:
-            if (
-                probe.workflow != TAG_WORKFLOW
-                or probe.revision
-                != self.generation_settings.get("content_filter_revision", 0)
-                or not self.is_admin(probe.owner)
-            ):
+            if probe.revision != self.generation_settings.get(
+                "content_filter_revision", 0
+            ) or not self.is_admin(probe.owner):
                 note = "filter_probe_stale"
             else:
-                self.verified_filter_workflow = probe.workflow
+                self.filter_verified = True
                 note = (
                     None
                     if self.save_generation_settings(content_filter_output_enabled=True)
@@ -4953,7 +4836,7 @@ class Bot:
                 prompts = settle_bot_prompts(workflow, forced)
             if output_enabled:
                 _, outputs = positive_prompts(workflow)
-                if TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file():
+                if not TAG_WORKFLOW.is_file():
                     raise ComfyError("filter_unavailable")
                 threshold = self.tagging_threshold()
                 if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
@@ -5023,7 +4906,7 @@ class Bot:
 
     def queue_image_reply(self, reply, workflow, job, *, spoiler=False, **submission):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
-        if preferred or dynamic_upscaler(workflow):
+        if preferred or dynamic_upscaler(workflow) or host_upscaler():
             job = partial(job, can_upscale=True)
         self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
@@ -5238,6 +5121,7 @@ class Bot:
         self, reply, workflow, progress, *, can_upscale=False, content_filter=None
     ):
         def work():
+            start_comfy(progress)
             place_images(workflow, self.output_folder(reply))
             paths = render(workflow, progress)
             if content_filter is not None:
@@ -6029,6 +5913,10 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
+    for message in upgrade_settings(DIRECTORY, os.environ):
+        logging.warning("%s", message)
+    if comfy_configured():
+        use_comfy_folders()
     try:
         issues = startup_issues()
     except Exception as error:
@@ -6049,10 +5937,6 @@ def main():
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
     api = f"https://api.telegram.org/bot{token}"
-    if "TELECOMFY_TELEGRAM_TRANSPORT" in os.environ:
-        logging.warning(
-            "TELECOMFY_TELEGRAM_TRANSPORT has no effect any more. You can delete it from .env."
-        )
     with telegram_transport():
         with ExitStack() as workers:
             offset = poll_bot(api, idle, workers)

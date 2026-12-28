@@ -40,7 +40,7 @@ class TelegramSetupTest(unittest.TestCase):
             lambda *args: True,
             self.root,
             None,
-            lambda user_id: False,
+            lambda user_id: user_id in (7, 9),
         )
         self.addCleanup(self.route.executor.shutdown)
         self.addCleanup(self.pending.set)
@@ -50,7 +50,7 @@ class TelegramSetupTest(unittest.TestCase):
         self.ready = False
 
         for patcher in (
-            patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "7, 9"}),
+            patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "8"}),
             patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
             patch.object(
                 bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"
@@ -402,7 +402,12 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertIsNone(self.create_group(-101).start_progress_id)
 
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from setup_host import CHECKPOINT, AssetVerificationError, install_asset
+        from setup_host import (
+            CHECKPOINT,
+            AssetVerificationError,
+            MissingUpscalerError,
+            install_asset,
+        )
         from urllib.error import URLError
 
         self.pending.set()
@@ -424,6 +429,7 @@ class TelegramSetupTest(unittest.TestCase):
             (interrupted.exception, "download was interrupted"),
             (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
+            (MissingUpscalerError({"/secret/gone.pth"}), "not have: gone.pth."),
             (URLError("/secret/downloader"), "download was interrupted"),
         ):
             with self.subTest(error=type(error).__name__):
@@ -431,7 +437,7 @@ class TelegramSetupTest(unittest.TestCase):
                 self.confirm(self.offer())
                 try:
                     self.route.job[2].result(timeout=3)
-                except (OSError, AssetVerificationError):
+                except (OSError, AssetVerificationError, MissingUpscalerError):
                     pass
                 self.route.tick()
                 text = self.methods("editMessageText")[-1]["text"]

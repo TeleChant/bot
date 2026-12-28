@@ -2,6 +2,102 @@
 
 CHECKPOINT_PLACEHOLDER = "choose-a-checkpoint.safetensors"
 UPSCALER_PLACEHOLDER = "choose-an-upscaler.pth"
+# IDs used by workflows with a direct high-resolution pass.
+HIRES_NODES = range(101, 109)
+# A workflow without that pass keeps its upscaler for the Hires button in "extra".
+HIRES_UPSCALER = "telecomfy_upscaler"
+# 各節點 widgets_values 的欄位順序
+WIDGETS = {
+    "WDTagger": ["threshold"],
+    "CheckpointLoaderSimple": ["ckpt_name"],
+    "CLIPTextEncode": ["text"],
+    "KSampler": [
+        "seed",
+        "control_after_generate",
+        "steps",
+        "cfg",
+        "sampler_name",
+        "scheduler",
+        "denoise",
+    ],
+    "EmptyLatentImage": ["width", "height", "batch_size"],
+    "ImageScale": ["upscale_method", "width", "height", "crop"],
+    "UpscaleModelLoader": ["model_name"],
+    "ComfySwitchNode": ["switch"],
+    "SaveImage": ["filename_prefix"],
+}
+
+
+def find_node(workflow, name):
+    nodes = [
+        node
+        for node in workflow["nodes"]
+        if node["type"] == name and node["id"] not in HIRES_NODES
+    ]
+    if len(nodes) != 1:
+        raise ValueError(f"工作流應該只有一個 {name} 節點")
+    return nodes[0]
+
+
+def named_widgets(node, values):
+    # Comfy CLI uses named values when the map covers the saved widget layout.
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict):
+        positional = {
+            key
+            for key, value in zip(WIDGETS[node["type"]], values)
+            if value is not None and key != "control_after_generate"
+        }
+        if positional and all(named.get(key) is not None for key in positional):
+            return named
+    return {}
+
+
+def get_widget(node, name):
+    values = node["widgets_values"]
+    if isinstance(values, dict):
+        return values[name]
+    if (
+        name != "control_after_generate"
+        and (named := named_widgets(node, values)).get(name) is not None
+    ):
+        return named[name]
+    return values[WIDGETS[node["type"]].index(name)]
+
+
+def set_widget(node, name, value):
+    """新版 ComfyUI 同時存 widgets_values 與 widgets_values_named，網頁讀後者，兩份都要改。"""
+    values = node["widgets_values"]
+    if isinstance(values, dict):
+        values[name] = value
+    else:
+        named = named_widgets(node, values)
+        index = WIDGETS[node["type"]].index(name)
+        values.extend([None] * max(0, index + 1 - len(values)))
+        values[index] = value
+        if named:
+            named[name] = value
+        else:
+            node.pop("widgets_values_named", None)
+
+
+def fill_models(workflow, *, checkpoint=None, missing=(), upscaler=None):
+    """Write chosen models into a workflow. Models that the user chose stay."""
+    if checkpoint:
+        node = find_node(workflow, "CheckpointLoaderSimple")
+        if get_widget(node, "ckpt_name") in (CHECKPOINT_PLACEHOLDER, *missing):
+            set_widget(node, "ckpt_name", checkpoint)
+    if not upscaler:
+        return
+    loaders = upscale_loaders(workflow, include_custom_outputs=True)
+    for node in loaders:
+        if get_widget(node, "model_name") == UPSCALER_PLACEHOLDER:
+            set_widget(node, "model_name", upscaler)
+    if not loaders:
+        workflow["extra"] = {
+            HIRES_UPSCALER: upscaler,
+            **(workflow.get("extra") or {}),
+        }
 
 
 def upscale_loaders(workflow, *, include_custom_outputs=False):

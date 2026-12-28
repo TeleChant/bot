@@ -11,11 +11,12 @@ import sys
 from dataclasses import dataclass
 from importlib.metadata import version
 from math import prod
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
 
-from dotenv import dotenv_values, set_key
+from dotenv import set_key
+from dotenv.main import DotEnv
 
 from comfy_launch import (
     interpreter,
@@ -25,8 +26,11 @@ from comfy_launch import (
     workspace_path,
 )
 from workflow_defaults import (
-    CHECKPOINT_PLACEHOLDER,
+    HIRES_UPSCALER,
     UPSCALER_PLACEHOLDER,
+    fill_models,
+    find_node,
+    get_widget,
     omit_example_hires,
     upscale_loaders,
 )
@@ -38,6 +42,7 @@ COMFY_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
 CLI_VERSION = "1.33.0"
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 NODE_NAME = "telecomfy_wd_tagger"
+WORKFLOW = "workflow.local.json"
 TAGGER_WORKFLOW = "tagger.local.json"
 HOST_LOCK = Path(gettempdir()) / "telecomfy-host-setup.lock"
 
@@ -150,6 +155,21 @@ class SetupError(RuntimeError):
 
 class AssetVerificationError(SetupError):
     pass
+
+
+class MissingUpscalerError(SetupError):
+    """The workflow names upscalers that this ComfyUI does not have."""
+
+    def __init__(self, names):
+        # Only file names, because groups see this too.
+        files = sorted({PureWindowsPath(name).name for name in map(str, names)})
+        self.models = ", ".join(files)
+        if len(self.models) > 500:
+            self.models = self.models[:499] + "…"
+        super().__init__(
+            f"The workflow needs an upscaler that ComfyUI does not have: {self.models}. "
+            "Install it, or choose another one in the workflow."
+        )
 
 
 class SetupCliUnavailable(SetupError):
@@ -439,6 +459,11 @@ def inspect_workspace(workspace, args):
     return python, cwd, env, json.loads(result.stdout.splitlines()[-1])
 
 
+def read_settings(path):
+    """Return the settings as the Bot gets them, also if they name other variables."""
+    return {**DotEnv(path, override=False).dict(), **os.environ}
+
+
 def write_env(path, original, updates):
     temp = None
     try:
@@ -466,6 +491,52 @@ def json_new(path, value):
             (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         ),
     )
+
+
+def json_replace(path, value, original):
+    """Replace a file at once if nobody changed it since it was read."""
+    others = {
+        other.resolve()
+        for other in path.parent.glob("*.local.json")
+        if other.name != path.name
+    }
+    if path.resolve() not in others:
+        path = path.resolve()  # A link stays a link, unless it leads to a file in use.
+    if not os.access(path, os.W_OK):
+        raise SetupError(f"{path.name} is read-only.")
+    with NamedTemporaryFile(
+        "w", dir=path.parent, prefix=".telecomfy-", delete=False, encoding="utf-8"
+    ) as file:
+        temp = Path(file.name)
+        try:
+            file.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            file.close()
+            if path.read_bytes() != original:
+                raise SetupError(f"{path.name} changed during setup. Retry.")
+            shutil.copymode(path, temp)
+            temp.replace(path)
+        finally:
+            file.close()
+            temp.unlink(missing_ok=True)
+
+
+def keep_copy(path, original):
+    """Keep a file under another name. Nothing here ever deletes it."""
+    stem, number = path.name.removesuffix(".local.json"), 1
+    while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
+        if kept.read_bytes() == original:
+            break  # An earlier attempt kept it already.
+        number += 1
+    else:
+        atomic_new(kept, lambda file: file.write(original))
+    return kept
+
+
+def replace_workflow(path, value, original):
+    """Write a workflow and keep the previous file."""
+    kept = keep_copy(path, original)
+    json_replace(path, value, original)
+    return kept
 
 
 def install_tagger(root, assets, node, python, cwd, env, flags):
@@ -568,11 +639,18 @@ def asset_label(asset):
 
 
 def setup(args, root=ROOT, *, preview=False, progress=None):
-    from bot import find_node, get_widget, set_widget
+    from upgrade import unfinished_upgrade
 
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
-    values = {**dotenv_values(config), **os.environ}
+    values = read_settings(config)
+    parts = (WORKFLOW, TAGGER_WORKFLOW) if args.tagger else (WORKFLOW,)
+    if unfinished_upgrade(root, values, parts):
+        # The next start would replace what is chosen here.
+        raise SetupError(
+            "The upgrade is not finished. Correct or remove the old workflow settings "
+            "that TeleComfy named at its start, then restart it."
+        )
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
     if not requested or requested == "/path/to/ComfyUI":
@@ -591,11 +669,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     if config.is_symlink():
         raise SetupError("Use a regular .env file in this TeleComfy installation.")
     template = root / "examples" / "text-to-image-hires.json"
-    workflow_file = Path(
-        values.get("COMFY_WORKFLOW") or root / "workflow.local.json"
-    ).expanduser()
-    if values.get("COMFY_WORKFLOW") and not workflow_file.is_file():
-        raise SetupError("The configured COMFY_WORKFLOW is missing.")
+    workflow_file = root / WORKFLOW
     marker = workspace.parent / f".{workspace.name}.telecomfy-install.json"
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
@@ -679,21 +753,18 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             or safetensors_header(Path(path)) is not None
         )
     }
-    workflow = json.loads(
-        (workflow_file if workflow_file.exists() else template).read_text(
-            encoding="utf-8"
+    original_workflow = workflow_file.read_bytes() if workflow_file.exists() else None
+    try:
+        workflow = json.loads(
+            (original_workflow or template.read_bytes()).decode("utf-8")
         )
-    )
-    checkpoint_node = find_node(workflow, "CheckpointLoaderSimple")
-    current = get_widget(checkpoint_node, "ckpt_name")
-    saved_default = values.get("COMFY_SETUP_CHECKPOINT")
-    missing_checkpoint = (
-        current
-        if current != CHECKPOINT_PLACEHOLDER and current not in available
-        else ""
-    )
+    except ValueError:
+        raise SetupError(
+            f"{workflow_file.name} is not valid JSON in UTF-8. Save it again as UTF-8."
+        ) from None
+    current = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
     if (
-        workflow_file.exists()
+        original_workflow is not None
         and current in available
         and args.checkpoint
         and args.checkpoint != current
@@ -701,57 +772,62 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         raise SetupError(
             "Setup does not replace checkpoints configured in an existing custom workflow."
         )
-    elif (
-        current not in available
-        and available.get(saved_default)
-        and not args.checkpoint
-    ):
-        current = saved_default
     checkpoint = choose_checkpoint(available, current, args.checkpoint)
-    upscalers = upscale_loaders(workflow)
-    override = values.get("COMFY_UPSCALE_MODEL")
-    available_upscalers = {
-        name for name, path in loaders["upscale_models"].items() if path
-    }
-    node_models = {get_widget(node, "model_name") for node in upscalers}
-    has_placeholder = UPSCALER_PLACEHOLDER in node_models
-    if (override and override not in available_upscalers) or (
-        not override and node_models - available_upscalers - {UPSCALER_PLACEHOLDER}
-    ):
-        raise SetupError(
-            "The configured upscaler is not on this workspace's loader list."
-        )
-    fallback = values.get("COMFY_SETUP_UPSCALER")
-    if fallback not in available_upscalers:
-        fallback = None
-    prepare_upscaler = (
-        args.upscale and not override and (not upscalers or has_placeholder)
-    )
-    if prepare_upscaler and not fallback:
-        fallback = next(iter(sorted(available_upscalers)), None)
     todo = []
     if not checkpoint:
         checkpoint = CHECKPOINT.name
         todo.append((CHECKPOINT, models / CHECKPOINT.kind / CHECKPOINT.name))
-    if prepare_upscaler and not fallback:
-        fallback = UPSCALER.name
-        todo.append((UPSCALER, models / UPSCALER.kind / UPSCALER.name))
-    set_widget(checkpoint_node, "ckpt_name", checkpoint)
-    if upscalers:
-        for node in upscalers:
-            if override or (
-                fallback and get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
-            ):
-                set_widget(node, "model_name", override or fallback)
-        if has_placeholder and not (override or fallback):
-            omit_example_hires(workflow)
+    available_upscalers = {
+        name for name, path in loaders["upscale_models"].items() if path
+    }
+    # The workflow also names the upscaler for the Hires button.
+    selected_upscalers = {
+        get_widget(node, "model_name")
+        for node in upscale_loaders(workflow, include_custom_outputs=True)
+    } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER, UPSCALER_PLACEHOLDER)}
+    if missing := selected_upscalers - available_upscalers - {UPSCALER_PLACEHOLDER}:
+        raise MissingUpscalerError(missing)
+    if not args.upscale and any(
+        get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
+        for node in upscale_loaders(workflow, include_custom_outputs=True)
+    ):
+        # Images without hires need a workflow that works without this path.
+        plain = json.loads(json.dumps(workflow))
+        try:
+            omit_example_hires(plain)
+            left = upscale_loaders(plain, include_custom_outputs=True)
+        except (KeyError, ValueError):
+            left = True
+        if left:
+            raise SetupError(
+                "The workflow needs an upscaler. Choose one in the workflow."
+            )
+    upscaler = None
+    if args.upscale and UPSCALER_PLACEHOLDER in selected_upscalers:
+        upscaler = next(iter(sorted(available_upscalers)), None)
+        if upscaler is None:
+            upscaler = UPSCALER.name
+            todo.append((UPSCALER, models / UPSCALER.kind / UPSCALER.name))
+    fill_models(
+        workflow,
+        checkpoint=checkpoint,
+        missing=() if current in available else (current,),
+        upscaler=upscaler,
+    )
+    if (
+        original_workflow is None
+        and upscaler is None
+        and UPSCALER_PLACEHOLDER in selected_upscalers
+    ):
+        omit_example_hires(workflow)
+    fills_workflow = original_workflow is not None and workflow != json.loads(
+        original_workflow
+    )
 
     tagger = None
     tagger_files = []
-    tag_workflow = values.get("COMFY_TAG_WORKFLOW")
+    tag_workflow = root / TAGGER_WORKFLOW
     if args.tagger:
-        if tag_workflow and not Path(tag_workflow).expanduser().is_file():
-            raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
         if catalog["disabled_nodes"] and NODE_NAME not in (catalog["whitelist"] or []):
             raise SetupError(
                 "The current launch flags disable the bundled WDTagger node."
@@ -767,14 +843,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         tagger_files = [
             (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
         ]
-        tag_workflow = tag_workflow or root / TAGGER_WORKFLOW
 
     described_upscalers = sorted(
-        {override}
-        if override
-        else (
-            (node_models - {UPSCALER_PLACEHOLDER}) | ({fallback} if fallback else set())
-        )
+        selected_upscalers - {UPSCALER_PLACEHOLDER}
+        | ({upscaler} if upscaler else set())
     )
     selected = [
         *lines,
@@ -789,23 +861,18 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             f"Check WDTagger and install missing node/dependencies in {python.parent.parent}; dependency size varies."
         )
     selected.append(
-        f"Save first-image setup in {root} and preserve existing workflow files."
+        f"Save first-image setup in {root}."
+        + (
+            f" Write the models into {WORKFLOW} and keep the old file."
+            if fills_workflow
+            else ""
+        )
     )
     updates = {
         "COMFYUI_DIR": (
             requested if configured and configured != "/path/to/ComfyUI" else workspace
         ),
-        "COMFY_SETUP_CHECKPOINT": checkpoint,
-        "COMFY_SETUP_MISSING_CHECKPOINT": missing_checkpoint,
-        "COMFY_SETUP_UPSCALER": fallback if fallback else "",
-        "COMFY_TAG_WORKFLOW": tag_workflow,
     }
-    for key, relative in (("COMFY_INPUT_DIR", "input"), ("COMFY_OUTPUT_DIR", "output")):
-        expected = Path(catalog[relative]).resolve()
-        if values.get(key) and Path(values[key]).expanduser().resolve() != expected:
-            raise SetupError(f"{key} differs from ComfyUI's configured directory.")
-        if expected != workspace / relative:
-            updates[key] = expected
     if cpu_flag and "--cpu" not in parse_launch_args(
         values.get("COMFY_LAUNCH_ARGS") or ""
     ):
@@ -825,7 +892,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             entry = tagger / "__init__.py"
             if (
                 entry.is_file()
-                and Path(tag_workflow).is_file()
+                and tag_workflow.is_file()
                 and subprocess.run(
                     [str(python), "-s", "-c", "import timm"],
                     cwd=cwd,
@@ -846,8 +913,8 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             items.append("TeleComfy installation configuration")
         if not workflow_file.exists():
             items.append("TeleComfy default workflow")
-        if missing_checkpoint and values.get("COMFY_SETUP_CHECKPOINT") != checkpoint:
-            items.append("TeleComfy checkpoint fallback")
+        if fills_workflow:
+            items.append("Models in the TeleComfy workflow")
         return SetupPlan(tuple(items), updates)
 
     confirm(selected, confirmed)
@@ -859,20 +926,13 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         if progress is not None:
             progress("setup_progress", item="WDTagger")
         install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
-        tag_path = Path(tag_workflow).expanduser()
-        if not tag_path.exists():
-            if values.get("COMFY_TAG_WORKFLOW"):
-                raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
-            json_new(
-                tag_path,
-                json.loads(
-                    (root / "examples" / "image-to-text.json").read_text(
-                        encoding="utf-8"
-                    )
-                ),
-            )
-    if not workflow_file.exists():
+        if not tag_workflow.exists():
+            example = root / "examples" / "image-to-text.json"
+            json_new(tag_workflow, json.loads(example.read_text(encoding="utf-8")))
+    if original_workflow is None:
         json_new(workflow_file, workflow)
+    elif fills_workflow:
+        replace_workflow(workflow_file, workflow, original_workflow)
     if progress is not None:
         progress("setup_configuring")
     write_env(config, original, updates)
@@ -912,8 +972,12 @@ def main():
         help="Confirm the advertised host installation (automation)",
     )
     args = parser.parse_args()
+    from upgrade import upgrade_settings
+
     try:
         with file_lock(HOST_LOCK, timeout=0):
+            for message in upgrade_settings(ROOT, read_settings(ROOT / ".env")):
+                print(message)
             setup(args)
     except (
         SetupError,

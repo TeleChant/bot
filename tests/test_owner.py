@@ -327,7 +327,7 @@ class OwnerRegistrationTest(unittest.TestCase):
         for user, admin, allowed in (
             (ALICE, True, True),
             (ALICE, False, False),
-            (42, True, True),
+            (42, True, False),  # A removed setting has no effect.
             (42, False, False),
             (BOB, True, False),
             (None, True, False),

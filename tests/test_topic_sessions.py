@@ -11,6 +11,7 @@ from unittest.mock import patch
 import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 import topic_sessions
 
 
@@ -24,10 +25,10 @@ class TemporaryTopicTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        work = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        work = filled_example(self.root)
         stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
         stack.enter_context(patch.object(bot, "WORKFLOW", work))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
         self.clock = stack.enter_context(
             patch.object(topic_sessions.time, "time", return_value=5000)
         )

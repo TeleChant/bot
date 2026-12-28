@@ -1,5 +1,6 @@
 """Select a ComfyUI launch plan for the local installation."""
 
+import argparse
 import json
 import os
 import platform
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
+FOLDERS = "comfy-folders.local.json"
 PROFILE_LABELS = {
     "auto": "launch_auto",
     "mac": "launch_mac",
@@ -62,10 +65,61 @@ class LaunchPlan:
         ]
 
 
+def configured_workspace(root, configured):
+    if not configured or configured == "/path/to/ComfyUI":
+        return root / "ComfyUI"
+    return workspace_path(Path(configured).expanduser().resolve())
+
+
 def workspace_path(path):
     if not (path / "main.py").is_file() and (path / "ComfyUI" / "main.py").is_file():
         return path / "ComfyUI"
     return path
+
+
+def comfy_folders(workspace, args):
+    """Return the input and output folders that ComfyUI uses with these arguments."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    for name in ("base", "input", "output"):
+        parser.add_argument(f"--{name}-directory")
+    try:
+        chosen, _ = parser.parse_known_args(args)
+    except (argparse.ArgumentError, SystemExit):
+        chosen = parser.parse_args([])  # ComfyUI does not start with these.
+    bundle = workspace.parent
+    start = bundle if (bundle / "python_embeded").is_dir() else workspace
+    base = start / chosen.base_directory if chosen.base_directory else workspace
+    return tuple(
+        (start / folder if folder else base / name).resolve()
+        for folder, name in (
+            (chosen.input_directory, "input"),
+            (chosen.output_directory, "output"),
+        )
+    )
+
+
+def known_folders(path, workspace, args):
+    """Return the folders that ComfyUI last reported for the same setup, or its own."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["for"] == [str(workspace), *args]:
+            return Path(saved["input"]), Path(saved["output"])
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return comfy_folders(workspace, args)
+
+
+def folder_record(workspace, args, folders):
+    return {
+        "for": [str(workspace), *args],
+        "input": str(folders[0]),
+        "output": str(folders[1]),
+    }
+
+
+def remember_folders(path, workspace, args, folders):
+    """Keep reported folders, because someone else can start ComfyUI with others."""
+    write_json(path, folder_record(workspace, args, folders))
 
 
 def host_profiles(system, machine):
@@ -97,11 +151,15 @@ def load_profile(path):
     return value
 
 
-def save_profile(path, value):
+def write_json(path, value):
     temp = None
     try:
         with NamedTemporaryFile(
-            mode="w", dir=path.parent, encoding="utf-8", delete=False
+            mode="w",
+            dir=path.parent,
+            prefix=".telecomfy-",
+            encoding="utf-8",
+            delete=False,
         ) as file:
             temp = Path(file.name)
             json.dump(value, file)
@@ -109,6 +167,10 @@ def save_profile(path, value):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def save_profile(path, value):
+    write_json(path, value)
 
 
 def interpreter(workspace, system, env):

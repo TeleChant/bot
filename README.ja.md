@@ -28,13 +28,15 @@ cd TeleComfy
 uv run --locked --no-dev bot.py
 ```
 
-起動前に `.env` に `TELEGRAM_BOT_TOKEN` を設定します。既存の ComfyUI や Windows Portable を使う場合は `COMFYUI_DIR` を設定します。未設定なら新規インストール先は TeleComfy 内の `ComfyUI/` です。[Bot のオーナー](#bot-のオーナー)は Telegram からホストへのインストールを実行できます。ほかの利用者にも許可する場合は、ホスト上の `TELECOMFY_SETUP_ADMINS` に Telegram の数値ユーザー ID をカンマ区切りで設定します。オーナーと許可された利用者には、実行するグループの管理者権限も必要です。
+起動前に `.env` に `TELEGRAM_BOT_TOKEN` を設定します。既存の ComfyUI や Windows Portable を使う場合は `COMFYUI_DIR` を設定します。未設定なら新規インストール先は TeleComfy 内の `ComfyUI/` です。Telegram からホストへのインストールを実行できるのは [Bot のオーナー](#bot-のオーナー)だけで、実行するグループの管理者権限も必要です。初めてインストールする前にオーナーを登録してください。
+
+`COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL`、`TELECOMFY_SETUP_ADMINS` など、旧バージョンのほかの設定は無効になりました。新しいバージョンの初回起動時に、使用していたワークフローとモデルを `workflow.local.json` と `tagger.local.json` に書き込みます。同じ名前で内容の異なるファイルは `workflow.old-1.local.json` と `tagger.old-1.local.json` として残ります。以後はこれらのファイルを直接変更してください。削除できる設定は起動ログに表示されます。`.env` は変更しません。
 
 再起動するときは、稼働中の Bot を正常に停止し、終了を待ってから同じトークンで起動します。更新を処理してから確認するまでの間に Bot が異常終了すると、Telegram がその更新を再配信することがあります。
 
 グループのトピック機能を有効にして、Bot にトピックの管理権限を付与します。General で `/start@YourBotUsername` を送信します。環境が整っていればグループをそのまま有効にします。不足がある場合、許可された管理者が Telegram でパッケージとダウンロードサイズを確認すると、バックグラウンドでインストールが始まります。Bot は General の同じ進捗メッセージを更新し、有効化後に削除します。失敗時は `/start` を再送できます。有効化後に言語を選び、トピックを作成してプロンプトを送信します。
 
-標準の SDXL チェックポイントは約 6.94 GB で、実行には十分なメモリが必要です。拡大機能や WDTagger を追加するには、起動前にホストで `COMFY_SETUP_WITH_UPSCALE=1` または `COMFY_SETUP_WITH_TAGGER=1` を設定します。新規インストールは Apple Silicon、Linux AMD／NVIDIA、Windows NVIDIA に対応します。Windows AMD では `COMFYUI_DIR` に公式 ROCm Portable を指定してください。自動検出で決まらない場合は、ホストで `COMFY_SETUP_BACKEND` を `mac`、`nvidia`、`amd`、`cpu` のいずれかに設定できます。CPU での生成には時間がかかる場合があります。
+標準の SDXL チェックポイントは約 6.94 GB で、実行には十分なメモリが必要です。拡大機能や WDTagger を追加するには、起動前にホストで `COMFY_SETUP_WITH_UPSCALE=1` または `COMFY_SETUP_WITH_TAGGER=1` を設定します。新規インストールは Apple Silicon、Linux AMD／NVIDIA、Windows NVIDIA に対応します。Windows AMD では `COMFYUI_DIR` に公式 ROCm Portable を指定してください。自動検出で決まらない場合は、ホストで `setup_host.py` を実行し、`--backend` に `mac`、`nvidia`、`amd`、`cpu` のいずれかを指定します。CPU での生成には時間がかかる場合があります。
 
 `/start` はグループごとに一度だけ実行すれば十分です。操作用トピックと画像生成・タグ付け設定はグループごとに管理されます。言語は `/settings` で変更できます。ComfyUI の実行エンジン、生成キュー、起動・停止はすべてのグループで共有されます。
 
@@ -74,13 +76,13 @@ uv run --locked --no-dev bot.py
 
 ホストのセットアップでは、選択したチェックポイントで `workflow.local.json` を準備します。基本ワークフローで最初の画像を生成できます。初回のセットアップで拡大モデルを選ぶと、例の高画質化分岐も含まれます。手動で設定する場合は、[ワークフロー例](examples/text-to-image-hires.json)を基にモデル名を指定してください。
 
-別の編集可能な ComfyUI ワークフロー JSON を使う場合は、`COMFY_WORKFLOW` に指定します。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。ワークフローの値が各グループの初期設定になり、Telegram での変更はグループごとに保存されます。再生成と高画質化では元画像の生成パラメーターを使用し、リクエスト元グループの現在のネガティブプロンプトと強制プロンプトを適用します。
+別のワークフローを使う場合は、編集可能な ComfyUI ワークフロー JSON で `workflow.local.json` を置き換えます。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。ワークフローの値が各グループの初期設定になり、Telegram での変更はグループごとに保存されます。再生成と高画質化では元画像の生成パラメーターを使用し、リクエスト元グループの現在のネガティブプロンプトと強制プロンプトを適用します。
 
 TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。グループのオーナーと管理者は `/start` の **ComfyUI 起動プロファイル**で、自動、Apple Silicon の Mac、または Linux／Windows の AMD か NVIDIA を選び、起動ボタンを押せます。プロファイルはホスト全体に適用され、手動起動と自動起動で共通です。すでに稼働している ComfyUI はそのまま利用します。返信画像は Telegram に送信されます。
 
-通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
+通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleComfy は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。入力と出力のフォルダーは、起動中の ComfyUI が報告したものを使い、停止中もそのまま使います。初めて報告を受けるまでは、このオプションから判断します。ComfyUI を手動で起動する場合は、入力と出力のフォルダーを絶対パスで指定してください。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleComfy プロセスが起動した Portable サーバーに適用されます。
 
-グループ設定または `/topic_settings` の「拡大モデル」から、起動中の ComfyUI が認識するモデルを選べます。トピックはグループ設定を継承できます。両方が継承の場合はワークフローまたは `COMFY_UPSCALE_MODEL` などのホスト設定が適用されます。拡大倍率は別項目です。
+グループ設定または `/topic_settings` の「拡大モデル」から、起動中の ComfyUI が認識するモデルを選べます。トピックはグループ設定を継承できます。両方が継承の場合はワークフローのモデルが適用されます。拡大倍率は別項目です。
 
 ### 画像フォルダー
 
@@ -106,7 +108,7 @@ uv run --locked --no-dev setup_host.py --tagger
 
 `.env` の `COMFYUI_DIR` が使用されます。未設定なら `--workspace /path/to/ComfyUI` を指定します。完了後に TeleComfy を再起動して設定を再読み込みします。ComfyUI が起動中だった場合は、追加したノードを登録するため ComfyUI も再起動します。ホストが準備済みで初期化済みのグループで `/start` を送信しても、追加インストールは実行されません。準備後、既存グループでは `/settings` で `wd tagger` トピックを作成できます。
 
-独自の画像タグ付けワークフローを使う場合は `COMFY_TAG_WORKFLOW` に絶対パスを指定し、TeleComfy を再起動します。[ワークフロー例](examples/image-to-text.json)で WDTagger のしきい値を確認できます。起動中の ComfyUI で WDTagger と PreviewAny が必要です。
+独自の画像タグ付けワークフローを使う場合は、`tagger.local.json` をそのファイルに置き換えて TeleComfy を再起動します。[ワークフロー例](examples/image-to-text.json)で WDTagger のしきい値を確認できます。起動中の ComfyUI で WDTagger と PreviewAny が必要です。
 
 Bot に管理者権限の **メッセージの削除** を許可すると、`settings` トピックに投稿された写真や画像ファイルが自動で削除されます。Bot からの返信はありません。
 

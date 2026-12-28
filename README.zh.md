@@ -28,13 +28,15 @@ cd TeleComfy
 uv run --locked --no-dev bot.py
 ```
 
-啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。[Bot 主人](#bot-主人)可在 Telegram 執行主機安裝。若要允許其他人，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。主人和名單中的使用者也必須是發起群組的管理員。
+啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
+
+舊版的其他設定已不再有作用，例如 `COMFY_WORKFLOW`、`COMFY_TAG_WORKFLOW`、`COMFY_UPSCALE_MODEL` 與 `TELECOMFY_SETUP_ADMINS`。新版第一次啟動時，會把你原本使用的工作流與模型寫進 `workflow.local.json` 和 `tagger.local.json`。已有內容不同的同名檔案會保留為 `workflow.old-1.local.json` 和 `tagger.old-1.local.json`。之後請直接修改新檔案。啟動記錄會列出可以刪除的設定，`.env` 不會被改寫。
 
 重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 
 在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，由獲授權的管理員在 Telegram 核對套件與下載大小後在 General 確認。安裝在背景執行，Bot 在 General 更新同一則進度，啟用後刪除。失敗時可再送出 `/start`。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 
-內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。若要選配放大或 WDTagger，請在啟動 Bot 前於主機分別設定 `COMFY_SETUP_WITH_UPSCALE=1` 或 `COMFY_SETUP_WITH_TAGGER=1`。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，可在主機將 `COMFY_SETUP_BACKEND` 設為適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。若要選配放大或 WDTagger，請在啟動 Bot 前於主機分別設定 `COMFY_SETUP_WITH_UPSCALE=1` 或 `COMFY_SETUP_WITH_TAGGER=1`。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `setup_host.py`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
@@ -74,13 +76,13 @@ Bot 啟動時若還沒有主人，會在主機畫面印出 8 位驗證碼和連�
 
 主機設定會選好 checkpoint 並建立 `workflow.local.json`，基礎工作流足以產出第一張圖。首次設定時選配放大模型，也會保留範例的直出高清分支。手動安裝可從[範例工作流](examples/text-to-image-hires.json)開始，自行設定模型名稱。
 
-透過 `COMFY_WORKFLOW` 可指定其他可編輯的 ComfyUI 工作流 JSON。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。工作流提供群組初始設定，在 Telegram 調整的設定各自存於所屬群組。再生及高清重繪沿用原圖的生圖參數，並套用請求群組目前的負向預設及強制詞。
+若要使用其他工作流，請以可編輯的 ComfyUI 工作流 JSON 取代 `workflow.local.json`。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。工作流提供群組初始設定，在 Telegram 調整的設定各自存於所屬群組。再生及高清重繪沿用原圖的生圖參數，並套用請求群組目前的負向預設及強制詞。
 
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。群組擁有者及管理員可從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA，再按**開機**。所有群組共用這份主機設定，手動開機及自動喚醒皆採用所選方案。已啟動的 ComfyUI 可直接使用。Bot 回覆的圖片會傳到 Telegram。
 
-一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
+一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。TeleComfy 會使用執行中 ComfyUI 回報的輸入與輸出資料夾，ComfyUI 關閉時沿用。第一次回報前依這些參數判斷。手動啟動 ComfyUI 時，圖片的輸入、輸出資料夾請用絕對路徑。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
 
-群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時沿用工作流或主機設定，包括 `COMFY_UPSCALE_MODEL`。放大倍率有獨立控制。
+群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時使用工作流中的模型。放大倍率有獨立控制。
 
 ### 圖片資料夾
 
@@ -106,7 +108,7 @@ uv run --locked --no-dev setup_host.py --tagger
 
 安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。安裝後重啟 TeleComfy 載入新設定。若 ComfyUI 原本在運行，也要重啟它以註冊安裝的節點。已啟用且主機已就緒的群組重新執行 `/start` 不會補裝。設定就緒後，可輸入 `/settings` 建立 `wd tagger` 話題。
 
-進階自備工作流可在 `.env` 用 `COMFY_TAG_WORKFLOW` 指定其絕對路徑，再重啟 TeleComfy。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
+若要使用自備的工作流，請用它取代 `tagger.local.json`，再重啟 TeleComfy。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
 
 授予 Bot **刪除訊息**的管理員權限後，它會自動刪除傳到 `settings` 話題的照片和圖片檔。Bot 不會另外回覆。
 

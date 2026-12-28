@@ -232,7 +232,11 @@ class LaunchTest(unittest.TestCase):
         )
         healthy = {"queue_running": [], "queue_pending": []}
         for responses, times, message in (
-            ([ConnectionRefusedError, TimeoutError, healthy], [0, 1], "launch_ready"),
+            (
+                [ConnectionRefusedError, TimeoutError, healthy, OSError],
+                [0, 1],
+                "launch_ready",
+            ),
             ([ConnectionRefusedError, TimeoutError], [0, 21], "launch_timeout"),
         ):
             with self.subTest(message=message):

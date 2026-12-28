@@ -28,13 +28,15 @@ cd TeleComfy
 uv run --locked --no-dev bot.py
 ```
 
-Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. The [bot owner](#bot-owner) can install host components from Telegram. To allow other users, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. The owner and each listed user also need administrator access in the requesting group.
+Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
+
+Other settings from older versions, such as `COMFY_WORKFLOW`, `COMFY_TAG_WORKFLOW`, `COMFY_UPSCALE_MODEL`, and `TELECOMFY_SETUP_ADMINS`, have no effect any more. At its first start, this version writes the workflows and models that you used into `workflow.local.json` and `tagger.local.json`. Different files with these names are kept as `workflow.old-1.local.json` and `tagger.old-1.local.json`. From then on, change these files directly. The log lists the settings that you can delete. TeleComfy does not change `.env`.
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
 Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, an authorized administrator can review the packages and download sizes and confirm background installation in General. The bot updates that progress message in place and removes it after activation. On failure, send `/start` again. Pick a language after activation, then create a topic and send a prompt.
 
-The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. Set `COMFY_SETUP_WITH_UPSCALE=1` or `COMFY_SETUP_WITH_TAGGER=1` on the host before starting the bot to include those optional components. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, set `COMFY_SETUP_BACKEND` to `mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
+The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. Set `COMFY_SETUP_WITH_UPSCALE=1` or `COMFY_SETUP_WITH_TAGGER=1` on the host before starting the bot to include those optional components. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `setup_host.py` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
@@ -74,13 +76,13 @@ Each group's `negative` topic controls its default negative prompt for new image
 
 Host setup prepares `workflow.local.json` with the selected checkpoint. The first image can be generated with the base workflow. Selecting an upscaler during initial setup also includes the example's optional high-resolution pass. For a manual setup, start with the [example workflow](examples/text-to-image-hires.json) and configure the model names.
 
-Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
+To use a different workflow, replace `workflow.local.json` with its editable JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
 
 TeleComfy submits workflows to ComfyUI at `127.0.0.1:8188` with [Comfy CLI](https://docs.comfy.org/comfy-cli/reference). Group owners and administrators can use **ComfyUI launch profile** under `/start` to choose Auto, Mac on Apple Silicon, or AMD/NVIDIA on Linux and Windows, and then select **Up**. The profile applies to the host across groups. Both **Up** and automatic wake-up use it. A running ComfyUI server is used as-is. Telegram receives the images the bot sends.
 
-On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`, then for an active ComfyUI environment. On [Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows), set `COMFYUI_DIR` to the bundle root or the inner `ComfyUI` folder. TeleComfy checks the GPU backend in the bundled Python and starts the portable build with it. Use `COMFY_LAUNCH_ARGS` in `.env` for local launch flags. Automatic idle shutdown applies to CLI-managed servers and portable processes started by the current TeleComfy process.
+On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`, then for an active ComfyUI environment. On [Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows), set `COMFYUI_DIR` to the bundle root or the inner `ComfyUI` folder. TeleComfy checks the GPU backend in the bundled Python and starts the portable build with it. Use `COMFY_LAUNCH_ARGS` in `.env` for local launch flags. TeleComfy uses the input and output folders that the running ComfyUI reports, and keeps using them while ComfyUI is off. Before the first report, it follows these flags. If you start ComfyUI yourself, use absolute paths for its input and output folders. Automatic idle shutdown applies to CLI-managed servers and portable processes started by the current TeleComfy process.
 
-Use **Upscale model** in the group settings or `/topic_settings` to choose from models recognized by the running ComfyUI. A topic can inherit its group default. With both set to inherit, the bot uses the workflow or host settings, including `COMFY_UPSCALE_MODEL`. Upscale factor has its own control.
+Use **Upscale model** in the group settings or `/topic_settings` to choose from models recognized by the running ComfyUI. A topic can inherit its group default. With both set to inherit, the bot uses the model in the workflow. Upscale factor has its own control.
 
 ### Image folders
 
@@ -106,7 +108,7 @@ uv run --locked --no-dev setup_host.py --tagger
 
 This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. Restart TeleComfy after installation to load the updated configuration. Restart ComfyUI if it was already running so it can register the installed node. Running `/start` in an already initialized group with a ready host does not install the add-on. The group can open `/settings` to create its `wd tagger` topic after setup.
 
-For a custom Image-to-Tag workflow, set `COMFY_TAG_WORKFLOW` to its absolute path and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
+For a custom Image-to-Tag workflow, replace `tagger.local.json` with it and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
 
 Give the bot the **Delete Messages** administrator permission if you want it to remove photos and image files posted in the `settings` topic. The bot handles these images without a reply.
 

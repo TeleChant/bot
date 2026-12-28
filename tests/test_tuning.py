@@ -15,6 +15,7 @@ import bot
 import covers as covers_module
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 import topic_sessions
 from tune_graph import MAX_SEED
 
@@ -59,10 +60,11 @@ class TuningTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(bot, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        workflow = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        workflow = filled_example(self.root)
         stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", None))
+        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
         stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
         stack.enter_context(patch.object(bot, "OUTPUT", self.root))
         stack.enter_context(
@@ -381,8 +383,9 @@ class TuningTest(unittest.TestCase):
             group.forced_prompts = forced
             original = graph(count=3)
             original["5"]["_meta"] = {bot.TUNE_PROMPT: "cat"}
-            with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-                original = bot.add_hires(original, self.root / "selected.png")
+            original = bot.add_hires(
+                original, self.root / "selected.png", "upscale.pth"
+            )
             original["13"] = node("CLIPTextEncode", text="unknown-high", clip=["4", 1])
             original["105"]["inputs"]["positive"] = ["13", 0]
             original["108"] = node(
@@ -536,7 +539,7 @@ class TuningTest(unittest.TestCase):
                 content_filter_terms=["other term"], tag_threshold=0.9
             )
             generate("blocked subject", chat=self.other_chat)
-            self.assertEqual(self.jobs.call_args.args[1], other.render_and_reply)
+            self.assertEqual(self.jobs.call_args.args[1].func, other.render_and_reply)
 
         paths = []
         for index in range(2):
@@ -1006,10 +1009,7 @@ class TuningTest(unittest.TestCase):
         workflow = graph()
         workflow["52"] = node("KSampler", positive=["5", 0], negative=["7", 0])
         self.write_png("custom.png", workflow)
-        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-            group.handle_image(
-                "hires", self.source("custom.png"), self.root / "custom.png"
-            )
+        group.handle_image("hires", self.source("custom.png"), self.root / "custom.png")
         self.assertEqual(self.deliveries[-1]["text"], group.tr("workflow_failed"))
         self.jobs.assert_not_called()
 
@@ -1048,10 +1048,7 @@ class TuningTest(unittest.TestCase):
         source = self.source("filter-source.png")
         tag_workflow = self.root / "tag-workflow.json"
         tag_workflow.touch()
-        with (
-            patch.object(bot, "TAG_WORKFLOW", tag_workflow),
-            patch.object(bot, "HIRES_MODEL", "upscale.pth"),
-        ):
+        with (patch.object(bot, "TAG_WORKFLOW", tag_workflow),):
             for action in ("again", "again4", "hires"):
                 before = len(self.deliveries)
                 group.handle_image(action, source, self.root / "filter-source.png")
@@ -1101,8 +1098,7 @@ class TuningTest(unittest.TestCase):
 
     def test_filter_only_examines_the_effective_image_switch_branch(self):
         workflow = graph()
-        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-            workflow = bot.add_hires(workflow, self.root / "unused.png")
+        workflow = bot.add_hires(workflow, self.root / "unused.png", "upscale.pth")
         workflow["13"] = node("CLIPTextEncode", text="only hires")
         workflow["105"]["inputs"]["positive"] = ["13", 0]
         workflow["108"] = node(
@@ -1335,8 +1331,7 @@ class TuningTest(unittest.TestCase):
     def test_selected_hires_keeps_source_and_edits_only_active_stage(self):
         original = graph(count=4)
         self.write_png("selected.png", original)
-        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-            hires = bot.add_hires(original, self.root / "selected.png")
+        hires = bot.add_hires(original, self.root / "selected.png", "upscale.pth")
         hires["105"]["inputs"]["seed"] = 42
         self.write_png("hires.png", hires)
         self.button(self.source("hires.png", ref=("12", 0, 1)), "tune:12:0:1")
@@ -1364,8 +1359,7 @@ class TuningTest(unittest.TestCase):
     def test_tuned_standard_result_keeps_its_builtin_hires_action_and_parameters(self):
         original = graph()
         original["6"]["inputs"]["scheduler"] = "simple"
-        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
-            original = bot.add_hires(original, self.root / "source.png")
+        original = bot.add_hires(original, self.root / "source.png", "upscale.pth")
         original["108"] = node(
             "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
         )
@@ -1374,44 +1368,43 @@ class TuningTest(unittest.TestCase):
         group = self.groups[self.chat]
         group.save_topic_settings(self.topic, {"negative": "topic-negative"})
 
-        with patch.object(bot, "HIRES_MODEL", None):
-            self.button(self.source("source.png"), "tune:")
-            panel = self.panels[-1]["message_id"]
-            self.press(panel, "menu:ckpt_name")
-            self.press(panel, "pick:ab123456")
-            self.press(panel, "menu:sampler_name")
-            self.press(panel, f"pick:{bot.crc32(b'heun'):08x}")
-            self.press(panel, "menu:seed")
-            self.press(panel, "ask:seed")
-            self.reply(self.deliveries[-1], "71")
-            for field, value in (
-                ("steps", "36"),
-                ("cfg", "8.25"),
-                ("size", "768×1024"),
-                ("positive", "owl"),
-                ("negative", "mist"),
-            ):
-                self.enter(panel, field, value)
-            self.press(panel, "submit")
+        self.button(self.source("source.png"), "tune:")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "menu:ckpt_name")
+        self.press(panel, "pick:ab123456")
+        self.press(panel, "menu:sampler_name")
+        self.press(panel, f"pick:{bot.crc32(b'heun'):08x}")
+        self.press(panel, "menu:seed")
+        self.press(panel, "ask:seed")
+        self.reply(self.deliveries[-1], "71")
+        for field, value in (
+            ("steps", "36"),
+            ("cfg", "8.25"),
+            ("size", "768×1024"),
+            ("positive", "owl"),
+            ("negative", "mist"),
+        ):
+            self.enter(panel, field, value)
+        self.press(panel, "submit")
 
-            tuned = self.jobs.call_args.args[2]
-            self.assertFalse(tuned["108"]["inputs"]["switch"])
-            self.assertEqual(tuned["11"]["inputs"]["image"], ["108", 0])
-            self.write_png("tuned.png", tuned, proven=False)
-            with patch.object(bot, "upload") as upload:
-                bot.send_photo(
-                    self.api,
-                    {"chat_id": self.chat, "message_thread_id": self.topic},
-                    self.root / "tuned.png",
-                    group.tr,
-                )
-            image = self.source("tuned.png")
-            image["reply_markup"] = upload.call_args.args[2]()["reply_markup"]
-            group.forced_prompts = {
-                "positive": "later-force",
-                "negative": "later-negative",
-            }
-            self.button(image, "hires:tuned.png")
+        tuned = self.jobs.call_args.args[2]
+        self.assertFalse(tuned["108"]["inputs"]["switch"])
+        self.assertEqual(tuned["11"]["inputs"]["image"], ["108", 0])
+        self.write_png("tuned.png", tuned, proven=False)
+        with patch.object(bot, "upload") as upload:
+            bot.send_photo(
+                self.api,
+                {"chat_id": self.chat, "message_thread_id": self.topic},
+                self.root / "tuned.png",
+                group.tr,
+            )
+        image = self.source("tuned.png")
+        image["reply_markup"] = upload.call_args.args[2]()["reply_markup"]
+        group.forced_prompts = {
+            "positive": "later-force",
+            "negative": "later-negative",
+        }
+        self.button(image, "hires:tuned.png")
 
         self.assertEqual(self.jobs.call_count, 2)
         reply, _, hires = self.jobs.call_args.args
@@ -1502,16 +1495,14 @@ class TuningTest(unittest.TestCase):
         info.add_text("workflow", json.dumps({"extra": {bot.TUNE_PROMPT: mapped_base}}))
         path = self.root / "canvas.png"
         Image.new("RGB", (8, 8)).save(path, pnginfo=info)
-        with (
-            patch.object(bot, "upload") as upload,
-            patch.object(bot, "HIRES_MODEL", "scale.pth"),
-        ):
+        with (patch.object(bot, "upload") as upload,):
             bot.send_photo(
                 self.api,
                 {"chat_id": self.chat, "message_thread_id": self.topic},
                 path,
                 self.groups[self.chat].tr,
                 ("12", 0, 1),
+                can_upscale=True,
             )
         args = upload.call_args.args
         self.assertEqual(args[1], "sendPhoto")
