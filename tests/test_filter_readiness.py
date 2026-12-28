@@ -187,13 +187,17 @@ class FilterReadinessTest(unittest.TestCase):
         path = self.root / "first.png"
         Image.new("RGB", (16, 16)).save(path)
         progress = Mock()
+        output = next(
+            str(node["id"]) for node in denied["nodes"] if node["type"] == "SaveImage"
+        )
         for tags in ("cat", bot.ComfyError("generation_failed")):
             with (
-                patch.object(bot, "render", return_value=[(path, ("11", 0, 1))]),
-                patch.object(bot, "tag_image", side_effect=[tags]),
+                patch.object(bot, "render", return_value=[(path, (output, 0, 1))]),
+                patch.object(bot, "tag_image", side_effect=[tags]) as tagger,
                 patch.object(bot, "send_photo") as photo,
             ):
                 job({"reply_parameters": {"message_id": 72}}, denied, progress)
+                tagger.assert_called_once_with("first.png [output]", 0.35, progress)
                 photo.assert_not_called()
 
     def test_probe_requires_a_completed_tagger_graph_and_accepts_empty_tags(self):
@@ -209,16 +213,31 @@ class FilterReadinessTest(unittest.TestCase):
         ]
         self.requests.side_effect = [{"job": record} for record in records]
 
+        created = []
+        temporary_file = bot.tempfile.NamedTemporaryFile
+
+        def temporary(*args, **kwargs):
+            self.assertIs(kwargs["delete"], False)
+            file = temporary_file(*args, **kwargs)
+            created.append(file)
+            return file
+
         def run(graph, progress):
             self.assertEqual(graph["2"]["class_type"], "WDTagger")
+            self.assertTrue(created[-1].closed)
             with Image.open(self.root / graph["1"]["inputs"]["image"]) as sample:
                 self.assertEqual(sample.size, (32, 32))
             return {"prompt_id": "job"}
 
-        with patch.object(bot, "run_workflow", side_effect=run):
+        with (
+            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(bot.tempfile, "NamedTemporaryFile", side_effect=temporary),
+        ):
             with self.assertRaises(bot.ComfyError):
                 bot.verify_tagger(0.35)
+            self.assertFalse(Path(created[-1].name).exists())
             bot.verify_tagger(0.35)
+            self.assertFalse(Path(created[-1].name).exists())
         self.assertFalse(list(self.root.glob("telegram-*.png")))
 
     def test_install_docs_start_onboarding_only_for_uninitialized_group(self):

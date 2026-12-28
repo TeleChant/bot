@@ -842,12 +842,18 @@ def verify_tagger(threshold):
 
 def describe(data, threshold, progress):
     """Generate image tags using the optional WDTagger node."""
-    with tempfile.NamedTemporaryFile(
-        dir=INPUT, prefix="telegram-", suffix=".png"
-    ) as file:
-        file.write(data)
-        file.flush()
-        return tag_image(Path(file.name).name, threshold, progress)
+    path = None
+    try:
+        # ComfyUI opens the image in another process, including on Windows.
+        with tempfile.NamedTemporaryFile(
+            dir=INPUT, prefix="telegram-", suffix=".png", delete=False
+        ) as file:
+            path = Path(file.name)
+            file.write(data)
+        return tag_image(path.name, threshold, progress)
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
 
 
 def tag_image(name, threshold, progress):
