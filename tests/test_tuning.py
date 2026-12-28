@@ -8,6 +8,7 @@ from queue import SimpleQueue
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
+from comfy_cli.workflow_to_api import process_dynamic_prompt
 from PIL import Image, PngImagePlugin
 
 import bot
@@ -620,6 +621,178 @@ class TuningTest(unittest.TestCase):
                             destination["reply_parameters"]["message_id"], 301
                         )
 
+    def test_filter_checks_the_prompt_that_is_sent(self):
+        group = self.groups[self.chat]
+        group.forced_prompts = {}
+        group.save_generation_settings(
+            content_filter_terms=["sunflower"], content_filter_output_enabled=False
+        )
+
+        def generate(text):
+            self.jobs.reset_mock()
+            message = self.message(self.chat, self.topic, 301, self.alice)
+            self.update(message={**message, "text": text})
+            if not self.jobs.called:
+                return self.deliveries[-1]["text"], None
+            workflow = self.jobs.call_args.args[2]
+            return None, workflow
+
+        def widget(workflow):
+            return bot.get_widget(bot.prompt_node(workflow, "positive"), "text")
+
+        blocked = group.tr("filter_prompt_blocked")
+        unavailable = group.tr("filter_unavailable")
+        for text, first, last in (
+            ("sunflower", blocked, blocked),
+            ("sun{flower}, cat", blocked, blocked),
+            ("sun/* x */flower, cat", blocked, blocked),
+            ("{cat|{hat|sun}flower}", "cat", blocked),
+            ("{sunflower|cat}, hat", blocked, "cat, hat"),
+            ("cat // sunflower", "cat ", "cat "),
+            ("(cat:1.2), \\(big\\), a | b", "(cat:1.2), \\(big\\), a | b", None),
+            ("\\{cat\\|hat\\}", "{cat|hat}", None),
+            ("{" * 2000 + "cat", unavailable, None),
+        ):
+            for pick, expected in ((0, first), (-1, last or first)):
+                with (
+                    self.subTest(text=text[:30], pick=pick),
+                    patch("random.choice", lambda options: options[pick]),
+                ):
+                    group.save_generation_settings(content_filter_enabled=True)
+                    notice, workflow = generate(text)
+                    if expected in (blocked, unavailable):
+                        self.assertEqual(notice, expected)
+                        continue
+                    sent = widget(workflow)
+                    # Conversion gives the checked text, whichever option it picks.
+                    for other in (0, -1):
+                        with patch("random.choice", lambda options: options[other]):
+                            self.assertEqual(process_dynamic_prompt(sent), expected)
+                    for sampler in (None, bot.hires_node(workflow, bot.HIRES_SAMPLER)):
+                        node = bot.prompt_node(workflow, "positive", sampler)
+                        self.assertEqual(bot.get_widget(node, "text"), sent)
+                    node = str(bot.prompt_node(workflow, "positive")["id"])
+                    self.assertEqual(
+                        workflow["extra"][bot.TUNE_PROMPT][node], text.lower()
+                    )
+                    group.save_generation_settings(content_filter_enabled=False)
+                    _, workflow = generate(text)
+                    self.assertEqual(widget(workflow), text.lower())
+
+    def test_filter_leaves_the_rest_of_a_custom_workflow_to_the_host(self):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_terms=["blocked"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+        other = {
+            "50": node("ImageAdapter", model=["4", 0], image=["51", 0]),
+            "51": node("VAEDecode", samples=["52", 0]),
+            "52": node("KSampler", positive=["53", 0], negative=["7", 0]),
+            "53": node("CLIPTextEncode", text="blocked by the host"),
+            "54": node("ThirdParty", text="blocked"),
+        }
+        workflow = {**graph(), **other}
+        workflow["6"]["inputs"]["model"] = ["50", 0]
+        group.prepare_render(workflow)
+        workflow["5"]["inputs"]["text"] = "blocked"
+        with self.assertRaisesRegex(bot.ComfyError, "filter_prompt_blocked"):
+            group.prepare_render(workflow)
+
+        for route in ("known", "third party"):
+            for text, error in (("cat", None), ("blocked", "filter_prompt_blocked")):
+                with self.subTest(route=route, text=text):
+                    canvas = bot.load_workflow()
+                    canvas["nodes"].append(
+                        {
+                            "id": 500,
+                            "type": "ThirdParty",
+                            "inputs": [],
+                            "widgets_values": ["blocked"],
+                        }
+                    )
+                    if route == "third party":
+                        bot.find_node(canvas, "ImageScale")["type"] = "ThirdParty"
+                    prompt = bot.prompt_node(canvas, "positive")
+                    bot.set_widget(prompt, "text", text)
+                    if error is None:
+                        group.prepare_render(canvas)
+                    else:
+                        with self.assertRaisesRegex(bot.ComfyError, error):
+                            group.prepare_render(canvas)
+
+    def test_filter_refuses_prompts_the_bot_cannot_determine(self):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_terms=["blocked"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+
+        def linked(workflow):
+            slots = bot.prompt_node(workflow, "positive")["inputs"]
+            next(slot for slot in slots if slot["name"] == "text")["link"] = 1
+
+        def without(workflow, kind, name):
+            for item in workflow["nodes"]:
+                if item["type"] == kind:
+                    item["inputs"] = [s for s in item["inputs"] if s["name"] != name]
+
+        for name, change, refused in (
+            ("linked text", linked, True),
+            ("no sampler prompt", lambda w: without(w, "KSampler", "positive"), True),
+            ("no encoder inputs", lambda w: w["nodes"].clear(), True),
+            ("no image input", lambda w: without(w, "SaveImage", "images"), False),
+            ("no decoder input", lambda w: without(w, "VAEDecode", "samples"), False),
+        ):
+            with self.subTest(name=name):
+                canvas = bot.load_workflow()
+                change(canvas)
+                if refused:
+                    with self.assertRaisesRegex(bot.ComfyError, "filter_unavailable"):
+                        group.prepare_render(canvas)
+                else:
+                    group.prepare_render(canvas)
+        workflow = graph()
+        workflow["5"]["inputs"]["text"] = ["4", 0]
+        with self.assertRaisesRegex(bot.ComfyError, "filter_unavailable"):
+            group.prepare_render(workflow)
+
+    def test_hires_reports_a_workflow_it_cannot_extend(self):
+        group = self.groups[self.chat]
+        workflow = graph()
+        workflow["52"] = node("KSampler", positive=["5", 0], negative=["7", 0])
+        self.write_png("custom.png", workflow)
+        with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+            group.handle_image(
+                "hires", self.source("custom.png"), self.root / "custom.png"
+            )
+        self.assertEqual(self.deliveries[-1]["text"], group.tr("workflow_failed"))
+        self.jobs.assert_not_called()
+
+    def test_filter_checks_the_tuned_prompt_that_is_sent(self):
+        group = self.groups[self.chat]
+        group.forced_prompts = {"positive": "{sun|sun}"}
+        group.save_generation_settings(
+            content_filter_terms=["sunflower"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+        self.write_png("blank.png", None)
+        self.reply(self.source("blank.png", native=False), "/tune@TestBot")
+        panel_id = self.panels[-1]["message_id"]
+        self.press(panel_id, "defaults")
+        self.enter(panel_id, "negative", "-")
+        self.enter(panel_id, "positive", "sun{flower}")
+        self.press(panel_id, "submit")
+        self.jobs.assert_not_called()
+        self.enter(panel_id, "positive", "{cat|cat}")
+        self.press(panel_id, "submit")
+        workflow = self.jobs.call_args.args[2]
+        text = bot.get_widget(bot.prompt_node(workflow, "positive"), "text")
+        self.assertEqual(text, "sun, cat")
+
     def test_filter_gates_rerender_hires_and_tune_without_consuming_rejected_draft(
         self,
     ):
@@ -694,11 +867,9 @@ class TuningTest(unittest.TestCase):
             "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
         )
         workflow["11"]["inputs"]["image"] = ["108", 0]
-        self.assertEqual(
-            bot.positive_prompts(workflow)[0], [workflow["5"]["inputs"]["text"]]
-        )
+        self.assertEqual(bot.positive_prompts(workflow)[0], ["5"])
         workflow["108"]["inputs"]["switch"] = True
-        self.assertIn("only hires", bot.positive_prompts(workflow)[0])
+        self.assertIn("13", bot.positive_prompts(workflow)[0])
 
     def test_filter_does_not_upload_partial_or_malformed_wdtagger_history(self):
         group = self.groups[self.chat]

@@ -161,6 +161,7 @@ class TelegramTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stop = None
             trace = []
+            errors = [StopIteration(), RecursionError(), bot.ComfyError("x")]
 
             def register(_signum, handler):
                 nonlocal stop
@@ -176,13 +177,16 @@ class TelegramTransportTest(unittest.TestCase):
                 fields = json.loads(request.data)
                 trace.append(("poll", fields, timeout))
                 return response(
-                    {"result": [{"update_id": 78}]}
+                    {"result": [{"update_id": number} for number in range(75, 79)]}
                     if not fields["offset"]
                     else {"result": []}
                 )
 
             def dispatch(update, *_args):
                 trace.append(("dispatch", update["update_id"]))
+                # A broken workflow must not end the loop or the updates after it.
+                if errors:
+                    raise errors.pop()
                 stop()
 
             with (
@@ -210,7 +214,7 @@ class TelegramTransportTest(unittest.TestCase):
                         },
                         35,
                     ),
-                    ("dispatch", 78),
+                    *(("dispatch", number) for number in range(75, 79)),
                     ("poll", {"offset": 79, "timeout": 0, "limit": 1}, 30),
                 ],
             )

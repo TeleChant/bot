@@ -100,7 +100,7 @@ Give the bot the **Delete Messages** administrator permission if you want it to 
 
 Administrators can open **Content filter** directly from the panel in the group's `settings` topic. Send ordinary text there to refresh the panel. Add literal words or phrases using the [example list](examples/content-filter.txt). Select **Show blocked terms** to view and copy the full saved list. Each group has its own list and image-tagging threshold. Jobs keep the rules that were in effect when they entered the queue.
 
-**Prompt filtering** checks the effective positive prompt before generation. **Generated-image review** also checks each generated image's tags. Install Image-to-Tag first, then select **Check WDTagger and enable image review**. The bot must complete a test Image-to-Tag job before it enables the setting. If an enabled check matches a blocked term or cannot be completed, the bot sends no images from the job.
+**Prompt filtering** checks the effective positive prompt before generation. This covers text that goes through the bot: prompts from Telegram, tuned prompts, and forced prompts, exactly as they are sent. Other nodes and fixed text in your ComfyUI workflow are your responsibility and are not checked. To check the finished images, also enable generated-image review. **Generated-image review** also checks each generated image's tags. Install Image-to-Tag first, then select **Check WDTagger and enable image review**. The bot must complete a test Image-to-Tag job before it enables the setting. If an enabled check matches a blocked term or cannot be completed, the bot sends no images from the job.
 
 ## Development
 

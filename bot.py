@@ -1261,7 +1261,47 @@ def graph_nodes(graph, name):
     return [key for key, node in graph.items() if node["class_type"] == name]
 
 
+def prompt_nodes(workflow, side):
+    """Return the prompt nodes that the Bot writes, by ID."""
+    if "nodes" in workflow:
+        samplers = [find_node(workflow, "KSampler")]
+        if second := hires_node(workflow, HIRES_SAMPLER):
+            samplers.append(second)
+        nodes = [prompt_node(workflow, side, sampler) for sampler in samplers]
+        return {str(node["id"]): node for node in nodes}
+    return {
+        key: workflow[key]
+        for key in {
+            workflow[sampler]["inputs"][side][0]
+            for sampler in graph_nodes(workflow, "KSampler")
+        }
+    }
+
+
+def settle_prompt(node):
+    """Return the text that is sent, and stop conversion from changing it later."""
+    if "class_type" in node:
+        text = node["inputs"]["text"]  # This format is sent as it is.
+        if not isinstance(text, str):
+            raise ValueError("Another node supplies the prompt")
+        return text
+    from comfy_cli.workflow_to_api import process_dynamic_prompt
+
+    if any(
+        slot["name"] == "text" and slot.get("link") is not None
+        for slot in node["inputs"]
+    ):
+        raise ValueError("Another node supplies the prompt")
+    text = process_dynamic_prompt(get_widget(node, "text"))
+    settled = re.sub(r"([{}|])", r"\\\1", text)
+    if process_dynamic_prompt(settled) != text:
+        raise ValueError("Conversion would change the prompt again")
+    set_widget(node, "text", settled)
+    return text
+
+
 def positive_prompts(workflow):
+    """Trace the images back to the positive prompt nodes that made them."""
     canvas = "nodes" in workflow
     kind = "type" if canvas else "class_type"
     nodes = workflow
@@ -1279,9 +1319,6 @@ def positive_prompts(workflow):
             return links[slot["link"]]
         return graph_link(node, name)
 
-    def value(node, name):
-        return get_widget(node, name) if canvas else node["inputs"][name]
-
     outputs = frozenset(key for key, node in nodes.items() if node[kind] == "SaveImage")
     pending, seen, prompts = list(outputs), set(), []
     while pending:
@@ -1294,13 +1331,13 @@ def positive_prompts(workflow):
         if node_type in ("LoadImage", "EmptyLatentImage"):
             continue
         if node_type in ("KSampler", "KSamplerAdvanced"):
-            prompt = nodes[source(node, "positive")]
-            if prompt[kind] != "CLIPTextEncode":
+            prompt = source(node, "positive")
+            if nodes[prompt][kind] != "CLIPTextEncode":
                 raise ValueError("Unrecognized positive conditioning")
-            prompts.append(value(prompt, "text"))
+            prompts.append(prompt)
             inputs = ("latent_image",)
         elif node_type == "ComfySwitchNode":
-            switch = value(node, "switch")
+            switch = get_widget(node, "switch") if canvas else node["inputs"]["switch"]
             if type(switch) is not bool:
                 raise ValueError("Unrecognized image switch")
             inputs = ("on_true" if switch else "on_false",)
@@ -1323,14 +1360,7 @@ def apply_group_prompts(
         ):
             continue
         if "nodes" in workflow:
-            samplers = [find_node(workflow, "KSampler")]
-            if second := hires_node(workflow, HIRES_SAMPLER):
-                samplers.append(second)
-            nodes = {}
-            for sampler in samplers:
-                node = prompt_node(workflow, side, sampler)
-                nodes[str(node["id"])] = node
-            for node_id, node in nodes.items():
+            for node_id, node in prompt_nodes(workflow, side).items():
                 text = (
                     default_negative if side == "negative" else get_widget(node, "text")
                 )
@@ -1343,17 +1373,12 @@ def apply_group_prompts(
                         workflow["extra"].setdefault(TUNE_PROMPT, {})[node_id] = text
                 set_widget(node, "text", merge_prompts(forced, text))
         else:
-            prompt_ids = {
-                workflow[key]["inputs"][side][0]
-                for key in graph_nodes(workflow, "KSampler")
-            }
-            for key in prompt_ids:
+            for key, node in prompt_nodes(workflow, side).items():
                 verified = side in record_base or (
                     side == "positive" and key in verified_positive
                 )
                 if side == "positive" and not (forced or verified):
                     continue
-                node = workflow[key]
                 if node["class_type"] != "CLIPTextEncode":
                     raise ValueError(
                         f"The KSampler {side} input must come from CLIPTextEncode"
@@ -4723,23 +4748,44 @@ class Bot:
             )
         ):
             raise ComfyError("filter_unavailable")
+        broken = (
+            ImportError,
+            OSError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            RuntimeError,
+            StopIteration,
+            TypeError,
+            ValueError,
+        )
         threshold = None
         try:
-            prompts, outputs = positive_prompts(workflow)
+            traced, outputs = positive_prompts(workflow)
+        except broken:
+            # The rest of a custom workflow is the host owner's responsibility.
+            # Image review still needs to know which outputs it can trust.
+            if output_enabled:
+                raise ComfyError("filter_unavailable") from None
+            traced, outputs = [], frozenset()
+        try:
             if output_enabled:
                 if TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file():
                     raise ComfyError("filter_unavailable")
                 threshold = self.tagging_threshold()
                 if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
                     raise ComfyError("filter_unavailable")
-        except (OSError, KeyError, IndexError, StopIteration, TypeError, ValueError):
+            prompts = []
+            if prompt_enabled:
+                written = prompt_nodes(workflow, "positive")
+                used = written.keys() & traced or written.keys()
+                prompts = [settle_prompt(written[key]) for key in used]
+        except broken:
             raise ComfyError("filter_unavailable") from None
-        if prompt_enabled and (
-            not prompts or not all(isinstance(prompt, str) for prompt in prompts)
-        ):
+        if prompt_enabled and not prompts:
             raise ComfyError("filter_unavailable")
         policy = ContentFilter.from_terms(terms, threshold, outputs)
-        if prompt_enabled and any(policy.matches(prompt) for prompt in prompts):
+        if any(policy.matches(prompt) for prompt in prompts):
             raise ComfyError("filter_prompt_blocked")
         return (
             partial(self.render_and_reply, content_filter=policy)
@@ -4853,12 +4899,16 @@ class Bot:
                             if not model:
                                 raise ComfyError("upscale_model_choose")
                     workflow = add_hires(graph, path, model)
-                except ComfyError as error:
-                    telegram_request(
-                        self.api,
-                        "sendMessage",
-                        {**reply, "text": self.tr(str(error))},
-                    )
+                except (
+                    ComfyError,
+                    LookupError,
+                    StopIteration,
+                    TypeError,
+                    ValueError,
+                ) as error:
+                    known = isinstance(error, ComfyError)
+                    text = self.tr(str(error) if known else "workflow_failed")
+                    telegram_request(self.api, "sendMessage", {**reply, "text": text})
                     return
                 self.queue_render(
                     reply,
@@ -5894,6 +5944,8 @@ def poll_bot(api, idle, workers, *, ptb):
                 IndexError,
                 OSError,
                 HTTPException,
+                RuntimeError,
+                StopIteration,
                 TypeError,
                 ValueError,
             ) as error:
