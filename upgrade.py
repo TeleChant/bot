@@ -262,9 +262,9 @@ def replace(target, workflow):
         return [f"Saved your workflow as {target.name}, which is used from now on."]
     original = target.read_bytes()
     try:
-        if json.loads(original) == workflow:
+        if json.loads(original.decode("utf-8")) == workflow:
             return []
     except ValueError:
-        pass  # Keep a broken file as well.
+        pass  # The Bot cannot read this file. Keep it as well.
     kept = replace_workflow(target, workflow, original)
     return [f"Updated {target.name}. The previous file is now {kept.name}."]

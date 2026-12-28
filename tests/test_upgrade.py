@@ -415,6 +415,19 @@ class UpgradeTest(unittest.TestCase):
         upgrade_settings(self.root, names)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
 
+    def test_the_same_workflow_in_another_encoding_is_replaced(self):
+        """The Bot only reads UTF-8, so the content alone does not decide."""
+        old, _ = self.old_files()
+        for encoding in ("utf-8-sig", "utf-16"):
+            with self.subTest(encoding=encoding):
+                for path in self.root.iterdir():
+                    path.unlink()
+                data = json.dumps(self.example).encode(encoding)
+                self.workflow.write_bytes(data)
+                self.upgrade(COMFY_WORKFLOW=str(old))
+                self.assertEqual(bot.load_workflow(self.workflow), self.example)
+                self.assertIn(data, self.local_files().values())
+
     def test_a_path_of_an_unknown_user_does_not_stop_the_start(self):
         self.workflow.write_text("mine")
         names = {"COMFY_WORKFLOW": "~nobody_here/x.json"}

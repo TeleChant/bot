@@ -424,6 +424,29 @@ class HostSetupTest(unittest.TestCase):
             with self.assertRaisesRegex(setup_host.SetupError, "needs an upscaler"):
                 self.apply()
 
+    def test_a_workflow_that_the_bot_cannot_read_stops_setup(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        text = filled_example(self.root, "here.pth").read_text(encoding="utf-8")
+        models = self.catalog["loaders"]["upscale_models"]
+        models["here.pth"] = str(self.root / "here.pth")
+        with (
+            patch.object(
+                setup_host, "inspect_workspace", return_value=self.inspection()
+            ),
+            patch("builtins.print"),
+        ):
+            for encoding in ("utf-8-sig", "utf-16"):
+                with self.subTest(encoding=encoding):
+                    data = text.encode(encoding)
+                    self.workflow.write_bytes(data)
+                    with self.assertRaisesRegex(setup_host.SetupError, "UTF-8"):
+                        self.apply()
+                    self.assertEqual(self.workflow.read_bytes(), data)
+            self.workflow.write_text(text, encoding="utf-8")
+            self.apply()
+
     def test_the_installer_reads_settings_like_the_bot(self):
         self.config.write_text("BASE=/file\nCOMFYUI_DIR=${BASE}/ComfyUI\n")
         with patch.dict(os.environ, {"BASE": "/process"}, clear=True):

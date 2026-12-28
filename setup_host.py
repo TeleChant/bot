@@ -754,7 +754,14 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         )
     }
     original_workflow = workflow_file.read_bytes() if workflow_file.exists() else None
-    workflow = json.loads(original_workflow or template.read_bytes())
+    try:
+        workflow = json.loads(
+            (original_workflow or template.read_bytes()).decode("utf-8")
+        )
+    except ValueError:
+        raise SetupError(
+            f"{workflow_file.name} is not valid JSON in UTF-8. Save it again as UTF-8."
+        ) from None
     current = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
     if (
         original_workflow is not None
