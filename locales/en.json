@@ -107,8 +107,6 @@
   "cover": "🙈 Hide",
   "uncover": "👁 Show",
   "cover_denied": "Only the person who submitted this image or a group administrator can hide or show it.",
-  "cover_all": "🙈 Hide all",
-  "uncover_all": "👁 Show all",
   "cover_on": "The images from this job will be hidden.",
   "cover_off": "The images from this job will not be hidden.",
   "cover_failed": "Could not change the image. It may have been deleted or can no longer be edited.",

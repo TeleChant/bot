@@ -1852,19 +1852,7 @@ class Progress:
         if not self.sending:
             keyboard.append([button(self.tr("cancel"), "cancel:")])
         if self.cover is not None:
-            # Each button sets one state, so an outdated message cannot reverse it.
-            covered = self.cover.covered
-            keyboard.append(
-                [
-                    button(
-                        ("✅ " if chosen else "") + self.tr(label), f"cover:{change}"
-                    )
-                    for label, change, chosen in (
-                        ("cover_all", "on", covered),
-                        ("uncover_all", "off", not covered),
-                    )
-                ]
-            )
+            keyboard.append([cover_button(self.tr, self.cover.covered, self.owner)])
         return {"inline_keyboard": keyboard}
 
     def draw_buttons(self):

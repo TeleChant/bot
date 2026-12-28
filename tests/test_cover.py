@@ -201,22 +201,20 @@ class CoverTest(unittest.TestCase):
         return [entry["callback_data"] for row in rows for entry in row]
 
     def choice(self, message):
-        """Return the marked choice of a progress message."""
-        row = message["reply_markup"]["inline_keyboard"][-1]
-        self.assertEqual(
-            [entry["callback_data"] for entry in row], ["cover:on", "cover:off"]
-        )
-        hide, show = (entry["text"].startswith("✅ ") for entry in row)
-        self.assertNotEqual(hide, show)
-        return hide
+        """Return the state that the button on a progress message shows."""
+        rows = message["reply_markup"]["inline_keyboard"]
+        ((entry,),) = [r for r in rows if r[0]["callback_data"].startswith("cover:")]
+        tr = self.groups[message["chat"]["id"]].tr
+        covered = entry["text"] == tr("uncover")
+        self.assertEqual(entry["text"], tr("uncover" if covered else "cover"))
+        change = "off" if covered else "on"
+        self.assertTrue(entry["callback_data"].startswith(f"cover:{change}"))
+        return covered
 
     def press(self, message_id, user=ALICE, *, message=None):
         """Press the cover button and return the text shown to that person."""
         message = message or dict(self.messages[message_id])
-        data = [d for d in self.buttons(message) if d.startswith("cover:")]
-        if len(data) == 2:  # A progress message. Switch to the other choice.
-            data = ["cover:off" if self.choice(message) else "cover:on"]
-        (data,) = data
+        (data,) = [d for d in self.buttons(message) if d.startswith("cover:")]
         self.answers.clear()
         self.dispatch(
             {
@@ -300,6 +298,60 @@ class CoverTest(unittest.TestCase):
                     self.assertEqual(self.covered(), [start ^ (changes == 1)])
                     self.assertEqual(self.edits, [])
                     self.assertNotIn(progress, self.messages)
+
+    def test_progress_has_one_cover_button_that_matches_the_images(self):
+        for start, presses in itertools.product((False, True), range(4)):
+            for quick in (False, True):
+                with self.subTest(start=start, presses=presses, quick=quick):
+                    self.messages.clear()
+                    self.groups[GROUP].generation_settings["spoiler"] = start
+                    self.render_gate.clear()
+                    job, progress = self.submit(count=2)
+                    self.assertTrue(self.rendering.wait(5))
+                    first = json.loads(json.dumps(self.messages[progress]))
+                    self.assertEqual(len(self.buttons(first)), 2)
+                    self.assertIn("cancel:", self.buttons(first))
+                    self.assertIs(self.choice(first), start)
+                    for _ in range(presses):
+                        # Quick presses all come from the button as it was at first.
+                        self.press(progress, message=first if quick else None)
+                        if not quick:
+                            self.drain()
+                    self.drain()
+                    switched = presses > 0 if quick else presses % 2 == 1
+                    shown = self.choice(self.messages[progress])
+                    self.assertIs(shown, start ^ switched)
+                    self.render_gate.set()
+                    job.result(5)
+                    self.assertEqual(self.covered(), [shown] * 2)
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
+    def test_two_buttons_on_an_earlier_progress_message_still_work(self):
+        for start, want in itertools.product((False, True), repeat=2):
+            with self.subTest(start=start, want=want):
+                self.messages.clear()
+                self.groups[GROUP].generation_settings["spoiler"] = start
+                self.render_gate.clear()
+                job, progress = self.submit()
+                self.assertTrue(self.rendering.wait(5))
+                old = json.loads(json.dumps(self.messages[progress]))
+                old["reply_markup"]["inline_keyboard"][-1] = [
+                    {"text": "Hide", "callback_data": "cover:on"},
+                    {"text": "Show", "callback_data": "cover:off"},
+                ]
+                self.messages[progress] = old
+                data = f"cover:{'on' if want else 'off'}"
+                query = {"id": "tap", "from": {"id": ALICE}, "message": old}
+                self.answers.clear()
+                self.dispatch({"callback_query": {**query, "data": data}})
+                told = self.groups[GROUP].tr("cover_on" if want else "cover_off")
+                self.assertEqual(self.answers, [told])
+                self.drain()
+                self.assertIs(self.choice(self.messages[progress]), want)
+                self.render_gate.set()
+                job.result(5)
+                self.assertEqual(self.covered(), [want])
+        self.groups[GROUP].generation_settings["spoiler"] = False
 
     def test_pressing_only_records_the_choice(self):
         self.submit(count=3)[0].result(5)
