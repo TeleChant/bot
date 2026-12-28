@@ -60,11 +60,13 @@ def folder_number(name):
 
 
 def is_link(path):
-    """Return whether a path is a link or a Windows junction. Never look behind it."""
+    """Return whether a path is, or might be, a link. Never look behind it."""
     try:
         info = os.lstat(path)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except (OSError, ValueError):
+        return True  # It cannot be checked, so do not use it.
     junction = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == junction
 
@@ -72,8 +74,10 @@ def is_link(path):
 def safe_path(folder, name):
     """Return a path inside the folder, or None if it leaves it or uses a link."""
     parts = PurePath(name)
-    if parts.anchor or name.startswith("/") or ".." in parts.parts:
-        return None
+    if name.startswith("/") or any(
+        part == ".." or PurePath(part).anchor for part in parts.parts
+    ):
+        return None  # On Windows, a drive in any part starts a new path.
     path = folder
     for part in parts.parts:
         path = path / part
@@ -138,13 +142,16 @@ def topic_folder(output, chat_id, thread_id, group_name, topic_name):
 def find_image(output, group, topic, rest):
     """Return the topic's image, or None if different images have this name."""
     found = []
-    for parent in find_folders(output / ROOT, group):
-        for folder in find_folders(parent, topic):
-            path = safe_path(folder, rest)
-            if path is not None and path.is_file():
-                found.append(path)
-    # The host may have copied a folder. A changed name can also start a new count.
-    if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):
+    try:
+        for parent in find_folders(output / ROOT, group):
+            for folder in find_folders(parent, topic):
+                path = safe_path(folder, rest)
+                if path is not None and path.is_file():
+                    found.append(path)
+        # The host may have copied a folder. A changed name can also start a new count.
+        if any(not filecmp.cmp(found[0], path, shallow=False) for path in found[1:]):
+            return None
+    except OSError:  # For example, the host may not allow the bot to read a folder.
         return None
     return found[0] if found else None
 

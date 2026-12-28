@@ -596,6 +596,9 @@ class OutputFolderTest(unittest.TestCase):
             "C:\\x.png",
             "\\\\host\\share\\x.png",
             "..\\x.png",
+            "a/C:x.png",
+            "a/C:/x.png",
+            "a\\D:\\b\\x.png",
         ):
             with (
                 self.subTest(name=name),
@@ -607,6 +610,38 @@ class OutputFolderTest(unittest.TestCase):
         for info, linked in ((junction, True), (cloud, False)):
             with patch.object(output_folders.os, "lstat", return_value=info):
                 self.assertIs(output_folders.is_link(self.output), linked)
+
+    def test_paths_that_cannot_be_checked_are_refused(self):
+        photo = self.prompt()
+        (name,) = self.tree()
+        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        real = os.lstat
+        for error in (PermissionError(13, "no"), OSError(5, "io"), ValueError("null")):
+            looked = []
+
+            def lstat(path, *args, **kwargs):
+                if Path(path) == group:
+                    raise error
+                if group in Path(path).parents:
+                    looked.append(path)
+                return real(path, *args, **kwargs)
+
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(os, "lstat", lstat),
+            ):
+                self.assertIsNone(output_folders.safe_path(self.output, name))
+                self.assertTrue(output_folders.has_links(self.output, name))
+                self.assertEqual(looked, [])
+        self.assertFalse(
+            output_folders.has_links(self.output, "TeleComfy/New (1)/New (2)/x")
+        )
+        # The host does not allow the bot to list the folder.
+        missing = self.groups[GROUP].tr("image_missing")
+        with patch.object(Path, "iterdir", side_effect=PermissionError(13, "no")):
+            for action in ("again", "original"):
+                self.assertEqual(self.press(photo, action), [missing])
+        self.assertEqual(self.press(photo, "original"), [])
 
     def test_a_refused_folder_ends_the_job_with_a_notice(self):
         group = self.groups[GROUP]
