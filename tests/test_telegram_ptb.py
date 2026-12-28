@@ -504,7 +504,12 @@ class PtbTransportTest(unittest.TestCase):
         self.assertEqual(client.busy, {})
 
     def test_a_request_with_unknown_delivery_is_not_repeated(self):
-        for error in (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError):
+        for error in (
+            httpx.ReadError,
+            httpx.ReadTimeout,
+            httpx.WriteError,
+            ssl.SSLError,
+        ):
             with self.subTest(error=error.__name__):
                 requests = []
 
@@ -878,7 +883,7 @@ class PtbTransportTest(unittest.TestCase):
                         self.assertIs(telegram_api.delivery_uncertain(error), uncertain)
 
     def test_uncertain_topic_return_is_not_sent_again(self):
-        for failure in ("502", "disconnect", "429"):
+        for failure in ("502", "disconnect", "tls", "429"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 visits = []
 
@@ -895,6 +900,8 @@ class PtbTransportTest(unittest.TestCase):
                         return httpx.Response(
                             429, json={"parameters": {"retry_after": 9}}
                         )
+                    if failure == "tls":
+                        raise ssl.SSLError("bad record")
                     raise httpx.ReadTimeout("maybe sent")
 
                 with (

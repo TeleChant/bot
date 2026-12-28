@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from threading import Condition, Thread
 from urllib.error import HTTPError
 
-from telegram_api import button, telegram_error
+from telegram_api import button, delivery_uncertain, telegram_error
 
 EDIT_TIMEOUT = 5
 RETRY_DELAY = 2
@@ -364,7 +364,11 @@ class CoverUpdates:
             if outcome == "limited" and notice.limits < MAX_RATE_LIMITS:
                 notice.limits += 1
                 return 0
-            if outcome == "retry" and notice.failures < MAX_FAILURES - 1:
+            if (
+                outcome == "retry"
+                and not delivery_uncertain(error)  # It would be reported twice.
+                and notice.failures < MAX_FAILURES - 1
+            ):
                 notice.failures += 1
                 return RETRY_DELAY
             logging.warning("Could not report a failed change")

@@ -18,6 +18,7 @@ from PIL import Image
 import bot
 import covers
 import telegram_api
+from telegram_ptb import ResponseError, TransportError
 from tests.fake_telegram import FakeTransport
 
 API = "https://telegram.test/api"
@@ -702,13 +703,20 @@ class CoverTest(unittest.TestCase):
         with patch.object(self.covers, "add_task"):
             self.press(photo["message_id"], message=photo)
 
-    def test_a_failure_notice_survives_server_errors(self):
-        for failures, sent in ((2, 1), (3, 0)):
-            with self.subTest(failures=failures), self.assertLogs(level="WARNING"):
+    def test_a_failure_notice_is_repeated_only_if_it_was_not_sent(self):
+        offline = telegram_api.RequestNotSent("offline")
+        server_error = ResponseError(API, 502, "", {}, io.BytesIO())
+        for errors, sent in (
+            ([offline] * 2, 1),
+            ([offline] * 3, 0),
+            ([TransportError("no answer")], 0),
+            ([server_error], 0),
+        ):
+            with self.subTest(errors=errors), self.assertLogs(level="WARNING"):
                 self.messages.clear()
                 self.submit()[0].result(5)
                 photo = self.photos()[0]["message_id"]
-                errors = [self.error(API, 502) for _ in range(failures)]
+                errors = list(errors)
                 send = bot.telegram_request
 
                 def broken(api, method, fields=None, **kwargs):

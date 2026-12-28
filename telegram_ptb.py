@@ -276,9 +276,9 @@ class PtbTransport:
             if current.status is not None and not 200 <= current.status < 300:
                 # The status is an answer, even if the rest of it was lost.
                 code, body = current.status, b""
-            elif not isinstance(error, NetworkError):
+            elif not isinstance(error, (NetworkError, OSError)):
                 raise
-            else:
+            else:  # HTTPX does not map every error, such as ssl.SSLError.
                 raise TransportError("Telegram network request failed") from None
         finally:
             await current.close()
