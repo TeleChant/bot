@@ -25,12 +25,10 @@ RECENT_PRESSES = 20000
 UNCLAIMED_SECONDS = 30 * 60
 
 
-def cover_button(tr, covered, owner):
-    """Store the submitter in the button itself, so it still works after a restart."""
+def cover_button(covered, owner):
+    """Show the current state. The data holds the new state and the submitter."""
     change = "off" if covered else "on"
-    return button(
-        tr("uncover" if covered else "cover"), f"cover:{change}:{owner or ''}"
-    )
+    return button("🙈" if covered else "🙉", f"cover:{change}:{owner or ''}")
 
 
 def cover_owner(message):
@@ -306,7 +304,7 @@ class CoverUpdates:
             self.request(
                 photo.group.api,
                 "editMessageMedia",
-                cover_fields(photo.message, covered, photo.group.tr),
+                cover_fields(photo.message, covered),
                 timeout=EDIT_TIMEOUT,
             )
         except Exception as error:
@@ -373,13 +371,13 @@ class CoverUpdates:
         return None
 
 
-def cover_fields(message, covered, tr):
+def cover_fields(message, covered):
     """Edit a sent photo in place, keeping its file and other buttons."""
     owner = cover_owner(message)
     keyboard = [
         [
             (
-                cover_button(tr, covered, owner)
+                cover_button(covered, owner)
                 if entry.get("callback_data", "").startswith("cover:")
                 else entry
             )

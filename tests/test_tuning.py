@@ -1217,7 +1217,7 @@ class TuningTest(unittest.TestCase):
                 "photo": [{"file_id": "a"}],
                 "has_media_spoiler": before,
                 "reply_markup": {
-                    "inline_keyboard": [[bot.cover_button(str, before, self.alice)]]
+                    "inline_keyboard": [[bot.cover_button(before, self.alice)]]
                 },
             }
             if batch:

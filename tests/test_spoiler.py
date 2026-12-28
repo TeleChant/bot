@@ -298,7 +298,7 @@ class SpoilerTest(unittest.TestCase):
             "reply_markup": {
                 "inline_keyboard": [
                     [{"text": "Again", "callback_data": "again:"}],
-                    [bot.cover_button(str, False, 7)],
+                    [bot.cover_button(False, 7)],
                 ]
             },
         }

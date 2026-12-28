@@ -1705,10 +1705,12 @@ def send_photo(
         """Read the choice again for every attempt. A retry can come much later."""
         nonlocal covered
         covered = cover.covered
-        row = [cover_button(tr, covered, owner)]
+        # Beside Tune, or beside Send original if there is no Tune button.
+        *rows, last = keyboard or [[]]
+        last = [*last, cover_button(covered, owner)]
         return {
             **reply,
-            "reply_markup": {"inline_keyboard": [*keyboard, row]},
+            "reply_markup": {"inline_keyboard": [*rows, last]},
             **({"has_spoiler": True} if covered else {}),
         }
 
@@ -1848,24 +1850,12 @@ class Progress:
             )
 
     def keyboard(self):
-        keyboard = []
-        if not self.sending:
-            keyboard.append([button(self.tr("cancel"), "cancel:")])
+        row = []
         if self.cover is not None:
-            # Each button sets one state, so an outdated message cannot reverse it.
-            covered = self.cover.covered
-            keyboard.append(
-                [
-                    button(
-                        ("✅ " if chosen else "") + self.tr(label), f"cover:{change}"
-                    )
-                    for label, change, chosen in (
-                        ("cover_all", "on", covered),
-                        ("uncover_all", "off", not covered),
-                    )
-                ]
-            )
-        return {"inline_keyboard": keyboard}
+            row.append(cover_button(self.cover.covered, self.owner))
+        if not self.sending:
+            row.append(button(self.tr("cancel"), "cancel:"))
+        return {"inline_keyboard": [row] if row else []}
 
     def draw_buttons(self):
         """Show the current choice. Return False if the message is being edited."""
@@ -5078,6 +5068,7 @@ class Bot:
                 notice = "cover_denied"
             else:
                 self.covers.set_photo(self, message, covered)
+                notice = "cover_photo_on" if covered else "cover_photo_off"
         elif progress is None or progress.cover is None:
             notice = "finished"
         elif not self.controls_job(progress.owner, user_id):
