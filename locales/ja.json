@@ -183,5 +183,19 @@
   "tune_hint_steps": "1～150 の Steps を返信してください。",
   "tune_hint_cfg": "0～30 の CFG を返信してください。",
   "tune_hint_seed": "0～18446744073709551615 の整数 Seed を返信してください。",
-  "tune_hint_size": "幅 × 高さを返信してください。各辺は 64～4096 の 8 の倍数です。"
+  "tune_hint_size": "幅 × 高さを返信してください。各辺は 64～4096 の 8 の倍数です。",
+  "setup_checking": "ホストの ComfyUI と初回生成に必要なファイルを確認しています。",
+  "setup_busy": "ホストの確認またはインストール中です。後で /start を再送してください。",
+  "setup_denied": "インストールにはホストでの許可と、このグループの管理者権限が必要です。",
+  "setup_offer": "ホストに必要な項目（ダウンロードのサイズを併記）：\n{items}",
+  "setup_confirm": "ホストにインストール",
+  "setup_installing": "承認済みの ComfyUI パッケージとモデルをバックグラウンドでインストールしています。",
+  "setup_progress": "{item} を準備しています…",
+  "setup_configuring": "初回生成の設定を保存しています…",
+  "setup_failed": "ホストのセットアップに失敗しました。/start を再送してください。解決しない場合はホスト管理者にログの確認を依頼してください。",
+  "setup_failed_busy": "別のプロセスがホストをセットアップ中です。完了後に /start を再送してください。",
+  "setup_failed_asset": "モデルまたはファイルが不完全か、検証に失敗しました。/start を再送してください。",
+  "setup_failed_download": "ダウンロードが中断されたか、配布元に接続できません。/start を再送してください。",
+  "setup_activation_wait": "グループは有効です。Telegram が言語メニューの送信を制限したため、再送します。",
+  "setup_activation_reply_failed": "グループは有効です。/start を送信して言語メニューを開き直してください。"
 }

@@ -1,0 +1,887 @@
+"""Prepare TeleComfy on the host. This entry point never contacts Telegram."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from importlib.metadata import version
+from math import prod
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
+from urllib.request import urlopen
+
+from comfy_cli.locking import file_lock
+from dotenv import dotenv_values, set_key
+
+from comfy_launch import (
+    interpreter,
+    launch_environment,
+    parse_launch_args,
+    probe_backend,
+    workspace_path,
+)
+from workflow_defaults import (
+    CHECKPOINT_PLACEHOLDER,
+    UPSCALER_PLACEHOLDER,
+    omit_example_hires,
+    upscale_loaders,
+)
+
+ROOT = Path(__file__).resolve().parent
+COMFY_SOURCE = "https://github.com/Comfy-Org/ComfyUI"
+COMFY_VERSION = "0.50.0"
+COMFY_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
+CLI_VERSION = "1.33.0"
+GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
+NODE_NAME = "telecomfy_wd_tagger"
+TAGGER_WORKFLOW = "tagger.local.json"
+HOST_LOCK = Path(gettempdir()) / "telecomfy-host-setup.lock"
+
+REMOTE = "https://huggingface.co"
+
+
+@dataclass(frozen=True)
+class Asset:
+    kind: str
+    name: str
+    repo: str
+    revision: str
+    source: str
+    size: int
+    sha256: str
+
+    @property
+    def url(self):
+        return f"{REMOTE}/{self.repo}/resolve/{self.revision}/{self.source}"
+
+
+CHECKPOINT = Asset(
+    "checkpoints",
+    "sd_xl_base_1.0.safetensors",
+    "stabilityai/stable-diffusion-xl-base-1.0",
+    "462165984030d82259a11f4367a4eed129e94a7b",
+    "sd_xl_base_1.0.safetensors",
+    6938078334,
+    "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b",
+)
+UPSCALER = Asset(
+    "upscale_models",
+    "RealESRGAN_x4plus.safetensors",
+    "Comfy-Org/Real-ESRGAN",
+    "5fd49b7b278836f48af63ecd314d0f98ab336105",
+    "RealESRGAN_x4plus.safetensors",
+    66857836,
+    "37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb",
+)
+TAGGER_ASSETS = (
+    Asset(
+        "wd_tagger",
+        "wd-eva02-large-tagger-v3.safetensors",
+        "SmilingWolf/wd-eva02-large-tagger-v3",
+        "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+        "model.safetensors",
+        1260796004,
+        "74f05b0aad869d9f91fbc597bc8d157d98abdead573d5c23509a195dbb8a7ef5",
+    ),
+    Asset(
+        "wd_tagger",
+        "wd-eva02-large-tagger-v3.csv",
+        "SmilingWolf/wd-eva02-large-tagger-v3",
+        "b25b82a03f7282e41aa2f257a52c7583b710bd1c",
+        "selected_tags.csv",
+        308468,
+        "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217",
+    ),
+)
+
+CATALOG = """
+import itertools, json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import comfy.options
+comfy.options.enable_args_parsing()
+from comfy.cli_args import args
+import folder_paths as paths
+from utils.extra_config import load_extra_path_config
+default = Path(paths.__file__).with_name("extra_model_paths.yaml")
+if default.is_file():
+    load_extra_path_config(str(default))
+if args.extra_model_paths_config:
+    for config in itertools.chain.from_iterable(args.extra_model_paths_config):
+        load_extra_path_config(config)
+for option, setter in ((args.output_directory, paths.set_output_directory), (args.input_directory, paths.set_input_directory)):
+    if option:
+        setter(str(Path(option).resolve()))
+paths.add_model_folder_path("checkpoints", str(Path(paths.get_output_directory()) / "checkpoints"))
+print(json.dumps({
+    "models": paths.models_dir,
+    "custom_nodes": paths.get_folder_paths("custom_nodes"),
+    "input": paths.get_input_directory(),
+    "output": paths.get_output_directory(),
+    "disabled_nodes": args.disable_all_custom_nodes,
+    "whitelist": args.whitelist_custom_nodes,
+    "loaders": {
+        folder: {name: paths.get_full_path(folder, name) for name in paths.get_filename_list(folder)}
+        for folder in ("checkpoints", "upscale_models")
+    },
+}))
+"""
+
+# Put only this CLI process's config in the scratch directory. Installing a new
+# workspace should not change an existing CLI workspace or Manager setting.
+INSTALL = """
+import sys
+from comfy_cli import constants
+config = sys.argv.pop(1)
+constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
+from comfy_cli.cmdline import app
+app()
+"""
+
+
+class SetupError(RuntimeError):
+    pass
+
+
+class AssetVerificationError(SetupError):
+    pass
+
+
+def atomic_new(target, write):
+    """Publish on the same filesystem and fail if another file already exists."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with NamedTemporaryFile(
+            dir=target.parent, prefix=".telecomfy-", delete=False
+        ) as file:
+            temp = Path(file.name)
+            write(file)
+            file.flush()
+            os.fsync(file.fileno())
+        if os.name == "nt":
+            temp.rename(target)  # Windows rename fails if the destination exists.
+        else:
+            os.link(temp, target)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def verify_asset(path, asset):
+    if not path.is_file() or path.stat().st_size != asset.size:
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == asset.sha256
+
+
+def install_asset(asset, target):
+    if target.exists() or target.is_symlink():
+        if not verify_asset(target, asset):
+            raise AssetVerificationError(
+                f"Existing file does not match the pinned download: {target}"
+            )
+        return
+
+    def download(file):
+        digest = hashlib.sha256()
+        length = 0
+        with urlopen(asset.url, timeout=60) as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                length += len(chunk)
+                if length > asset.size:
+                    raise AssetVerificationError(
+                        f"Unexpected download size: {asset.name}"
+                    )
+                digest.update(chunk)
+                file.write(chunk)
+        if length != asset.size or digest.hexdigest() != asset.sha256:
+            raise AssetVerificationError(f"Download verification failed: {asset.name}")
+
+    atomic_new(target, download)
+
+
+def safetensors_header(path):
+    sizes = {
+        "BOOL": 1,
+        "U8": 1,
+        "I8": 1,
+        "F8_E4M3": 1,
+        "F8_E5M2": 1,
+        "U16": 2,
+        "I16": 2,
+        "F16": 2,
+        "BF16": 2,
+        "U32": 4,
+        "I32": 4,
+        "F32": 4,
+        "U64": 8,
+        "I64": 8,
+        "F64": 8,
+    }
+    try:
+        with path.open("rb") as file:
+            length = int.from_bytes(file.read(8), "little")
+            available = os.fstat(file.fileno()).st_size - 8 - length
+            if not 0 < length <= 16 * 1024 * 1024 or available <= 0:
+                return None
+            header = json.loads(file.read(length))
+        ranges = []
+        for key, info in header.items():
+            if key == "__metadata__":
+                continue
+            start, end = info["data_offsets"]
+            shape = info["shape"]
+            width = sizes.get(info["dtype"])
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or not 0 <= start <= end <= available
+                or not isinstance(shape, list)
+                or not all(type(n) is int and n >= 0 for n in shape)
+                or width is None
+                or end - start != prod(shape) * width
+            ):
+                return None
+            ranges.append((start, end))
+        offset = 0
+        for start, end in sorted(ranges):
+            if start != offset:
+                return None
+            offset = end
+        return header if offset == available else None
+    except (AttributeError, KeyError, OSError, ValueError, TypeError):
+        return None
+
+
+def compatible_checkpoint(path):
+    if path.suffix.lower() != ".safetensors" or not (
+        header := safetensors_header(path)
+    ):
+        return False
+    try:
+        shape = header["model.diffusion_model.input_blocks.0.0.weight"]["shape"]
+        return (
+            shape[1] == 4
+            and any(
+                key.startswith(("conditioner.embedders.", "cond_stage_model."))
+                for key in header
+            )
+            and any(key.startswith("first_stage_model.") for key in header)
+        )
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def choose_checkpoint(loader, current, explicit=None):
+    if explicit:
+        if explicit not in loader or not loader[explicit]:
+            raise SetupError(
+                "The selected checkpoint is not on this workspace's loader list."
+            )
+        return explicit
+    if current in loader and loader[current]:
+        return current
+    return next(
+        (
+            name
+            for name, path in sorted(loader.items())
+            if path and compatible_checkpoint(Path(path))
+        ),
+        None,
+    )
+
+
+def host_backend(system, machine, requested):
+    supported = {
+        "Darwin": (
+            {"mac", "cpu"} if machine.lower() in ("arm64", "aarch64") else {"cpu"}
+        ),
+        "Linux": {"amd", "nvidia", "cpu"},
+        "Windows": {"nvidia", "cpu"},
+    }.get(system, set())
+    if requested:
+        if requested in supported:
+            return requested
+        raise SetupError(
+            "That automatic install is unavailable on this host. Supply an existing supported ComfyUI workspace."
+        )
+    if "mac" in supported:
+        return "mac"
+    found = set()
+    if system == "Linux":
+        for path in Path("/sys/class/drm").glob("card[0-9]*/device/vendor"):
+            try:
+                gpu = {"0x10de": "nvidia", "0x1002": "amd"}.get(
+                    path.read_text().strip()
+                )
+            except OSError:
+                continue
+            if gpu:
+                found.add(gpu)
+    elif system == "Windows":
+        shell = shutil.which("powershell.exe")
+        if shell:
+            try:
+                devices = subprocess.check_output(
+                    [
+                        shell,
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-CimInstance Win32_VideoController).PNPDeviceID",
+                    ],
+                    text=True,
+                    timeout=10,
+                    stderr=subprocess.DEVNULL,
+                ).upper()
+            except (OSError, subprocess.SubprocessError):
+                devices = ""
+            if "VEN_1002" in devices:
+                found.add("amd")
+            if "VEN_10DE" in devices:
+                found.add("nvidia")
+    if found == {"amd"} and system == "Windows":
+        raise SetupError(
+            "For Windows AMD, supply an installed official ROCm Portable workspace, or explicitly choose --backend cpu."
+        )
+    if len(found) == 1 and found <= supported:
+        return found.pop()
+    choices = ", ".join(sorted(supported))
+    raise SetupError(
+        f"Could not identify one supported GPU. Choose --backend from {choices}, or supply an existing workspace."
+    )
+
+
+def install_comfy(workspace, backend, restore=False):
+    if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
+        raise SetupError(
+            "Run setup in the separate TeleComfy virtual environment with the locked dependencies."
+        )
+    with TemporaryDirectory(prefix="telecomfy-cli-") as config:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                INSTALL,
+                config,
+                "--skip-prompt",
+                "--workspace",
+                str(workspace),
+                "install",
+                "--url",
+                COMFY_SOURCE,
+                "--version",
+                "nightly",
+                "--commit",
+                COMFY_COMMIT,
+                "--skip-manager",
+                GPU_FLAGS[backend],
+                *(["--restore"] if restore else []),
+            ],
+            cwd=workspace.parent,
+            env=launch_environment(os.environ),
+            check=True,
+        )
+    if git_value(workspace, "rev-parse", "HEAD") != COMFY_COMMIT:
+        raise SetupError(
+            "The installed ComfyUI checkout does not match the approved revision."
+        )
+
+
+def git_value(workspace, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(workspace), *args], text=True, stderr=subprocess.DEVNULL
+    ).strip()
+
+
+def inspect_workspace(workspace, args):
+    python, environment, portable = interpreter(
+        workspace, platform.system(), os.environ
+    )
+    env = launch_environment(os.environ, environment)
+    cwd = workspace.parent if portable else workspace
+    probe = probe_backend(python, cwd, args, env)
+    if probe is None and "--cpu" not in args:
+        raise SetupError(
+            "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
+        )
+    result = subprocess.run(
+        [str(python), "-s", "-c", CATALOG, str(workspace), *args],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return python, cwd, env, json.loads(result.stdout.splitlines()[-1])
+
+
+def write_env(path, original, updates):
+    temp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
+            file.write(original)
+        for key, value in updates.items():
+            if value is not None:
+                set_key(str(temp), key, str(value))
+        if path.exists():
+            if path.is_symlink() or path.read_bytes() != original:
+                raise SetupError(".env changed during setup. Review it and retry.")
+            temp.replace(path)
+        else:
+            atomic_new(path, lambda file: file.write(temp.read_bytes()))
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def json_new(path, value):
+    atomic_new(
+        path,
+        lambda file: file.write(
+            (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        ),
+    )
+
+
+def install_tagger(root, assets, node, python, cwd, env, flags):
+    for asset, target in assets:
+        install_asset(asset, target)
+    source = root / "custom_nodes" / NODE_NAME
+    entry = node / "__init__.py"
+    dependencies = subprocess.run(
+        [str(python), "-s", "-c", "import timm"], cwd=cwd, env=env, capture_output=True
+    )
+    if dependencies.returncode:
+        subprocess.run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "-r",
+                str(source / "requirements.txt"),
+            ],
+            cwd=cwd,
+            env=env,
+            check=True,
+        )
+    if not entry.exists():
+        atomic_new(entry, lambda file: file.write((source / entry.name).read_bytes()))
+    # Verify the installed extension can import and define the WDTagger node.
+    subprocess.run(
+        [
+            str(python),
+            "-s",
+            "-c",
+            """
+import runpy, sys
+sys.path.insert(0, sys.argv.pop(1))
+entry = sys.argv.pop(1)
+import comfy.options
+comfy.options.enable_args_parsing()
+from safetensors import safe_open
+extension = runpy.run_path(entry)
+assert extension["WDTagger"].define_schema().node_id == "WDTagger"
+assert extension["load_tags"]()
+with safe_open(str(extension["MODEL"]), framework="pt", device="cpu") as model:
+    assert model.keys()
+""",
+            str(workspace_path(cwd)),
+            str(entry),
+            *flags,
+        ],
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=True,
+        timeout=90,
+    )
+
+
+def confirm(lines, yes):
+    print("\n".join(lines))
+    if not yes and input("Apply this host setup? [y/N] ").strip().casefold() != "y":
+        raise SetupError("Setup left unchanged.")
+
+
+@dataclass(frozen=True)
+class SetupPlan:
+    items: tuple
+    updates: dict
+
+
+def asset_label(asset):
+    return f"{asset.name} ({asset.size:,} bytes)"
+
+
+def setup(args, root=ROOT, *, preview=False, progress=None):
+    from bot import find_node, get_widget, set_widget
+
+    config = root / ".env"
+    original = config.read_bytes() if config.is_file() else b""
+    values = {**dotenv_values(config), **os.environ}
+    configured = values.get("COMFYUI_DIR")
+    requested = args.workspace or configured
+    if not requested or requested == "/path/to/ComfyUI":
+        raise SetupError(
+            "Specify --workspace with the installed ComfyUI path or a new destination."
+        )
+    workspace = workspace_path(Path(requested).expanduser().resolve())
+    if (
+        configured
+        and configured != "/path/to/ComfyUI"
+        and workspace_path(Path(configured).expanduser().resolve()) != workspace
+    ):
+        raise SetupError(
+            "The configured ComfyUI workspace differs from --workspace. Review .env first."
+        )
+    if config.is_symlink():
+        raise SetupError("Use a regular .env file in this TeleComfy installation.")
+    template = root / "examples" / "text-to-image-hires.json"
+    workflow_file = Path(
+        values.get("COMFY_WORKFLOW") or root / "workflow.local.json"
+    ).expanduser()
+    if values.get("COMFY_WORKFLOW") and not workflow_file.is_file():
+        raise SetupError("The configured COMFY_WORKFLOW is missing.")
+    marker = workspace.parent / f".{workspace.name}.telecomfy-install.json"
+    flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
+    lines = [f"ComfyUI workspace: {workspace}"]
+    inspected = None
+    confirmed = args.yes
+    cpu_flag = False
+    if marker.exists() or not (workspace / "main.py").is_file():
+        restore = marker.is_file()
+        if restore:
+            receipt = json.loads(marker.read_text(encoding="utf-8"))
+            backend = receipt.get("backend")
+            if (
+                receipt != {"commit": COMFY_COMMIT, "backend": backend}
+                or backend not in GPU_FLAGS
+            ):
+                raise SetupError(
+                    "Unexpected setup marker. Review the destination before retrying."
+                )
+        else:
+            backend = host_backend(platform.system(), platform.machine(), args.backend)
+        if workspace.exists() and (
+            not restore
+            or git_value(workspace, "config", "--get", "remote.origin.url")
+            != COMFY_SOURCE
+        ):
+            raise SetupError(
+                "Choose a new workspace. Setup will not install over an existing directory."
+            )
+        cpu_flag = backend == "cpu"
+        if cpu_flag and "--cpu" not in flags:
+            flags.append("--cpu")
+        if (
+            restore
+            and (workspace / "main.py").is_file()
+            and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
+        ):
+            try:
+                inspected = inspect_workspace(workspace, flags)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if inspected is None:
+            planned = [
+                CHECKPOINT,
+                *([UPSCALER] if args.upscale else []),
+                *(TAGGER_ASSETS if args.tagger else ()),
+            ]
+            engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
+            if preview:
+                return SetupPlan(
+                    (engine, *(asset_label(asset) for asset in planned)), {}
+                )
+            confirm(
+                [
+                    *lines,
+                    f"Install official ComfyUI v{COMFY_VERSION} ({backend}). Python dependencies vary by platform.",
+                    *[
+                        f"Download if missing: {asset.name} ({asset.size:,} bytes)"
+                        for asset in planned
+                    ],
+                ],
+                confirmed,
+            )
+            confirmed = True
+            workspace.parent.mkdir(parents=True, exist_ok=True)
+            if not restore:
+                json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
+            if progress is not None:
+                progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
+            install_comfy(workspace, backend, restore=workspace.exists())
+
+    python, cwd, process_env, catalog = inspected or inspect_workspace(workspace, flags)
+    models = Path(catalog["models"])
+    loaders = catalog["loaders"]
+    available = {
+        name: path
+        for name, path in loaders["checkpoints"].items()
+        if path
+        and Path(path).is_file()
+        and (
+            Path(path).suffix.lower() != ".safetensors"
+            or safetensors_header(Path(path)) is not None
+        )
+    }
+    workflow = json.loads(
+        (workflow_file if workflow_file.exists() else template).read_text(
+            encoding="utf-8"
+        )
+    )
+    checkpoint_node = find_node(workflow, "CheckpointLoaderSimple")
+    current = get_widget(checkpoint_node, "ckpt_name")
+    saved_default = values.get("COMFY_SETUP_CHECKPOINT")
+    missing_checkpoint = (
+        current
+        if current != CHECKPOINT_PLACEHOLDER and current not in available
+        else ""
+    )
+    if (
+        workflow_file.exists()
+        and current in available
+        and args.checkpoint
+        and args.checkpoint != current
+    ):
+        raise SetupError(
+            "Setup does not replace checkpoints configured in an existing custom workflow."
+        )
+    elif (
+        current not in available
+        and available.get(saved_default)
+        and not args.checkpoint
+    ):
+        current = saved_default
+    checkpoint = choose_checkpoint(available, current, args.checkpoint)
+    upscalers = upscale_loaders(workflow)
+    override = values.get("COMFY_UPSCALE_MODEL")
+    available_upscalers = {
+        name for name, path in loaders["upscale_models"].items() if path
+    }
+    node_models = {get_widget(node, "model_name") for node in upscalers}
+    has_placeholder = UPSCALER_PLACEHOLDER in node_models
+    if (override and override not in available_upscalers) or (
+        not override and node_models - available_upscalers - {UPSCALER_PLACEHOLDER}
+    ):
+        raise SetupError(
+            "The configured upscaler is not on this workspace's loader list."
+        )
+    fallback = values.get("COMFY_SETUP_UPSCALER")
+    if fallback not in available_upscalers:
+        fallback = None
+    prepare_upscaler = (
+        args.upscale and not override and (not upscalers or has_placeholder)
+    )
+    if prepare_upscaler and not fallback:
+        fallback = next(iter(sorted(available_upscalers)), None)
+    todo = []
+    if not checkpoint:
+        checkpoint = CHECKPOINT.name
+        todo.append((CHECKPOINT, models / CHECKPOINT.kind / CHECKPOINT.name))
+    if prepare_upscaler and not fallback:
+        fallback = UPSCALER.name
+        todo.append((UPSCALER, models / UPSCALER.kind / UPSCALER.name))
+    set_widget(checkpoint_node, "ckpt_name", checkpoint)
+    if upscalers:
+        for node in upscalers:
+            if override or (
+                fallback and get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
+            ):
+                set_widget(node, "model_name", override or fallback)
+        if has_placeholder and not (override or fallback):
+            omit_example_hires(workflow)
+
+    tagger = None
+    tagger_files = []
+    tag_workflow = values.get("COMFY_TAG_WORKFLOW")
+    if args.tagger:
+        if tag_workflow and not Path(tag_workflow).expanduser().is_file():
+            raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
+        if catalog["disabled_nodes"] and NODE_NAME not in (catalog["whitelist"] or []):
+            raise SetupError(
+                "The current launch flags disable the bundled WDTagger node."
+            )
+        tagger = next(
+            (
+                Path(directory) / NODE_NAME
+                for directory in catalog["custom_nodes"]
+                if (Path(directory) / NODE_NAME / "__init__.py").is_file()
+            ),
+            Path(catalog["custom_nodes"][0]) / NODE_NAME,
+        )
+        tagger_files = [
+            (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
+        ]
+        if (
+            all(target.is_file() for _, target in tagger_files)
+            and (tagger / "__init__.py").is_file()
+        ):
+            tagger_files = []  # Preserve an existing complete installation.
+        tag_workflow = tag_workflow or root / TAGGER_WORKFLOW
+
+    described_upscalers = sorted(
+        {override}
+        if override
+        else (
+            (node_models - {UPSCALER_PLACEHOLDER}) | ({fallback} if fallback else set())
+        )
+    )
+    selected = [
+        *lines,
+        f"Checkpoint: {checkpoint}",
+        "Upscaler: " + (", ".join(described_upscalers) or "not selected"),
+    ]
+    for asset, target in [*todo, *tagger_files]:
+        if not target.exists():
+            selected.append(f"Download {asset.name} ({asset.size:,} bytes) → {target}")
+    if tagger is not None:
+        selected.append(
+            f"Check WDTagger and install missing node/dependencies in {python.parent.parent}; dependency size varies."
+        )
+    selected.append(
+        f"Save first-image setup in {root} and preserve existing workflow files."
+    )
+    updates = {
+        "COMFYUI_DIR": (
+            requested if configured and configured != "/path/to/ComfyUI" else workspace
+        ),
+        "COMFY_SETUP_CHECKPOINT": checkpoint,
+        "COMFY_SETUP_MISSING_CHECKPOINT": missing_checkpoint,
+        "COMFY_SETUP_UPSCALER": fallback if fallback else "",
+        "COMFY_TAG_WORKFLOW": tag_workflow,
+    }
+    for key, relative in (("COMFY_INPUT_DIR", "input"), ("COMFY_OUTPUT_DIR", "output")):
+        expected = Path(catalog[relative]).resolve()
+        if values.get(key) and Path(values[key]).expanduser().resolve() != expected:
+            raise SetupError(f"{key} differs from ComfyUI's configured directory.")
+        if expected != workspace / relative:
+            updates[key] = expected
+    if cpu_flag and "--cpu" not in parse_launch_args(
+        values.get("COMFY_LAUNCH_ARGS") or ""
+    ):
+        updates["COMFY_LAUNCH_ARGS"] = (
+            values.get("COMFY_LAUNCH_ARGS")
+            or "--listen 127.0.0.1 --preview-method auto"
+        ) + " --cpu"
+    if preview:
+        items = [asset_label(asset) for asset, _ in [*todo, *tagger_files]]
+        if tagger is not None:
+            entry = tagger / "__init__.py"
+            if not (
+                entry.is_file()
+                and Path(tag_workflow).is_file()
+                and subprocess.run(
+                    [str(python), "-s", "-c", "import timm"],
+                    cwd=cwd,
+                    env=process_env,
+                    capture_output=True,
+                    timeout=90,
+                ).returncode
+                == 0
+            ):
+                items.append("WDTagger node / dependencies (sizes vary)")
+        if marker.is_file():
+            items.append("TeleComfy installation configuration")
+        if not workflow_file.exists():
+            items.append("TeleComfy default workflow")
+        if missing_checkpoint and values.get("COMFY_SETUP_CHECKPOINT") != checkpoint:
+            items.append("TeleComfy checkpoint fallback")
+        return SetupPlan(tuple(items), updates)
+
+    confirm(selected, confirmed)
+    for asset, target in todo:
+        if progress is not None:
+            progress("setup_progress", item=asset_label(asset))
+        install_asset(asset, target)
+    if tagger is not None:
+        if progress is not None:
+            progress("setup_progress", item="WDTagger")
+        install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
+        tag_path = Path(tag_workflow).expanduser()
+        if not tag_path.exists():
+            if values.get("COMFY_TAG_WORKFLOW"):
+                raise SetupError("The configured COMFY_TAG_WORKFLOW is missing.")
+            json_new(
+                tag_path,
+                json.loads(
+                    (root / "examples" / "image-to-text.json").read_text(
+                        encoding="utf-8"
+                    )
+                ),
+            )
+    if not workflow_file.exists():
+        json_new(workflow_file, workflow)
+    if progress is not None:
+        progress("setup_configuring")
+    write_env(config, original, updates)
+    marker.unlink(missing_ok=True)
+    print(
+        "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleComfy."
+    )
+    if tagger is not None:
+        print(
+            "Restart ComfyUI when convenient if it was running before WDTagger was installed."
+        )
+    return updates
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workspace", help="An existing ComfyUI workspace or a new installation path"
+    )
+    parser.add_argument(
+        "--backend",
+        choices=GPU_FLAGS,
+        help="Override GPU detection for a new installation",
+    )
+    parser.add_argument(
+        "--checkpoint", help="Select an installed checkpoint by its ComfyUI loader name"
+    )
+    parser.add_argument(
+        "--upscale", action="store_true", help="Prepare an optional upscaler"
+    )
+    parser.add_argument(
+        "--tagger", action="store_true", help="Prepare the optional WDTagger"
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm the advertised host installation (automation)",
+    )
+    args = parser.parse_args()
+    try:
+        with file_lock(HOST_LOCK, timeout=0):
+            setup(args)
+    except (
+        SetupError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        StopIteration,
+        subprocess.SubprocessError,
+    ) as error:
+        # Subprocess exception arguments can contain host-specific environment details.
+        message = str(error) if isinstance(error, SetupError) else type(error).__name__
+        raise SystemExit(f"Setup failed: {message}") from None
+    except (KeyboardInterrupt, EOFError):
+        raise SystemExit("Setup interrupted.") from None
+
+
+if __name__ == "__main__":
+    main()

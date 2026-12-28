@@ -1,0 +1,494 @@
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from copy import deepcopy
+from http.client import IncompleteRead
+from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import bot
+import telegram_setup
+from setup_host import SetupPlan
+
+
+class TelegramSetupTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.calls = []
+        self.groups = {}
+        self.admins = {(-101, 7), (-101, 8), (-102, 7)}
+        self.fail_progress = {}
+        self.install_begun = threading.Event()
+        self.pending = threading.Event()
+        self.addCleanup(self.pending.set)
+        self.clock = 100
+        self.route = telegram_setup.TelegramSetup(
+            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+        )
+        self.addCleanup(self.route.executor.shutdown)
+        self.addCleanup(self.pending.set)
+        self.plan = SetupPlan(("SDXL (6,938,078,334 bytes)",), {})
+        self.install_calls = []
+        self.failure = None
+        self.ready = False
+
+        for patcher in (
+            patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "7, 9"}),
+            patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
+            patch.object(
+                bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"
+            ),
+            patch.object(bot, "request_json", self.telegram),
+            patch.object(
+                bot.Bot,
+                "open_rooms",
+                lambda group: group.rooms.update(settings={"thread": 55}),
+            ),
+            patch.object(telegram_setup, "host_setup", self.setup_host),
+            patch.object(telegram_setup.time, "monotonic", lambda: self.clock),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def telegram(self, url, fields=None, **kwargs):
+        method = url.rsplit("/", 1)[-1]
+        self.calls.append((method, deepcopy(fields)))
+        if method == "getChatMember":
+            admin = (fields["chat_id"], fields["user_id"]) in self.admins
+            return {"result": {"status": "administrator" if admin else "member"}}
+        if method in self.fail_progress:
+            code = self.fail_progress.pop(method)
+            if isinstance(code, Exception):
+                raise code
+            body = {"description": "rate limited", "parameters": {"retry_after": 10}}
+            raise HTTPError(
+                url, code, "retry", {}, io.BytesIO(json.dumps(body).encode())
+            )
+        return {"result": {"message_id": 1000 + len(self.calls)}}
+
+    def setup_host(self, root, plan=None, authorize=None, progress=None):
+        if plan is None:
+            return SetupPlan((), {}) if self.ready else self.plan
+        self.install_calls.append(plan)
+        progress("setup_progress", item="SDXL")
+        self.install_begun.set()
+        if not self.pending.wait(3):
+            raise AssertionError("Installation test did not release worker")
+        if not authorize():
+            raise telegram_setup.SetupDenied
+        if self.failure:
+            raise self.failure
+        self.ready = True
+        return {}
+
+    def create_group(self, chat_id):
+        return bot.Bot("api", chat_id, None, None, SimpleQueue())
+
+    def activate(self, group, message, *, retry=False, progress_id=None):
+        try:
+            if retry:
+                group.send_start_panel(message)
+            else:
+                group.handle_message(message, "/start", start_progress_id=progress_id)
+        finally:
+            self.groups[group.chat_id] = group
+        return group.initialized
+
+    def dispatch(self, update):
+        return bot.handle_update(
+            update, self.groups, self.create_group, "api", "qa_bot", 42, self.route
+        )
+
+    def start(self, chat=-101, user=7, thread=29, **extra):
+        self.dispatch(
+            {
+                "message": {
+                    "chat": {"id": chat, "is_forum": True, "type": "supergroup"},
+                    "from": {"id": user},
+                    "message_id": 31,
+                    "message_thread_id": thread,
+                    "text": "/start@qa_bot",
+                    **extra,
+                }
+            }
+        )
+
+    def tick_after_job(self):
+        try:
+            self.route.job[2].result(timeout=3)
+        except (OSError, telegram_setup.SetupDenied):
+            pass
+        self.route.tick()
+
+    def offer(self, **kwargs):
+        self.start(**kwargs)
+        self.tick_after_job()
+        token = next(iter(self.route.offers))
+        return "host-setup:" + token
+
+    def confirm(self, data, chat=-101, user=7, panel=None, **extra):
+        self.dispatch(
+            {
+                "callback_query": {
+                    "id": "click",
+                    "from": {"id": user},
+                    "data": data,
+                    "message": {
+                        "chat": {"id": chat, "is_forum": True, "type": "supergroup"},
+                        "date": 1,
+                        "message_id": panel or self.route.panels.get(chat, 2000),
+                        **extra,
+                    },
+                }
+            }
+        )
+
+    def methods(self, method):
+        return [fields for name, fields in self.calls if name == method]
+
+    def test_non_general_install_edits_one_panel_and_only_deletes_that_panel(self):
+        data = self.offer(thread=83)
+        panel = self.route.panels[-101]
+        self.assertEqual(len(self.methods("sendMessage")), 1)
+        self.assertEqual(self.methods("sendMessage")[0]["chat_id"], -101)
+        self.assertNotIn("reply_parameters", self.methods("sendMessage")[0])
+        self.assertNotIn("message_thread_id", self.methods("sendMessage")[0])
+        self.assertIn("6,938,078,334", self.methods("editMessageText")[0]["text"])
+        self.start(user=8)
+        self.assertEqual(len(self.methods("editMessageText")), 1)
+        self.confirm(data)
+        self.assertTrue(self.install_begun.wait(1))
+        self.route.tick()
+        self.assertIn("SDXL", self.methods("editMessageText")[-1]["text"])
+        self.assertNotIn(-101, self.groups)
+        self.assertFalse(bot.group_rooms_file(-101).exists())
+        self.confirm(data)
+        self.assertIn("Installing", self.methods("answerCallbackQuery")[-1]["text"])
+        self.pending.set()
+        self.tick_after_job()
+        self.assertEqual(len(self.install_calls), 1)
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+        self.assertTrue(
+            all(x["message_id"] == panel for x in self.methods("editMessageText"))
+        )
+        self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 83)
+        self.assertEqual(
+            self.methods("sendMessage")[-1]["reply_parameters"],
+            {"message_id": 31, "allow_sending_without_reply": True},
+        )
+        self.assertEqual(set(x["chat_id"] for x in self.methods("sendMessage")), {-101})
+        self.confirm(data, panel=panel)
+        self.assertIsNone(self.route.job)
+
+    def test_confirmation_requires_both_roles_and_exact_general_panel(self):
+        for user, extra in ((8, {}), (9, {}), (7, {"sender_chat": {"id": -101}})):
+            self.start(user=user, **extra)
+            self.tick_after_job()
+            self.assertFalse(self.route.offers)
+        data = self.offer()
+        panel = self.route.panels[-101]
+        for fields in (
+            {"chat": -102, "panel": panel},
+            {"panel": panel + 1},
+            {"user": 8},
+            {"message_thread_id": 29},
+            {"date": 0},
+        ):
+            self.confirm(data, **fields)
+            self.assertIsNone(self.route.job)
+        self.admins.remove((-101, 7))
+        self.confirm(data)
+        self.assertIsNone(self.route.job)
+        self.admins.add((-101, 7))
+        self.confirm(data, message_thread_id=1)
+        self.admins.remove((-101, 7))
+        self.pending.set()
+        self.tick_after_job()
+        self.assertNotIn(-101, self.groups)
+        self.assertFalse(self.methods("deleteMessage"))
+
+    def test_failed_install_retries_and_preserves_other_group(self):
+        data = self.offer()
+        panel = self.route.panels[-101]
+        self.failure = OSError("asset download interrupted")
+        self.confirm(data)
+        self.start(chat=-102)
+        self.assertEqual(self.route.job[0].group.chat_id, -101)
+        other = self.create_group(-102)
+        other.initialized = True
+        self.groups[-102] = other
+        with patch.object(other, "handle_message") as handle:
+            self.dispatch(
+                {
+                    "message": {
+                        "chat": {"id": -102, "is_forum": True, "type": "supergroup"},
+                        "text": "ordinary prompt",
+                        "message_id": 22,
+                    }
+                }
+            )
+            handle.assert_called_once()
+        self.pending.set()
+        self.tick_after_job()
+        self.assertNotIn(-101, self.groups)
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
+        self.failure = None
+        self.confirm(self.offer())
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertIs(self.groups[-102], other)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+
+    def test_telegram_429_defers_progress_delete_after_success(self):
+        data = self.offer()
+        panel = self.route.panels[-101]
+        self.fail_progress["editMessageText"] = 429
+        self.confirm(data)
+        self.pending.set()
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertFalse(self.methods("deleteMessage"))
+        self.clock += 9
+        self.route.tick()
+        self.assertFalse(self.methods("deleteMessage"))
+        self.clock += 1
+        self.route.tick()
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+
+    def test_existing_ready_host_activates_without_install_access(self):
+        self.ready = True
+        self.start(user=10)
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertFalse(self.route.offers)
+        self.assertFalse(self.install_calls)
+
+    def test_language_reply_429_retries_in_original_topic_without_reopening_rooms(self):
+        self.ready = True
+        self.start(thread=83)
+        panel = self.route.panels[-101]
+        self.fail_progress["sendMessage"] = 429
+        with patch.object(bot.Bot, "open_rooms", autospec=True) as open_rooms:
+            open_rooms.side_effect = lambda group: group.rooms.update(
+                settings={"thread": 55}
+            )
+            self.tick_after_job()
+            self.assertTrue(self.groups[-101].initialized)
+            self.assertTrue(self.create_group(-101).start_panel_pending)
+            self.assertFalse(self.methods("deleteMessage"))
+            self.assertIn(-101, self.route.activations)
+            self.clock += 9
+            self.route.tick()
+            self.assertFalse(self.methods("deleteMessage"))
+            self.clock += 1
+            self.route.tick()
+            open_rooms.assert_called_once()
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.install_calls)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 83)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+
+    def test_permanent_language_reply_failure_recovers_from_start_after_restart(self):
+        self.ready = True
+        self.start()
+        self.fail_progress["sendMessage"] = 403
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+        self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
+        self.assertFalse(self.methods("deleteMessage"))
+        panel = self.route.panels[-101]
+        self.groups[-101] = self.create_group(-101)
+        self.route = telegram_setup.TelegramSetup(
+            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+        )
+        self.addCleanup(self.route.executor.shutdown)
+        with patch.object(bot, "comfy_configured", return_value=True):
+            self.start(thread=84)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 84)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+        self.assertIsNone(self.create_group(-101).start_progress_id)
+        self.assertFalse(self.install_calls)
+
+    def test_language_reply_timeout_leaves_bot_and_other_group_operable(self):
+        self.ready = True
+        self.start(thread=83)
+        panel = self.route.panels[-101]
+        self.fail_progress["sendMessage"] = TimeoutError("connection interrupted")
+        self.tick_after_job()
+        self.assertTrue(self.create_group(-101).start_panel_pending)
+        self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
+        self.assertFalse(self.methods("deleteMessage"))
+
+        self.start(chat=-102)
+        self.tick_after_job()
+        self.assertTrue(self.groups[-102].initialized)
+        self.assertTrue(self.create_group(-101).start_panel_pending)
+
+        with patch.object(bot, "comfy_configured", return_value=True):
+            self.fail_progress["sendMessage"] = IncompleteRead(b"partial")
+            self.start(thread=84)
+            self.assertTrue(self.create_group(-101).start_panel_pending)
+            self.start(thread=84)
+        self.assertFalse(self.create_group(-101).start_panel_pending)
+        self.assertEqual(
+            self.methods("deleteMessage")[-1], {"chat_id": -101, "message_id": panel}
+        )
+        self.assertFalse(self.install_calls)
+
+    def test_restarts_after_language_delivery_and_cleans_only_recorded_progress(self):
+        self.ready = True
+        self.start()
+        panel = self.route.panels[-101]
+        self.fail_progress["deleteMessage"] = 429
+        self.tick_after_job()
+        group = self.create_group(-101)
+        self.assertFalse(group.start_panel_pending)
+        self.assertEqual(group.start_progress_id, panel)
+        self.calls.clear()
+        self.route = telegram_setup.TelegramSetup(
+            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+        )
+        self.addCleanup(self.route.executor.shutdown)
+        self.route.restore_completed_progress(self.create_group(-102))
+        self.route.restore_completed_progress(group)
+        self.assertEqual(
+            self.calls, [("deleteMessage", {"chat_id": -101, "message_id": panel})]
+        )
+        self.assertIsNone(self.create_group(-101).start_progress_id)
+
+    def test_worker_failure_categories_do_not_expose_host_details(self):
+        from setup_host import CHECKPOINT, AssetVerificationError, install_asset
+        from urllib.error import URLError
+
+        self.pending.set()
+        target = self.root / "model.safetensors"
+        stream = io.BytesIO(b"payload")
+        with (
+            patch("setup_host.urlopen", return_value=stream),
+            patch.object(
+                stream,
+                "read",
+                side_effect=[b"partial", ConnectionResetError("/secret/download")],
+            ),
+        ):
+            with self.assertRaises(ConnectionResetError) as interrupted:
+                install_asset(CHECKPOINT, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob(".telecomfy-*")))
+        for error, expected in (
+            (interrupted.exception, "download was interrupted"),
+            (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
+            (AssetVerificationError("/secret/model"), "failed verification"),
+            (URLError("/secret/downloader"), "download was interrupted"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.failure = error
+                self.confirm(self.offer())
+                try:
+                    self.route.job[2].result(timeout=3)
+                except (OSError, AssetVerificationError):
+                    pass
+                self.route.tick()
+                text = self.methods("editMessageText")[-1]["text"]
+                self.assertIn(expected, text)
+                self.assertIn("/start", text)
+                self.assertNotIn("/secret", text)
+                self.assertFalse(self.methods("deleteMessage"))
+
+
+class HostSetupLockTest(unittest.TestCase):
+    def test_shared_host_lock_and_changed_plan_prevent_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installed = SetupPlan((), {})
+            offered = SetupPlan(("SDXL",), {})
+            with (
+                patch.object(telegram_setup, "HOST_LOCK", root / "lock"),
+                patch.object(telegram_setup, "setup", return_value=installed) as setup,
+            ):
+
+                def check_under_lock():
+                    with self.assertRaises(TimeoutError):
+                        telegram_setup.host_setup(root / "other-telecomfy")
+
+                with (
+                    telegram_setup.file_lock(root / "lock"),
+                    bot.ThreadPoolExecutor(1) as writer,
+                ):
+                    writer.submit(check_under_lock).result(timeout=3)
+                setup.assert_not_called()
+
+                with self.assertRaises(telegram_setup.SetupError):
+                    telegram_setup.host_setup(root, offered, lambda: True)
+                self.assertEqual(setup.call_count, 1)
+                self.assertTrue(setup.call_args.kwargs["preview"])
+
+
+class TelegramPollingRecoveryTest(unittest.TestCase):
+    def test_login_and_polling_recover_from_truncated_telegram_response(self):
+        phases = {
+            "getMe": {"id": 42, "username": "qa_bot"},
+            "getWebhookInfo": {"url": ""},
+            "getUpdates": [],
+        }
+
+        for failed_phase in phases:
+            with self.subTest(phase=failed_phase), tempfile.TemporaryDirectory() as tmp:
+                stop = None
+                attempts = []
+
+                def register_signal(signum, handler):
+                    nonlocal stop
+                    stop = handler
+
+                def urlopen(request, timeout):
+                    method = request.full_url.rsplit("/", 1)[-1]
+                    attempts.append(method)
+                    if method == failed_phase and attempts.count(method) == 1:
+                        stream = io.BytesIO()
+                        stream.read = lambda *args: self.raise_incomplete_read()
+                        return stream
+                    if method == "getUpdates":
+                        stop()
+                    return io.BytesIO(json.dumps({"result": phases[method]}).encode())
+
+                with (
+                    patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "isolated-test"}),
+                    patch.object(bot, "DIRECTORY", Path(tmp)),
+                    patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+                    patch.object(bot, "comfy_configured", return_value=False),
+                    patch.object(bot.signal, "signal", register_signal),
+                    patch.object(bot, "urlopen", urlopen),
+                    patch.object(bot.threading, "Thread"),
+                    patch.object(bot.time, "sleep") as sleep,
+                    self.assertLogs(level="INFO"),
+                ):
+                    bot.main()
+                self.assertEqual(attempts.count(failed_phase), 2)
+                self.assertEqual(attempts[-1], "getUpdates")
+                sleep.assert_called_once_with(5)
+
+    @staticmethod
+    def raise_incomplete_read():
+        raise IncompleteRead(b"partial Telegram response")

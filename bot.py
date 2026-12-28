@@ -40,6 +40,7 @@ from comfy_launch import (
     select_launch,
     workspace_path,
 )
+from telegram_setup import TelegramSetup
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -48,6 +49,12 @@ from topic_sessions import (
     telegram_error,
 )
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+from workflow_defaults import (
+    CHECKPOINT_PLACEHOLDER,
+    UPSCALER_PLACEHOLDER,
+    omit_example_hires,
+    upscale_loaders,
+)
 from tune_graph import (
     FIELDS as TUNE_FIELDS,
     MissingSelectedImage,
@@ -59,9 +66,15 @@ from tune_graph import (
 
 DIRECTORY = Path(__file__).resolve().parent
 load_dotenv(DIRECTORY / ".env")
-COMFY_DIR = workspace_path(
-    Path(os.environ.get("COMFYUI_DIR", ".")).expanduser().resolve()
-)
+
+
+def comfy_workspace(configured):
+    if not configured or configured == "/path/to/ComfyUI":
+        return DIRECTORY / "ComfyUI"
+    return workspace_path(Path(configured).expanduser().resolve())
+
+
+COMFY_DIR = comfy_workspace(os.environ.get("COMFYUI_DIR"))
 WORKFLOW = Path(
     os.environ.get("COMFY_WORKFLOW") or DIRECTORY / "workflow.local.json"
 ).expanduser()
@@ -72,8 +85,16 @@ TAG_WORKFLOW = (
 )
 ROOMS_FILE = DIRECTORY / "rooms.json"
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
-OUTPUT = COMFY_DIR / "output"
-INPUT = COMFY_DIR / "input"
+OUTPUT = (
+    Path(os.environ.get("COMFY_OUTPUT_DIR") or COMFY_DIR / "output")
+    .expanduser()
+    .resolve()
+)
+INPUT = (
+    Path(os.environ.get("COMFY_INPUT_DIR") or COMFY_DIR / "input")
+    .expanduser()
+    .resolve()
+)
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
 COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
 if not COMFY_CLI.is_file():
@@ -103,6 +124,7 @@ WIDGETS = {
     ],
     "EmptyLatentImage": ["width", "height", "batch_size"],
     "ImageScale": ["upscale_method", "width", "height", "crop"],
+    "UpscaleModelLoader": ["model_name"],
     "ComfySwitchNode": ["switch"],
 }
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
@@ -161,6 +183,9 @@ SCALES = ["1", "1.5", "2", "3", "4"]
 # 高清重繪：放大後用低強度重畫補細節，再用放大模型輸出成重繪尺寸的 2 倍
 HIRES_SCALE, HIRES_DENOISE = 1.5, 0.4
 HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
+SETUP_UPSCALER = os.environ.get("COMFY_SETUP_UPSCALER")
+SETUP_CHECKPOINT = os.environ.get("COMFY_SETUP_CHECKPOINT")
+SETUP_MISSING_CHECKPOINT = os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT")
 # IDs used by workflows with a direct high-resolution pass.
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
@@ -175,6 +200,84 @@ TUNE_PROMPT_FIELDS = ("positive", "negative")
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
 TUNE_PAGED_FIELDS = (*TUNE_PROMPT_FIELDS, *TUNE_OPTION_FIELDS)
 TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
+
+
+def comfy_configured():
+    return (
+        COMFY_CLI
+        and (COMFY_DIR / "main.py").is_file()
+        and WORKFLOW.is_file()
+        and (TAG_WORKFLOW is None or TAG_WORKFLOW.is_file())
+    )
+
+
+def apply_setup_config(values, idle):
+    global COMFY_DIR, COMFY_ARGS, INPUT, OUTPUT, CHECKPOINTS
+    global TAG_WORKFLOW, SETUP_CHECKPOINT, SETUP_MISSING_CHECKPOINT, SETUP_UPSCALER
+
+    workspace = comfy_workspace(str(values["COMFYUI_DIR"]))
+    tag = values["COMFY_TAG_WORKFLOW"]
+    tag_workflow = Path(tag).expanduser() if tag else None
+    inputs = (
+        Path(
+            values.get("COMFY_INPUT_DIR")
+            or os.environ.get("COMFY_INPUT_DIR")
+            or workspace / "input"
+        )
+        .expanduser()
+        .resolve()
+    )
+    outputs = (
+        Path(
+            values.get("COMFY_OUTPUT_DIR")
+            or os.environ.get("COMFY_OUTPUT_DIR")
+            or workspace / "output"
+        )
+        .expanduser()
+        .resolve()
+    )
+    args = (
+        parse_launch_args(values["COMFY_LAUNCH_ARGS"])
+        if "COMFY_LAUNCH_ARGS" in values
+        else COMFY_ARGS
+    )
+    current = (
+        COMFY_DIR,
+        TAG_WORKFLOW,
+        INPUT,
+        OUTPUT,
+        COMFY_ARGS,
+        SETUP_CHECKPOINT,
+        SETUP_MISSING_CHECKPOINT,
+        SETUP_UPSCALER,
+    )
+    updated = (
+        workspace,
+        tag_workflow,
+        inputs,
+        outputs,
+        args,
+        values["COMFY_SETUP_CHECKPOINT"],
+        values["COMFY_SETUP_MISSING_CHECKPOINT"],
+        values["COMFY_SETUP_UPSCALER"],
+    )
+    if updated != current and idle.pending():
+        return False
+    (
+        COMFY_DIR,
+        TAG_WORKFLOW,
+        INPUT,
+        OUTPUT,
+        COMFY_ARGS,
+        SETUP_CHECKPOINT,
+        SETUP_MISSING_CHECKPOINT,
+        SETUP_UPSCALER,
+    ) = updated
+    CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
+    os.environ.update(
+        {key: str(value) for key, value in values.items() if value is not None}
+    )
+    return True
 
 
 def load_workflow(path=None):
@@ -835,6 +938,13 @@ def add_hires(graph, path):
     else:
         selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
+        if HIRES_MODEL or SETUP_UPSCALER:
+            for loader in upscale_loaders(graph):
+                if (
+                    HIRES_MODEL
+                    or loader["inputs"]["model_name"] == UPSCALER_PLACEHOLDER
+                ):
+                    loader["inputs"]["model_name"] = HIRES_MODEL or SETUP_UPSCALER
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
         if selected is not None:
             graph["102"]["inputs"]["image"] = selected
@@ -856,7 +966,7 @@ def add_hires(graph, path):
         graph[key] = {"class_type": name, "inputs": inputs}
         return [key, 0]
 
-    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL)
+    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL or SETUP_UPSCALER)
     image = add(
         "102",
         "ImageUpscaleWithModel",
@@ -943,7 +1053,9 @@ def send_photo(api, reply, path, tr, output_ref=None):
                 button(tr("again4"), f"again4:{name}"),
             ]
         )
-        if (HIRES_MODEL or str(HIRES_SWITCH) in graph) and not is_hires(graph):
+        if (
+            HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph
+        ) and not is_hires(graph):
             files.append(button(tr("hires"), f"hires:{name}"))
     keyboard.append([*files, button(tr("original"), f"original:{name}")])
     tune_data = "tune:" + ":".join(map(str, output_ref or ()))
@@ -1117,13 +1229,34 @@ def button(text, data, selected=False):
     return {"text": f"✅ {text}" if selected else text, "callback_data": data}
 
 
+def online_checkpoints():
+    try:
+        info = request_json(
+            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/CheckpointLoaderSimple",
+            timeout=5,
+        )
+        names = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
+        if not isinstance(names, list) or not all(
+            isinstance(name, str) for name in names
+        ):
+            return None
+        return names
+    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 def checkpoints():
     """代號：模型檔名。按鈕資料上限 64 bytes，檔名可能太長，所以用代號。"""
-    names = sorted(
-        str(path.relative_to(CHECKPOINTS))
-        for path in CHECKPOINTS.rglob("*")
-        if path.suffix in (".safetensors", ".ckpt") and not path.name.startswith(".")
-    )
+    names = online_checkpoints()
+    if names is None:
+        names = sorted(
+            str(path.relative_to(CHECKPOINTS))
+            for path in CHECKPOINTS.rglob("*")
+            if path.suffix in (".safetensors", ".ckpt")
+            and not path.name.startswith(".")
+        )
+        if SETUP_CHECKPOINT and SETUP_CHECKPOINT not in names:
+            names.append(SETUP_CHECKPOINT)
     return {f"{crc32(name.encode()):08x}": name for name in names}
 
 
@@ -2212,6 +2345,9 @@ class Bot:
         self.initialized = saved.get(
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
+        self.start_panel_pending = saved.get("start_panel_pending", False)
+        progress_id = saved.get("start_progress_id")
+        self.start_progress_id = progress_id if positive_id(progress_id) else None
         self.language = saved.get("language", DEFAULT_LANGUAGE)
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
@@ -2255,6 +2391,8 @@ class Bot:
         generation_settings=None,
         topic_settings=None,
         initialized=None,
+        start_panel_pending=None,
+        start_progress_id=...,
     ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
@@ -2268,6 +2406,10 @@ class Bot:
             topic_settings = self.topic_settings
         if initialized is None:
             initialized = self.initialized
+        if start_panel_pending is None:
+            start_panel_pending = self.start_panel_pending
+        if start_progress_id is ...:
+            start_progress_id = self.start_progress_id
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -2281,6 +2423,8 @@ class Bot:
                     "topic_settings": topic_settings,
                     "language": self.language,
                     "initialized": initialized,
+                    "start_panel_pending": start_panel_pending,
+                    "start_progress_id": start_progress_id,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2288,6 +2432,16 @@ class Bot:
             encoding="utf-8",
         )
         temporary.replace(self.rooms_file)
+
+    def save_start_progress(self, message_id):
+        try:
+            self.save_rooms(start_progress_id=message_id)
+        except OSError as error:
+            logging.warning(
+                "Could not save start progress record (%s)", type(error).__name__
+            )
+        else:
+            self.start_progress_id = message_id
 
     def open_rooms(self):
         for name, show in (
@@ -2416,7 +2570,7 @@ class Bot:
 
     # settings 房間
 
-    def initialize_generation_settings(self, *, activate=False):
+    def initialize_generation_settings(self, *, activate=False, start_progress_id=None):
         settings = self.generation_settings.copy()
         negative = self.default_negative
         try:
@@ -2458,6 +2612,8 @@ class Bot:
                 generation_settings=settings,
                 default_negative=negative,
                 initialized=True if activate else None,
+                start_panel_pending=True if activate else None,
+                start_progress_id=start_progress_id if activate else ...,
             )
         except (
             OSError,
@@ -2477,6 +2633,8 @@ class Bot:
         self.default_negative = negative
         if activate:
             self.initialized = True
+            self.start_panel_pending = True
+            self.start_progress_id = start_progress_id
         return True
 
     def topic_overrides(self, thread_id):
@@ -2517,6 +2675,26 @@ class Bot:
         for widget, node_type in GENERATION_WIDGETS.items():
             if widget in settings:
                 set_widget(find_node(workflow, node_type), widget, settings[widget])
+        if SETUP_CHECKPOINT:
+            checkpoint = find_node(workflow, "CheckpointLoaderSimple")
+            selected = get_widget(checkpoint, "ckpt_name")
+            if selected == CHECKPOINT_PLACEHOLDER or (
+                SETUP_MISSING_CHECKPOINT and selected == SETUP_MISSING_CHECKPOINT
+            ):
+                set_widget(checkpoint, "ckpt_name", SETUP_CHECKPOINT)
+        upscalers = upscale_loaders(workflow)
+        if HIRES_MODEL or SETUP_UPSCALER:
+            for upscaler in upscalers:
+                if (
+                    HIRES_MODEL
+                    or get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
+                ):
+                    set_widget(upscaler, "model_name", HIRES_MODEL or SETUP_UPSCALER)
+        elif SETUP_CHECKPOINT and any(
+            get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
+            for upscaler in upscalers
+        ):
+            omit_example_hires(workflow)
         if "size" in settings:
             width, height, output_width, output_height = settings["size"]
             latent = find_node(workflow, "EmptyLatentImage")
@@ -3477,7 +3655,7 @@ class Bot:
         else:
             graph, verified, tuned = load_graph_with_base(path)
             if action == "hires":
-                if HIRES_MODEL or str(HIRES_SWITCH) in graph:
+                if HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph:
                     negatives = (
                         {
                             verified.get(graph[key]["inputs"]["negative"][0])
@@ -3577,7 +3755,36 @@ class Bot:
             else None
         )
 
-    def handle_message(self, message, command):
+    def send_start_panel(self, message):
+        heading, keyboard = self.language_view()
+        if not message.get("sender_chat") and self.is_admin(
+            message.get("from", {}).get("id")
+        ):
+            keyboard.append([self.launch_entry()])
+        sent = request_json(
+            f"{self.api}/sendMessage",
+            {
+                **target(message),
+                "reply_parameters": {
+                    "message_id": message["message_id"],
+                    "allow_sending_without_reply": True,
+                },
+                "text": heading,
+                "reply_markup": {"inline_keyboard": keyboard},
+            },
+        )["result"]
+        if self.room_of(message) == SETTINGS:
+            self.remember(sent["message_id"])
+        try:
+            self.save_rooms(start_panel_pending=False)
+        except OSError as error:
+            logging.warning(
+                "Could not save start panel delivery (%s)", type(error).__name__
+            )
+        else:
+            self.start_panel_pending = False
+
+    def handle_message(self, message, command, *, start_progress_id=None):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
         thread_id = message.get("message_thread_id")
@@ -3598,6 +3805,9 @@ class Bot:
         if text and self.tuning.handle_input(message, text, reply):
             return
         if command == "/start" and self.initialized:
+            if self.start_panel_pending:
+                self.send_start_panel(message)
+                return
             fields = {"text": self.tr("already_started")}
             if not message.get("sender_chat") and self.is_admin(user_id):
                 fields["reply_markup"] = {"inline_keyboard": [[self.launch_entry()]]}
@@ -3677,19 +3887,16 @@ class Bot:
                         )
                         return
                 if command == "/start":
-                    if not self.initialize_generation_settings(activate=True):
+                    if not self.initialize_generation_settings(
+                        activate=True, start_progress_id=start_progress_id
+                    ):
                         request_json(
                             f"{self.api}/sendMessage",
                             {**reply, "text": self.tr("settings_save_failed")},
                         )
                         return
-                    heading, keyboard = self.language_view()
-                    if not message.get("sender_chat") and self.is_admin(user_id):
-                        keyboard.append([self.launch_entry()])
-                    fields = {
-                        "text": heading,
-                        "reply_markup": {"inline_keyboard": keyboard},
-                    }
+                    self.send_start_panel(message)
+                    return
                 elif command == "/settings":
                     if self.asking is not None and self.asking[1] == user_id:
                         self.asking = None
@@ -4017,7 +4224,9 @@ class PrivatePromptSettings:
         return True
 
 
-def handle_update(update, groups, create_group, api, username, bot_id=None):
+def handle_update(
+    update, groups, create_group, api, username, bot_id=None, host_setup=None
+):
     if "message" in update:
         message = update["message"]
         chat = message["chat"]
@@ -4071,6 +4280,25 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
                 else:
                     group.tuning.handle_input(message, text, reply, session)
             return False
+        if (
+            host_setup is not None
+            and command == "/start"
+            and (
+                not group.initialized
+                or group.start_panel_pending
+                or not comfy_configured()
+            )
+        ):
+            host_setup.begin(
+                group,
+                message,
+                {
+                    **target(message),
+                    "reply_parameters": {"message_id": message["message_id"]},
+                },
+                resume=group.start_panel_pending and comfy_configured(),
+            )
+            return False
         if thread_id in group.chat_only_topics:
             reply = {
                 **target(message),
@@ -4099,6 +4327,9 @@ def handle_update(update, groups, create_group, api, username, bot_id=None):
         return True
     elif "callback_query" in update:
         query = update["callback_query"]
+        if host_setup is not None and query.get("data", "").startswith("host-setup:"):
+            host_setup.confirm(query)
+            return False
         message = query.get("message")
         if message and message["chat"].get("is_forum"):
             group = groups.get(message["chat"]["id"])
@@ -4125,6 +4356,8 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
+    if not COMFY_CLI:
+        raise SystemExit("Install comfy-cli in the active Python environment.")
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
@@ -4132,16 +4365,6 @@ def main():
         raise SystemExit(
             "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
         ) from None
-    if not os.environ.get("COMFYUI_DIR") or not (COMFY_DIR / "main.py").is_file():
-        raise SystemExit("Set COMFYUI_DIR in .env to your ComfyUI checkout.")
-    if not COMFY_CLI:
-        raise SystemExit("Install comfy-cli in the active Python environment.")
-    if not WORKFLOW.is_file():
-        if os.environ.get("COMFY_WORKFLOW"):
-            raise SystemExit("COMFY_WORKFLOW does not point to an existing workflow.")
-        shutil.copyfile(DIRECTORY / "examples" / "text-to-image-hires.json", WORKFLOW)
-    if TAG_WORKFLOW is not None and not TAG_WORKFLOW.is_file():
-        raise SystemExit("COMFY_TAG_WORKFLOW does not point to an existing workflow.")
     api = f"https://api.telegram.org/bot{token}"
     renderer = ThreadPoolExecutor(1)
     command_updates = SimpleQueue()
@@ -4161,8 +4384,24 @@ def main():
     for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
         chat_id = int(path.stem.removeprefix("rooms."))
         group = groups[chat_id] = create_group(chat_id)
-        if group.initialized:
+        if group.initialized and comfy_configured():
             group.initialize_generation_settings()
+
+    def activate(group, message, *, retry=False, progress_id=None):
+        group = groups.get(group.chat_id, group)
+        try:
+            if retry:
+                group.send_start_panel(message)
+            else:
+                group.handle_message(message, "/start", start_progress_id=progress_id)
+        finally:
+            if group.rooms:
+                groups[group.chat_id] = group
+        return group.initialized
+
+    host_setup = TelegramSetup(
+        api, request_json, activate, apply_setup_config, DIRECTORY, idle
+    )
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
     online = False
@@ -4173,6 +4412,7 @@ def main():
             logging.info("Shutting down with %s jobs remaining", idle.pending())
             command_updates.put(None)
             renderer.shutdown(wait=True)
+            host_setup.executor.shutdown(wait=True)
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
                 request_json(
                     f"{api}/getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -4184,8 +4424,11 @@ def main():
                 for group in groups.values():
                     group.topic_sessions.tick()
                     group.tuning.prune()
-            idle.check()
             if online:
+                host_setup.tick()
+            if comfy_configured():
+                idle.check()
+            if online and comfy_configured():
                 for group in groups.values():
                     group.tuning.pump()
                     try:
@@ -4194,7 +4437,7 @@ def main():
                         logging.warning(
                             "Could not refresh group status (%s)", type(error).__name__
                         )
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, HTTPException, RuntimeError, ValueError) as error:
             logging.error("Could not check ComfyUI or update status: %s", error)
         try:
             if not online:
@@ -4205,6 +4448,7 @@ def main():
                 command_updates.put(("deleteMyCommands", {}))
                 for group in groups.values():
                     group.refresh_commands()
+                    host_setup.restore_completed_progress(group)
                 threading.Thread(
                     target=run_command_updates,
                     args=(api, command_updates, stopping),
@@ -4225,7 +4469,16 @@ def main():
                 f"{api}/getUpdates",
                 {
                     "offset": offset,
-                    "timeout": min(25, poll_timeout),
+                    "timeout": min(
+                        (
+                            2
+                            if host_setup.job
+                            or host_setup.progress
+                            or host_setup.activations
+                            else 25
+                        ),
+                        poll_timeout,
+                    ),
                     "allowed_updates": ["message", "callback_query"],
                 },
                 timeout=35,
@@ -4238,7 +4491,7 @@ def main():
             logging.warning("Telegram returned HTTP %s. Retrying shortly.", error.code)
             time.sleep(5)
             continue
-        except (OSError, ValueError) as error:
+        except (OSError, HTTPException, ValueError) as error:
             logging.warning(
                 "Could not reach Telegram (%s). Retrying shortly.", type(error).__name__
             )
@@ -4253,11 +4506,19 @@ def main():
                     api,
                     profile["username"],
                     profile["id"],
+                    host_setup,
                 ):
                     idle.extend()
             except HTTPError as error:
                 logging.error("Could not reply on Telegram (HTTP %s)", error.code)
-            except (KeyError, IndexError, OSError, TypeError, ValueError) as error:
+            except (
+                KeyError,
+                IndexError,
+                OSError,
+                HTTPException,
+                TypeError,
+                ValueError,
+            ) as error:
                 logging.error(
                     "Could not handle Telegram update (%s)", type(error).__name__
                 )

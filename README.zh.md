@@ -10,7 +10,7 @@
 
 ## 快速開始
 
-準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、相容的生圖模型和放大模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
+請安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)，並透過 [BotFather](https://t.me/BotFather) 取得 Bot token。主機設定可沿用既有 ComfyUI，或在新工作區安裝固定版本。
 
 ### 存取權限與本機 GPU 使用
 
@@ -25,17 +25,14 @@
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
-cp .env.example .env
+uv run --locked --no-dev bot.py
 ```
 
-在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）和 `TELEGRAM_BOT_TOKEN`（Bot token）。
+啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。若允許在 Telegram 執行安裝，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。名單中的使用者也必須是發起群組的管理員。
 
-```sh
-python bot.py
-```
+在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，由獲授權的管理員在 Telegram 核對套件與下載大小後在 General 確認。安裝在背景執行，Bot 在 General 更新同一則進度，啟用後刪除。失敗時可再送出 `/start`。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 
-在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。在 General 傳送 `/start@YourBotUsername` 並選擇語言。用 `/settings` 選擇已安裝的模型，再建立一個群組話題並傳送提示詞。
+內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。若要選配放大或 WDTagger，請在啟動 Bot 前於主機分別設定 `COMFY_SETUP_WITH_UPSCALE=1` 或 `COMFY_SETUP_WITH_TAGGER=1`。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，可在主機將 `COMFY_SETUP_BACKEND` 設為適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
@@ -53,7 +50,7 @@ python bot.py
 
 各群組的 `negative` 話題可設定一般生圖、再生和高清重繪的預設負向提示詞。群組初次設定時採用工作流當時的預設，傳送 `-` 可將群組預設清空。在私訊設定的強制負向提示詞會放在本次生效的負向詞之前。
 
-首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。
+主機設定會選好 checkpoint 並建立 `workflow.local.json`，基礎工作流足以產出第一張圖。首次設定時選配放大模型，也會保留範例的直出高清分支。手動安裝可從[範例工作流](examples/text-to-image-hires.json)開始，自行設定模型名稱。
 
 透過 `COMFY_WORKFLOW` 可指定其他可編輯的 ComfyUI 工作流 JSON。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。工作流提供群組初始設定，在 Telegram 調整的設定各自存於所屬群組。再生及高清重繪沿用原圖的生圖參數，並套用請求群組目前的負向預設及強制詞。
 

@@ -10,7 +10,7 @@ Run your local ComfyUI image workflow from Telegram. Send a prompt in a topic, f
 
 ## Quick start
 
-You need a working [ComfyUI](https://github.com/Comfy-Org/ComfyUI) checkout, a compatible checkpoint and upscale model, [uv](https://docs.astral.sh/uv/getting-started/installation/), and a bot token from [BotFather](https://t.me/BotFather). These commands use a macOS or Linux shell. Activate the Python environment you use for ComfyUI first.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create a bot token in [BotFather](https://t.me/BotFather). Host setup can reuse an existing ComfyUI installation or install a pinned version into a new workspace.
 
 ### Access and local GPU use
 
@@ -25,17 +25,14 @@ Follow applicable laws when deploying the bot and when generating or sharing ima
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
-cp .env.example .env
+uv run --locked --no-dev bot.py
 ```
 
-In `.env`, set `COMFYUI_DIR` to the absolute path to your ComfyUI checkout and `TELEGRAM_BOT_TOKEN` to your bot token.
+Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. To allow installation from Telegram, set `TELECOMFY_SETUP_ADMINS` to a comma-separated list of numeric Telegram user IDs on the host. Each listed user also needs administrator access in the requesting group.
 
-```sh
-python bot.py
-```
+Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, an authorized administrator can review the packages and download sizes and confirm background installation in General. The bot updates that progress message in place and removes it after activation. On failure, send `/start` again. Pick a language after activation, then create a topic and send a prompt.
 
-Enable Topics in your group and add the bot as an admin with permission to manage topics. In General, send `/start@YourBotUsername` and pick a language. Use `/settings` to select your installed checkpoint. Create a topic in the group and send a prompt there.
+The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. Set `COMFY_SETUP_WITH_UPSCALE=1` or `COMFY_SETUP_WITH_TAGGER=1` on the host before starting the bot to include those optional components. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, set `COMFY_SETUP_BACKEND` to `mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
@@ -53,7 +50,7 @@ Group owners and administrators can send `/start` in a private chat with the bot
 
 Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. The forced negative prompt configured in the private chat comes before the effective negative prompt.
 
-On first run, TeleComfy copies the [example workflow](examples/text-to-image-hires.json) to `workflow.local.json`. Open the local copy in ComfyUI, select an installed checkpoint and upscale model, and save it before generating. Toggle **Direct High-Resolution Redraw** to run the extra pass. The example starts at 1024 × 1024 with the extra pass off.
+Host setup prepares `workflow.local.json` with the selected checkpoint. The first image can be generated with the base workflow. Selecting an upscaler during initial setup also includes the example's optional high-resolution pass. For a manual setup, start with the [example workflow](examples/text-to-image-hires.json) and configure the model names.
 
 Set `COMFY_WORKFLOW` to use a different editable workflow JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
 

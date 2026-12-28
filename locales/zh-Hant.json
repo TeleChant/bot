@@ -183,5 +183,19 @@
   "tune_hint_steps": "請回覆 1 到 150 的 Steps。",
   "tune_hint_cfg": "請回覆 0 到 30 的 CFG。",
   "tune_hint_seed": "請回覆 0 到 18446744073709551615 的整數 Seed。",
-  "tune_hint_size": "請回覆寬 × 高。兩邊均須是 64 到 4096 之間的 8 的倍數。"
+  "tune_hint_size": "請回覆寬 × 高。兩邊均須是 64 到 4096 之間的 8 的倍數。",
+  "setup_checking": "正在檢查主機的 ComfyUI 與首圖所需項目。",
+  "setup_busy": "主機正在檢查或安裝中，請稍後再送出 /start。",
+  "setup_denied": "安裝需要主機授權，且操作者必須是此群組的管理員。",
+  "setup_offer": "主機需準備下列項目（有下載項目時列出大小）：\n{items}",
+  "setup_confirm": "在主機安裝",
+  "setup_installing": "正在背景安裝已確認的 ComfyUI 套件與模型。",
+  "setup_progress": "正在準備 {item}…",
+  "setup_configuring": "正在儲存首圖設定…",
+  "setup_failed": "主機設定未能完成。請重新送出 /start。若問題持續，請主機管理者查看安裝日誌。",
+  "setup_failed_busy": "主機正由另一個程序安裝，請稍後重新送出 /start。",
+  "setup_failed_asset": "模型或資產不完整，或未通過完整性驗證。請送出 /start 重試。",
+  "setup_failed_download": "下載中斷或來源暫時無法連線。請送出 /start 重試。",
+  "setup_activation_wait": "群組已啟用。Telegram 暫緩語言選單，Bot 會重送。",
+  "setup_activation_reply_failed": "群組已啟用。請送出 /start 重新開啟語言選單。"
 }
