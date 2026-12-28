@@ -2346,6 +2346,8 @@ class Bot:
             "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
         )
         self.start_panel_pending = saved.get("start_panel_pending", False)
+        progress_id = saved.get("start_progress_id")
+        self.start_progress_id = progress_id if positive_id(progress_id) else None
         self.language = saved.get("language", DEFAULT_LANGUAGE)
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
@@ -2390,6 +2392,7 @@ class Bot:
         topic_settings=None,
         initialized=None,
         start_panel_pending=None,
+        start_progress_id=...,
     ):
         if chat_only_topics is None:
             chat_only_topics = self.chat_only_topics
@@ -2405,6 +2408,8 @@ class Bot:
             initialized = self.initialized
         if start_panel_pending is None:
             start_panel_pending = self.start_panel_pending
+        if start_progress_id is ...:
+            start_progress_id = self.start_progress_id
         temporary = self.rooms_file.with_suffix(".tmp")
         temporary.write_text(
             json.dumps(
@@ -2419,6 +2424,7 @@ class Bot:
                     "language": self.language,
                     "initialized": initialized,
                     "start_panel_pending": start_panel_pending,
+                    "start_progress_id": start_progress_id,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2426,6 +2432,16 @@ class Bot:
             encoding="utf-8",
         )
         temporary.replace(self.rooms_file)
+
+    def save_start_progress(self, message_id):
+        try:
+            self.save_rooms(start_progress_id=message_id)
+        except OSError as error:
+            logging.warning(
+                "Could not save start progress record (%s)", type(error).__name__
+            )
+        else:
+            self.start_progress_id = message_id
 
     def open_rooms(self):
         for name, show in (
@@ -2554,7 +2570,7 @@ class Bot:
 
     # settings 房間
 
-    def initialize_generation_settings(self, *, activate=False):
+    def initialize_generation_settings(self, *, activate=False, start_progress_id=None):
         settings = self.generation_settings.copy()
         negative = self.default_negative
         try:
@@ -2597,6 +2613,7 @@ class Bot:
                 default_negative=negative,
                 initialized=True if activate else None,
                 start_panel_pending=True if activate else None,
+                start_progress_id=start_progress_id if activate else ...,
             )
         except (
             OSError,
@@ -2617,6 +2634,7 @@ class Bot:
         if activate:
             self.initialized = True
             self.start_panel_pending = True
+            self.start_progress_id = start_progress_id
         return True
 
     def topic_overrides(self, thread_id):
@@ -3766,7 +3784,7 @@ class Bot:
         else:
             self.start_panel_pending = False
 
-    def handle_message(self, message, command):
+    def handle_message(self, message, command, *, start_progress_id=None):
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
         thread_id = message.get("message_thread_id")
@@ -3869,7 +3887,9 @@ class Bot:
                         )
                         return
                 if command == "/start":
-                    if not self.initialize_generation_settings(activate=True):
+                    if not self.initialize_generation_settings(
+                        activate=True, start_progress_id=start_progress_id
+                    ):
                         request_json(
                             f"{self.api}/sendMessage",
                             {**reply, "text": self.tr("settings_save_failed")},
@@ -4367,13 +4387,13 @@ def main():
         if group.initialized and comfy_configured():
             group.initialize_generation_settings()
 
-    def activate(group, message, *, retry=False):
+    def activate(group, message, *, retry=False, progress_id=None):
         group = groups.get(group.chat_id, group)
         try:
             if retry:
                 group.send_start_panel(message)
             else:
-                group.handle_message(message, "/start")
+                group.handle_message(message, "/start", start_progress_id=progress_id)
         finally:
             if group.rooms:
                 groups[group.chat_id] = group
@@ -4428,6 +4448,7 @@ def main():
                 command_updates.put(("deleteMyCommands", {}))
                 for group in groups.values():
                     group.refresh_commands()
+                    host_setup.restore_completed_progress(group)
                 threading.Thread(
                     target=run_command_updates,
                     args=(api, command_updates, stopping),

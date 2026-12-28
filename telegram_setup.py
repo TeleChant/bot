@@ -43,6 +43,7 @@ class HostSetupBusy(TimeoutError):
 
 @dataclass
 class ProgressUpdate:
+    group: object
     fields: dict | None
     due: float = 0
     attempts: int = 0
@@ -94,19 +95,28 @@ class TelegramSetup:
         self.activations = {}
         self.job = None
 
-    def show(self, start, key=None, *, keyboard=None, **values):
-        chat_id = start.group.chat_id
+    def restore_completed_progress(self, group):
+        if (
+            group.initialized
+            and not group.start_panel_pending
+            and group.start_progress_id
+        ):
+            self.panels[group.chat_id] = group.start_progress_id
+            self.show(group)
+
+    def show(self, group, key=None, *, keyboard=None, **values):
+        chat_id = group.chat_id
         fields = (
             None
             if key is None
             else {
-                "text": start.group.tr(key, **values),
+                "text": group.tr(key, **values),
                 "reply_markup": {"inline_keyboard": [keyboard] if keyboard else []},
             }
         )
         queued = self.progress.get(chat_id)
         due = max(queued.due if queued else 0, self.cooldown.get(chat_id, 0))
-        self.progress[chat_id] = ProgressUpdate(fields, due)
+        self.progress[chat_id] = ProgressUpdate(group, fields, due)
         self.pump_progress(chat_id)
 
     def pump_progress(self, chat_id):
@@ -146,6 +156,8 @@ class TelegramSetup:
                 and "not found" in reason
             ):
                 self.panels.pop(chat_id, None)
+                if update.group.start_progress_id == panel:
+                    update.group.save_start_progress(None)
             if "message is not modified" not in reason:
                 logging.warning(
                     "Could not update host setup progress (HTTP %s)", error.code
@@ -156,9 +168,14 @@ class TelegramSetup:
             )
         else:
             if method == "sendMessage":
-                self.panels[chat_id] = response["result"]["message_id"]
+                sent_id = response["result"]["message_id"]
+                self.panels[chat_id] = sent_id
+                if update.group.start_progress_id is not None:
+                    update.group.save_start_progress(sent_id)
             elif method == "deleteMessage":
                 self.panels.pop(chat_id, None)
+                if update.group.start_progress_id == panel:
+                    update.group.save_start_progress(None)
         del self.progress[chat_id]
 
     def allowed(self, start):
@@ -192,6 +209,8 @@ class TelegramSetup:
         if group.chat_id in self.activations:
             return
         if resume:
+            if group.start_progress_id:
+                self.panels[group.chat_id] = group.start_progress_id
             due = self.cooldown.get(group.chat_id, 0)
             if time.monotonic() < due:
                 self.activations[group.chat_id] = (start, due, 0)
@@ -214,7 +233,7 @@ class TelegramSetup:
         ) and not self.allowed(start):
             return
         self.discard_offer(start)
-        self.show(start, "setup_checking")
+        self.show(start.group, "setup_checking")
         self.job = (start, False, self.executor.submit(host_setup, self.root))
 
     def confirm(self, query):
@@ -272,7 +291,7 @@ class TelegramSetup:
             )
         finally:
             if started is not None:
-                self.show(started, "setup_installing")
+                self.show(started.group, "setup_installing")
 
     def discard_offer(self, start):
         self.offers = {
@@ -284,10 +303,15 @@ class TelegramSetup:
     def finish_activation(self, start, *, retry=False, attempts=0):
         chat_id = start.group.chat_id
         try:
-            activated = self.activate(start.group, start.message, retry=retry)
+            activated = self.activate(
+                start.group,
+                start.message,
+                retry=retry,
+                progress_id=self.panels.get(chat_id),
+            )
         except HTTPError as error:
             if not start.group.initialized:
-                self.show(start, "setup_failed")
+                self.show(start.group, "setup_failed")
                 return
             if error.code == 429:
                 _, delay = telegram_error(error)
@@ -295,9 +319,9 @@ class TelegramSetup:
                 self.cooldown[chat_id] = max(self.cooldown.get(chat_id, 0), due)
                 if attempts < 3:
                     self.activations[chat_id] = (start, due, attempts + 1)
-                    self.show(start, "setup_activation_wait")
+                    self.show(start.group, "setup_activation_wait")
                     return
-            self.show(start, "setup_activation_reply_failed")
+            self.show(start.group, "setup_activation_reply_failed")
         except (OSError, KeyError, ValueError) as error:
             logging.warning(
                 "Could not finish group activation (%s)", type(error).__name__
@@ -311,7 +335,7 @@ class TelegramSetup:
                 ),
             )
         else:
-            self.show(start, None if activated else "setup_failed")
+            self.show(start.group, None if activated else "setup_failed")
 
     def tick(self):
         now = time.monotonic()
@@ -328,7 +352,7 @@ class TelegramSetup:
                 break
         if latest is not None and self.job is not None and not self.job[2].done():
             start, key, values = latest
-            self.show(start, key, **values)
+            self.show(start.group, key, **values)
         for chat_id in list(self.progress):
             self.pump_progress(chat_id)
         self.offers = {
@@ -360,21 +384,23 @@ class TelegramSetup:
                 reason = "setup_failed_busy"
             elif isinstance(error, AssetVerificationError):
                 reason = "setup_failed_asset"
-            elif isinstance(error, (URLError, HTTPException, TimeoutError)):
+            elif isinstance(
+                error, (URLError, HTTPException, ConnectionError, TimeoutError)
+            ):
                 reason = "setup_failed_download"
             else:
                 reason = "setup_failed"
-            self.show(start, reason)
+            self.show(start.group, reason)
             return
         if not installed and result.items:
             self.job = None
             if not self.allowed(start):
-                self.show(start, "setup_denied")
+                self.show(start.group, "setup_denied")
                 return
             token = uuid4().hex
             self.offers[token] = InstallOffer(start, now + 300, result)
             self.show(
-                start,
+                start.group,
                 "setup_offer",
                 items="\n".join(result.items),
                 keyboard=[
@@ -391,6 +417,6 @@ class TelegramSetup:
         if installed:
             self.discard_offer(start)
             if not self.allowed(start):
-                self.show(start, "setup_denied")
+                self.show(start.group, "setup_denied")
                 return
         self.finish_activation(start)

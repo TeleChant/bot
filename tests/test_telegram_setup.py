@@ -88,12 +88,12 @@ class TelegramSetupTest(unittest.TestCase):
     def create_group(self, chat_id):
         return bot.Bot("api", chat_id, None, None, SimpleQueue())
 
-    def activate(self, group, message, *, retry=False):
+    def activate(self, group, message, *, retry=False, progress_id=None):
         try:
             if retry:
                 group.send_start_panel(message)
             else:
-                group.handle_message(message, "/start")
+                group.handle_message(message, "/start", start_progress_id=progress_id)
         finally:
             self.groups[group.chat_id] = group
         return group.initialized
@@ -311,19 +311,64 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertTrue(self.groups[-101].initialized)
         self.assertIn("/start", self.methods("editMessageText")[-1]["text"])
         self.assertFalse(self.methods("deleteMessage"))
+        panel = self.route.panels[-101]
         self.groups[-101] = self.create_group(-101)
+        self.route = telegram_setup.TelegramSetup(
+            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+        )
+        self.addCleanup(self.route.executor.shutdown)
         with patch.object(bot, "comfy_configured", return_value=True):
             self.start(thread=84)
         self.assertFalse(self.create_group(-101).start_panel_pending)
         self.assertEqual(self.methods("sendMessage")[-1]["message_thread_id"], 84)
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+        self.assertIsNone(self.create_group(-101).start_progress_id)
         self.assertFalse(self.install_calls)
 
+    def test_restarts_after_language_delivery_and_cleans_only_recorded_progress(self):
+        self.ready = True
+        self.start()
+        panel = self.route.panels[-101]
+        self.fail_progress["deleteMessage"] = 429
+        self.tick_after_job()
+        group = self.create_group(-101)
+        self.assertFalse(group.start_panel_pending)
+        self.assertEqual(group.start_progress_id, panel)
+        self.calls.clear()
+        self.route = telegram_setup.TelegramSetup(
+            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+        )
+        self.addCleanup(self.route.executor.shutdown)
+        self.route.restore_completed_progress(self.create_group(-102))
+        self.route.restore_completed_progress(group)
+        self.assertEqual(
+            self.calls, [("deleteMessage", {"chat_id": -101, "message_id": panel})]
+        )
+        self.assertIsNone(self.create_group(-101).start_progress_id)
+
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from setup_host import AssetVerificationError
+        from setup_host import CHECKPOINT, AssetVerificationError, install_asset
         from urllib.error import URLError
 
         self.pending.set()
+        target = self.root / "model.safetensors"
+        stream = io.BytesIO(b"payload")
+        with (
+            patch("setup_host.urlopen", return_value=stream),
+            patch.object(
+                stream,
+                "read",
+                side_effect=[b"partial", ConnectionResetError("/secret/download")],
+            ),
+        ):
+            with self.assertRaises(ConnectionResetError) as interrupted:
+                install_asset(CHECKPOINT, target)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(self.root.glob(".telecomfy-*")))
         for error, expected in (
+            (interrupted.exception, "download was interrupted"),
             (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
             (URLError("/secret/downloader"), "download was interrupted"),
