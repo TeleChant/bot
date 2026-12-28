@@ -723,6 +723,73 @@ class TuningTest(unittest.TestCase):
                         with self.assertRaisesRegex(bot.ComfyError, error):
                             group.prepare_render(canvas)
 
+    def test_filter_finds_the_main_prompt_of_an_image(self):
+        group = self.groups[self.chat]
+        group.forced_prompts = {}
+        group.save_generation_settings(
+            content_filter_terms=["blocked"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+        hires = {
+            str(bot.HIRES_SAMPLER): node(
+                "KSampler", positive=["205", 0], negative=["7", 0]
+            ),
+            "205": node("CLIPTextEncode", text="host"),
+        }
+        for user, host, error in (
+            ("cat", "blocked", None),
+            ("blocked", "host", "filter_prompt_blocked"),
+        ):
+            for hires_first in (False, True):
+                with self.subTest(user=user, hires_first=hires_first):
+                    main, stage = graph(), json.loads(json.dumps(hires))
+                    main["5"]["inputs"]["text"] = user
+                    stage["205"]["inputs"]["text"] = host
+                    order = (stage, main) if hires_first else (main, stage)
+                    workflow = {**order[0], **order[1]}
+                    if error is None:
+                        group.prepare_render(workflow)
+                    else:
+                        with self.assertRaisesRegex(bot.ComfyError, error):
+                            group.prepare_render(workflow)
+
+        # A stage without its own text has nothing for the Bot to check.
+        workflow = graph()
+        workflow["60"] = node("KSampler", positive=["61", 0], negative=["7", 0])
+        workflow["61"] = node("ConditioningZeroOut", conditioning=["5", 0])
+        workflow["5"]["inputs"]["text"] = "cat"
+        group.prepare_render(workflow)
+
+    def test_filter_checks_text_saved_behind_a_link(self):
+        """The CLI sends the saved text if the linked node is bypassed."""
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_terms=["blocked"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+        group.forced_prompts = {"positive": "block{ed|ed}"}
+        for linked, error in (
+            ("hires", "filter_prompt_blocked"),
+            ("main", "filter_unavailable"),
+        ):
+            with self.subTest(linked=linked):
+                canvas = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+                main = bot.prompt_node(canvas, "positive")
+                hires = json.loads(json.dumps(main))
+                hires["id"] = 205
+                canvas["nodes"].append(hires)
+                next(link for link in canvas["links"] if link[0] == 21)[1] = 205
+                bot.build_workflow(canvas, "cat")
+                bot.apply_group_prompts(canvas, "", group.forced_layers())
+                target = hires if linked == "hires" else main
+                if linked == "hires":
+                    bot.set_widget(main, "text", "cat")
+                target["inputs"].append({"name": "text", "type": "STRING", "link": 900})
+                with self.assertRaisesRegex(bot.ComfyError, error):
+                    group.prepare_render(canvas)
+
     def test_filter_reads_only_bot_text_in_a_separate_hires_prompt(self):
         group = self.groups[self.chat]
         group.save_generation_settings(

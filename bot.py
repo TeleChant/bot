@@ -1300,10 +1300,14 @@ def settle_bot_prompts(workflow, forced):
     if canvas:
         main = str(prompt_node(workflow, "positive")["id"])
     else:
-        main = workflow[graph_nodes(workflow, "KSampler")[0]]["inputs"]["positive"][0]
+        # Use the same rule as find_node: the hires stage is never the main sampler.
+        hires = set(map(str, HIRES_NODES))
+        samplers = graph_nodes(workflow, "KSampler")
+        sampler = next((key for key in samplers if key not in hires), samplers[0])
+        main = workflow[sampler]["inputs"]["positive"][0]
 
     def read(node):
-        return get_widget(node, "text") if canvas else node["inputs"]["text"]
+        return get_widget(node, "text") if canvas else node["inputs"].get("text")
 
     main_text = read(written[main])
     prefix = merge_prompts(forced, "")
@@ -1314,7 +1318,8 @@ def settle_bot_prompts(workflow, forced):
             slot["name"] == "text" and slot.get("link") is not None
             for slot in node["inputs"]
         )
-        if linked or not isinstance(text, str):
+        # A link can be bypassed, which sends the text saved in the node instead.
+        if not isinstance(text, str) or (linked and key == main):
             if key == main:
                 raise ValueError("Another node supplies the prompt")
             continue
