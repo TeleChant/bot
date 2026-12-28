@@ -443,3 +443,52 @@ class HostSetupLockTest(unittest.TestCase):
                     telegram_setup.host_setup(root, offered, lambda: True)
                 self.assertEqual(setup.call_count, 1)
                 self.assertTrue(setup.call_args.kwargs["preview"])
+
+
+class TelegramPollingRecoveryTest(unittest.TestCase):
+    def test_login_and_polling_recover_from_truncated_telegram_response(self):
+        phases = {
+            "getMe": {"id": 42, "username": "qa_bot"},
+            "getWebhookInfo": {"url": ""},
+            "getUpdates": [],
+        }
+
+        for failed_phase in phases:
+            with self.subTest(phase=failed_phase), tempfile.TemporaryDirectory() as tmp:
+                stop = None
+                attempts = []
+
+                def register_signal(signum, handler):
+                    nonlocal stop
+                    stop = handler
+
+                def urlopen(request, timeout):
+                    method = request.full_url.rsplit("/", 1)[-1]
+                    attempts.append(method)
+                    if method == failed_phase and attempts.count(method) == 1:
+                        stream = io.BytesIO()
+                        stream.read = lambda *args: self.raise_incomplete_read()
+                        return stream
+                    if method == "getUpdates":
+                        stop()
+                    return io.BytesIO(json.dumps({"result": phases[method]}).encode())
+
+                with (
+                    patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "isolated-test"}),
+                    patch.object(bot, "DIRECTORY", Path(tmp)),
+                    patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+                    patch.object(bot, "comfy_configured", return_value=False),
+                    patch.object(bot.signal, "signal", register_signal),
+                    patch.object(bot, "urlopen", urlopen),
+                    patch.object(bot.threading, "Thread"),
+                    patch.object(bot.time, "sleep") as sleep,
+                    self.assertLogs(level="INFO"),
+                ):
+                    bot.main()
+                self.assertEqual(attempts.count(failed_phase), 2)
+                self.assertEqual(attempts[-1], "getUpdates")
+                sleep.assert_called_once_with(5)
+
+    @staticmethod
+    def raise_incomplete_read():
+        raise IncompleteRead(b"partial Telegram response")

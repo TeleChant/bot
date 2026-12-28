@@ -4491,7 +4491,7 @@ def main():
             logging.warning("Telegram returned HTTP %s. Retrying shortly.", error.code)
             time.sleep(5)
             continue
-        except (OSError, ValueError) as error:
+        except (OSError, HTTPException, ValueError) as error:
             logging.warning(
                 "Could not reach Telegram (%s). Retrying shortly.", type(error).__name__
             )
