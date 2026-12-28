@@ -62,21 +62,25 @@ Use **Upscale model** in the group settings or `/topic_settings` to choose from 
 
 ### Image to text
 
-Use the [image-to-text workflow](examples/image-to-text.json) with the included WDTagger custom node. Run these commands from the TeleComfy checkout with the ComfyUI Python environment active.
+On a fresh installation, set `COMFY_SETUP_WITH_TAGGER=1` on the host before starting TeleComfy. Then run `/start` in the forum group and confirm the optional Image-to-Tag installation if prompted.
+
+For an existing installation, run this from the TeleComfy checkout:
 
 ```sh
-COMFYUI_DIR=/path/to/ComfyUI
-uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
-ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
-mkdir -p "$COMFYUI_DIR/models/wd_tagger"
-cp examples/image-to-text.json tagger.local.json
+uv run --locked --no-dev setup_host.py --tagger
 ```
 
-Download `model.safetensors` and `selected_tags.csv` from [SmilingWolf’s WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main) (Apache 2.0). Save them in `ComfyUI/models/wd_tagger/` as `wd-eva02-large-tagger-v3.safetensors` and `wd-eva02-large-tagger-v3.csv`, respectively.
+This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. Restart TeleComfy after installation to load the updated configuration. Restart ComfyUI if it was already running so it can register the installed node. Running `/start` in an already initialized group with a ready host does not install the add-on. The group can open `/settings` to create its `wd tagger` topic after setup.
 
-Restart ComfyUI to load the node. In ComfyUI, open the workflow and choose an image. For Telegram, set `COMFY_TAG_WORKFLOW` in `.env` to the absolute path of `tagger.local.json` and restart TeleComfy. In an existing group, use `/settings` to create the `wd tagger` topic. Send images there or to a topic you created to get their tags.
+For a custom Image-to-Tag workflow, set `COMFY_TAG_WORKFLOW` to its absolute path and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
 
 Give the bot the **Delete Messages** administrator permission if you want it to remove photos and image files posted in the `settings` topic. The bot handles these images without a reply.
+
+## Content filter
+
+Administrators can open **Content filter** directly from the panel in the group's `settings` topic. Send ordinary text there to refresh the panel. Add literal words or phrases using the [example list](examples/content-filter.txt). Each group has its own list and image-tagging threshold. Jobs keep the rules that were in effect when they entered the queue.
+
+**Prompt filtering** checks the effective positive prompt before generation. **Generated-image review** also checks each generated image's tags. Install Image-to-Tag first, then select **Check WDTagger and enable image review**. The bot must complete a test Image-to-Tag job before it enables the setting. If an enabled check matches a blocked term or cannot be completed, the bot sends no images from the job.
 
 ## Development
 

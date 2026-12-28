@@ -1,0 +1,282 @@
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import Future
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+from queue import SimpleQueue
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+import bot
+
+
+class FilterReadinessTest(unittest.TestCase):
+    chat = -101
+    other_chat = -102
+    admin = 8
+    panel = 31
+    api = "https://telegram.test/api"
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.tagger = self.root / "tagger.json"
+        self.catalog = set()
+        self.admins = {(self.chat, self.admin), (self.other_chat, self.admin)}
+        self.idle = bot.IdleTimer(5)
+        self.executor = Mock()
+        stack.enter_context(
+            patch.multiple(
+                bot,
+                ROOMS_FILE=self.root / "rooms.json",
+                TAG_WORKFLOW=self.tagger,
+                WORKFLOW=Path(bot.__file__).parent
+                / "examples/text-to-image-hires.json",
+                OUTPUT=self.root,
+                INPUT=self.root,
+            )
+        )
+        self.requests = stack.enter_context(
+            patch.object(bot, "request_json", side_effect=self.request)
+        )
+        self.group = self.load()
+        self.other = self.load(self.other_chat)
+        for group in (self.group, self.other):
+            group.initialized = True
+            group.bot_id = 9
+            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.save_generation_settings(content_filter_terms=["cat"])
+
+    def load(self, chat=-101):
+        return bot.Bot(self.api, chat, self.idle, self.executor, SimpleQueue())
+
+    def request(self, url, fields=None, **kwargs):
+        if "/object_info/" in url:
+            node = url.rsplit("/", 1)[-1]
+            return {node: {"name": node}} if node in self.catalog else {}
+        if url.endswith("/getChatMember"):
+            authorized = (fields["chat_id"], fields["user_id"]) in self.admins
+            return {"result": {"status": "administrator" if authorized else "member"}}
+        return {"result": {"message_id": self.panel}}
+
+    def write_tagger_workflow(self):
+        self.tagger.write_bytes(
+            (Path(bot.__file__).parent / "examples/image-to-text.json").read_bytes()
+        )
+
+    def click(self, action, *, group=None, chat=None, actor=None):
+        group = group or self.group
+        chat = chat or group.chat_id
+        scope = f"{chat:x}:{action}"
+        message = {
+            "message_id": self.panel,
+            "message_thread_id": 17,
+            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            "from": {"id": 9},
+            "reply_markup": {
+                "inline_keyboard": [[{"callback_data": f"filter:{scope}"}]]
+            },
+        }
+        group.handle_callback(
+            {
+                "id": "filter",
+                "from": {"id": actor or self.admin},
+                "message": message,
+                "data": f"filter:{scope}",
+            }
+        )
+
+    def prepare_probe(self):
+        future = Future()
+        self.executor.submit.return_value = future
+        self.click("image-on")
+        self.assertIs(self.group.filter_probe.future, future)
+        return future
+
+    def test_missing_installing_failed_and_success_keep_output_off_until_inference(
+        self,
+    ):
+        self.click("on")
+        self.assertTrue(self.group.generation_settings["content_filter_enabled"])
+        self.assertFalse(self.group.filter_output_enabled())
+        self.click("image-on")
+        self.assertIn(
+            self.group.tr("filter_requires_tagger"),
+            self.requests.call_args.args[1]["text"],
+        )
+        self.executor.submit.assert_not_called()
+
+        # Workflow exists during installation, but one necessary node is not registered yet.
+        self.write_tagger_workflow()
+        self.catalog.add("WDTagger")
+        self.click("image-on")
+        self.assertIn(
+            self.group.tr("filter_tagger_unavailable"),
+            self.requests.call_args.args[1]["text"],
+        )
+        self.executor.submit.assert_not_called()
+
+        self.catalog.add("PreviewAny")
+        failed = self.prepare_probe()
+        self.assertIn(
+            self.group.tr("filter_probe_running"),
+            self.requests.call_args.args[1]["text"],
+        )
+        self.assertFalse(self.load().filter_output_enabled())
+        self.click("image-on")
+        self.executor.submit.assert_called_once()
+        failed.set_exception(bot.ComfyError("generation_failed"))
+        self.group.tick_filter_probe()
+        self.assertIn(
+            self.group.tr("filter_probe_failed"),
+            self.requests.call_args.args[1]["text"],
+        )
+        self.assertFalse(self.load().filter_output_enabled())
+
+        passed = self.prepare_probe()
+        self.executor.submit.assert_called_with(bot.verify_tagger, 0.35)
+        passed.set_result(None)
+        self.group.tick_filter_probe()
+        self.assertTrue(self.load().filter_output_enabled())
+        self.assertFalse(self.load(self.other_chat).filter_output_enabled())
+        self.click("off")
+        self.assertFalse(self.load().generation_settings["content_filter_enabled"])
+        self.assertTrue(self.load().filter_output_enabled())
+
+    def test_recheck_permission_at_probe_completion_and_keep_groups_isolated(self):
+        self.write_tagger_workflow()
+        self.catalog.update(("WDTagger", "PreviewAny"))
+        self.click("image-on", group=self.other, chat=self.chat)
+        self.click("image-on", actor=22)
+        self.executor.submit.assert_not_called()
+        future = self.prepare_probe()
+        self.admins.remove((self.chat, self.admin))
+        future.set_result(None)
+        self.group.tick_filter_probe()
+        self.assertIn(
+            self.group.tr("filter_probe_stale"), self.requests.call_args.args[1]["text"]
+        )
+        self.assertFalse(self.load().filter_output_enabled())
+        self.assertFalse(self.load(self.other_chat).filter_output_enabled())
+
+    def test_prompt_only_blocks_without_tagger_and_output_only_checks_actual_results(
+        self,
+    ):
+        self.click("on")
+        allowed = bot.build_workflow(bot.load_workflow(), "lighthouse")
+        denied = bot.build_workflow(bot.load_workflow(), "cat")
+        self.assertEqual(
+            self.group.prepare_render(allowed), self.group.render_and_reply
+        )
+        with self.assertRaisesRegex(bot.ComfyError, "filter_prompt_blocked"):
+            self.group.prepare_render(denied)
+
+        self.write_tagger_workflow()
+        self.catalog.update(("WDTagger", "PreviewAny"))
+        future = self.prepare_probe()
+        future.set_result(None)
+        self.group.tick_filter_probe()
+        self.click("off")
+        restarted = self.load()
+        self.assertTrue(restarted.filter_output_enabled())
+        job = restarted.prepare_render(denied)
+        path = self.root / "first.png"
+        Image.new("RGB", (16, 16)).save(path)
+        progress = Mock()
+        output = next(
+            str(node["id"]) for node in denied["nodes"] if node["type"] == "SaveImage"
+        )
+        for tags in ("cat", bot.ComfyError("generation_failed")):
+            with (
+                patch.object(bot, "render", return_value=[(path, (output, 0, 1))]),
+                patch.object(bot, "tag_image", side_effect=[tags]) as tagger,
+                patch.object(bot, "send_photo") as photo,
+            ):
+                job({"reply_parameters": {"message_id": 72}}, denied, progress)
+                tagger.assert_called_once_with("first.png [output]", 0.35, progress)
+                photo.assert_not_called()
+
+    def test_probe_requires_a_completed_tagger_graph_and_accepts_empty_tags(self):
+        records = [
+            {
+                "status": {"status_str": "error", "completed": True},
+                "outputs": {"3": {"text": [""]}},
+            },
+            {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {"3": {"text": [""]}},
+            },
+        ]
+        self.requests.side_effect = [{"job": record} for record in records]
+
+        created = []
+        temporary_file = bot.tempfile.NamedTemporaryFile
+
+        def temporary(*args, **kwargs):
+            self.assertIs(kwargs["delete"], False)
+            file = temporary_file(*args, **kwargs)
+            created.append(file)
+            return file
+
+        def run(graph, progress):
+            self.assertEqual(graph["2"]["class_type"], "WDTagger")
+            self.assertTrue(created[-1].closed)
+            with Image.open(self.root / graph["1"]["inputs"]["image"]) as sample:
+                self.assertEqual(sample.size, (32, 32))
+            return {"prompt_id": "job"}
+
+        with (
+            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(bot.tempfile, "NamedTemporaryFile", side_effect=temporary),
+        ):
+            with self.assertRaises(bot.ComfyError):
+                bot.verify_tagger(0.35)
+            self.assertFalse(Path(created[-1].name).exists())
+            bot.verify_tagger(0.35)
+            self.assertFalse(Path(created[-1].name).exists())
+        self.assertFalse(list(self.root.glob("telegram-*.png")))
+
+    def test_install_docs_start_onboarding_only_for_uninitialized_group(self):
+        host_setup = Mock()
+        self.group.initialized = True
+        groups = {self.chat: self.group}
+        message = {
+            "chat": {"type": "supergroup", "is_forum": True, "id": self.chat},
+            "text": "/start",
+            "message_id": 405,
+            "from": {"id": self.admin},
+        }
+        with patch.object(bot, "comfy_configured", return_value=True):
+            dispatch = lambda msg: bot.handle_update(
+                {"message": msg}, groups, self.load, self.api, "test_bot", 9, host_setup
+            )
+            dispatch(message)
+            host_setup.begin.assert_not_called()
+            self.assertIn(
+                "already set up",
+                [
+                    call.args[1]["text"]
+                    for call in self.requests.call_args_list
+                    if call.args[0].endswith("/sendMessage")
+                ][-1],
+            )
+            dispatch({**message, "chat": {**message["chat"], "id": -103}})
+        host_setup.begin.assert_called_once()
+
+    def test_new_onboarding_passes_host_optional_tagger_setting_to_installer(self):
+        import telegram_setup
+
+        with (
+            patch.dict(os.environ, {"COMFY_SETUP_WITH_TAGGER": "1"}),
+            patch.object(telegram_setup, "file_lock", return_value=nullcontext()),
+            patch.object(telegram_setup, "setup") as installer,
+        ):
+            telegram_setup.host_setup(self.root)
+        args, root = installer.call_args.args
+        self.assertTrue(args.tagger)
+        self.assertEqual(root, self.root)
+        self.assertTrue(installer.call_args.kwargs["preview"])

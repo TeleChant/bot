@@ -174,6 +174,85 @@ class TemporaryTopicTest(unittest.TestCase):
             self.api, code, description, {}, io.BytesIO(json.dumps(body).encode())
         )
 
+    def test_group_filter_settings_require_admin_and_preserve_both_groups_on_restart(
+        self,
+    ):
+        group = self.groups[self.chat]
+        other = self.groups[self.other_chat]
+        panel_id = self.next_message
+        heading, keyboard = group.settings_view()
+        self.messages[self.chat, panel_id] = {
+            **self.make_message(self.chat, self.source, self.bot_id, panel_id),
+            "text": heading,
+            "reply_markup": {"inline_keyboard": keyboard},
+        }
+
+        def click(action, user=self.alice):
+            panel = self.messages[self.chat, panel_id]
+            data = f"filter:{self.chat:x}:{action}"
+            self.assertIn(
+                data,
+                [
+                    entry.get("callback_data")
+                    for row in panel["reply_markup"]["inline_keyboard"]
+                    for entry in row
+                ],
+            )
+            self.update(
+                callback_query={
+                    "id": "filter",
+                    "from": {"id": user},
+                    "message": panel,
+                    "data": data,
+                }
+            )
+
+        click("menu", self.member)
+        self.assertEqual(self.messages[self.chat, panel_id]["text"], heading)
+        click("menu")
+        click("on")
+        self.assertIn(
+            group.tr("filter_empty"), self.messages[self.chat, panel_id]["text"]
+        )
+        click("edit")
+        prompt = self.next_message
+        self.say("bad member change", user=self.member, prompt=prompt)
+        self.assertNotIn("content_filter_terms", group.generation_settings)
+        with patch.object(group, "save_rooms", side_effect=PermissionError):
+            self.say("first rule", prompt=prompt)
+        self.assertNotIn("content_filter_terms", group.generation_settings)
+        self.say("# same example format\nfirst rule, 後製字樣", prompt=prompt)
+        self.assertEqual(
+            group.generation_settings["content_filter_terms"],
+            ["first rule", "後製字樣"],
+        )
+        self.say("stale replacement", prompt=prompt)
+        self.assertEqual(
+            group.generation_settings["content_filter_terms"],
+            ["first rule", "後製字樣"],
+        )
+        click("on")
+        self.assertIn(
+            group.tr("filter_requires_tagger"),
+            self.messages[self.chat, panel_id]["text"],
+        )
+        restarted = self.open_group(self.chat)
+        self.assertTrue(restarted.generation_settings["content_filter_enabled"])
+        self.assertFalse(restarted.filter_output_enabled())
+        self.assertEqual(
+            self.open_group(self.chat).generation_settings["content_filter_terms"],
+            ["first rule", "後製字樣"],
+        )
+        self.assertEqual(
+            self.open_group(self.other_chat).generation_settings,
+            other.generation_settings,
+        )
+        click("off")
+        self.assertFalse(
+            self.open_group(self.chat).generation_settings["content_filter_enabled"]
+        )
+        self.jobs.assert_not_called()
+
     def test_input_confirmation_and_cleanup_in_each_owners_original_panel(self):
         group = self.groups[self.chat]
         a = self.start()

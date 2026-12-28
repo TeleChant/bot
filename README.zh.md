@@ -62,21 +62,25 @@ TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工�
 
 ### 圖片轉文字
 
-[圖片轉文字工作流](examples/image-to-text.json)搭配隨專案提供的 WDTagger 節點。請啟用 ComfyUI 的 Python 環境，並在 TeleComfy 目錄執行下列指令。
+新裝時，在啟動 TeleComfy 前於主機設定 `COMFY_SETUP_WITH_TAGGER=1`，再到論壇群組送出 `/start`，依畫面確認選配的圖轉標籤安裝。
+
+既有部署要補裝時，在 TeleComfy 專案目錄執行：
 
 ```sh
-COMFYUI_DIR=/path/to/ComfyUI
-uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
-ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
-mkdir -p "$COMFYUI_DIR/models/wd_tagger"
-cp examples/image-to-text.json tagger.local.json
+uv run --locked --no-dev setup_host.py --tagger
 ```
 
-從 [SmilingWolf 的 WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）下載 `model.safetensors` 和 `selected_tags.csv`。將兩個檔案放進 `ComfyUI/models/wd_tagger/`，分別命名為 `wd-eva02-large-tagger-v3.safetensors` 和 `wd-eva02-large-tagger-v3.csv`。
+安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。安裝後重啟 TeleComfy 載入新設定。若 ComfyUI 原本在運行，也要重啟它以註冊安裝的節點。已啟用且主機已就緒的群組重新執行 `/start` 不會補裝。設定就緒後，可輸入 `/settings` 建立 `wd tagger` 話題。
 
-重新啟動 ComfyUI 載入節點，就能開啟工作流並選擇圖片。若要從 Telegram 使用，把 `.env` 的 `COMFY_TAG_WORKFLOW` 設為 `tagger.local.json` 的絕對路徑，再重新啟動 TeleComfy。既有群組可用 `/settings` 建立 `wd tagger` 話題。將圖片傳到該話題或自建話題，即可取得標籤。
+進階自備工作流可在 `.env` 用 `COMFY_TAG_WORKFLOW` 指定其絕對路徑，再重啟 TeleComfy。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
 
 授予 Bot **刪除訊息**的管理員權限後，它會自動刪除傳到 `settings` 話題的照片和圖片檔。Bot 不會另外回覆。
+
+## 內容過濾
+
+管理員可直接在群組的 `settings` 話題從面板進入「內容過濾」，傳送一般文字可刷新面板。可用[過濾清單範例](examples/content-filter.txt)起步，加入要阻擋的字詞。清單及圖轉標籤門檻各群組獨立，工作在入列時固定當下的規則。
+
+「提示詞過濾」會在生圖前檢查生效的正向提示詞。「產圖後審核」會逐張檢查產圖的標籤。先完成圖轉標籤安裝，再點「驗證 WDTagger 並啟用產圖後審核」。Bot 實跑測試成功後才會開啟。若啟用的檢查命中清單或未完成，本次產出的圖片都不會送出。
 
 ## 開發
 

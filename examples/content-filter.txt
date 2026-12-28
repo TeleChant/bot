@@ -1,0 +1,5 @@
+# Paste a group-specific list into the Content filter editor.
+# Use one literal word or phrase per line. This file is an example.
+watermark
+signature
+test pattern
