@@ -494,21 +494,15 @@ def json_replace(path, value, original):
 
 
 def replace_workflow(path, value, original):
-    """Write a workflow and keep the previous file under another name."""
+    """Write a workflow and keep the previous file, which nothing here ever deletes."""
     stem, number = path.name.removesuffix(".local.json"), 1
     while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
+        if kept.read_bytes() == original:
+            break  # An earlier attempt kept it already.
         number += 1
-    atomic_new(kept, lambda file: file.write(original))
-    try:
-        json_replace(path, value, original)
-    except Exception:
-        try:
-            changed = json.loads(path.read_bytes()) == value
-        except (OSError, ValueError):
-            changed = False
-        if not changed:  # Otherwise this is the only copy.
-            kept.unlink()
-        raise
+    else:
+        atomic_new(kept, lambda file: file.write(original))
+    json_replace(path, value, original)
     return kept
 
 

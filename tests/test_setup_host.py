@@ -297,7 +297,7 @@ class HostSetupTest(unittest.TestCase):
             self.apply()
         self.assertEqual(self.workflow.read_text(), "{}")
         self.assertFalse(list(self.project.glob(".telecomfy-*")))
-        self.assertFalse(list(self.project.glob("workflow.old-*")))
+        self.assertEqual(len(list(self.project.glob("workflow.old-*"))), 1)
 
     @unittest.skipIf(os.name == "nt", "Needs links and permissions")
     def test_links_and_read_only_files_are_respected(self):
@@ -308,12 +308,12 @@ class HostSetupTest(unittest.TestCase):
         self.assertTrue(self.workflow.is_symlink())
         self.assertEqual(json.loads(real.read_text()), {"a": 1})
         real.chmod(0o400)
-        before = sorted(self.project.iterdir())
+        before = real.read_bytes()
         with self.assertRaisesRegex(setup_host.SetupError, "read-only"):
             setup_host.replace_workflow(self.workflow, {}, real.read_bytes())
-        self.assertEqual(sorted(self.project.iterdir()), before)
+        self.assertEqual(real.read_bytes(), before)
 
-    def test_the_old_workflow_is_kept_if_an_error_follows_the_change(self):
+    def test_the_old_workflow_is_never_deleted(self):
         real = setup_host.json_replace
         for changed in (False, True):
             with self.subTest(changed=changed):
@@ -326,14 +326,15 @@ class HostSetupTest(unittest.TestCase):
                         real(*args)
                     raise OSError("disk error")
 
-                with (
-                    patch.object(setup_host, "json_replace", fail),
-                    self.assertRaises(OSError),
-                ):
-                    setup_host.replace_workflow(self.workflow, {}, b"old")
-                files = [p.read_bytes() for p in self.project.glob("workflow.*")]
-                self.assertEqual(files.count(b"old"), 1)
-                self.assertEqual(len(files), 1 + changed)
+                for _ in range(3):
+                    with (
+                        patch.object(setup_host, "json_replace", fail),
+                        self.assertRaises(OSError),
+                    ):
+                        setup_host.replace_workflow(self.workflow, {}, b"old")
+                    self.workflow.write_text("old")
+                kept = list(self.project.glob("workflow.old-*"))
+                self.assertEqual([path.read_bytes() for path in kept], [b"old"])
 
     def test_removed_settings_do_not_change_what_setup_does(self):
         self.workspace.mkdir()

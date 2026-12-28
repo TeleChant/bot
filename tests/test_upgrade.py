@@ -135,7 +135,8 @@ class UpgradeTest(unittest.TestCase):
                 messages = upgrade_settings(self.root, names)
                 failed = [line for line in messages if "Could not take over" in line]
                 self.assertEqual(len(failed), 1)
-                self.assertIn("COMFY_TAG_WORKFLOW into tagger.local.json", failed[0])
+                self.assertIn("into tagger.local.json", failed[0])
+                self.assertIn("Check COMFY_TAG_WORKFLOW", failed[0])
                 # This one is still needed, so nobody should delete it yet.
                 self.assertTrue(messages[-1].endswith("delete them: COMFY_WORKFLOW."))
                 self.assertEqual(bot.load_workflow(self.workflow), self.example)
@@ -147,6 +148,96 @@ class UpgradeTest(unittest.TestCase):
                 upgrade_settings(self.root, names)
                 self.assertEqual(self.workflow.read_text(), "edited since")
                 self.assertEqual(bot.load_workflow(self.tagger), json.loads(good))
+
+    def test_repeated_failures_keep_one_copy_of_the_old_file(self):
+        old, _ = self.old_files()
+        mine = b'{"nodes": [], "mine": 1}'
+        self.workflow.write_bytes(mine)
+        names = {"COMFY_WORKFLOW": str(old)}
+        for module, name in (
+            (setup_host, "json_replace"),  # The change fails.
+            (upgrade, "write_json"),  # The change succeeds, and is restored.
+        ):
+            for _ in range(3):
+                with (
+                    self.subTest(name=name),
+                    patch.object(module, name, side_effect=OSError("disk full")),
+                ):
+                    messages = upgrade_settings(self.root, names)
+                    self.assertIn("Could not take over", messages[0])
+                    files = self.local_files()
+                    files.pop(DONE, None)
+                    self.assertEqual(
+                        files,
+                        {
+                            "workflow.local.json": mine,
+                            "workflow.old-1.local.json": mine,
+                        },
+                    )
+        upgrade_settings(self.root, names)
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+        kept = self.root / "workflow.old-1.local.json"
+        self.assertEqual(kept.read_bytes(), mine)
+        self.assertFalse((self.root / "workflow.old-2.local.json").exists())
+
+    def test_an_unusable_file_with_a_new_name_does_not_stop_the_other(self):
+        """The old tagger was broken, and its file makes way for the workflow."""
+        old, _ = self.old_files()
+        for text in ("{", None):
+            with self.subTest(text=text):
+                for path in self.root.iterdir():
+                    path.unlink()
+                if text is not None:
+                    self.workflow.write_text(text)
+                names = {
+                    "COMFY_WORKFLOW": str(old),
+                    "COMFY_TAG_WORKFLOW": str(self.workflow),
+                }
+                messages = upgrade_settings(self.root, names)
+                self.assertIn("into tagger.local.json", messages[0])
+                for _ in range(2):  # The next start must not mistake one for the other.
+                    self.assertEqual(bot.load_workflow(self.workflow), self.example)
+                    self.assertFalse(self.tagger.exists())
+                    upgrade_settings(self.root, names)
+
+    def test_old_files_can_have_the_new_names(self):
+        """Writing one part must not change what the other one still reads."""
+        old, old_tagger = self.old_files()
+        images, tags = old.read_text(), old_tagger.read_text()
+        for workflow, tagger in (
+            (old, self.workflow),
+            (self.tagger, old_tagger),
+            (self.tagger, self.workflow),
+        ):
+            names = {"COMFY_WORKFLOW": str(workflow), "COMFY_TAG_WORKFLOW": str(tagger)}
+            # Without a failure, and with one at each write followed by a restart.
+            for stop in (None, *range(7)):
+                with self.subTest(workflow=workflow, tagger=tagger, stop=stop):
+                    for path in self.root.iterdir():
+                        path.unlink()
+                    old.write_text(images)
+                    old_tagger.write_text(tags)
+                    workflow.write_text(images)
+                    tagger.write_text(tags)
+                    count = iter(range(99))
+
+                    def once(real, *args):
+                        if next(count) == stop:
+                            raise OSError("disk full")
+                        return real(*args)
+
+                    with ExitStack() as stack:
+                        for module, name in WRITERS:
+                            call = partial(once, getattr(module, name))
+                            stack.enter_context(patch.object(module, name, call))
+                        upgrade_settings(self.root, names)
+                    upgrade_settings(self.root, names)
+                    self.assertEqual(
+                        json.loads(self.workflow.read_bytes()), json.loads(images)
+                    )
+                    self.assertEqual(
+                        json.loads(self.tagger.read_bytes()), json.loads(tags)
+                    )
 
     def test_files_that_no_setting_uses_are_not_read(self):
         old, _ = self.old_files()
@@ -218,7 +309,6 @@ class UpgradeTest(unittest.TestCase):
                         self.assertEqual(files[kept], data)
                     else:
                         self.assertEqual(files[name], data)
-                        self.assertNotIn(kept, files)
                 if comfy_launch.FOLDERS not in done:
                     self.assertNotIn(comfy_launch.FOLDERS, files)
                 upgrade_settings(self.root, names)
