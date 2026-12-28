@@ -681,6 +681,7 @@ class TuningTest(unittest.TestCase):
 
     def test_filter_leaves_the_rest_of_a_custom_workflow_to_the_host(self):
         group = self.groups[self.chat]
+        group.forced_prompts = {}
         group.save_generation_settings(
             content_filter_terms=["blocked"],
             content_filter_enabled=True,
@@ -721,6 +722,82 @@ class TuningTest(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(bot.ComfyError, error):
                             group.prepare_render(canvas)
+
+    def test_filter_reads_only_bot_text_in_a_separate_hires_prompt(self):
+        group = self.groups[self.chat]
+        group.save_generation_settings(
+            content_filter_terms=["sunflower"],
+            content_filter_enabled=True,
+            content_filter_output_enabled=False,
+        )
+
+        def separate(host_text, switch):
+            """Give the hires stage its own prompt, as a host might."""
+            canvas = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+            prompt = json.loads(json.dumps(bot.prompt_node(canvas, "positive")))
+            prompt["id"] = 205
+            bot.set_widget(prompt, "text", host_text)
+            canvas["nodes"].append(prompt)
+            next(link for link in canvas["links"] if link[0] == 21)[1] = 205
+            control = bot.hires_node(canvas, bot.HIRES_SWITCH)
+            bot.set_widget(control, "switch", switch == "on")
+            if switch == "linked":
+                slot = next(s for s in control["inputs"] if s["name"] == "switch")
+                slot["link"] = 1
+            return canvas
+
+        def submit(forced, typed, canvas, *, tuned=False):
+            group.forced_prompts = {"positive": forced}
+            bot.build_workflow(canvas, typed)
+            if tuned:
+                stage = bot.hires_node(canvas, bot.HIRES_SAMPLER)
+                node = bot.prompt_node(canvas, "positive", stage)
+                bot.set_widget(node, "text", typed)
+            bot.apply_group_prompts(canvas, "", group.forced_layers())
+            group.prepare_render(canvas)
+            return [
+                bot.get_widget(node, "text")
+                for node in bot.prompt_nodes(canvas, "positive").values()
+            ]
+
+        host = "blocked sunflower, {a|b}"
+        for switch in ("off", "on", "linked"):
+            for image_node in ("ImageScale", "ThirdParty"):
+                with self.subTest(switch=switch, image_node=image_node):
+
+                    def canvas(text=host):
+                        workflow = separate(text, switch)
+                        for item in workflow["nodes"]:
+                            if item["type"] == "ImageScale" and item["id"] != 103:
+                                item["type"] = image_node
+                        return workflow
+
+                    for pick in (0, -1):
+                        with patch("random.choice", lambda options: options[pick]):
+                            main, hires = submit("{rose|lily}", "cat", canvas())
+                        flower = ("rose", "lily")[pick]
+                        self.assertEqual(main, f"{flower}, cat")
+                        letter = ("a", "b")[pick]
+                        self.assertEqual(
+                            hires, f"{flower}, blocked sunflower, {letter}"
+                        )
+                    # Each stage picks its own option, so each pick is checked.
+                    for forced, typed, tuned in (
+                        ("{rose|sunflower}", "cat", False),
+                        ("rose", "{cat|sunflower}", True),
+                    ):
+                        for first, second in ((0, -1), (-1, 0)):
+                            picks = iter((first, second, 0, 0, 0))
+                            with (
+                                patch(
+                                    "random.choice",
+                                    lambda options: options[next(picks)],
+                                ),
+                                self.assertRaisesRegex(
+                                    bot.ComfyError, "filter_prompt_blocked"
+                                ),
+                            ):
+                                submit(forced, typed, canvas("dog"), tuned=tuned)
 
     def test_filter_refuses_prompts_the_bot_cannot_determine(self):
         group = self.groups[self.chat]
@@ -867,9 +944,11 @@ class TuningTest(unittest.TestCase):
             "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
         )
         workflow["11"]["inputs"]["image"] = ["108", 0]
-        self.assertEqual(bot.positive_prompts(workflow)[0], ["5"])
+        self.assertEqual(
+            bot.positive_prompts(workflow)[0], [workflow["5"]["inputs"]["text"]]
+        )
         workflow["108"]["inputs"]["switch"] = True
-        self.assertIn("13", bot.positive_prompts(workflow)[0])
+        self.assertIn("only hires", bot.positive_prompts(workflow)[0])
 
     def test_filter_does_not_upload_partial_or_malformed_wdtagger_history(self):
         group = self.groups[self.chat]

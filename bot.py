@@ -1278,30 +1278,62 @@ def prompt_nodes(workflow, side):
     }
 
 
-def settle_prompt(node):
-    """Return the text that is sent, and stop conversion from changing it later."""
-    if "class_type" in node:
-        text = node["inputs"]["text"]  # This format is sent as it is.
-        if not isinstance(text, str):
-            raise ValueError("Another node supplies the prompt")
-        return text
+def settle_prompt(text):
+    """Return the text that is sent, and a form that always converts to it."""
     from comfy_cli.workflow_to_api import process_dynamic_prompt
 
-    if any(
-        slot["name"] == "text" and slot.get("link") is not None
-        for slot in node["inputs"]
-    ):
-        raise ValueError("Another node supplies the prompt")
-    text = process_dynamic_prompt(get_widget(node, "text"))
-    settled = re.sub(r"([{}|])", r"\\\1", text)
-    if process_dynamic_prompt(settled) != text:
+    sent = process_dynamic_prompt(text)
+    settled = re.sub(r"([{}|])", r"\\\1", sent)
+    if process_dynamic_prompt(settled) != sent:
         raise ValueError("Conversion would change the prompt again")
-    set_widget(node, "text", settled)
-    return text
+    return sent, settled
+
+
+def settle_bot_prompts(workflow, forced):
+    """Fix the positive prompts that the Bot wrote and return its text in them.
+
+    The first sampler's prompt is the user's, in an image's workflow as well. Other
+    prompts belong to the host, so only the forced prompts before them count.
+    """
+    canvas = "nodes" in workflow
+    written = prompt_nodes(workflow, "positive")
+    if canvas:
+        main = str(prompt_node(workflow, "positive")["id"])
+    else:
+        main = workflow[graph_nodes(workflow, "KSampler")[0]]["inputs"]["positive"][0]
+
+    def read(node):
+        return get_widget(node, "text") if canvas else node["inputs"]["text"]
+
+    main_text = read(written[main])
+    prefix = merge_prompts(forced, "")
+    prompts = []
+    for key, node in written.items():
+        text = read(node)
+        linked = canvas and any(
+            slot["name"] == "text" and slot.get("link") is not None
+            for slot in node["inputs"]
+        )
+        if linked or not isinstance(text, str):
+            if key == main:
+                raise ValueError("Another node supplies the prompt")
+            continue
+        parts = [text]
+        # Tuning writes the user's prompt to every stage.
+        if key != main and text != main_text and text.startswith(prefix):
+            parts = [prefix, text[len(prefix) :]]
+        if canvas:
+            settled = [settle_prompt(part) for part in parts]
+            fixed = "".join(part for _, part in settled)
+            if settle_prompt(fixed)[0] != "".join(sent for sent, _ in settled):
+                raise ValueError("Conversion would join the prompt's parts")
+            set_widget(node, "text", fixed)
+            parts = [sent for sent, _ in settled]
+        prompts.append(parts[0])
+    return prompts
 
 
 def positive_prompts(workflow):
-    """Trace the images back to the positive prompt nodes that made them."""
     canvas = "nodes" in workflow
     kind = "type" if canvas else "class_type"
     nodes = workflow
@@ -1319,6 +1351,9 @@ def positive_prompts(workflow):
             return links[slot["link"]]
         return graph_link(node, name)
 
+    def value(node, name):
+        return get_widget(node, name) if canvas else node["inputs"][name]
+
     outputs = frozenset(key for key, node in nodes.items() if node[kind] == "SaveImage")
     pending, seen, prompts = list(outputs), set(), []
     while pending:
@@ -1331,13 +1366,13 @@ def positive_prompts(workflow):
         if node_type in ("LoadImage", "EmptyLatentImage"):
             continue
         if node_type in ("KSampler", "KSamplerAdvanced"):
-            prompt = source(node, "positive")
-            if nodes[prompt][kind] != "CLIPTextEncode":
+            prompt = nodes[source(node, "positive")]
+            if prompt[kind] != "CLIPTextEncode":
                 raise ValueError("Unrecognized positive conditioning")
-            prompts.append(prompt)
+            prompts.append(value(prompt, "text"))
             inputs = ("latent_image",)
         elif node_type == "ComfySwitchNode":
-            switch = get_widget(node, "switch") if canvas else node["inputs"]["switch"]
+            switch = value(node, "switch")
             if type(switch) is not bool:
                 raise ValueError("Unrecognized image switch")
             inputs = ("on_true" if switch else "on_false",)
@@ -4748,7 +4783,19 @@ class Bot:
             )
         ):
             raise ComfyError("filter_unavailable")
-        broken = (
+        threshold, outputs, prompts = None, frozenset(), []
+        try:
+            if prompt_enabled:
+                forced = [text for text in self.forced_layers()["positive"] if text]
+                prompts = settle_bot_prompts(workflow, forced)
+            if output_enabled:
+                _, outputs = positive_prompts(workflow)
+                if TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file():
+                    raise ComfyError("filter_unavailable")
+                threshold = self.tagging_threshold()
+                if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
+                    raise ComfyError("filter_unavailable")
+        except (
             ImportError,
             OSError,
             AttributeError,
@@ -4758,32 +4805,8 @@ class Bot:
             StopIteration,
             TypeError,
             ValueError,
-        )
-        threshold = None
-        try:
-            traced, outputs = positive_prompts(workflow)
-        except broken:
-            # The rest of a custom workflow is the host owner's responsibility.
-            # Image review still needs to know which outputs it can trust.
-            if output_enabled:
-                raise ComfyError("filter_unavailable") from None
-            traced, outputs = [], frozenset()
-        try:
-            if output_enabled:
-                if TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file():
-                    raise ComfyError("filter_unavailable")
-                threshold = self.tagging_threshold()
-                if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
-                    raise ComfyError("filter_unavailable")
-            prompts = []
-            if prompt_enabled:
-                written = prompt_nodes(workflow, "positive")
-                used = written.keys() & traced or written.keys()
-                prompts = [settle_prompt(written[key]) for key in used]
-        except broken:
+        ):
             raise ComfyError("filter_unavailable") from None
-        if prompt_enabled and not prompts:
-            raise ComfyError("filter_unavailable")
         policy = ContentFilter.from_terms(terms, threshold, outputs)
         if any(policy.matches(prompt) for prompt in prompts):
             raise ComfyError("filter_prompt_blocked")
