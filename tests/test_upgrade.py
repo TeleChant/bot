@@ -243,7 +243,8 @@ class UpgradeTest(unittest.TestCase):
     def test_a_broken_list_of_finished_parts_counts_as_finished(self):
         old, old_tagger = self.old_files()
         self.workflow.write_text("mine")
-        for text in ("{", "", "3"):
+        wrong = json.dumps(dict.fromkeys(upgrade.PARTS, True))
+        for text in ("{", "[]", wrong):
             with self.subTest(text=text):
                 (self.root / DONE).write_text(text)
                 before = self.local_files()
@@ -355,7 +356,18 @@ class UpgradeTest(unittest.TestCase):
         self.workflow.symlink_to(kept)
         self.upgrade(COMFY_WORKFLOW=str(old))
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
-        self.assertIn(b'{"nodes": [], "only": 1}', self.local_files().values())
+        self.assertEqual(kept.read_text(), '{"nodes": [], "only": 1}')
+
+    @unittest.skipIf(os.name == "nt", "Needs links")
+    def test_a_link_to_the_other_file_does_not_mix_them_up(self):
+        old, old_tagger = self.old_files()
+        self.workflow.write_text('{"nodes": []}')
+        self.tagger.symlink_to(self.workflow)
+        self.upgrade(COMFY_WORKFLOW=str(old), COMFY_TAG_WORKFLOW=str(old_tagger))
+        self.assertEqual(bot.load_workflow(self.workflow), self.example)
+        self.assertEqual(
+            bot.load_workflow(self.tagger), json.loads(old_tagger.read_bytes())
+        )
 
     def test_a_path_of_an_unknown_user_does_not_stop_the_start(self):
         self.workflow.write_text("mine")

@@ -15,7 +15,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
 
-from dotenv import dotenv_values, set_key
+from dotenv import set_key
+from dotenv.main import DotEnv
 
 from comfy_launch import (
     interpreter,
@@ -443,6 +444,11 @@ def inspect_workspace(workspace, args):
     return python, cwd, env, json.loads(result.stdout.splitlines()[-1])
 
 
+def read_settings(path):
+    """Return the settings as the Bot gets them, also if they name other variables."""
+    return {**DotEnv(path, override=False).dict(), **os.environ}
+
+
 def write_env(path, original, updates):
     temp = None
     try:
@@ -474,7 +480,13 @@ def json_new(path, value):
 
 def json_replace(path, value, original):
     """Replace a file at once if nobody changed it since it was read."""
-    path = path.resolve()  # A link stays a link.
+    others = {
+        other.resolve()
+        for other in path.parent.glob("*.local.json")
+        if other.name != path.name
+    }
+    if path.resolve() not in others:
+        path = path.resolve()  # A link stays a link, unless it leads to a file in use.
     if not os.access(path, os.W_OK):
         raise SetupError(f"{path.name} is read-only.")
     with NamedTemporaryFile(
@@ -497,7 +509,7 @@ def replace_workflow(path, value, original):
     """Write a workflow and keep the previous file, which nothing here ever deletes."""
     stem, number = path.name.removesuffix(".local.json"), 1
     while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
-        if kept.resolve() != path.resolve() and kept.read_bytes() == original:
+        if kept.read_bytes() == original:
             break  # An earlier attempt kept it already.
         number += 1
     else:
@@ -608,7 +620,7 @@ def asset_label(asset):
 def setup(args, root=ROOT, *, preview=False, progress=None):
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
-    values = {**dotenv_values(config), **os.environ}
+    values = read_settings(config)
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
     if not requested or requested == "/path/to/ComfyUI":
@@ -735,6 +747,12 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     selected_upscalers = {
         get_widget(node, "model_name") for node in upscale_loaders(workflow)
     } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER, UPSCALER_PLACEHOLDER)}
+    if args.upscale and selected_upscalers - available_upscalers - {
+        UPSCALER_PLACEHOLDER
+    }:
+        raise SetupError(
+            "The configured upscaler is not on this workspace's loader list."
+        )
     upscaler = None
     if args.upscale and UPSCALER_PLACEHOLDER in selected_upscalers:
         upscaler = next(iter(sorted(available_upscalers)), None)
@@ -905,14 +923,14 @@ def main():
         help="Confirm the advertised host installation (automation)",
     )
     args = parser.parse_args()
-    from upgrade import upgrade_settings
+    from upgrade import unfinished_upgrade, upgrade_settings
 
     try:
         with file_lock(HOST_LOCK, timeout=0):
-            for message in upgrade_settings(
-                ROOT, {**dotenv_values(ROOT / ".env"), **os.environ}
-            ):
+            for message in upgrade_settings(ROOT, read_settings(ROOT / ".env")):
                 print(message)
+            if unfinished_upgrade(ROOT):
+                raise SetupError("Finish the upgrade first. See the messages above.")
             setup(args)
     except (
         SetupError,

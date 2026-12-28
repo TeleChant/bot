@@ -13,7 +13,7 @@ from queue import SimpleQueue
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 
 import bot
 import setup_host
@@ -248,6 +248,7 @@ class HostSetupTest(unittest.TestCase):
         bad = self.root / "short.safetensors"
         bad.write_bytes((self.root / "shared.safetensors").read_bytes()[:-40])
         self.catalog["loaders"]["checkpoints"]["a-short.safetensors"] = str(bad)
+        self.catalog["loaders"]["upscale_models"]["own.pth"] = str(bad)
         workflow = bot.load_workflow(filled_example(self.root, "own.pth"))
         loader = bot.find_node(workflow, "CheckpointLoaderSimple")
         bot.set_widget(loader, "ckpt_name", "old.safetensors")
@@ -335,6 +336,55 @@ class HostSetupTest(unittest.TestCase):
                     self.workflow.write_text("old")
                 kept = list(self.project.glob("workflow.old-*"))
                 self.assertEqual([path.read_bytes() for path in kept], [b"old"])
+
+    def test_the_command_stops_while_an_upgrade_is_unfinished(self):
+        """The saved workflow would replace the model that setup chooses now."""
+        state = self.project / "upgrade.local.json"
+        content = {"nodes": [], "links": []}
+        with (
+            patch.object(setup_host, "ROOT", self.project),
+            patch.object(setup_host, "HOST_LOCK", self.root / "lock"),
+            patch.object(setup_host, "setup") as setup,
+            patch("sys.argv", ["setup_host.py"]),
+            patch("builtins.print"),
+            patch.dict(os.environ, clear=True),
+        ):
+            state.write_text(json.dumps({"workflow.local.json": content}))
+            with (
+                patch("upgrade.json_new", side_effect=OSError("disk full")),
+                self.assertRaisesRegex(SystemExit, "Finish the upgrade first"),
+            ):
+                setup_host.main()
+            setup.assert_not_called()
+            setup_host.main()
+            setup.assert_called_once()
+
+    def test_the_installer_reads_settings_like_the_bot(self):
+        self.config.write_text("BASE=/file\nCOMFYUI_DIR=${BASE}/ComfyUI\n")
+        with patch.dict(os.environ, {"BASE": "/process"}, clear=True):
+            settings = setup_host.read_settings(self.config)
+            load_dotenv(self.config)
+            self.assertEqual(settings, dict(os.environ))
+
+    def test_a_missing_upscaler_is_not_reported_as_prepared(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        content = filled_example(self.root, "gone.pth").read_bytes()
+        self.workflow.write_bytes(content)
+        with (
+            patch.object(
+                setup_host, "inspect_workspace", return_value=self.inspection()
+            ),
+            patch("builtins.print"),
+        ):
+            self.args.upscale = True
+            with self.assertRaisesRegex(setup_host.SetupError, "upscaler"):
+                self.apply()
+            self.assertEqual(self.workflow.read_bytes(), content)
+            # Without the option, it does not hold back the base.
+            self.args.upscale = False
+            self.apply()
 
     def test_removed_settings_do_not_change_what_setup_does(self):
         self.workspace.mkdir()

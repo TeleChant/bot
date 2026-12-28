@@ -110,13 +110,32 @@ def upgrade_settings(root, values):
 
 
 def read_state(path):
+    """Return the saved state, with every part finished if the file is damaged.
+
+    The upgrade ran before in that case, so later changes must not be undone.
+    """
     try:
-        return dict(json.loads(path.read_text(encoding="utf-8")))
+        state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, TypeError, ValueError):
-        # The upgrade ran before. Never undo later changes because of a broken file.
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict):
         return dict.fromkeys(PARTS)
+    return {part: valid(part, state[part]) for part in PARTS if part in state}
+
+
+def valid(part, content):
+    """Return what to write for a part, or None if that is not usable."""
+    if not isinstance(content, dict):
+        return None
+    if part == FOLDERS:
+        return content if {"for", "input", "output"} <= content.keys() else None
+    return content if isinstance(content.get("nodes"), list) else None
+
+
+def unfinished_upgrade(root):
+    return any(read_state(root / DONE).values())
 
 
 def old_path(root, values, part):

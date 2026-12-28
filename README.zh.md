@@ -80,7 +80,7 @@ Bot 啟動時若還沒有主人，會在主機畫面印出 8 位驗證碼和連�
 
 TeleComfy 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到 `127.0.0.1:8188` 的本機 ComfyUI。群組擁有者及管理員可從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA，再按**開機**。所有群組共用這份主機設定，手動開機及自動喚醒皆採用所選方案。已啟動的 ComfyUI 可直接使用。Bot 回覆的圖片會傳到 Telegram。
 
-一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。TeleComfy 會使用執行中 ComfyUI 回報的輸入與輸出資料夾，ComfyUI 關閉時沿用。第一次回報前依這些參數判斷。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
+一般安裝會先找 ComfyUI 工作區的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 的 `COMFYUI_DIR` 可填套件根目錄或內層 `ComfyUI`。TeleComfy 會檢查內建 Python 的 GPU 後端並以該環境啟動。主機端可在 `.env` 設定 `COMFY_LAUNCH_ARGS`。TeleComfy 會使用執行中 ComfyUI 回報的輸入與輸出資料夾，ComfyUI 關閉時沿用。第一次回報前依這些參數判斷。手動啟動 ComfyUI 時，圖片的輸入、輸出資料夾請用絕對路徑。閒置自動關閉適用於 CLI 管理的服務，以及當前 TeleComfy 程序啟動的 Portable 服務。
 
 群組設定和 `/topic_settings` 的「放大模型」可選擇執行中 ComfyUI 已辨識的模型。話題可繼承群組預設，兩層都繼承時使用工作流中的模型。放大倍率有獨立控制。
 

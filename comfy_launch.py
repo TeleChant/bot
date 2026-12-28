@@ -155,7 +155,11 @@ def write_json(path, value):
     temp = None
     try:
         with NamedTemporaryFile(
-            mode="w", dir=path.parent, encoding="utf-8", delete=False
+            mode="w",
+            dir=path.parent,
+            prefix=".telecomfy-",
+            encoding="utf-8",
+            delete=False,
         ) as file:
             temp = Path(file.name)
             json.dump(value, file)
