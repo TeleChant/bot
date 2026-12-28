@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import bot
+from comfy_cli.workflow_to_api import process_dynamic_prompt
 from translations import translate
 
 API = "https://telegram.test/api"
@@ -157,7 +158,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
     def test_merging_drops_only_exact_terms_already_sent_by_an_earlier_layer(self):
         for layers, expected in (
             (("NSFW", "nsfw", "cat,  NsFw , dog"), "NSFW, cat, dog"),
-            (("NSFW", "", None, "nsfw"), "NSFW"),
+            (("NSFW", "", " ", "nsfw"), "NSFW"),
             (("a, b", "b, a"), "a, b"),
             (("a, a", "b, b, a"), "a, a, b, b"),
             (("red hat", "red  hat, RED HAT"), "red hat, red  hat"),
@@ -170,7 +171,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 "nsfw, (hat:1.2), (nsfw:1.2), (hat:1.2), [nsfw], nsfw hat",
             ),
             (("(a, b)", "a, (A, b), b"), "(a, b), a, (A, b), b"),
-            (("cat \\(big\\)", "Cat \\(big\\), b"), "cat \\(big\\), b"),
+            (("cat \\(big\\)", "Cat \\(big\\), b"), "cat \\(big\\), Cat \\(big\\), b"),
             (("blue", "{red, blue, green|white}"), "blue, {red, blue, green|white}"),
             (("{a|b}", "{a|b}, a"), "{a|b}, {a|b}, a"),
             (("blue", "{a|{blue, b}}, blue, c"), "blue, {a|{blue, b}}, c"),
@@ -178,13 +179,40 @@ class SharedPromptSettingsTest(unittest.TestCase):
             (("nsfw", "(cat], nsfw, dog:1.2)"), "nsfw, (cat], nsfw, dog:1.2)"),
             (("nsfw", "(cat, nsfw"), "nsfw, (cat, nsfw"),
             (("nsfw", "cat), nsfw"), "nsfw, cat), nsfw"),
+            (("blue", "blue, /* note */ cat"), "blue, blue, /* note */ cat"),
             (("nsfw", "cat // x\nnsfw\ndog"), "nsfw, cat // x\nnsfw\ndog"),
-            (("nsfw", "/* a */ nsfw, b"), "nsfw, /* a */ nsfw, b"),
-            (("a // nsfw", "nsfw, b"), "a // nsfw, nsfw, b"),
-            ((), ""),
+            # Comments are removed from forced prompts only.
+            (("a // nsfw", "nsfw, b"), "a, nsfw, b"),
+            (("a /* x */ b", "// x", "c // y"), "a  b, c // y"),
+            (("a /* b", "c */ d"), "a / * b, c */ d"),
+            (("a /* b",), "a /* b"),
+            # Only parsed separators are removed.
+            (("blue", "hat\\,, blue"), "blue, hat\\,"),
+            (("hat\\,", "hat\\,, hat"), "hat\\,, hat\\,, hat"),
+            (("blue", "hat\r\nblue\r\ndog"), "blue, hat\r\ndog"),
+            (("blue", "hat,, blue"), "blue, hat"),
+            (("",), ""),
         ):
             with self.subTest(layers=layers):
-                self.assertEqual(bot.merge_prompts(layers), expected)
+                self.assertEqual(bot.merge_prompts(layers[:-1], layers[-1]), expected)
+
+    def test_conversion_keeps_the_visible_prompt_of_every_layer(self):
+        for layers, visible in (
+            (("sharp // note", "style", "cat"), ["sharp", "style", "cat"]),
+            (("see http://x.y", "style // b", "cat"), ["see http:", "style", "cat"]),
+            (("a /* b", "c */ d", "e"), ["a / * b", "c */ d", "e"]),
+            (("a /* b */", "c // */", "d"), ["a", "c", "d"]),
+            (("a /*/ b", "c /* d */ e"), ["a / */ b", "c  e"]),
+            (("a //* b", "c */ d"), ["a", "c */ d"]),
+            (("a \\// b", "c"), ["a \\", "c"]),
+        ):
+            with self.subTest(layers=layers):
+                converted = process_dynamic_prompt(
+                    bot.merge_prompts(layers[:-1], layers[-1])
+                )
+                self.assertEqual(
+                    [term.strip() for term in converted.split(",")], visible
+                )
 
     def test_other_administrators_cannot_see_or_change_shared_prompts(self):
         self.shared.save_forced_prompts({"negative": "secret term"})
@@ -269,6 +297,15 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.assertTrue(self.path.is_symlink())
         self.assertEqual(json.loads(target.read_text()), {"negative": "hat"})
         self.assertEqual(bot.SharedPrompts(self.path).prompt("negative"), "hat")
+
+        # A link that breaks while the bot runs is a failed save, not a crash.
+        self.settings.shared = shared
+        target.unlink()
+        target.symlink_to(self.path)
+        with self.assertLogs(level="WARNING"):
+            (reply,) = self.edit(OWNER, "negative", "all", "-")
+        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
+        self.assertEqual(shared.prompt("negative"), "hat")
 
     def test_replies_to_earlier_prompts_or_after_losing_ownership_change_nothing(self):
         self.admins.add((GROUP, OWNER))

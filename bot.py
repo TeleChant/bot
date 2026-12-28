@@ -400,6 +400,10 @@ def prompt_node(workflow, side, sampler=None):
     return node
 
 
+# Comfy CLI removes these comments when it converts a workflow.
+PROMPT_COMMENT = re.compile(r"/\*[\s\S]*?\*/|//.*")
+
+
 def tidy_prompt(text):
     """整理成 "aaa, bbb, ccc"：小寫，換行與全形逗號當成逗號，去掉多餘的空白與逗號。"""
     text = re.sub(r"([(\[])\s+|\s+(?=[)\]])", r"\1", text.lower())
@@ -410,51 +414,56 @@ def tidy_prompt(text):
 def prompt_parts(text):
     """Split into (term, separator, key) at commas and line breaks outside brackets.
 
-    A term with brackets has no key because it can carry weights or random choices.
-    Return None if comments or unmatched brackets make the boundaries uncertain.
+    Terms with brackets or escapes have no key and are always kept. Return an empty
+    list if comments or unmatched brackets make the boundaries uncertain.
     """
-    if re.search(r"//|/\*|\*/", text):
-        return None
+    if PROMPT_COMMENT.search(text):
+        return []
     parts, open_brackets = [], []
-    start, bracketed = 0, False
-    for match in re.finditer(r"\\.|[(\[{)\]}]|[,，、\r\n]|\Z", text, re.DOTALL):
+    start, plain = 0, True
+    token = r"\\.|[(\[{)\]}]|\r\n|[,，、\r\n]|\Z"
+    for match in re.finditer(token, text, re.DOTALL):
         mark = match[0]
         if mark.startswith("\\"):
-            continue
-        if mark and mark in "([{":
-            open_brackets.append(mark)
-            bracketed = True
+            plain = False
+        elif mark and mark in "([{":
+            open_brackets.append(")]}"["([{".index(mark)])
+            plain = False
         elif mark and mark in ")]}":
-            if not open_brackets or open_brackets.pop() + mark not in (
-                "()",
-                "[]",
-                "{}",
-            ):
-                return None
+            if not open_brackets or open_brackets.pop() != mark:
+                return []
         elif not open_brackets:
             term = text[start : match.start()]
-            key = None if bracketed else term.strip().casefold() or None
-            parts.append((term, mark, key))
-            start, bracketed = match.end(), False
-    return None if open_brackets else parts
+            parts.append((term, mark, term.strip().casefold() if plain else None))
+            start, plain = match.end(), True
+    return [] if open_brackets else parts
 
 
-def merge_prompts(layers):
-    """Join layers in order, dropping terms that an earlier layer already has."""
+def merge_prompts(forced, text):
+    """Put forced layers before the prompt and send each repeated plain term once."""
+    # Comments never reach the model, but they could hide the layers that follow.
+    # A space disables an opening marker that has no end.
+    layers = [
+        PROMPT_COMMENT.sub("", layer).replace("/*", "/ *").strip() for layer in forced
+    ]
     sent, merged = set(), []
-    for text in filter(None, layers):
-        parts = prompt_parts(text) or []
-        keys = {key for _, _, key in parts if key is not None}
-        if not sent.isdisjoint(keys):
-            kept = [part for part in parts if part[2] not in sent]
-            text = "".join(term + separator for term, separator, _ in kept).strip()
-            if not any(term.strip() for term, _, _ in kept):
-                text = ""
-            elif parts[-1][2] in sent:
-                text = re.sub(r"[,，、\s]+\Z", "", text)
-        if text:
-            merged.append(text)
-        sent |= keys
+    for layer in [*layers, text]:
+        parts = prompt_parts(layer)
+        kept = [part for part in parts if not part[2] or part[2] not in sent]
+        if not any(term.strip() for term, _, _ in kept):
+            layer = "" if parts else layer
+        elif len(kept) < len(parts):
+            tail_dropped = kept[-1] is not parts[-1]
+            while tail_dropped and not kept[-1][0].strip():
+                kept.pop()
+            layer = "".join(term + separator for term, separator, _ in kept)
+            if tail_dropped:
+                layer = layer.removesuffix(kept[-1][1])
+            if kept[0] is not parts[0]:
+                layer = layer.lstrip()
+        if layer.strip():
+            merged.append(layer)
+        sent.update(key for _, _, key in parts if key)
     return ", ".join(merged)
 
 
@@ -1315,7 +1324,7 @@ def apply_group_prompts(
                         workflow["extra"].setdefault(BASE_PROMPT, {})[node_id] = text
                     if side in record_base:
                         workflow["extra"].setdefault(TUNE_PROMPT, {})[node_id] = text
-                set_widget(node, "text", merge_prompts([*forced, text]))
+                set_widget(node, "text", merge_prompts(forced, text))
         else:
             prompt_ids = {
                 workflow[key]["inputs"][side][0]
@@ -1342,7 +1351,7 @@ def apply_group_prompts(
                     if verified:
                         metadata[TUNE_PROMPT] = text
                     node["_meta"] = metadata
-                node["inputs"]["text"] = merge_prompts([*forced, text])
+                node["inputs"]["text"] = merge_prompts(forced, text)
 
 
 def reroll(graph):
@@ -2867,7 +2876,10 @@ class SharedPrompts:
         return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
-        path = self.path.resolve()  # Keep a symbolic link and update its target.
+        try:
+            path = self.path.resolve()  # Keep a symbolic link and update its target.
+        except RuntimeError as error:  # Python versions before 3.13 raise for loops.
+            raise OSError("The forced prompts file is a link loop") from error
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(

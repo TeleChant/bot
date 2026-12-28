@@ -303,7 +303,9 @@ class GroupNegativeTest(unittest.TestCase):
                 frozen = json.dumps(queued)
                 shared.save_forced_prompts(prompts)
                 self.assertEqual(json.dumps(queued), frozen)
+                self.jobs.reset_mock()
                 self.update(group.chat_id, self.image_topic, text="a cat")
+                self.assertEqual(self.jobs.call_count, 1)
                 workflow = self.jobs.call_args.args[2]
                 hires = bot.hires_node(workflow, bot.HIRES_SAMPLER)
                 self.assertIsNotNone(hires)
@@ -329,6 +331,46 @@ class GroupNegativeTest(unittest.TestCase):
                             replay["7"]["inputs"]["text"], f"{negative}{baseline}"
                         )
                 save_image(replay)
+
+    def test_forced_layers_reach_separate_hires_prompts(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "5": node("CLIPTextEncode", text="cat"),
+            "7": node("CLIPTextEncode", text="old"),
+            "13": node("CLIPTextEncode", text="sharp cat"),
+            "17": node("CLIPTextEncode", text="old hires"),
+            "6": node("KSampler", positive=["5", 0], negative=["7", 0]),
+            "105": node("KSampler", positive=["13", 0], negative=["17", 0]),
+        }
+        canvas = bot.load_workflow(self.template)
+        nodes = {item["id"]: item for item in canvas["nodes"]}
+        for source, copy, link in ((5, 205, 21), (7, 207, 22)):
+            canvas["nodes"].append(
+                {**json.loads(json.dumps(nodes[source])), "id": copy}
+            )
+            next(item for item in canvas["links"] if item[0] == link)[1] = copy
+            text = "sharp cat" if source == 5 else "old hires"
+            bot.set_widget(canvas["nodes"][-1], "text", text)
+        bot.set_widget(nodes[5], "text", "cat")
+        forced = {"positive": ["bot", "group"], "negative": ["NSFW", ""]}
+        for workflow in (graph, canvas):
+            bot.apply_group_prompts(workflow, "blurry", forced)
+        positive = {"5": "bot, group, cat", "13": "bot, group, sharp cat"}
+        for key, text in {
+            **positive,
+            "7": "NSFW, blurry",
+            "17": "NSFW, blurry",
+        }.items():
+            self.assertEqual(graph[key]["inputs"]["text"], text)
+        for sampler, text in (
+            (bot.find_node(canvas, "KSampler"), positive["5"]),
+            (bot.hires_node(canvas, bot.HIRES_SAMPLER), positive["13"]),
+        ):
+            for side, expected in (("positive", text), ("negative", "NSFW, blurry")):
+                prompt = bot.prompt_node(canvas, side, sampler)
+                self.assertEqual(bot.get_widget(prompt, "text"), expected)
 
     def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
         shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
