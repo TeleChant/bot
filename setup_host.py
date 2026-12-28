@@ -502,7 +502,12 @@ def replace_workflow(path, value, original):
     try:
         json_replace(path, value, original)
     except Exception:
-        kept.unlink()
+        try:
+            changed = json.loads(path.read_bytes()) == value
+        except (OSError, ValueError):
+            changed = False
+        if not changed:  # Otherwise this is the only copy.
+            kept.unlink()
         raise
     return kept
 

@@ -313,6 +313,28 @@ class HostSetupTest(unittest.TestCase):
             setup_host.replace_workflow(self.workflow, {}, real.read_bytes())
         self.assertEqual(sorted(self.project.iterdir()), before)
 
+    def test_the_old_workflow_is_kept_if_an_error_follows_the_change(self):
+        real = setup_host.json_replace
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                for path in self.project.glob("workflow.*"):
+                    path.unlink()
+                self.workflow.write_text("old")
+
+                def fail(*args):
+                    if changed:
+                        real(*args)
+                    raise OSError("disk error")
+
+                with (
+                    patch.object(setup_host, "json_replace", fail),
+                    self.assertRaises(OSError),
+                ):
+                    setup_host.replace_workflow(self.workflow, {}, b"old")
+                files = [p.read_bytes() for p in self.project.glob("workflow.*")]
+                self.assertEqual(files.count(b"old"), 1)
+                self.assertEqual(len(files), 1 + changed)
+
     def test_removed_settings_do_not_change_what_setup_does(self):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()

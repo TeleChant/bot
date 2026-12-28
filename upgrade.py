@@ -10,6 +10,7 @@ from comfy_launch import (
     configured_workspace,
     parse_launch_args,
     remember_folders,
+    write_json,
 )
 from setup_host import TAGGER_WORKFLOW, WORKFLOW, json_new, replace_workflow
 from workflow_defaults import (
@@ -30,16 +31,19 @@ REMOVED = (
     "COMFY_INPUT_DIR",
     "COMFY_OUTPUT_DIR",
 )
-TAKEN = (
-    "COMFY_WORKFLOW",
-    "COMFY_TAG_WORKFLOW",
-    "COMFY_UPSCALE_MODEL",
-    "COMFY_SETUP_CHECKPOINT",
-    "COMFY_SETUP_UPSCALER",
-    "COMFY_INPUT_DIR",
-    "COMFY_OUTPUT_DIR",
-)
-# Its existence means that the old settings were taken over and never count again.
+# What the old version used for each part. A problem with one part, such as a broken
+# tagger, must not keep the others from being taken over.
+PARTS = {
+    WORKFLOW: (
+        "COMFY_WORKFLOW",
+        "COMFY_UPSCALE_MODEL",
+        "COMFY_SETUP_CHECKPOINT",
+        "COMFY_SETUP_UPSCALER",
+    ),
+    TAGGER_WORKFLOW: ("COMFY_TAG_WORKFLOW",),
+    FOLDERS: ("COMFY_INPUT_DIR", "COMFY_OUTPUT_DIR"),
+}
+# Lists the parts that are finished. Their old settings never count again.
 DONE = "upgrade.local.json"
 
 
@@ -48,40 +52,64 @@ def upgrade_settings(root, values):
 
     Return messages for the host. They contain no paths and no models.
     """
-    names = [name for name in REMOVED if name in values]
-    messages = []
+    done, messages, unfinished = read_done(root / DONE), [], set()
+    take = {
+        WORKFLOW: take_workflow,
+        TAGGER_WORKFLOW: take_tagger,
+        FOLDERS: take_folders,
+    }
+    for part, names in PARTS.items():
+        if part in done:
+            continue
+        used, undo = [name for name in names if values.get(name)], []
+        try:
+            told = take[part](root, values, undo) if used else []
+            write_json(root / DONE, sorted({*done, part}))
+        except Exception as error:
+            for restore in reversed(undo):
+                restore()
+            unfinished.update(names)
+            messages.append(
+                f"Could not take over {', '.join(used) or 'the old settings'} into "
+                f"{part} ({type(error).__name__}). Nothing changed there. Check the "
+                "files, then restart to try again."
+            )
+        else:
+            done.add(part)
+            messages += told
+    names = [name for name in REMOVED if name in values and name not in unfinished]
     if names:
         messages.append(
             "These settings have no effect any more. You can delete them: "
             f"{', '.join(names)}."
         )
-    if (root / DONE).exists():
-        return messages
-    undo, name = [], DONE
-    files = (
-        ("COMFY_WORKFLOW", root / WORKFLOW, take_models),
-        ("COMFY_TAG_WORKFLOW", root / TAGGER_WORKFLOW, None),
-    )
-    try:
-        for name, target, change in files if any(map(values.get, TAKEN)) else ():
-            source = Path(values[name]).expanduser() if values.get(name) else target
-            if source == target and not target.exists():
-                continue
-            workflow = read_canvas(source)
-            if change is not None:
-                change(workflow, values)
-            messages += replace(target, workflow, undo)
-        name = "COMFY_OUTPUT_DIR"
-        take_folders(root, values, undo)
-        json_new(root / DONE, {"version": 1})
-    except Exception as error:
-        for restore in reversed(undo):
-            restore()
-        messages.append(
-            f"Could not take over the old settings ({type(error).__name__}). Your files "
-            f"did not change. Check {name}, then restart to try again."
-        )
     return messages
+
+
+def read_done(path):
+    try:
+        return set(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return set()
+    except (OSError, TypeError, ValueError):
+        # The upgrade ran before. Never undo later changes because of a broken list.
+        return set(PARTS)
+
+
+def take_workflow(root, values, undo):
+    target = root / WORKFLOW
+    source = Path(values.get("COMFY_WORKFLOW") or target).expanduser()
+    if source == target and not target.exists():
+        return []
+    workflow = read_canvas(source)
+    take_models(workflow, values)
+    return replace(target, workflow, undo)
+
+
+def take_tagger(root, values, undo):
+    target = root / TAGGER_WORKFLOW
+    source = Path(values["COMFY_TAG_WORKFLOW"]).expanduser()
+    return [] if source == target else replace(target, read_canvas(source), undo)
 
 
 def read_canvas(path):
@@ -109,8 +137,8 @@ def take_models(workflow, values):
 
 def take_folders(root, values, undo):
     """Use these folders until ComfyUI runs and reports its own."""
-    named = [values.get(name) for name in ("COMFY_INPUT_DIR", "COMFY_OUTPUT_DIR")]
-    if any(named) and not (root / FOLDERS).exists():
+    named = [values.get(name) for name in PARTS[FOLDERS]]
+    if not (root / FOLDERS).exists():
         workspace = configured_workspace(root, values.get("COMFYUI_DIR"))
         args = parse_launch_args(values.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS) or "")
         folders = [
@@ -119,6 +147,7 @@ def take_folders(root, values, undo):
         ]
         remember_folders(root / FOLDERS, workspace, args, folders)
         undo.append((root / FOLDERS).unlink)
+    return []
 
 
 def replace(target, workflow, undo):
