@@ -42,6 +42,20 @@ from comfy_launch import (
     select_launch,
     workspace_path,
 )
+from telegram_api import (
+    button,
+    copy_button,
+    download,
+    force_reply,
+    photo_jpeg,
+    reply_target,
+    request as telegram_request,
+    rows,
+    strip_metadata,
+    target,
+    telegram_error,
+    upload,
+)
 from telegram_setup import TelegramSetup
 from content_filter import ContentFilter, normalize_term, parse_terms
 from topic_sessions import (
@@ -49,7 +63,6 @@ from topic_sessions import (
     TopicSessions,
     forum_message_link,
     positive_id,
-    telegram_error,
 )
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
 from workflow_defaults import (
@@ -194,7 +207,6 @@ SETUP_CHECKPOINT = os.environ.get("COMFY_SETUP_CHECKPOINT")
 SETUP_MISSING_CHECKPOINT = os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT")
 # IDs used by workflows with a direct high-resolution pass.
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
-RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
 COMMAND_RETRY_DELAYS = (1, 3, 10)
 TOPIC_PANEL_DELETE_WINDOW = 48 * 60 * 60
 COPY_TEXT_LIMIT = 256
@@ -1213,46 +1225,9 @@ def add_hires(graph, path, model=None):
     return graph
 
 
-def upload(api, method, fields, kind, filename, data):
-    boundary = uuid4().hex
-    parts = []
-    for key, value in fields.items():
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
-            f"{json.dumps(value)}\r\n".encode()
-        )
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n".encode()
-    )
-    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
-    request = Request(
-        f"{api}/{method}",
-        b"".join(parts),
-        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
-    for delay in (*RETRY_DELAYS, None):
-        try:
-            with urlopen(request, timeout=300) as response:
-                return json.load(response)
-        except OSError as error:
-            code = getattr(error, "code", None)  # 只有 HTTPError 有 code，斷線沒有
-            if delay is None or (code and code != 429 and code < 500):
-                raise
-            logging.warning(
-                "Image upload failed (%s). Retrying in %s seconds.",
-                code or type(error).__name__,
-                delay,
-            )
-            time.sleep(delay)
-
-
 def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
-    with Image.open(path) as image:
-        image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
-        jpeg = io.BytesIO()
-        image.convert("RGB").save(jpeg, format="JPEG", quality=95, subsampling=0)
+    jpeg = photo_jpeg(path)
     name = path.relative_to(OUTPUT)
     keyboard = []
     files = []
@@ -1278,43 +1253,12 @@ def send_photo(api, reply, path, tr, output_ref=None, *, can_upscale=False):
     if reply.get("message_thread_id", 0) > 1:
         keyboard.append([button(tr("tune"), tune_data)])
     fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
-    return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg.getvalue())
-
-
-def download(api, file_id):
-    path = request_json(f"{api}/getFile", {"file_id": file_id})["result"]["file_path"]
-    with urlopen(
-        f"{api.replace('/bot', '/file/bot', 1)}/{path}", timeout=60
-    ) as response:
-        return response.read()
+    return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
 
 
 def output_file(name):
     path = (OUTPUT / name).resolve()
     return path if path.is_relative_to(OUTPUT) and path.is_file() else None
-
-
-def strip_metadata(png):
-    """只留下顯示圖片需要的區塊，去掉提示詞與工作流；像素資料原封不動。"""
-    keep = {
-        b"IHDR",
-        b"PLTE",
-        b"tRNS",
-        b"IDAT",
-        b"IEND",
-        b"sRGB",
-        b"gAMA",
-        b"cHRM",
-        b"iCCP",
-        b"pHYs",
-    }
-    parts, position = [png[:8]], 8
-    while position < len(png):
-        end = position + 12 + int.from_bytes(png[position : position + 4], "big")
-        if png[position + 4 : position + 8] in keep:
-            parts.append(png[position:end])
-        position = end
-    return b"".join(parts)
 
 
 def send_original(api, reply, path):
@@ -1361,8 +1305,8 @@ class Progress:
 
     def call(self, method, fields):
         try:
-            return request_json(
-                f"{self.api}/{method}", {"chat_id": self.chat_id, **fields}
+            return telegram_request(
+                self.api, method, {"chat_id": self.chat_id, **fields}
             )["result"]
         except (OSError, ValueError) as error:  # 進度顯示失敗不能影響生圖
             logging.warning(
@@ -1433,14 +1377,6 @@ class Progress:
     def close(self):
         if self.message_id:
             self.call("deleteMessage", {"message_id": self.message_id})
-
-
-def rows(buttons, width):
-    return [buttons[i : i + width] for i in range(0, len(buttons), width)]
-
-
-def button(text, data, selected=False):
-    return {"text": f"✅ {text}" if selected else text, "callback_data": data}
 
 
 def online_checkpoints():
@@ -1623,14 +1559,6 @@ def settings_view(tr, workflow, page="main"):
     return text, [*keyboard, back]
 
 
-def target(message):
-    """回到訊息所在的房間（話題）。"""
-    place = {"chat_id": message["chat"]["id"]}
-    if "message_thread_id" in message:
-        place["message_thread_id"] = message["message_thread_id"]
-    return place
-
-
 def group_rooms_file(chat_id):
     return ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
 
@@ -1690,7 +1618,7 @@ def run_command_updates(api, updates, stopping):
         method, fields = update
         retry_after = 0
         try:
-            request_json(f"{api}/{method}", fields, timeout=5)
+            telegram_request(api, method, fields, timeout=5)
         except HTTPError as error:
             with error:
                 failure = f"HTTP {error.code}"
@@ -1828,8 +1756,9 @@ class TunePanels:
                         failure()
                     continue
                 try:
-                    result = request_json(
-                        f"{self.group.api}/{method}",
+                    result = telegram_request(
+                        self.group.api,
+                        method,
                         fields() if callable(fields) else fields,
                         timeout=5,
                     )["result"]
@@ -2276,7 +2205,7 @@ class TunePanels:
                 "message_thread_id": draft.route.workspace,
                 "text": f"{self.tr('tune_input')}\n{mention}\n{html.escape(hint)}",
                 "parse_mode": "HTML",
-                "reply_markup": {"force_reply": True, "selective": True},
+                "reply_markup": force_reply(selective=True),
             },
             valid=lambda: self.current(token, revision)
             and token not in self.pending_edits,
@@ -2602,7 +2531,7 @@ class Bot:
             api,
             chat_id,
             ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
-            lambda *args, **kwargs: request_json(*args, **kwargs),
+            telegram_request,
             self.tr,
         )
         self.tuning = TunePanels(self)
@@ -2626,8 +2555,9 @@ class Bot:
         if user_id is None:
             return False
         try:
-            member = request_json(
-                f"{self.api}/getChatMember",
+            member = telegram_request(
+                self.api,
+                "getChatMember",
                 {"chat_id": self.chat_id, "user_id": user_id},
                 timeout=5,
             )["result"]
@@ -2728,8 +2658,8 @@ class Bot:
             self.unpin(name)
 
     def create_room(self, name):
-        topic = request_json(
-            f"{self.api}/createForumTopic", {"chat_id": self.chat_id, "name": name}
+        topic = telegram_request(
+            self.api, "createForumTopic", {"chat_id": self.chat_id, "name": name}
         )["result"]
         self.rooms[name] = {"thread": topic["message_thread_id"]}
         self.save_rooms()
@@ -2739,7 +2669,7 @@ class Bot:
             place = {"chat_id": self.chat_id}
             if self.rooms[name]["thread"]:
                 place["message_thread_id"] = self.rooms[name]["thread"]
-            return request_json(f"{self.api}/sendMessage", {**place, **fields})[
+            return telegram_request(self.api, "sendMessage", {**place, **fields})[
                 "result"
             ]
 
@@ -2766,8 +2696,9 @@ class Bot:
         if not thread:
             return
         try:
-            request_json(
-                f"{self.api}/unpinAllForumTopicMessages",
+            telegram_request(
+                self.api,
+                "unpinAllForumTopicMessages",
                 {
                     "chat_id": self.chat_id,
                     "message_thread_id": thread,
@@ -2798,8 +2729,9 @@ class Bot:
         messages = self.rooms[SETTINGS].get("messages", [])
         try:
             while messages:
-                request_json(
-                    f"{self.api}/deleteMessages",
+                telegram_request(
+                    self.api,
+                    "deleteMessages",
                     {"chat_id": self.chat_id, "message_ids": messages[:100]},
                 )
                 del messages[:100]
@@ -2819,8 +2751,9 @@ class Bot:
 
     def edit(self, message_id, text, keyboard):
         try:
-            request_json(
-                f"{self.api}/editMessageText",
+            telegram_request(
+                self.api,
+                "editMessageText",
                 {
                     "chat_id": self.chat_id,
                     "message_id": message_id,
@@ -3157,13 +3090,14 @@ class Bot:
         if action == "edit":
             name = html.escape(user.get("first_name") or str(user_id))
             mention = f'<a href="tg://user?id={user_id}">{name}</a>'
-            result = request_json(
-                f"{self.api}/sendMessage",
+            result = telegram_request(
+                self.api,
+                "sendMessage",
                 {
                     **target(message),
                     "text": f"{self.tr('filter_input_title')}\n{mention}\n{html.escape(self.tr('filter_input_hint'))}",
                     "parse_mode": "HTML",
-                    "reply_markup": {"force_reply": True, "selective": True},
+                    "reply_markup": force_reply(selective=True),
                 },
             )["result"]
             self.filter_inputs = {
@@ -3413,14 +3347,7 @@ class Bot:
         text = f"{self.tr('topic_negative')}\n{self.tr(source)}\n\n{preview or self.tr('none')}"
         keyboard = []
         if 0 < len(negative) <= COPY_TEXT_LIMIT:
-            keyboard.append(
-                [
-                    {
-                        "text": self.tr("topic_negative_copy"),
-                        "copy_text": {"text": negative},
-                    }
-                ]
-            )
+            keyboard.append([copy_button(self.tr("topic_negative_copy"), negative)])
         elif negative:
             keyboard.append([button(self.tr("topic_negative_full"), "negative:show")])
         keyboard.append(
@@ -3437,8 +3364,9 @@ class Bot:
     def show_topic_settings(self, message, reply):
         thread_id = message.get("message_thread_id")
         if not self.is_settings_topic(thread_id):
-            request_json(
-                f"{self.api}/sendMessage",
+            telegram_request(
+                self.api,
+                "sendMessage",
                 {**reply, "text": self.tr("topic_settings_custom_only")},
             )
             return
@@ -3464,7 +3392,7 @@ class Bot:
         fields = self.topic_settings_view(thread_id)
         expires = time.monotonic() + TOPIC_PANEL_DELETE_WINDOW
         try:
-            sent = request_json(f"{self.api}/sendMessage", {**reply, **fields})
+            sent = telegram_request(self.api, "sendMessage", {**reply, **fields})
             panel_id = sent["result"]["message_id"]
         except (HTTPException, OSError, ValueError, KeyError, TypeError) as error:
             logging.warning(
@@ -3492,8 +3420,9 @@ class Bot:
         if previous is None or previous[0] == panel_id:
             return
         try:
-            request_json(
-                f"{self.api}/deleteMessage",
+            telegram_request(
+                self.api,
+                "deleteMessage",
                 {"chat_id": self.chat_id, "message_id": previous[0]},
                 timeout=5,
             )
@@ -3520,12 +3449,9 @@ class Bot:
         )
 
     def reply_topic_negative(self, message, negative):
-        reply = {
-            **target(message),
-            "reply_parameters": {"message_id": message["message_id"]},
-        }
+        reply = reply_target(message)
         if len(negative) <= TELEGRAM_TEXT_LIMIT:
-            request_json(f"{self.api}/sendMessage", {**reply, "text": negative})
+            telegram_request(self.api, "sendMessage", {**reply, "text": negative})
             return
         threading.Thread(
             target=self.send_topic_negative_file, args=(reply, negative), daemon=True
@@ -3685,13 +3611,14 @@ class Bot:
             else:
                 name = html.escape(user.get("first_name") or str(user_id))
                 mention = f'<a href="tg://user?id={user_id}">{name}</a>'
-            result = request_json(
-                f"{self.api}/sendMessage",
+            result = telegram_request(
+                self.api,
+                "sendMessage",
                 {
                     **target(message),
                     "text": f"{self.tr('topic_input_title')}\n{mention}\n{html.escape(text)}",
                     "parse_mode": "HTML",
-                    "reply_markup": {"force_reply": True, "selective": True},
+                    "reply_markup": force_reply(selective=True),
                 },
             )["result"]
             self.topic_inputs = {
@@ -3812,8 +3739,9 @@ class Bot:
                 for language in LANGUAGES
             )
             if stale:
-                request_json(
-                    f"{self.api}/sendMessage",
+                telegram_request(
+                    self.api,
+                    "sendMessage",
                     {**reply, "text": self.tr("topic_settings_changed")},
                 )
             return bool(stale)
@@ -3835,8 +3763,9 @@ class Bot:
             or not self.is_settings_topic(thread_id)
             or not self.is_message_admin(message)
         ):
-            request_json(
-                f"{self.api}/sendMessage",
+            telegram_request(
+                self.api,
+                "sendMessage",
                 {**reply, "text": self.tr("topic_input_denied")},
             )
             return True
@@ -3850,8 +3779,9 @@ class Bot:
             return True
         if pending.version != self.topic_version(thread_id, field):
             self.topic_inputs.pop(prompt_id)
-            request_json(
-                f"{self.api}/sendMessage",
+            telegram_request(
+                self.api,
+                "sendMessage",
                 {**reply, "text": self.tr("topic_settings_changed")},
             )
             return True
@@ -3861,8 +3791,9 @@ class Bot:
         if field == "negative":
             value = "" if text == "-" else tidy_prompt(text)
             if not value and text != "-":
-                request_json(
-                    f"{self.api}/sendMessage",
+                telegram_request(
+                    self.api,
+                    "sendMessage",
                     {**reply, "text": self.tr("topic_negative_edit")},
                 )
                 return True
@@ -3875,8 +3806,8 @@ class Bot:
             except ValueError:
                 value = None
             if value is None or not low <= value <= high:
-                request_json(
-                    f"{self.api}/sendMessage", {**reply, "text": self.tr("bad_number")}
+                telegram_request(
+                    self.api, "sendMessage", {**reply, "text": self.tr("bad_number")}
                 )
                 return True
         settings = self.topic_overrides(thread_id)
@@ -3985,10 +3916,7 @@ class Bot:
                         ),
                     )
                 ),
-                "reply_markup": {
-                    "force_reply": True,
-                    "input_field_placeholder": f"{low}–{high}",
-                },
+                "reply_markup": force_reply(placeholder=f"{low}–{high}"),
             },
         )
 
@@ -4310,13 +4238,10 @@ class Bot:
             progress.cancel()
 
     def handle_image(self, action, message, path):
-        reply = {
-            **target(message),
-            "reply_parameters": {"message_id": message["message_id"]},
-        }
+        reply = reply_target(message)
         if path is None:
-            request_json(
-                f"{self.api}/sendMessage", {**reply, "text": self.tr("image_missing")}
+            telegram_request(
+                self.api, "sendMessage", {**reply, "text": self.tr("image_missing")}
             )
         elif action == "original":
             # 傳檔會重試等待，放到背景才不會卡住其他按鈕
@@ -4346,8 +4271,9 @@ class Bot:
                                 raise ComfyError("upscale_model_choose")
                     workflow = add_hires(graph, path, model)
                 except ComfyError as error:
-                    request_json(
-                        f"{self.api}/sendMessage",
+                    telegram_request(
+                        self.api,
+                        "sendMessage",
                         {**reply, "text": self.tr(str(error))},
                     )
                     return
@@ -4440,8 +4366,9 @@ class Bot:
         def work():
             file_id, threshold = request
             text = describe(download(self.api, file_id), threshold, progress)
-            request_json(
-                f"{self.api}/sendMessage",
+            telegram_request(
+                self.api,
+                "sendMessage",
                 {
                     **reply,
                     "parse_mode": "HTML",
@@ -4490,8 +4417,9 @@ class Bot:
             message.get("from", {}).get("id")
         ):
             keyboard.append([self.launch_entry()])
-        sent = request_json(
-            f"{self.api}/sendMessage",
+        sent = telegram_request(
+            self.api,
+            "sendMessage",
             {
                 **target(message),
                 "reply_parameters": {
@@ -4519,10 +4447,7 @@ class Bot:
         thread_id = message.get("message_thread_id")
         if not (text or image):
             return
-        reply = {
-            **target(message),
-            "reply_parameters": {"message_id": message["message_id"]},
-        }
+        reply = reply_target(message)
         if text and self.handle_filter_input(message, text, reply):
             return
         if command == "/tune":
@@ -4542,16 +4467,18 @@ class Bot:
             fields = {"text": self.tr("already_started")}
             if not message.get("sender_chat") and self.is_admin(user_id):
                 fields["reply_markup"] = {"inline_keyboard": [[self.launch_entry()]]}
-            request_json(
-                f"{self.api}/sendMessage",
+            telegram_request(
+                self.api,
+                "sendMessage",
                 {**reply, **fields},
             )
             return
         room = self.room_of(message)
         if room == SETTINGS and image:
             try:
-                request_json(
-                    f"{self.api}/deleteMessage",
+                telegram_request(
+                    self.api,
+                    "deleteMessage",
                     {"chat_id": self.chat_id, "message_id": message["message_id"]},
                     timeout=5,
                 )
@@ -4585,13 +4512,15 @@ class Bot:
                 return
             if image:
                 if not tag_workflow_configured():
-                    request_json(
-                        f"{self.api}/sendMessage",
+                    telegram_request(
+                        self.api,
+                        "sendMessage",
                         {**reply, "text": self.tr("tagger_disabled")},
                     )
                 elif room not in (None, TAGGER):
-                    request_json(
-                        f"{self.api}/sendMessage",
+                    telegram_request(
+                        self.api,
+                        "sendMessage",
                         {**reply, "text": self.tr("image_topic")},
                     )
                 else:
@@ -4612,8 +4541,9 @@ class Bot:
                     except HTTPError as error:
                         if error.code not in (400, 403):
                             raise
-                        request_json(
-                            f"{self.api}/sendMessage",
+                        telegram_request(
+                            self.api,
+                            "sendMessage",
                             {**reply, "text": self.tr("topic_permission")},
                         )
                         return
@@ -4621,8 +4551,9 @@ class Bot:
                     if not self.initialize_generation_settings(
                         activate=True, start_progress_id=start_progress_id
                     ):
-                        request_json(
-                            f"{self.api}/sendMessage",
+                        telegram_request(
+                            self.api,
+                            "sendMessage",
                             {**reply, "text": self.tr("settings_save_failed")},
                         )
                         return
@@ -4639,7 +4570,7 @@ class Bot:
                         "text": heading,
                         "reply_markup": {"inline_keyboard": keyboard},
                     }
-                sent = request_json(f"{self.api}/sendMessage", {**reply, **fields})[
+                sent = telegram_request(self.api, "sendMessage", {**reply, **fields})[
                     "result"
                 ]
                 if room == SETTINGS:
@@ -4667,8 +4598,8 @@ class Bot:
             ValueError,
         ) as error:
             logging.error("Could not handle message (%s)", type(error).__name__)
-            request_json(
-                f"{self.api}/sendMessage", {**reply, "text": self.tr("workflow_failed")}
+            telegram_request(
+                self.api, "sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
 
     def handle_callback(self, query):
@@ -4690,15 +4621,12 @@ class Bot:
             return
         if present and session is None and action == "tune":
             self.tuning.answer(query)
-            reply = {
-                **target(message),
-                "reply_parameters": {"message_id": message["message_id"]},
-            }
+            reply = reply_target(message)
             self.tuning.open(message, query["from"], reply, ("callback", query["id"]))
             return
         try:
-            request_json(
-                f"{self.api}/answerCallbackQuery", {"callback_query_id": query["id"]}
+            telegram_request(
+                self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
             )
         except HTTPError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
@@ -4838,7 +4766,7 @@ class PrivatePromptSettings:
         fields = {"chat_id": user_id, "text": text}
         if reply_markup is not None:
             fields["reply_markup"] = reply_markup
-        return request_json(f"{self.api}/sendMessage", fields)["result"]
+        return telegram_request(self.api, "sendMessage", fields)["result"]
 
     def authorized_group(self, chat_id, user_id):
         group = self.groups.get(chat_id)
@@ -4860,8 +4788,8 @@ class PrivatePromptSettings:
             if group is None:
                 continue
             try:
-                chat = request_json(
-                    f"{self.api}/getChat", {"chat_id": chat_id}, timeout=5
+                chat = telegram_request(
+                    self.api, "getChat", {"chat_id": chat_id}, timeout=5
                 )
                 title = chat["result"]["title"]
             except (HTTPException, KeyError, OSError, TypeError, ValueError):
@@ -4895,8 +4823,8 @@ class PrivatePromptSettings:
         if not data.startswith("force:"):
             return
         try:
-            request_json(
-                f"{self.api}/answerCallbackQuery", {"callback_query_id": query["id"]}
+            telegram_request(
+                self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
             )
         except HTTPError:
             pass
@@ -4924,7 +4852,7 @@ class PrivatePromptSettings:
         prompt = self.send(
             user_id,
             f"{group.tr('forced_group', chat_id=group.chat_id)}\n\n{instructions}",
-            {"force_reply": True},
+            force_reply(),
         )
         self.pending[user_id] = group.chat_id, action, prompt["message_id"]
 
@@ -4998,8 +4926,9 @@ def handle_update(
             return
         if not chat.get("is_forum"):
             if command == "/start":
-                request_json(
-                    f"{api}/sendMessage",
+                telegram_request(
+                    api,
+                    "sendMessage",
                     {
                         **target(message),
                         "reply_parameters": {"message_id": message["message_id"]},
@@ -5019,17 +4948,15 @@ def handle_update(
         thread_id = message.get("message_thread_id")
         if group.is_unresolved_topic(thread_id):
             if command == "/topic_settings":
-                request_json(
-                    f"{api}/sendMessage",
+                telegram_request(
+                    api,
+                    "sendMessage",
                     {**target(message), "text": group.tr("topic_session_unavailable")},
                 )
             return False
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
             if text and not command:
-                reply = {
-                    **target(message),
-                    "reply_parameters": {"message_id": message["message_id"]},
-                }
+                reply = reply_target(message)
                 if session.source_image is None:
                     group.handle_topic_input(message, text, reply, session)
                 else:
@@ -5047,18 +4974,12 @@ def handle_update(
             host_setup.begin(
                 group,
                 message,
-                {
-                    **target(message),
-                    "reply_parameters": {"message_id": message["message_id"]},
-                },
+                reply_target(message),
                 resume=group.start_panel_pending and comfy_configured(),
             )
             return False
         if thread_id in group.chat_only_topics:
-            reply = {
-                **target(message),
-                "reply_parameters": {"message_id": message["message_id"]},
-            }
+            reply = reply_target(message)
             if command == "/topic_settings" and group.is_message_admin(message):
                 group.show_topic_settings(message, reply)
             elif (
@@ -5155,7 +5076,7 @@ def main():
         return group.initialized
 
     host_setup = TelegramSetup(
-        api, request_json, activate, apply_setup_config, DIRECTORY, idle
+        api, telegram_request, activate, apply_setup_config, DIRECTORY, idle
     )
     private_prompts = PrivatePromptSettings(api, groups)
     offset = 0
@@ -5169,8 +5090,8 @@ def main():
             renderer.shutdown(wait=True)
             host_setup.executor.shutdown(wait=True)
             if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
-                request_json(
-                    f"{api}/getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
+                telegram_request(
+                    api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
                 )
             logging.info("Bot stopped")
             return
@@ -5197,8 +5118,8 @@ def main():
             logging.error("Could not check ComfyUI or update status: %s", error)
         try:
             if not online:
-                profile = request_json(f"{api}/getMe", {})["result"]
-                if request_json(f"{api}/getWebhookInfo", {})["result"]["url"]:
+                profile = telegram_request(api, "getMe", {})["result"]
+                if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
                 queue_commands(command_updates)
                 command_updates.put(("deleteMyCommands", {}))
@@ -5223,8 +5144,9 @@ def main():
                 ),
                 default=25,
             )
-            updates = request_json(
-                f"{api}/getUpdates",
+            updates = telegram_request(
+                api,
+                "getUpdates",
                 {
                     "offset": offset,
                     "timeout": min(

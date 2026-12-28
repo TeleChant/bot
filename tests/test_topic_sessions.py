@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from unittest.mock import patch
 
 import bot
+import telegram_api
 import topic_sessions
 
 
@@ -32,6 +33,7 @@ class TemporaryTopicTest(unittest.TestCase):
         self.network = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
+        stack.enter_context(patch.object(telegram_api, "_request_json", self.network))
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.messages = {}
         self.events = []

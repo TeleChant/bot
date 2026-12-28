@@ -15,7 +15,8 @@ from uuid import uuid4
 from comfy_cli.locking import file_lock
 
 from setup_host import HOST_LOCK, AssetVerificationError, SetupError, SetupPlan, setup
-from topic_sessions import positive_id, telegram_error
+from telegram_api import telegram_error
+from topic_sessions import positive_id
 
 
 @dataclass
@@ -79,9 +80,9 @@ def host_setup(root, plan=None, authorize=None, progress=None):
 
 
 class TelegramSetup:
-    def __init__(self, api, request_json, activate, apply_config, root, idle):
+    def __init__(self, api, request, activate, apply_config, root, idle):
         self.api = api
-        self.request_json = request_json
+        self.request = request
         self.activate = activate
         self.apply_config = apply_config
         self.root = root
@@ -136,7 +137,7 @@ class TelegramSetup:
             payload.update(update.fields)
             method = "editMessageText" if panel is not None else "sendMessage"
         try:
-            response = self.request_json(f"{self.api}/{method}", payload, timeout=5)
+            response = self.request(self.api, method, payload, timeout=5)
         except HTTPError as error:
             reason, retry = telegram_error(error)
             if error.code == 429 or (error.code >= 500 and panel is not None):
@@ -219,8 +220,9 @@ class TelegramSetup:
             return
         if self.job is not None:
             if self.job[0].group.chat_id != group.chat_id:
-                self.request_json(
-                    f"{self.api}/sendMessage",
+                self.request(
+                    self.api,
+                    "sendMessage",
                     {**start.reply, "text": group.tr("setup_busy")},
                     timeout=5,
                 )
@@ -284,8 +286,9 @@ class TelegramSetup:
                     started = start
                     text = start.group.tr("setup_installing")
         try:
-            self.request_json(
-                f"{self.api}/answerCallbackQuery",
+            self.request(
+                self.api,
+                "answerCallbackQuery",
                 {"callback_query_id": query["id"], "text": text},
                 timeout=5,
             )
