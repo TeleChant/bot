@@ -871,35 +871,82 @@ class CoverTest(unittest.TestCase):
         self.drain()
         self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_failed")])
 
+    def test_a_late_press_after_a_restart_does_not_trust_its_old_message(self):
+        for start, failure in itertools.product(
+            (False, True), ([(400, "refused")], [(429, "", 1)] * 9)
+        ):
+            with self.subTest(start=start, failure=failure[0]):
+                self.messages.clear()
+                self.groups[GROUP].generation_settings["spoiler"] = start
+                self.submit()[0].result(5)
+                old = json.loads(json.dumps(self.photos()[0]))
+                self.press_state(old, not start)
+                self.assertEqual(self.covered(), [not start])
+                # A restart forgets everything but the messages.
+                self.covers.photos.clear()
+                self.covers.latest.clear()
+                self.failures = list(failure)
+                with self.assertLogs(level="WARNING"):
+                    self.press_state(old, not start)
+                    for _ in range(12):
+                        self.drain()
+                        self.now += 1
+                self.failures = []
+                self.assertEqual(self.states(), [not start])
+                # Tuning then reads the state from the source image itself.
+                self.assertIsNone(self.covers.state(GROUP, old["message_id"]))
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
+    def test_a_handover_completes_an_unknown_state(self):
+        """After a press on a photo whose upload has not returned yet."""
+        for sent in (False, True):
+            with self.subTest(sent=sent):
+                self.messages.clear()
+                self.groups[GROUP].generation_settings["spoiler"] = sent
+                self.render_gate.clear()
+                job, _ = self.submit()
+
+                def refuse(message):
+                    self.failures = [(502, "")]
+                    self.press_state(message, not sent)
+                    self.drain()
+
+                self.on_send = refuse
+                with self.assertLogs(level="WARNING"):
+                    self.render_gate.set()
+                    job.result(5)
+                    self.on_send = None
+                    self.failures = [(400, "refused")]
+                    self.now += covers.RETRY_DELAY
+                    self.drain()
+                photo = self.photos()[0]["message_id"]
+                self.assertEqual(self.states(), [sent])
+                self.assertIs(self.covers.state(GROUP, photo), sent)
+        self.groups[GROUP].generation_settings["spoiler"] = False
+
     def test_a_failed_press_does_not_grow_the_history(self):
         self.submit(count=2)[0].result(5)
         first, second = self.photos()
-        for failure in ((400, "refused"), None):
+        real = self.covers.edit
+        for internal in (False, True):
             with (
-                self.subTest(failure=failure),
+                self.subTest(internal=internal),
                 patch.object(covers, "RECENT_PRESSES", 1),
+                self.assertLogs(level="WARNING"),
             ):
-                self.covers.latest.clear()
-                self.failures = [failure] if failure else []
-                real = self.covers.edit
 
-                def broken(photo):
-                    raise RuntimeError("bug")
-
-                if failure is None:
-                    self.covers.edit = broken
-                self.press_state(first, True)
-                task = self.covers.edit
-
-                def crowd_out(photo):
+                def edit(photo):
                     self.covers.edit = real
-                    self.covers.latest.clear()
-                    self.covers.latest[GROUP, second["message_id"]] = True
-                    return task(photo)
+                    # Another press pushes this one out while it is running.
+                    self.press_state(second, True)
+                    if internal:
+                        raise RuntimeError("bug")
+                    self.failures = [(400, "refused")]
+                    return real(photo)
 
-                self.covers.edit = crowd_out
-                with self.assertLogs(level="WARNING"):
-                    self.assertTrue(self.covers.step())
+                self.covers.edit = edit
+                self.press_state(first, True)
+                self.assertTrue(self.covers.step())
                 self.assertEqual(
                     dict(self.covers.latest), {(GROUP, second["message_id"]): True}
                 )

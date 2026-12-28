@@ -48,7 +48,7 @@ class Photo:
     group: object
     message: dict
     covered: bool = False
-    shown: bool = False  # What Telegram shows, as far as we know.
+    shown: bool | None = None  # What Telegram shows, or None if we cannot be sure.
     order: int = 0  # The press that asked for this state.
     failures: int = 0
     limits: int = 0
@@ -124,10 +124,8 @@ class CoverUpdates:
             if photo is None:
                 self.forget_old_photos()
                 photo = self.photos[key] = Photo(group, message)
-                # An old press can carry an old message, so trust what we know first.
-                photo.shown = self.latest.get(
-                    key, message.get("has_media_spoiler") is True
-                )
+                # An old press can carry an old message, so do not trust its state.
+                photo.shown = self.latest.get(key)
                 photo.expires = time.monotonic() + UNCLAIMED_SECONDS
             self.want(photo, covered)
 
@@ -137,7 +135,9 @@ class CoverUpdates:
             key = group.chat_id, message["message_id"]
             photo = self.photos.get(key)
             if photo is None:
-                photo = self.photos[key] = Photo(group, message, sent, sent)
+                photo = self.photos[key] = Photo(group, message, sent)
+            if photo.shown is None:
+                photo.shown = sent
             photo.job, photo.expires = job, 0
             job.photos.append(photo)
             if photo.order < job.order and (photo.order or job.covered != sent):
@@ -181,9 +181,11 @@ class CoverUpdates:
         )
 
     def restore(self, photo):
-        """After a failure, go back to what the photo really shows."""
+        """After a failure, go back to what the photo really shows, if we know it."""
         key = photo.group.chat_id, photo.message["message_id"]
-        if key in self.latest:
+        if photo.shown is None:
+            self.latest.pop(key, None)
+        elif key in self.latest:
             self.latest[key] = photo.shown
 
     def add_task(self, key, group, run):
