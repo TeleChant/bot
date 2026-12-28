@@ -109,8 +109,69 @@ class SharedPromptSettingsTest(unittest.TestCase):
             [group.rooms_file.read_bytes() for group in self.groups.values()], before
         )
         self.assertEqual([item.name for item in self.root.glob(".telecomfy-*")], [])
+        self.assertEqual(
+            self.shared.forced_prompts, {"positive": "", "negative": "nsfw"}
+        )
         shown = self.update(OWNER, data="force:negative:all")
         self.assertEqual(shown[0]["text"], "nsfw")
+
+    def states(self):
+        """Return the state shown for each side on the owner's screen."""
+        (screen,) = self.update(OWNER, data="force:group:all")
+        lines = dict(
+            line.split(": ", 1) for line in screen["text"].splitlines() if ": " in line
+        )
+        return [
+            lines[translate("zh-Hant", f"forced_{side}")]
+            for side in ("positive", "negative")
+        ]
+
+    def test_default_applies_until_the_owner_sets_or_clears_each_side(self):
+        default, custom, cleared = (
+            translate("zh-Hant", f"forced_state_{state}")
+            for state in ("default", "custom", "cleared")
+        )
+        none = translate("zh-Hant", "none")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.shared.prompt("positive"), "")
+        self.assertEqual(self.shared.prompt("negative"), "NSFW")
+        self.assertEqual(self.states(), [f"{default} {none}", f"{default} NSFW"])
+        shown = self.update(OWNER, data="force:negative:all")
+        self.assertEqual(shown[0]["text"], "NSFW")
+
+        self.edit(OWNER, "positive", "all", "sharp")
+        self.assertEqual(self.states(), [custom, f"{default} NSFW"])
+        self.edit(OWNER, "negative", "all", "-")
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                if restarted:
+                    self.settings.shared = self.shared = bot.SharedPrompts(self.path)
+                self.assertEqual(self.states(), [custom, cleared])
+                self.assertEqual(self.shared.prompt("negative"), "")
+        self.edit(OWNER, "negative", "all", "blurry")
+        self.assertEqual(self.states(), [custom, custom])
+        self.assertEqual(self.shared.prompt("negative"), "blurry")
+
+    def test_merging_drops_only_exact_terms_already_sent_by_an_earlier_layer(self):
+        for layers, expected in (
+            (("NSFW", "nsfw", "cat,  NsFw ,dog"), "NSFW, cat, dog"),
+            (("NSFW", "", None, "nsfw"), "NSFW"),
+            (("a, b", "b, a"), "a, b"),
+            (("a, a", "b, b, a"), "a, a, b, b"),
+            (
+                ("nsfw", "(nsfw:1.2), (nsfw, cat), [nsfw], nsfw hat"),
+                "nsfw, (nsfw:1.2), (nsfw, cat), [nsfw], nsfw hat",
+            ),
+            (("(a, b)", "a, (A, b), b"), "(a, b), a, b"),
+            (("cat \\(a, b\\)", "b\\), b"), "cat \\(a, b\\), b"),
+            (("nsfw", "(cat, nsfw"), "nsfw, (cat, nsfw"),
+            (("nsfw", "cat), nsfw"), "nsfw, cat)"),
+            (("nsfw", "a\nb,,c"), "nsfw, a\nb,,c"),
+            (("nsfw", "a\nnsfw，b"), "nsfw, a, b"),
+            ((), ""),
+        ):
+            with self.subTest(layers=layers):
+                self.assertEqual(bot.merge_prompts(layers), expected)
 
     def test_other_administrators_cannot_see_or_change_shared_prompts(self):
         self.shared.save_forced_prompts({"negative": "secret term"})

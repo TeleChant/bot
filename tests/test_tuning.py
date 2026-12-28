@@ -428,10 +428,11 @@ class TuningTest(unittest.TestCase):
         self.reply(self.source("blank.png", native=False), "/tune@TestBot")
         panel_id = self.panels[-1]["message_id"]
         self.press(panel_id, "defaults")
+        self.enter(panel_id, "positive", "new cat, bot-force")
+        self.assertIn("new cat, bot-force", self.messages[panel_id]["text"])
         self.enter(panel_id, "positive", "new cat")
         self.enter(panel_id, "negative", "-")
-        for panel in self.panels:
-            self.assertNotIn("bot-", panel["text"])
+        self.assertNotIn("bot-", self.messages[panel_id]["text"])
         self.press(panel_id, "submit")
         workflow = self.jobs.call_args.args[2]
         for side, text in (
@@ -868,7 +869,7 @@ class TuningTest(unittest.TestCase):
         bot.apply_group_prompts(
             plan,
             "soft focus",
-            {"positive": "opaque force"},
+            {"positive": ["opaque force"], "negative": []},
             record_base=("positive", "negative"),
         )
         self.assertNotIn(bot.TUNE_PROMPT, bot.load_workflow().get("extra", {}))

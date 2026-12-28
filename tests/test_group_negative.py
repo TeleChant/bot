@@ -279,11 +279,17 @@ class GroupNegativeTest(unittest.TestCase):
                 "bot pos, group pos, ",
                 "bot neg, group neg, ",
             ),
-            ({"positive": "bot new"}, first, "bot new, group pos, ", "group neg, "),
+            (
+                {"positive": "bot new", "negative": ""},
+                first,
+                "bot new, group pos, ",
+                "group neg, ",
+            ),
             ({"positive": "", "negative": "bot neg"}, second, "", "bot neg, "),
-            ({}, second, "", ""),
-            ({"positive": "bot pos"}, second, "bot pos, ", ""),
-            ({}, first, "group pos, ", "group neg, "),
+            ({"negative": ""}, second, "", ""),
+            # A side the owner never set uses its default.
+            ({"positive": "bot pos"}, second, "bot pos, ", "NSFW, "),
+            ({}, first, "group pos, ", "NSFW, group neg, "),
         ):
             with self.subTest(prompts=prompts, chat=group.chat_id):
                 queued = [call.args[2] for call in self.jobs.call_args_list]
@@ -317,6 +323,57 @@ class GroupNegativeTest(unittest.TestCase):
                             replay["7"]["inputs"]["text"], f"{negative}{baseline}"
                         )
                 save_image(replay)
+
+    def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
+        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        group = self.groups[-101]
+        group.shared_prompts = shared
+        group.default_negative = "blurry, nsfw, (nsfw:1.2), hat, hat"
+        group.forced_prompts = {"positive": "best, sharp", "negative": "Nsfw, blurry"}
+        shared.save_forced_prompts({"positive": "Best"})
+        typed = "sharp, cat, (best, cat), BEST, cat"
+        self.update(-101, self.image_topic, text=typed)
+        workflow = self.jobs.call_args.args[2]
+        text = {
+            side: bot.get_widget(bot.prompt_node(workflow, side), "text")
+            for side in ("positive", "negative")
+        }
+        self.assertEqual(
+            text,
+            {
+                "positive": "Best, sharp, cat, (best, cat), cat",
+                "negative": "NSFW, blurry, (nsfw:1.2), hat, hat",
+            },
+        )
+        self.assertEqual(shared.forced_prompts, {"positive": "Best"})
+        self.assertEqual(group.forced_prompts["negative"], "Nsfw, blurry")
+
+        # Save the image as ComfyUI does, with the canvas that holds the full prompt.
+        graph = {
+            str(node["id"]): {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": bot.get_widget(node, "text")},
+            }
+            for node in (
+                bot.prompt_node(workflow, "positive"),
+                bot.prompt_node(workflow, "negative"),
+            )
+        }
+        positive, negative = graph
+        graph["90"] = {
+            "class_type": "KSampler",
+            "inputs": {"positive": [positive, 0], "negative": [negative, 0], "seed": 1},
+        }
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(graph))
+        metadata.add_text("workflow", json.dumps(workflow))
+        Image.new("RGB", (8, 8)).save(self.root / "typed.png", pnginfo=metadata)
+        shared.save_forced_prompts({"positive": "", "negative": ""})
+        group.forced_prompts = {}
+        self.update(-101, self.image_topic, callback="again:typed.png")
+        replay = self.jobs.call_args.args[2]
+        self.assertEqual(replay[positive]["inputs"]["text"], typed.lower())
+        self.assertEqual(replay[negative]["inputs"]["text"], group.default_negative)
 
     def test_first_start_and_upgrade_seed_defaults_without_resetting_existing_values(
         self,

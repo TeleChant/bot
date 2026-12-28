@@ -407,6 +407,37 @@ def tidy_prompt(text):
     return ", ".join(tag for tag in tags if tag)
 
 
+def prompt_terms(text):
+    """Split at commas and line breaks that are outside unescaped brackets."""
+    terms, start, depth = [], 0, 0
+    for match in re.finditer(r"\\.|[(\[]|[)\]]|[,，、\r\n]", text, re.DOTALL):
+        mark = match[0]
+        if mark in "([":
+            depth += 1
+        elif mark in ")]":
+            depth = max(0, depth - 1)
+        elif not depth and not mark.startswith("\\"):
+            terms.append(text[start : match.start()])
+            start = match.end()
+    terms.append(text[start:])
+    return [term for term in map(str.strip, terms) if term]
+
+
+def merge_prompts(layers):
+    """Join layers in order, dropping terms that an earlier layer already has."""
+    sent, merged = set(), []
+    for text in filter(None, layers):
+        terms = {term: " ".join(term.split()).casefold() for term in prompt_terms(text)}
+        if not sent.isdisjoint(terms.values()):
+            text = ", ".join(
+                term for term in prompt_terms(text) if terms[term] not in sent
+            )
+        if text:
+            merged.append(text)
+        sent.update(terms.values())
+    return ", ".join(merged)
+
+
 def build_workflow(workflow, text):
     set_widget(prompt_node(workflow, "positive"), "text", tidy_prompt(text))
     negative = prompt_node(workflow, "negative")  # 網頁也能改負向詞，送出前再整理一次
@@ -1238,8 +1269,9 @@ def positive_prompts(workflow):
 def apply_group_prompts(
     workflow, default_negative, forced_prompts, *, record_base=(), verified_positive=()
 ):
+    """Record each original prompt in full, then add the forced layers before it."""
     for side in ("positive", "negative"):
-        forced = forced_prompts.get(side)
+        forced = [text for text in forced_prompts[side] if text]
         if side == "positive" and not (
             forced or side in record_base or verified_positive
         ):
@@ -1263,7 +1295,7 @@ def apply_group_prompts(
                         workflow["extra"].setdefault(BASE_PROMPT, {})[node_id] = text
                     if side in record_base:
                         workflow["extra"].setdefault(TUNE_PROMPT, {})[node_id] = text
-                set_widget(node, "text", ", ".join(filter(None, (forced, text))))
+                set_widget(node, "text", merge_prompts([*forced, text]))
         else:
             prompt_ids = {
                 workflow[key]["inputs"][side][0]
@@ -1290,7 +1322,7 @@ def apply_group_prompts(
                     if verified:
                         metadata[TUNE_PROMPT] = text
                     node["_meta"] = metadata
-                node["inputs"]["text"] = ", ".join(filter(None, (forced, text)))
+                node["inputs"]["text"] = merge_prompts([*forced, text])
 
 
 def reroll(graph):
@@ -2551,7 +2583,7 @@ class TunePanels:
         apply_group_prompts(
             workflow,
             values["negative"],
-            self.group.combined_forced_prompts(),
+            self.group.forced_layers(),
             record_base=("positive", "negative"),
         )
         return workflow
@@ -2760,7 +2792,12 @@ class TunePanels:
 
 
 class SharedPrompts:
-    """Forced prompts that the Bot owner applies to every group."""
+    """Forced prompts that the Bot owner applies to every group.
+
+    Only sides the owner has edited are saved. An empty string means cleared.
+    """
+
+    DEFAULTS = {"positive": "", "negative": "NSFW"}
 
     def __init__(self, path):
         self.path = path
@@ -2780,15 +2817,27 @@ class SharedPrompts:
             # These prompts can restrict content, so never continue without them.
             raise SystemExit(
                 f"Could not read the forced prompts for all groups in {path}. "
-                "Restore the file, or delete it to remove these prompts, then restart."
+                "Restore the file, or delete it to return to the defaults, then restart."
             ) from None
         self.forced_prompts = saved
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
 
+    def prompt(self, side):
+        return self.forced_prompts.get(side, self.DEFAULTS[side])
+
     def forced_title(self):
-        return self.tr("forced_all")
+        lines = [self.tr("forced_all")]
+        for side, default in self.DEFAULTS.items():
+            saved = self.forced_prompts.get(side)
+            if saved is None:
+                state = self.tr("forced_state_default") + " "
+                state += default or self.tr("none")
+            else:
+                state = self.tr(f"forced_state_{'custom' if saved else 'cleared'}")
+            lines.append(f"{self.tr(f'forced_{side}')}: {state}")
+        return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
         temporary = None
@@ -2960,13 +3009,14 @@ class Bot:
         self.save_rooms(forced_prompts=prompts)
         self.forced_prompts = prompts
 
-    def combined_forced_prompts(self):
+    def prompt(self, side):
+        return self.forced_prompts.get(side, "")
+
+    def forced_layers(self):
         """Put the prompts for all groups before this group's own prompts."""
-        shared = self.shared_prompts.forced_prompts if self.shared_prompts else {}
+        sources = [self] if self.shared_prompts is None else [self.shared_prompts, self]
         return {
-            side: ", ".join(
-                filter(None, (shared.get(side), self.forced_prompts.get(side)))
-            )
+            side: [source.prompt(side) for source in sources]
             for side in ("positive", "negative")
         }
 
@@ -4604,7 +4654,7 @@ class Bot:
         apply_group_prompts(
             workflow,
             negative,
-            self.combined_forced_prompts(),
+            self.forced_layers(),
             record_base=proven,
             verified_positive=verified_positive,
         )
@@ -5227,7 +5277,9 @@ class PrivatePromptSettings:
 
     def show_group(self, user_id, chat_id, group, notice=None):
         text = group.forced_title()
-        if group is not self.shared and any(self.shared.forced_prompts.values()):
+        if group is not self.shared and any(
+            map(self.shared.prompt, self.shared.DEFAULTS)
+        ):
             text += f"\n{group.tr('forced_shared_note')}"
         if notice:
             text = f"{group.tr(notice)}\n\n{text}"
@@ -5268,7 +5320,7 @@ class PrivatePromptSettings:
         if action == "group":
             self.show_group(user_id, chat_id, group)
             return
-        text = group.forced_prompts.get(action) or group.tr("none")
+        text = group.prompt(action) or group.tr("none")
         for start in range(0, len(text), 2000):
             self.send(user_id, text[start : start + 2000])
         instructions = group.tr(f"forced_{action}_edit")
