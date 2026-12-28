@@ -59,6 +59,13 @@ from telegram_api import (
     telegram_transport,
     upload,
 )
+from covers import (
+    KEEP_SECONDS,
+    CoverUpdates,
+    JobState,
+    cover_button,
+    cover_details,
+)
 from owner import OwnerRegistration
 from telegram_setup import TelegramSetup
 from content_filter import ContentFilter, normalize_term, parse_terms
@@ -223,6 +230,8 @@ BASE_PROMPT = "telecomfy_base_prompt"
 TUNE_PROMPT = "telecomfy_verified_prompt"
 TUNE_RESULT = "telecomfy_tuned"
 TUNE_PROMPT_FIELDS = ("positive", "negative")
+# A photo without the button does not say which prompts to hide, so hide both.
+UNKNOWN_COVER = None, frozenset(TUNE_PROMPT_FIELDS)
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
 TUNE_PAGED_FIELDS = (*TUNE_PROMPT_FIELDS, *TUNE_OPTION_FIELDS)
 TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
@@ -1648,39 +1657,6 @@ def spoiler_requested(message):
     )
 
 
-def cover_button(tr, covered, owner):
-    """Name the submitter in the button, so permissions survive a restart."""
-    return button(
-        tr("uncover" if covered else "cover"),
-        f"cover:{'off' if covered else 'on'}:{owner or ''}",
-    )
-
-
-def cover_fields(message, covered, tr):
-    """Edit a sent photo in place, keeping its file and other buttons."""
-    keyboard = [
-        [
-            (
-                cover_button(tr, covered, entry["callback_data"].split(":")[2])
-                if entry.get("callback_data", "").startswith("cover:")
-                else entry
-            )
-            for entry in row
-        ]
-        for row in message["reply_markup"]["inline_keyboard"]
-    ]
-    return {
-        "chat_id": message["chat"]["id"],
-        "message_id": message["message_id"],
-        "media": {
-            "type": "photo",
-            "media": message["photo"][-1]["file_id"],
-            "has_spoiler": covered,
-        },
-        "reply_markup": {"inline_keyboard": keyboard},
-    }
-
-
 def send_photo(
     api,
     reply,
@@ -1689,8 +1665,9 @@ def send_photo(
     output_ref=None,
     *,
     can_upscale=False,
-    spoiler=False,
+    cover=None,
     owner=None,
+    hidden_prompts=frozenset(),
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
@@ -1718,11 +1695,22 @@ def send_photo(
         tune_data = "tune:"
     if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
-    keyboard.append([cover_button(tr, spoiler, owner)])
-    fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
-    if spoiler:
-        fields["has_spoiler"] = True
-    return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
+    cover = cover or JobState(False)
+    covered = cover.covered
+
+    def fields():
+        """Read the choice again for every attempt. A retry can come much later."""
+        nonlocal covered
+        covered = cover.covered
+        row = [cover_button(tr, covered, owner, hidden_prompts)]
+        return {
+            **reply,
+            "reply_markup": {"inline_keyboard": [*keyboard, row]},
+            **({"has_spoiler": True} if covered else {}),
+        }
+
+    sent = upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
+    return sent["result"], covered
 
 
 def output_file(name):
@@ -1747,14 +1735,24 @@ class Progress:
 
     INTERVAL = 5
 
-    def __init__(self, api, reply, text, tr, *, spoiler=None, owner=None):
+    def __init__(
+        self,
+        api,
+        reply,
+        text,
+        tr,
+        *,
+        spoiler=None,
+        owner=None,
+        hidden_prompts=frozenset(),
+    ):
         self.api = api
         self.tr = tr
-        self.spoiler = spoiler  # Read when each photo is sent. None hides the button.
-        self.lock = threading.Lock()  # Guards spoiler and photos.
-        self.photos = []  # Sent photos that already match spoiler.
+        self.cover = None if spoiler is None else JobState(spoiler)
+        self.hidden_prompts = hidden_prompts
         self.sending = False
         self.closed = None
+        self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.chat_id = reply["chat_id"]
         self.message_id = None
@@ -1793,47 +1791,31 @@ class Progress:
         keyboard = []
         if not self.sending:
             keyboard.append([button(self.tr("cancel"), "cancel:")])
-        if self.spoiler is not None:
-            state, change = ("on", "off") if self.spoiler else ("off", "on")
+        if self.cover is not None:
+            state, change = ("on", "off") if self.cover.covered else ("off", "on")
             label = f"{self.tr('spoiler')}: {self.tr(state)}"
             keyboard.append([button(label, f"cover:{change}")])
         return {"inline_keyboard": keyboard}
 
-    def set_cover(self, covered):
-        """Change the job and return the sent photos that need the same change."""
-        with self.lock:
-            self.spoiler = covered
-            return self.photos.copy()
-
-    def add_photo(self, message, covered):
-        """Hand over a sent photo once it matches the current choice.
-
-        Until then only this worker edits it. Return False if an edit fails.
-        """
-        attempts = 0
-        failed = False
-        while True:
-            with self.lock:
-                wanted = self.spoiler
-                if failed or covered == wanted:
-                    self.photos.append(message)
-                    return not failed
-            try:
+    def draw_buttons(self):
+        """Show the current choice. Return False if the message is being edited."""
+        if not self.message_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.message_id and self.closed is None:
                 telegram_request(
-                    self.api, "editMessageMedia", cover_fields(message, wanted, self.tr)
+                    self.api,
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": self.chat_id,
+                        "message_id": self.message_id,
+                        "reply_markup": self.keyboard(),
+                    },
+                    timeout=5,
                 )
-                covered = wanted
-            except HTTPError as error:
-                description, delay = telegram_error(error)
-                if error.code == 429 and attempts < 3:
-                    attempts += 1
-                    time.sleep(delay)
-                elif "message is not modified" in description:
-                    covered = wanted
-                else:
-                    failed = True
-            except (HTTPException, OSError, KeyError, TypeError, ValueError):
-                failed = True
+        finally:
+            self.message_lock.release()
+        return True
 
     def check(self):
         if self.cancelled:
@@ -1852,20 +1834,16 @@ class Progress:
         post_comfy("interrupt", {"prompt_id": self.prompt_id})
 
     def show(self, text, final=False):
-        if final:
-            self.closed = time.monotonic()
-        if self.message_id and text != self.shown:
-            while True:
-                covered = self.spoiler
+        with self.message_lock:
+            if final:
+                self.closed = time.monotonic()
+            if self.message_id and text != self.shown:
                 markup = {} if final else {"reply_markup": self.keyboard()}
                 self.call(
                     "editMessageText",
                     {"message_id": self.message_id, "text": text, **markup},
                 )
-                # A press during this request may have been drawn over.
-                if final or covered == self.spoiler:
-                    break
-            self.shown, self.edited = text, time.monotonic()
+                self.shown, self.edited = text, time.monotonic()
 
     def on_event(self, event):
         now = time.monotonic()
@@ -1900,9 +1878,10 @@ class Progress:
             self.show(text)
 
     def close(self):
-        self.closed = time.monotonic()
-        if self.message_id:
-            self.call("deleteMessage", {"message_id": self.message_id})
+        with self.message_lock:
+            self.closed = time.monotonic()
+            if self.message_id:
+                self.call("deleteMessage", {"message_id": self.message_id})
 
 
 def online_checkpoints():
@@ -2204,8 +2183,11 @@ class TuneDraft:
     template: dict | None = None
     prompt_id: int | None = None
     field: str | None = None
-    source_hidden: bool = False
-    hidden_prompts: frozenset = frozenset()  # Fields to show as spoilers.
+    source_covered: bool = False  # The source photo when tuning started.
+    cover_requested: bool = False  # Spoiler formatting on the new positive prompt.
+    # Prompts to show as spoilers, in the source and in this draft.
+    source_hidden: frozenset = frozenset()
+    hidden_prompts: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -2311,11 +2293,7 @@ class TunePanels:
                     )["result"]
                 except HTTPError as error:
                     with error:
-                        if error.code == 400 and method in (
-                            "editMessageText",
-                            "editMessageMedia",
-                            "editMessageReplyMarkup",
-                        ):
+                        if method == "editMessageText" and error.code == 400:
                             description, _ = telegram_error(error)
                             if description.startswith(
                                 "bad request: message is not modified"
@@ -2498,7 +2476,7 @@ class TunePanels:
             plan = None
 
         token = uuid4().hex[:16]
-        hidden = source.get("has_media_spoiler") is True
+        _, hidden = cover_details(source) or UNKNOWN_COVER
         self.opening_triggers.add(trigger)
         draft = None
 
@@ -2513,9 +2491,9 @@ class TunePanels:
                 plan,
                 values,
                 plan is not None and plan.batch,
+                source_covered=source.get("has_media_spoiler") is True,
                 source_hidden=hidden,
-                # The image does not record how its prompt was formatted.
-                hidden_prompts=frozenset(TUNE_PROMPT_FIELDS if hidden else ()),
+                hidden_prompts=hidden,
             )
             return self.view(token, draft)
 
@@ -2618,7 +2596,6 @@ class TunePanels:
             return button(label, f"u:{token}:{draft.revision:x}:{operation}")
 
         source_values = draft.source.values if draft.source is not None else {}
-        source_hidden = TUNE_PROMPT_FIELDS if draft.source_hidden else ()
         spoilers = []
         source_link = {
             "text": self.tr("tune_origin_link"),
@@ -2638,7 +2615,9 @@ class TunePanels:
             text = self.label("seed")
         elif draft.page == "source":
             text, spoilers = self.add_parameters(
-                self.tr("tune_origin_values") + "\n\n", source_values, source_hidden
+                self.tr("tune_origin_values") + "\n\n",
+                source_values,
+                draft.source_hidden,
             )
             keyboard = [[source_link]]
             for field in TUNE_PROMPT_FIELDS:
@@ -2661,7 +2640,7 @@ class TunePanels:
                 if pages > 1:
                     text += f" ({draft.option_page + 1}/{pages})"
                 text += "\n\n"
-                hidden = source_hidden if original else draft.hidden_prompts
+                hidden = draft.source_hidden if original else draft.hidden_prompts
                 if field in hidden and values.get(field):
                     spoilers = [(len(text), len(text + value[start : start + size]))]
                 text += value[start : start + size]
@@ -2968,12 +2947,17 @@ class TunePanels:
                 return
             self.answer(query)
             spoiler = (
-                draft.source_hidden
-                or "positive" in draft.hidden_prompts
+                draft.source_covered
+                or draft.cover_requested
                 or self.group.spoiler_default(draft.route.source)
             )
             self.group.queue_image_reply(
-                reply, workflow, job, spoiler=spoiler, owner=user["id"]
+                reply,
+                workflow,
+                job,
+                spoiler=spoiler,
+                owner=user["id"],
+                hidden_prompts=draft.hidden_prompts,
             )
             return
         if action == "cancel":
@@ -3087,6 +3071,11 @@ class TunePanels:
                 prompt_id=None,
                 field=None,
                 page="main",
+                cover_requested=(
+                    spoiler_requested(message)
+                    if draft.field == "positive"
+                    else draft.cover_requested
+                ),
                 hidden_prompts=(
                     draft.hidden_prompts | {draft.field}
                     if draft.field in TUNE_PROMPT_FIELDS and spoiler_requested(message)
@@ -3200,6 +3189,7 @@ class Bot:
         *,
         transfers=None,
         shared_prompts=None,
+        covers=None,
     ):
         self.api = api
         self.chat_id = chat_id
@@ -3210,6 +3200,7 @@ class Bot:
         self.renderer = renderer
         self.transfers = transfers
         self.shared_prompts = shared_prompts
+        self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
@@ -4997,6 +4988,7 @@ class Bot:
         verified_positive=(),
         spoiler=False,
         owner=None,
+        hidden_prompts=frozenset(),
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -5020,31 +5012,39 @@ class Bot:
             self.tuning.send(reply, str(error))
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
-        self.queue_image_reply(reply, workflow, job, spoiler=spoiler, owner=owner)
+        self.queue_image_reply(
+            reply,
+            workflow,
+            job,
+            spoiler=spoiler,
+            owner=owner,
+            hidden_prompts=hidden_prompts,
+        )
         return True
 
-    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, owner=None):
+    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, **submission):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow):
             job = partial(job, can_upscale=True)
-        self.queue_job(reply, job, workflow, spoiler=spoiler, owner=owner)
+        self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
-    def queue_job(self, reply, job, argument, *, spoiler=None, owner=None):
+    def queue_job(self, reply, job, argument, **submission):
         waiting = self.idle.pending()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
-        progress = Progress(
-            self.api, reply, text, self.tr, spoiler=spoiler, owner=owner
-        )
+        progress = Progress(self.api, reply, text, self.tr, **submission)
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
-        # A press can arrive just after a job ends, so remember it a little longer.
-        recent = time.monotonic() - 60
-        self.running = {
-            key: item
-            for key, item in self.running.items()
-            if not item[0].done() or (item[1].closed or 0) > recent
-        }
+        self.forget_jobs()
         self.running[progress.message_id] = future, progress
+
+    def forget_jobs(self):
+        """Forget ended jobs, but keep them long enough for a press on its way."""
+        recent = time.monotonic() - KEEP_SECONDS
+        for key, (future, progress) in list(self.running.items()):
+            if future.done() and (progress.closed or 0) <= recent:
+                del self.running[key]
+                if progress.cover is not None:
+                    self.covers.end_job(progress.cover)
 
     def controls_job(self, owner, user_id):
         """The submitter and current group administrators control a job."""
@@ -5054,50 +5054,33 @@ class Bot:
         """Hide or show a job's images, or one photo that was already sent."""
         message = query["message"]
         user_id = query["from"].get("id")
-        change, _, owner = value.partition(":")
+        covered = value.partition(":")[0] == "on"
+        self.forget_jobs()
         _, progress = self.running.get(message["message_id"], (None, None))
-        failures = []
-
-        def edit_photo(photo):
-            self.tuning.request(
-                "editMessageMedia",
-                lambda: cover_fields(photo, change == "on", self.tr),
-                failure=lambda: failures.append(photo),
-            )
-
         notice = None
         if message.get("photo"):
-            owner = int(owner) if owner.isdecimal() else None
-            if not self.tuning.own_message(message) or not self.controls_job(
-                owner, user_id
+            details = cover_details(message)
+            if (
+                details is None
+                or not self.tuning.own_message(message)
+                or not self.controls_job(details[0], user_id)
             ):
                 notice = "cover_denied"
             else:
-                edit_photo(message)
-        elif progress is None:
+                self.covers.set_photo(self, message, covered)
+        elif progress is None or progress.cover is None:
             notice = "finished"
         elif not self.controls_job(progress.owner, user_id):
             notice = "cover_denied"
         else:
-            photos = progress.set_cover(change == "on")
-            self.tuning.request(
-                "editMessageReplyMarkup",
-                lambda: {
-                    "chat_id": self.chat_id,
-                    "message_id": progress.message_id,
-                    "reply_markup": progress.keyboard(),
-                },
-                valid=lambda: progress.closed is None,
-            )
-            for photo in photos:
-                edit_photo(photo)
+            self.covers.set_job(self, progress, covered)
         answer = {"callback_query_id": query["id"]}
-        if notice := notice or ("cover_failed" if failures else None):
+        if notice:
             answer["text"] = self.tr(notice)
         try:
             telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
         except OSError:
-            pass  # The change is already made or waiting for a rate limit.
+            pass  # The change is recorded, whether or not the press is answered.
 
     def cancel_denied(self, message_id, user_id):
         future, progress = self.running.get(message_id, (None, None))
@@ -5109,6 +5092,8 @@ class Bot:
         future, progress = self.running.get(message_id, (None, None))
         if future is None or future.done():
             self.edit(message_id, self.tr("finished"), [])
+        elif progress.sending:
+            return  # The images are on their way.
         elif future.cancel():  # 還在排隊
             progress.show(self.tr("cancelled"), final=True)
         else:
@@ -5126,6 +5111,7 @@ class Bot:
         else:
             graph, verified, tuned = load_graph_with_base(path)
             spoiler = message.get("has_media_spoiler") is True
+            _, hidden_prompts = cover_details(message) or UNKNOWN_COVER
             model, _ = self.upscale_selection(reply.get("message_thread_id"))
             if action == "hires":
                 negatives = (
@@ -5164,6 +5150,7 @@ class Bot:
                     verified_positive=verified,
                     spoiler=spoiler,
                     owner=user_id,
+                    hidden_prompts=hidden_prompts,
                 )
             else:
                 apply_upscalers(graph, model)
@@ -5175,6 +5162,7 @@ class Bot:
                             verified_positive=verified,
                             spoiler=spoiler,
                             owner=user_id,
+                            hidden_prompts=hidden_prompts,
                         )
                         is False
                     ):
@@ -5224,19 +5212,19 @@ class Bot:
                 progress.check()
             progress.sending = True  # Too late to cancel, but not to hide.
             progress.show(self.tr("uploading"))
-            sent, unchanged = 0, False
+            sent = 0
             for path, output_ref in paths:
-                covered = progress.spoiler
                 try:
-                    result = send_photo(
+                    message, covered = send_photo(
                         self.api,
                         reply,
                         path,
                         self.tr,
                         output_ref,
                         can_upscale=can_upscale,
-                        spoiler=covered,
+                        cover=progress.cover,
                         owner=progress.owner,
+                        hidden_prompts=progress.hidden_prompts,
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
@@ -5245,14 +5233,11 @@ class Bot:
                     )
                 else:
                     sent += 1
-                    if not progress.add_photo(result["result"], covered):
-                        unchanged = True
+                    self.covers.add_photo(self, message, progress.cover, covered)
             if sent == 0:
                 return self.tr("telegram_failed")
             if sent < len(paths):
                 return self.tr("telegram_partial", sent=sent, total=len(paths))
-            if unchanged:
-                return self.tr("cover_failed")
 
         self.finish(work, reply, progress)
 
@@ -5479,12 +5464,14 @@ class Bot:
             elif room == STATUS:
                 self.show_status()
             else:
+                hidden = spoiler_requested(message)
                 self.queue_render(
                     reply,
                     build_workflow(self.generation_workflow(thread_id), text),
                     fresh_prompt=True,
-                    spoiler=spoiler_requested(message),
+                    spoiler=hidden,
                     owner=submitter_id(message),
+                    hidden_prompts=frozenset({"positive"} if hidden else ()),
                 )
         except (
             FileNotFoundError,
@@ -6008,6 +5995,8 @@ def main():
 
 
 def poll_bot(api, idle, workers, *, ptb):
+    # Leaves last, after the jobs that can still send photos.
+    covers = workers.enter_context(CoverUpdates(telegram_request))
     renderer = workers.enter_context(ThreadPoolExecutor(1))
     transfers = (
         workers.enter_context(ThreadPoolExecutor(4, thread_name_prefix="telegram-file"))
@@ -6026,6 +6015,7 @@ def poll_bot(api, idle, workers, *, ptb):
             command_updates,
             transfers=transfers,
             shared_prompts=shared_prompts,
+            covers=covers,
         )
 
     if ROOMS_FILE.exists():
@@ -6091,6 +6081,7 @@ def poll_bot(api, idle, workers, *, ptb):
         try:
             if online:
                 for group in groups.values():
+                    group.forget_jobs()
                     group.topic_sessions.tick()
                     group.tuning.prune()
             if online:

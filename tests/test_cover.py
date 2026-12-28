@@ -1,7 +1,9 @@
 import io
+import itertools
 import json
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -13,11 +15,13 @@ from urllib.error import HTTPError
 from PIL import Image
 
 import bot
+import covers
 import telegram_api
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
 ALICE, BOB, ADMIN = 7, 8, 9
+REAL_MONOTONIC = time.monotonic
 
 
 class CoverTest(unittest.TestCase):
@@ -49,11 +53,16 @@ class CoverTest(unittest.TestCase):
             patch.object(bot, "request_json", side_effect=self.request)
         )
         stack.enter_context(patch.object(telegram_api, "_request_json", requests))
-        self.naps = []
-        stack.enter_context(patch.object(bot.time, "sleep", self.naps.append))
         self.lock = threading.Lock()
         self.messages, self.next_id, self.edits, self.answers = {}, 100, [], []
-        self.failures, self.on_send = [], None
+        self.failures, self.on_send, self.on_edit = [], None, None
+        self.now = 1000.0
+        clock = patch.object(covers.time, "monotonic", side_effect=lambda: self.now)
+        self.clock = stack.enter_context(clock)
+        self.covers = covers.CoverUpdates(
+            lambda *args, **kwargs: bot.telegram_request(*args, **kwargs),
+            threaded=False,
+        )
         self.idle = bot.IdleTimer(5)
         self.renderer = stack.enter_context(ThreadPoolExecutor(1))
         self.groups = {chat: self.open_group(chat) for chat in (GROUP, OTHER)}
@@ -68,7 +77,9 @@ class CoverTest(unittest.TestCase):
         return threading.Event(), opened
 
     def open_group(self, chat):
-        group = bot.Bot(API, chat, self.idle, self.renderer, SimpleQueue())
+        group = bot.Bot(
+            API, chat, self.idle, self.renderer, SimpleQueue(), covers=self.covers
+        )
         group.initialized = True
         group.rooms = {bot.SETTINGS: {"thread": 17}}
         return group
@@ -99,6 +110,7 @@ class CoverTest(unittest.TestCase):
 
     def upload(self, api, method, fields, kind, name, data):
         self.assertEqual(method, "sendPhoto")
+        fields = fields()
         self.sending.set()
         self.assertTrue(self.send_gate.wait(5))
         photo = [{"file_id": "small"}, {"file_id": f"file-{self.next_id}"}]
@@ -117,12 +129,19 @@ class CoverTest(unittest.TestCase):
             self.answers.append(fields.get("text"))
             return {"result": True}
         if method == "sendMessage":
-            return {"result": self.store(fields, text=fields["text"])}
+            progress = "disable_notification" in fields
+            return {
+                "result": self.store(fields, text=fields["text"], notice=not progress)
+            }
+        if method == "editMessageMedia" and self.on_edit:
+            self.on_edit(fields)
         with self.lock:
             message = self.messages.get(fields["message_id"])
             if method == "editMessageMedia":
                 self.edits.append(fields)
                 if self.failures and (failure := self.failures.pop(0)):
+                    if isinstance(failure, Exception):
+                        raise failure
                     raise self.error(url, *failure)
             if message is None:
                 raise self.error(url, 400, "Bad Request: message to edit not found")
@@ -195,6 +214,16 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(len(self.answers), 1)
         return self.answers[0]
 
+    def drain(self):
+        """Run every update that is due now."""
+        for _ in range(200):
+            if not self.covers.step():
+                return
+        self.fail("The updates never finish")
+
+    def notices(self):
+        return [m["text"] for m in self.messages.values() if m.get("notice")]
+
     def photos(self):
         return [
             message
@@ -203,7 +232,8 @@ class CoverTest(unittest.TestCase):
         ]
 
     def covered(self):
-        """Return each photo's state after checking that its button agrees."""
+        """Apply pending updates and return each photo's state and matching button."""
+        self.drain()
         states = []
         for message in self.photos():
             state = message.get("has_media_spoiler", False)
@@ -211,6 +241,19 @@ class CoverTest(unittest.TestCase):
             self.assertTrue(cover.startswith("cover:off" if state else "cover:on"))
             states.append(state)
         return states
+
+    def press_batch(self, progress, covered):
+        """Press a progress button that asks for this state."""
+        change = "on" if covered else "off"
+        keyboard = [[{"callback_data": f"cover:{change}"}]]
+        message = {
+            "message_id": progress,
+            "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+            "message_thread_id": TOPIC,
+            "from": {"id": 42},
+            "reply_markup": {"inline_keyboard": keyboard},
+        }
+        return self.press(progress, message=message)
 
     def test_progress_button_changes_a_queued_or_running_job(self):
         for start in (False, True):
@@ -224,6 +267,7 @@ class CoverTest(unittest.TestCase):
                     self.groups[GROUP].generation_settings["spoiler"] = not start
                     for _ in range(changes):
                         self.assertIsNone(self.press(progress))
+                        self.drain()
                     self.assertIn("cancel:", self.buttons(self.messages[progress]))
                     self.render_gate.set()
                     job.result(5)
@@ -231,48 +275,156 @@ class CoverTest(unittest.TestCase):
                     self.assertEqual(self.edits, [])
                     self.assertNotIn(progress, self.messages)
 
+    def test_pressing_only_records_the_choice(self):
+        self.submit(count=3)[0].result(5)
+        for photo in self.photos():
+            self.press(photo["message_id"])
+        self.assertEqual(self.edits, [], "The polling thread must not edit photos")
+        self.assertEqual(self.covered(), [True] * 3)
+        self.assertEqual(len(self.edits), 3)
+
     def test_press_while_a_photo_is_being_sent_updates_it_without_resending(self):
         self.send_gate.clear()
         job, progress = self.submit(count=3)
         self.assertTrue(self.sending.wait(5))
         self.assertEqual(self.buttons(self.messages[progress]), ["cover:on"])
         self.assertIsNone(self.press(progress))
+        self.drain()
+        self.assertEqual(self.buttons(self.messages[progress]), ["cover:off"])
         self.send_gate.set()
         job.result(5)
         self.assertEqual(self.covered(), [True] * 3)
-        self.assertEqual(len(self.edits), 1, "Only the first photo was already sent")
+        self.assertEqual(len(self.photos()), 3)
 
-    def test_press_between_sent_photos_reaches_all_of_them(self):
-        progress = None
+    def test_the_last_press_wins_across_batch_and_single_buttons(self):
+        """The photo is visible before its job hands it over."""
+        presses = {"batch": lambda want: self.press_batch(self.progress, want)}
+        for order in itertools.product(("batch", "photo"), (False, True), repeat=3):
+            steps = list(zip(order[::2], order[1::2]))
+            for limited in (False, True):
+                with self.subTest(steps=steps, limited=limited):
+                    self.messages.clear()
+                    self.render_gate.clear()
+                    job, self.progress = self.submit()
 
-        def press_after_second(message):
-            if len(self.photos()) == 2:
-                self.press(progress)
+                    def during_send(message):
+                        for number, (kind, want) in enumerate(steps):
+                            if kind == "batch":
+                                presses["batch"](want)
+                            else:
+                                shown = json.loads(json.dumps(message))
+                                button = shown["reply_markup"]["inline_keyboard"][-1][0]
+                                data = button["callback_data"].split(":")
+                                data[1] = "on" if want else "off"
+                                button["callback_data"] = ":".join(data)
+                                self.press(message["message_id"], message=shown)
+                            if number == 0:
+                                if limited:
+                                    self.failures = [(429, "", 6)]
+                                self.drain()
 
-        self.render_gate.clear()
-        job, progress = self.submit(count=3)
-        self.on_send = press_after_second
-        self.render_gate.set()
-        job.result(5)
-        self.assertEqual(self.covered(), [True] * 3)
+                    self.on_send = during_send
+                    self.render_gate.set()
+                    job.result(5)
+                    self.on_send = None
+                    self.drain()
+                    self.now += 6
+                    self.assertEqual(self.covered(), [steps[-1][1]])
+                    self.failures = []
+
+    def test_a_press_during_an_edit_is_applied_after_it(self):
+        self.submit()[0].result(5)
+        photo = self.photos()[0]
+        presses = [True, False, True, False]
+
+        def press_again(fields):
+            if presses:
+                change = "on" if presses.pop(0) else "off"
+                shown = json.loads(json.dumps(photo))
+                button = shown["reply_markup"]["inline_keyboard"][-1][0]
+                button["callback_data"] = f"cover:{change}:{ALICE}:"
+                self.press(photo["message_id"], message=shown)
+
+        self.on_edit = press_again
+        self.press(photo["message_id"])
+        self.assertEqual(self.covered(), [False])
+
+    def test_an_upload_retry_uses_the_latest_choice(self):
+        real_upload = telegram_api.upload
+        for transport in ("urllib", "ptb"):
+            with self.subTest(transport=transport):
+                self.messages.clear()
+                sent = []
+
+                def attempt(fields):
+                    sent.append((fields.get("has_spoiler"), fields["reply_markup"]))
+                    if len(sent) == 1:
+                        raise self.error(API, 429, retry=9)
+                    return {
+                        "ok": True,
+                        "result": self.store(
+                            fields,
+                            photo=[{"file_id": "a"}],
+                            has_media_spoiler=bool(fields.get("has_spoiler")),
+                        ),
+                    }
+
+                class Transport:
+                    @staticmethod
+                    def upload(api, method, fields, kind, filename, data):
+                        return attempt(fields)
+
+                def network(api, method, fields, *_):
+                    return fields
+
+                def open_url(fields, timeout):
+                    return io.BytesIO(json.dumps(attempt(fields)).encode())
+
+                self.render_gate.clear()
+                job, progress = self.submit()
+                with (
+                    patch.object(bot, "upload", real_upload),
+                    patch.object(
+                        telegram_api,
+                        "_active_transport",
+                        Transport if transport == "ptb" else None,
+                    ),
+                    patch.object(telegram_api, "multipart_request", network),
+                    patch.object(telegram_api, "urlopen", open_url),
+                    patch.object(
+                        telegram_api.time,
+                        "sleep",
+                        lambda _: self.press_batch(progress, True),
+                    ),
+                    patch.object(bot, "telegram_request", self.direct),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    self.render_gate.set()
+                    job.result(5)
+                self.assertEqual([state for state, _ in sent], [None, True])
+                for state, markup in sent:
+                    button = markup["inline_keyboard"][-1][0]["callback_data"]
+                    self.assertTrue(
+                        button.startswith("cover:off" if state else "cover:on")
+                    )
+                self.assertEqual(self.covered(), [True])
+                self.assertEqual(self.edits, [])
+
+    def direct(self, api, method, fields=None, **kwargs):
+        return self.request(f"{api}/{method}", fields, **kwargs)
 
     def test_press_that_arrives_after_the_job_finished_still_applies(self):
         job, progress = self.submit(count=2)
-        stale = {
-            "message_id": progress,
-            "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
-            "message_thread_id": TOPIC,
-            "from": {"id": 42},
-            "reply_markup": {"inline_keyboard": [[{"callback_data": "cover:on"}]]},
-        }
         job.result(5)
         self.submit(count=1)[0].result(5)
-        self.assertIsNone(self.press(progress, message=stale))
+        self.now += 59
+        self.assertIsNone(self.press_batch(progress, True))
         self.assertEqual(self.covered(), [True, True, False])
-        self.groups[GROUP].running.clear()
-        self.assertEqual(
-            self.press(progress, message=stale), self.groups[GROUP].tr("finished")
-        )
+        self.now += 2
+        finished = self.groups[GROUP].tr("finished")
+        self.assertEqual(self.press_batch(progress, False), finished)
+        self.assertEqual(self.covered(), [True, True, False])
+        self.assertEqual(self.covers.photos, {}, "Ended jobs are not kept")
 
     def test_photos_change_one_at_a_time_and_keep_their_other_buttons(self):
         self.submit(count=3)[0].result(5)
@@ -289,7 +441,7 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(self.covered(), [False, False, True])
         after = self.buttons(self.messages[second["message_id"]])
         self.assertEqual([d for d in after if not d.startswith("cover:")], before)
-        self.assertEqual(len(self.photos()), 3)
+        self.assertEqual((len(self.photos()), self.notices()), (3, []))
 
     def test_only_the_submitter_and_admins_can_change_either_button(self):
         denied = self.groups[GROUP].tr("cover_denied")
@@ -316,54 +468,146 @@ class CoverTest(unittest.TestCase):
         forged = {**self.photos()[0], "from": {"id": 1234}}
         self.assertEqual(self.press(photo, ADMIN, message=forged), denied)
 
-    def test_deleted_or_uneditable_photos_show_a_notice_and_are_not_resent(self):
+    def test_failed_changes_are_reported_once_and_never_resend_the_photo(self):
         failed = self.groups[GROUP].tr("cover_failed")
-        self.submit()[0].result(5)
+        refused = (400, "Bad Request: message can't be edited")
+        for name, failures, wait in (
+            ("refused", [refused] * 3, 0),
+            ("after a rate limit", [(429, "", 6)] * 3 + [refused] * 3, 18),
+            ("server errors", [(502, "")] * 9, 8),
+            ("offline", [OSError("offline")] * 9, 8),
+            ("always limited", [(429, "", 6)] * 60, 200),
+        ):
+            with self.subTest(name=name), self.assertLogs(level="WARNING"):
+                self.messages.clear()
+                job, progress = self.submit(count=3)
+                job.result(5)
+                self.failures = list(failures)
+                self.assertIsNone(self.press_batch(progress, True))
+                for _ in range(wait + 1):
+                    self.drain()
+                    self.now += 1
+                self.assertEqual(self.notices(), [failed])
+                self.assertEqual(self.covered(), [False] * 3)
+                self.assertEqual(len(self.photos()), 3)
+                self.failures = []
+                self.now += 10
         photo = dict(self.photos()[0])
-        self.failures = [(400, "Bad Request: message can't be edited")]
-        self.assertEqual(self.press(photo["message_id"]), failed)
-        self.assertEqual(self.covered(), [False])
         self.messages.clear()
-        self.assertEqual(self.press(photo["message_id"], message=photo), failed)
-        self.assertEqual(self.photos(), [])
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(self.press(photo["message_id"], message=photo))
+            self.drain()
+        self.assertEqual((self.notices(), self.photos()), ([failed], []))
 
-    def test_rate_limits_delay_changes_without_losing_them(self):
-        group = self.groups[GROUP]
+    def test_a_rate_limit_only_delays_its_own_group(self):
         self.submit()[0].result(5)
-        photo = self.photos()[0]["message_id"]
-        self.failures = [(429, "", 6)]
-        self.assertIsNone(self.press(photo))
-        self.assertEqual(self.covered(), [False])
-        self.assertGreater(group.tuning.not_before, 0)
-        group.tuning.not_before = 0
-        group.tuning.pump()
-        self.assertEqual(self.covered(), [True])
+        self.submit(chat=OTHER)[0].result(5)
+        first, second = self.photos()
+        self.failures = [(429, "", 30)]
+        self.press(first["message_id"])
+        self.drain()
+        self.press(second["message_id"])
+        self.assertEqual(self.covered(), [False, True])
+        self.now += 29
+        self.assertEqual(self.covered(), [False, True])
+        self.now += 1
+        self.assertEqual(self.covered(), [True, True])
 
-        # The worker waits when it has to correct a photo that it just sent.
-        self.messages.clear()
+    def test_groups_take_turns_when_many_photos_wait(self):
+        job, progress = self.submit(count=3)
+        job.result(5)
+        self.submit(chat=OTHER)[0].result(5)
+        other = self.photos()[-1]["message_id"]
+        self.press_batch(progress, True)
+        self.press(other)
+        for _ in range(3):
+            self.covers.step()
+        self.assertIn(other, [fields["message_id"] for fields in self.edits])
+
+    def test_late_presses_never_bring_the_cancel_button_back(self):
         self.send_gate.clear()
         job, progress = self.submit()
         self.assertTrue(self.sending.wait(5))
-        self.press(progress)
-        self.failures = [(429, "", 6)]
+        _, running = self.groups[GROUP].running[progress]
+        self.groups[GROUP].cancel(progress)
+        self.assertFalse(running.cancelled)
+        with running.message_lock:
+            self.press(progress)
+            self.assertTrue(self.covers.step())
+            self.assertEqual(self.buttons(self.messages[progress]), ["cover:on"])
+        self.now += 1
+        self.drain()
+        self.assertEqual(self.buttons(self.messages[progress]), ["cover:off"])
         self.send_gate.set()
         job.result(5)
         self.assertEqual(self.covered(), [True])
-        self.assertEqual(self.naps, [6])
 
-    def test_worker_reports_a_change_it_could_not_apply(self):
-        self.send_gate.clear()
-        job, progress = self.submit()
-        self.assertTrue(self.sending.wait(5))
-        self.press(progress)
-        self.failures = [(400, "Bad Request: message can't be edited")]
-        self.send_gate.set()
+    def threaded(self):
+        """Use a real worker thread and clock."""
+        self.clock.side_effect = REAL_MONOTONIC
+        updates = covers.CoverUpdates(lambda *a, **k: bot.telegram_request(*a, **k))
+        self.addCleanup(updates.stop)
+        self.covers = updates
+        for group in self.groups.values():
+            group.covers = updates
+        return updates
+
+    def test_stopping_finishes_accepted_changes(self):
+        updates = self.threaded()
+        job, progress = self.submit(count=3)
         job.result(5)
-        self.assertEqual(
-            self.messages[progress]["text"], self.groups[GROUP].tr("cover_failed")
+        busy = threading.Event()
+        self.on_edit = lambda fields: busy.wait(0.05)
+        self.failures = [(429, "", 1)]
+        self.press_batch(progress, True)
+        updates.stop()
+        self.assertFalse(updates.worker.is_alive())
+        self.assertEqual(self.covered(), [True] * 3)
+        self.assertEqual(self.notices(), [])
+
+    def test_stopping_reports_changes_that_cannot_be_finished(self):
+        updates = self.threaded()
+        job, progress = self.submit(count=3)
+        job.result(5)
+        self.failures = [(429, "", 600)] * 3
+        with patch.object(covers, "STOP_SECONDS", 0.2):
+            self.press_batch(progress, True)
+            updates.stop()
+        self.assertFalse(updates.worker.is_alive())
+        self.assertEqual(self.notices(), [self.groups[GROUP].tr("cover_stopped")])
+
+    def test_presses_return_at_once_while_edits_are_slow(self):
+        updates = self.threaded()
+        job, progress = self.submit(count=3)
+        job.result(5)
+        release = threading.Event()
+        self.on_edit = lambda fields: release.wait(5)
+        started = REAL_MONOTONIC()
+        for covered in (True, False, True):
+            self.press_batch(progress, covered)
+        self.assertLess(REAL_MONOTONIC() - started, 1)
+        release.set()
+        updates.stop()
+        self.assertEqual(self.covered(), [True] * 3)
+
+    def test_buttons_carry_the_prompts_to_hide(self):
+        mark = [{"type": "spoiler", "offset": 0, "length": 1}]
+        for entities, hidden in ((mark, {"positive"}), ([], set())):
+            with self.subTest(hidden=hidden):
+                self.messages.clear()
+                self.submit(entities=entities)[0].result(5)
+                photo = self.photos()[0]
+                self.assertEqual(covers.cover_details(photo), (ALICE, hidden))
+                self.press(photo["message_id"])
+                self.drain()
+                shown = self.messages[photo["message_id"]]
+                self.assertEqual(covers.cover_details(shown), (ALICE, hidden))
+                data = self.buttons(shown)[-1]
+                self.assertLessEqual(len(data.encode()), 64)
+        longest = covers.cover_button(
+            str, True, 2**52, frozenset({"positive", "negative"})
         )
-        self.assertEqual(self.buttons(self.messages[progress]), [])
-        self.assertEqual(len(self.photos()), 1)
+        self.assertLessEqual(len(longest["callback_data"].encode()), 64)
 
 
 if __name__ == "__main__":

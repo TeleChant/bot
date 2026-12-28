@@ -500,22 +500,36 @@ class TuningTest(unittest.TestCase):
         self.write_png("source.png", graph())
         mark = [{"type": "spoiler", "offset": 0, "length": 1}]
         long = "😀 red hat, " * 320 + "end"  # Fills several pages.
-        for source_hidden in (False, True):
-            with self.subTest(source_hidden=source_hidden):
+        fields = ("positive", "negative")
+        cases = [
+            # The photo's own cover never says which prompts were hidden.
+            (covered, marked, marked)
+            for covered in (False, True)
+            for marked in ((), ("positive",), ("negative",), fields)
+        ]
+        # Older photos do not say either, so both prompts are hidden.
+        cases += [(False, None, fields), (True, None, fields)]
+        for covered, marked, hide in cases:
+            with self.subTest(covered=covered, marked=marked):
                 source = self.source("source.png", ref=("12", 0, 1))
-                if source_hidden:
+                if covered:
                     source["has_media_spoiler"] = True
+                if marked is not None:
+                    source["reply_markup"]["inline_keyboard"].append(
+                        [bot.cover_button(str, covered, 7, frozenset(marked))]
+                    )
                 self.button(source, "tune:12:0:1")
                 panel = self.panels[-1]["message_id"]
-                (draft,) = self.groups[self.chat].tuning.drafts.values()
-                original = draft.source.values["positive"]
-                negative = draft.source.values["negative"]
-                expected = [original, negative] if source_hidden else []
+                draft = list(self.groups[self.chat].tuning.drafts.values())[-1]
+                expected = [
+                    draft.source.values[field] for field in fields if field in hide
+                ]
                 self.assertEqual(self.shown(panel)[1], expected)
                 self.press(panel, "menu:source")
                 self.assertEqual(self.shown(panel)[1], expected)
                 self.press(panel, "menu:source:positive")
-                self.assertEqual(self.shown(panel)[1], expected[:1])
+                shown = [draft.source.values["positive"]] if "positive" in hide else []
+                self.assertEqual(self.shown(panel)[1], shown)
                 self.press(panel, "menu:source")
                 self.press(panel, "menu:main")
 
@@ -1414,7 +1428,7 @@ class TuningTest(unittest.TestCase):
                     group.tr,
                 )
             image = self.source("tuned.png")
-            image["reply_markup"] = upload.call_args.args[2]["reply_markup"]
+            image["reply_markup"] = upload.call_args.args[2]()["reply_markup"]
             group.forced_prompts = {
                 "positive": "later-force",
                 "negative": "later-negative",
@@ -1523,7 +1537,7 @@ class TuningTest(unittest.TestCase):
             )
         args = upload.call_args.args
         self.assertEqual(args[1], "sendPhoto")
-        keyboard = args[2]["reply_markup"]
+        keyboard = args[2]()["reply_markup"]
         self.assertEqual(
             {
                 entry["callback_data"].split(":")[0]

@@ -9,11 +9,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qsl
 
 import httpx
 from PIL import Image, PngImagePlugin
 
 import bot
+import covers
 import telegram_api
 from telegram_ptb import PtbTransport
 
@@ -21,6 +23,7 @@ API = "https://telegram.test/api"
 GROUP, OTHER = -101, -102
 ADMIN, MEMBER = 8, 9
 SETTINGS, TOPIC, SECOND_TOPIC = 17, 33, 34
+REAL_REQUEST = telegram_api._request_json
 
 
 class SpoilerTest(unittest.TestCase):
@@ -218,12 +221,15 @@ class SpoilerTest(unittest.TestCase):
             path = self.root / f"{number}.png"
             Image.new("RGB", (8, 8)).save(path)
             paths.append((path, None))
-        progress = Mock(spoiler=False, message_id=1)
+        progress = Mock(
+            cover=bot.JobState(False), message_id=1, owner=7, hidden_prompts=frozenset()
+        )
         uploads = []
 
         def upload(api, method, fields, *_):
+            fields = fields() if callable(fields) else fields
             uploads.append((method, fields.get("has_spoiler")))
-            progress.spoiler = len(uploads) == 1
+            progress.cover.covered = len(uploads) == 1
             return {"result": {"message_id": 1}}
 
         reply = {"chat_id": GROUP, "reply_parameters": {"message_id": 7}}
@@ -252,11 +258,11 @@ class SpoilerTest(unittest.TestCase):
 
         def network(request):
             uploads.append(("ptb", request.content))
-            return httpx.Response(200, json={"ok": True, "result": {}})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 5}})
 
         def open_url(request, timeout):
             uploads.append(("urllib", request.data))
-            return io.BytesIO(b'{"ok": true, "result": {}}')
+            return io.BytesIO(b'{"ok": true, "result": {"message_id": 5}}')
 
         client = PtbTransport(
             api_options={"transport": httpx.MockTransport(network)},
@@ -295,6 +301,65 @@ class SpoilerTest(unittest.TestCase):
                             value and value[1], b"true" if hidden else None
                         )
         self.assertEqual(uploads, [])
+
+    def test_both_transports_edit_a_photo_in_place(self):
+        message = {
+            "message_id": 5,
+            "chat": {"id": GROUP},
+            "photo": [{"file_id": "small"}, {"file_id": "large"}],
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{"text": "Again", "callback_data": "again:"}],
+                    [bot.cover_button(str, False, 7, frozenset({"positive"}))],
+                ]
+            },
+        }
+        bodies = []
+
+        def network(request):
+            bodies.append((str(request.url), request.headers, request.content))
+            return httpx.Response(200, json={"ok": True, "result": {}})
+
+        def open_url(request, timeout):
+            headers = {key.lower(): value for key, value in request.header_items()}
+            bodies.append((request.full_url, headers, request.data))
+            return io.BytesIO(b'{"ok": true, "result": {}}')
+
+        client = PtbTransport(
+            api_options={"transport": httpx.MockTransport(network)},
+            poll_options={"trust_env": False},
+        )
+        with (
+            client,
+            patch.object(telegram_api, "_request_json", REAL_REQUEST),
+            patch.object(telegram_api, "urlopen", open_url),
+        ):
+            for transport in (None, client):
+                with (
+                    self.subTest(ptb=transport is not None),
+                    patch.object(telegram_api, "_active_transport", transport),
+                ):
+                    updates = covers.CoverUpdates(bot.telegram_request, threaded=False)
+                    updates.set_photo(self.groups[GROUP], message, True)
+                    self.assertTrue(updates.step())
+                    url, headers, body = bodies.pop()
+                    self.assertTrue(url.endswith("/editMessageMedia"))
+                    if headers["content-type"].startswith("application/json"):
+                        fields = json.loads(body)
+                    else:
+                        fields = {
+                            key: json.loads(value)
+                            for key, value in parse_qsl(body.decode())
+                        }
+                    self.assertEqual(fields["message_id"], 5)
+                    self.assertEqual(
+                        fields["media"],
+                        {"type": "photo", "media": "large", "has_spoiler": True},
+                    )
+                    again, cover = fields["reply_markup"]["inline_keyboard"]
+                    self.assertEqual(again[0]["callback_data"], "again:")
+                    self.assertEqual(cover[0]["callback_data"], "cover:off:7:p")
+        self.assertEqual(bodies, [])
 
     @staticmethod
     def telegram(api, method, fields=None, **kwargs):

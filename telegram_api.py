@@ -60,11 +60,33 @@ def request(api, method, fields=None, timeout=30):
     return _request_json(f"{api}/{method}", fields, timeout=timeout)
 
 
+def multipart_request(api, method, fields, kind, filename, data):
+    boundary = uuid4().hex
+    parts = []
+    for key, value in fields.items():
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{json.dumps(value)}\r\n".encode()
+        )
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n".encode()
+    )
+    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
+    return Request(
+        f"{api}/{method}",
+        b"".join(parts),
+        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+
+
 def upload(api, method, fields, kind, filename, data):
+    """Upload a file. A function for `fields` is read again before every attempt."""
+    current = fields if callable(fields) else lambda: fields
     if (transport := _active_transport) is not None:
         for retry_delay in (*UPLOAD_RETRY_DELAYS, None):
             try:
-                return transport.upload(api, method, fields, kind, filename, data)
+                return transport.upload(api, method, current(), kind, filename, data)
             except RequestNotSent as error:
                 if retry_delay is None:
                     raise
@@ -84,25 +106,9 @@ def upload(api, method, fields, kind, filename, data):
                 )
                 time.sleep(delay)
 
-    boundary = uuid4().hex
-    parts = []
-    for key, value in fields.items():
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n'
-            f"{json.dumps(value)}\r\n".encode()
-        )
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="{kind}"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n".encode()
-    )
-    parts.extend((data, f"\r\n--{boundary}--\r\n".encode()))
-    request = Request(
-        f"{api}/{method}",
-        b"".join(parts),
-        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
     for delay in (*UPLOAD_RETRY_DELAYS, None):
         try:
+            request = multipart_request(api, method, current(), kind, filename, data)
             with urlopen(request, timeout=300) as response:
                 return json.load(response)
         except OSError as error:
