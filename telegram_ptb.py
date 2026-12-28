@@ -19,6 +19,7 @@ from telegram_api import RequestNotSent
 CONNECT_TIMEOUT = 30
 # More than the threads that send messages and files at the same time.
 API_CONNECTIONS = 16
+FILTERED_LOGGERS = ("httpx", "httpcore.socks")
 # HTTPX raises these before it writes any part of the HTTP request. This holds for
 # HTTP/1.1 without redirects. Recheck it before enabling HTTP/2 or following redirects.
 NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -35,7 +36,7 @@ class Attempt:
     def __init__(self, limit):
         self.limit = limit
         self.connecting = self.handshake = self.expired = False
-        self.timer = self.stream = None
+        self.timer = self.stream = self.status = None
 
     async def trace(self, event, info):
         if event.endswith("connect_tcp.started"):
@@ -57,6 +58,9 @@ class Attempt:
         elif event.endswith("send_request_headers.started"):
             if info["request"].method != b"CONNECT":
                 self.connecting = False
+        elif event.endswith("receive_response_headers.complete"):
+            if not self.connecting:
+                self.status = info["return_value"][1]
 
     async def close(self):
         if self.timer is not None:
@@ -107,7 +111,11 @@ class BotAPIData:
 
 def hide_telegram_url(record):
     # HTTPX logs full URLs at INFO. Telegram embeds the bot token in the path.
-    return "api.telegram.org/" not in record.getMessage()
+    # The SOCKS records of httpcore contain the proxy password.
+    return (
+        record.name != "httpcore.socks"
+        and "api.telegram.org/" not in record.getMessage()
+    )
 
 
 class PtbTransport:
@@ -118,15 +126,16 @@ class PtbTransport:
         self.lock = Lock()
         self.accepting = False
         self.busy = {}  # How many requests use each client.
+        # A logger keeps one copy of a function, so each transport adds its own.
+        self.log_filter = lambda record: hide_telegram_url(record)
 
     def __enter__(self):
         self.loop = asyncio.new_event_loop()
         self.worker = Thread(
             target=self.loop.run_forever, name="telegram-ptb", daemon=True
         )
-        logging.getLogger("httpx").addFilter(hide_telegram_url)
-        # Its DEBUG records contain proxy passwords.
-        logging.getLogger("httpcore").setLevel(logging.INFO)
+        for name in FILTERED_LOGGERS:
+            logging.getLogger(name).addFilter(self.log_filter)
         self.worker.start()
         try:
             asyncio.run_coroutine_threadsafe(self.open_clients(), self.loop).result()
@@ -216,7 +225,8 @@ class PtbTransport:
             self.worker.join()
             self.loop.close()
         finally:
-            logging.getLogger("httpx").removeFilter(hide_telegram_url)
+            for name in FILTERED_LOGGERS:
+                logging.getLogger(name).removeFilter(self.log_filter)
 
     def __exit__(self, *_):
         with self.lock:
@@ -263,9 +273,13 @@ class PtbTransport:
             # A broken SOCKS answer raises errors that HTTPX does not map.
             if current.connecting or isinstance(cause, NOT_SENT_ERRORS):
                 raise RequestNotSent(type(cause).__name__) from None
-            if not isinstance(error, NetworkError):
+            if current.status is not None and not 200 <= current.status < 300:
+                # The status is an answer, even if the rest of it was lost.
+                code, body = current.status, b""
+            elif not isinstance(error, NetworkError):
                 raise
-            raise TransportError("Telegram network request failed") from None
+            else:
+                raise TransportError("Telegram network request failed") from None
         finally:
             await current.close()
         if not 200 <= code < 300:

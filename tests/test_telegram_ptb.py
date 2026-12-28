@@ -28,6 +28,8 @@ from telegram_ptb import PtbTransport, ResponseError, TransportError
 from topic_sessions import TopicSession, TopicSessions
 
 API = "https://api.telegram.org/botTEST"
+# For tests with real connections, which must never reach Telegram.
+LOCAL_API = "https://telegram.test/botTEST"
 
 
 class PtbTransportTest(unittest.TestCase):
@@ -437,7 +439,9 @@ class PtbTransportTest(unittest.TestCase):
                 self.assertLogs(level="WARNING"),
             ):
                 with self.assertRaises(telegram_api.RequestNotSent):
-                    telegram_api.upload(API, "sendPhoto", {}, "photo", "a.jpg", b"JPEG")
+                    telegram_api.upload(
+                        LOCAL_API, "sendPhoto", {}, "photo", "a.jpg", b"JPEG"
+                    )
                 self.assertEqual(seen, [b"CONNECT"] * 5)
                 for _ in range(5):
                     result = telegram_api.request(
@@ -488,7 +492,7 @@ class PtbTransportTest(unittest.TestCase):
                         with self.assertRaisesRegex(
                             telegram_api.RequestNotSent, "ConnectError"
                         ):
-                            client.request(API, method, {}, 3)
+                            client.request(LOCAL_API, method, {}, 3)
                     result = client.request(plain, method, {}, 3)
                     self.assertEqual(result["result"], 11)
                 # A request that already runs keeps its connection, even at shutdown.
@@ -587,7 +591,7 @@ class PtbTransportTest(unittest.TestCase):
         with self.socks_proxy() as (mode, seen), ThreadPoolExecutor(1) as worker:
             mode[0] = "silent"
             with PtbTransport() as client:
-                future = worker.submit(client.request, API, "getUpdates", {}, 35)
+                future = worker.submit(client.request, LOCAL_API, "getUpdates", {}, 35)
                 deadline = time.monotonic() + 5
                 while not seen and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -735,7 +739,9 @@ class PtbTransportTest(unittest.TestCase):
                         patch.object(telegram_api.time, "sleep"),
                         self.assertRaises(TransportError) if lost else nullcontext(),
                     ):
-                        telegram_api.upload(API, "sendPhoto", {}, "photo", "a", b"JPEG")
+                        telegram_api.upload(
+                            LOCAL_API, "sendPhoto", {}, "photo", "a", b"JPEG"
+                        )
                     self.assertEqual(len(tunnels), 1 if lost else 2)
                     self.assertEqual(len(uploads), 1)
 
@@ -766,13 +772,14 @@ class PtbTransportTest(unittest.TestCase):
         self.assertEqual(len(requests), 2)
 
     def test_a_silent_socks_proxy_respects_a_short_limit(self):
-        with self.socks_proxy() as (mode, _), PtbTransport() as client:
+        with self.socks_proxy() as (mode, seen), PtbTransport() as client:
             mode[0] = "silent"
             with patch("telegram_ptb.CONNECT_TIMEOUT", 30):
                 start = time.monotonic()
                 with self.assertRaises(telegram_api.RequestNotSent):
-                    client.request(API, "answerCallbackQuery", {}, 0.3)
+                    client.request(LOCAL_API, "answerCallbackQuery", {}, 0.3)
                 self.assertLess(time.monotonic() - start, 3)
+            self.assertEqual(seen, [b"\x05"])
 
     def test_proxy_passwords_stay_out_of_debug_logs(self):
         with (
@@ -787,9 +794,88 @@ class PtbTransportTest(unittest.TestCase):
                 PtbTransport() as client,
                 self.assertRaises(telegram_api.RequestNotSent),
             ):
-                client.request(API, "getChat", {}, 5)
+                client.request(LOCAL_API, "getChat", {}, 5)
         self.assertTrue(seen)
         self.assertNotIn("secret", "".join(logs.output))
+
+    def test_each_transport_hides_secrets_until_it_ends(self):
+        loggers = [logging.getLogger(n) for n in ("httpx", "httpcore.socks")]
+        before = [list(logger.filters) for logger in loggers]
+        records = [
+            logging.makeLogRecord({"name": "httpx", "msg": f"POST {API}/getMe"}),
+            logging.makeLogRecord({"name": "httpcore.socks", "msg": "secret"}),
+        ]
+        with transport(lambda _: response(True)):
+            with transport(lambda _: response(True)):
+                pass
+            for logger, record in zip(loggers, records):
+                self.assertFalse(logger.filter(record))
+        self.assertEqual([logger.filters for logger in loggers], before)
+
+    def test_a_status_counts_as_an_answer_even_if_the_rest_is_lost(self):
+        """Each fault happens once. Later requests succeed."""
+        fault, requests = [None], []
+
+        def server(connection):
+            with connection.makefile("rb") as stream:
+                line, length = stream.readline(), 0
+                while (header := stream.readline().strip()) != b"":
+                    if header.lower().startswith(b"content-length:"):
+                        length = int(header.split(b":")[1])
+                stream.read(length)
+            requests.append(line)
+            connection.sendall(
+                fault[0]
+                if len(requests) == 1
+                else b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        def cut(code):
+            return b"HTTP/1.1 %d x\r\nContent-Length: 90\r\n\r\n{" % code
+
+        direct = {"trust_env": False}
+        with self.tcp_server(server) as port:
+            url = f"http://127.0.0.1:{port}/botTEST"
+            for answer, code, uncertain in (
+                (cut(401), 401, False),
+                (cut(403), 403, False),
+                (cut(409), 409, False),
+                (cut(429), 429, False),
+                (cut(502), 502, True),
+                (cut(200), None, True),
+                (b"HTTP/1.1 429 x\r\nContent-", None, True),
+                (b"", None, True),
+            ):
+                for upload in (False, True):
+                    with self.subTest(answer=answer, upload=upload):
+                        fault[0] = answer
+                        requests.clear()
+                        client = PtbTransport(api_options=direct, poll_options=direct)
+                        repeated = upload and code == 429
+                        expected = (
+                            nullcontext() if repeated else self.assertRaises(OSError)
+                        )
+                        with (
+                            patch("telegram_ptb.PtbTransport", return_value=client),
+                            telegram_api.telegram_transport(),
+                            patch.object(telegram_api.time, "sleep") as sleep,
+                            expected as raised,
+                        ):
+                            if upload:
+                                telegram_api.upload(
+                                    url, "sendPhoto", {}, "photo", "a", b"JPEG"
+                                )
+                            else:
+                                telegram_api.request(url, "sendMessage", {}, 5)
+                        self.assertEqual(len(requests), 2 if repeated else 1)
+                        if repeated:
+                            sleep.assert_called_once_with(30)
+                            continue
+                        sleep.assert_not_called()
+                        error = raised.exception
+                        self.assertEqual(getattr(error, "code", None), code)
+                        self.assertIs(telegram_api.delivery_uncertain(error), uncertain)
 
     def test_uncertain_topic_return_is_not_sent_again(self):
         for failure in ("502", "disconnect", "429"):
@@ -831,6 +917,39 @@ class PtbTransportTest(unittest.TestCase):
                     self.assertEqual(session.return_retry, 109)
                 else:
                     self.assertEqual(session.state, "closing")
+
+    def test_a_topic_return_that_was_not_sent_is_sent_later(self):
+        links = []
+
+        def receive(request):
+            if request.url.path.endswith("/editMessageText"):
+                return httpx.Response(
+                    400, json={"description": "message to edit not found"}
+                )
+            links.append(request)
+            if len(links) == 1:
+                raise httpx.ConnectError("offline")
+            return response({"message_id": 9})
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+            telegram_api.telegram_transport(),
+            patch("topic_sessions.time.time", return_value=100),
+        ):
+            scope = TopicSessions(
+                API,
+                -1000000000042,
+                Path(tmp) / "sessions.json",
+                telegram_api.request,
+                lambda key: key,
+            )
+            session = TopicSession(40, 41, 5, None, state="returning", panel=8)
+            scope.tick_session(session, 100)
+            self.assertEqual((session.state, len(links)), ("returning", 1))
+            self.assertGreater(session.return_retry, 100)
+            scope.tick_session(session, session.return_retry)
+            self.assertEqual((session.state, len(links)), ("closing", 2))
 
     def test_main_poll_ack_and_shutdown_use_the_same_transport(self):
         trace = []

@@ -31,9 +31,6 @@ def telegram_transport():
 class RequestNotSent(OSError):
     """The connection failed before any part of the HTTP request was sent."""
 
-    # Only uploads retry this failure. Other callers keep their existing handling.
-    delivery_uncertain = True
-
 
 def delivery_uncertain(error):
     return getattr(error, "delivery_uncertain", False)
