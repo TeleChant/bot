@@ -754,6 +754,25 @@ class TuningTest(unittest.TestCase):
                         with self.assertRaisesRegex(bot.ComfyError, error):
                             group.prepare_render(workflow)
 
+        # Conversion can put the samplers of a subgraph before the main one.
+        for user, host, error in (
+            ("cat", "blocked", None),
+            ("blocked", "host", "filter_prompt_blocked"),
+        ):
+            with self.subTest(subgraph=True, user=user):
+                main = graph()
+                main["5"]["inputs"]["text"] = user
+                workflow = {
+                    "300:6": node("KSampler", positive=["300:5", 0], negative=["7", 0]),
+                    "300:5": node("CLIPTextEncode", text=host),
+                    **main,
+                }
+                if error is None:
+                    group.prepare_render(workflow)
+                else:
+                    with self.assertRaisesRegex(bot.ComfyError, error):
+                        group.prepare_render(workflow)
+
         # A stage without its own text has nothing for the Bot to check.
         workflow = graph()
         workflow["60"] = node("KSampler", positive=["61", 0], negative=["7", 0])
@@ -763,32 +782,67 @@ class TuningTest(unittest.TestCase):
 
     def test_filter_checks_text_saved_behind_a_link(self):
         """The CLI sends the saved text if the linked node is bypassed."""
+        from comfy_cli.workflow_to_api import convert_ui_to_api
+
+        text_input = {"text": ["STRING", {"dynamicPrompts": True}], "clip": ["CLIP"]}
+        schema = {
+            "CLIPTextEncode": {
+                "name": "CLIPTextEncode",
+                "input": {"required": text_input},
+                "input_order": {"required": ["text", "clip"]},
+                "output": ["CONDITIONING"],
+                "output_name": ["CONDITIONING"],
+            }
+        }
         group = self.groups[self.chat]
         group.save_generation_settings(
             content_filter_terms=["blocked"],
             content_filter_enabled=True,
             content_filter_output_enabled=False,
         )
-        group.forced_prompts = {"positive": "block{ed|ed}"}
-        for linked, error in (
-            ("hires", "filter_prompt_blocked"),
-            ("main", "filter_unavailable"),
-        ):
-            with self.subTest(linked=linked):
-                canvas = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
-                main = bot.prompt_node(canvas, "positive")
-                hires = json.loads(json.dumps(main))
-                hires["id"] = 205
-                canvas["nodes"].append(hires)
-                next(link for link in canvas["links"] if link[0] == 21)[1] = 205
-                bot.build_workflow(canvas, "cat")
-                bot.apply_group_prompts(canvas, "", group.forced_layers())
-                target = hires if linked == "hires" else main
-                if linked == "hires":
-                    bot.set_widget(main, "text", "cat")
-                target["inputs"].append({"name": "text", "type": "STRING", "link": 900})
-                with self.assertRaisesRegex(bot.ComfyError, error):
-                    group.prepare_render(canvas)
+        for linked in ("hires", "main"):
+            for bypassed in (True, False):
+                with self.subTest(linked=linked, bypassed=bypassed):
+                    canvas = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+                    main = bot.prompt_node(canvas, "positive")
+                    hires = json.loads(json.dumps(main))
+                    hires["id"] = 205
+                    canvas["nodes"].append(hires)
+                    next(link for link in canvas["links"] if link[0] == 21)[1] = 205
+                    bot.build_workflow(canvas, "cat")
+                    group.forced_prompts = {"positive": "block{ed|ed}"}
+                    bot.apply_group_prompts(canvas, "", group.forced_layers())
+                    if linked == "hires":
+                        bot.set_widget(main, "text", "cat")
+                    target = hires if linked == "hires" else main
+                    slot = {
+                        "name": "text",
+                        "type": "STRING",
+                        "widget": {"name": "text"},
+                        "link": 900,
+                    }
+                    target["inputs"].append(slot)
+                    canvas["links"].append([900, 500, 0, target["id"], 1, "STRING"])
+                    canvas["nodes"].append(
+                        {
+                            "id": 500,
+                            "type": "PrimitiveNode",
+                            "mode": 4 if bypassed else 0,
+                            "inputs": [],
+                            "outputs": [
+                                {"name": "STRING", "type": "STRING", "links": [900]}
+                            ],
+                            "properties": {},
+                            "widgets_values": ["from the host"],
+                        }
+                    )
+                    api = convert_ui_to_api(json.loads(json.dumps(canvas)), schema)
+                    sent = api[str(target["id"])]["inputs"]["text"]
+                    self.assertEqual("blocked" in sent, bypassed)
+                    # An active node hides the Bot's text, but it is still checked.
+                    error = "blocked" if linked == "hires" else "unavailable"
+                    with self.assertRaisesRegex(bot.ComfyError, f"filter_.*{error}"):
+                        group.prepare_render(canvas)
 
     def test_filter_reads_only_bot_text_in_a_separate_hires_prompt(self):
         group = self.groups[self.chat]
@@ -826,6 +880,11 @@ class TuningTest(unittest.TestCase):
                 bot.get_widget(node, "text")
                 for node in bot.prompt_nodes(canvas, "positive").values()
             ]
+
+        # Without forced prompts, the host's text is left alone, even if it cannot
+        # be fixed.
+        _, hires = submit("", "cat", separate("a/{}/b", "on"))
+        self.assertEqual(hires, "a/{}/b")
 
         host = "blocked sunflower, {a|b}"
         for switch in ("off", "on", "linked"):

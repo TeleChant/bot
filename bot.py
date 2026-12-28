@@ -1303,7 +1303,11 @@ def settle_bot_prompts(workflow, forced):
         # Use the same rule as find_node: the hires stage is never the main sampler.
         hires = set(map(str, HIRES_NODES))
         samplers = graph_nodes(workflow, "KSampler")
-        sampler = next((key for key in samplers if key not in hires), samplers[0])
+        sampler = next(
+            # Conversion gives nodes inside a subgraph an ID with a colon.
+            (key for key in samplers if key not in hires and ":" not in key),
+            samplers[0],
+        )
         main = workflow[sampler]["inputs"]["positive"][0]
 
     def read(node):
@@ -1323,6 +1327,8 @@ def settle_bot_prompts(workflow, forced):
             if key == main:
                 raise ValueError("Another node supplies the prompt")
             continue
+        if key != main and text != main_text and not prefix:
+            continue  # The Bot wrote nothing here.
         parts = [text]
         # Tuning writes the user's prompt to every stage.
         if key != main and text != main_text and text.startswith(prefix):
