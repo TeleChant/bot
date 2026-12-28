@@ -87,12 +87,14 @@ class OwnerRegistration:
         """Check one attempt and return the reply key."""
         with self.lock:
             if self.is_owner(user_id):
-                return "owner_registered"
+                return "owner_already"
             if not self.available:
                 return "owner_code_invalid"
             if self.expired():
                 return "owner_code_expired"
-            if not secrets.compare_digest(text.upper().encode(), self.code.encode()):
+            if not text.isascii() or not secrets.compare_digest(
+                text.upper(), self.code
+            ):
                 self.failures += 1
                 if self.failures < MAX_FAILURES:
                     return "owner_code_invalid"

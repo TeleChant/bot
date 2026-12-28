@@ -121,6 +121,10 @@ class OwnerRegistrationTest(unittest.TestCase):
             self.say(f"/start {code}", BOB), (True, self.tr("owner_code_invalid"))
         )
         self.assertEqual(self.say(code, BOB), (False, None))
+        for payload in (code, "anything"):
+            self.assertEqual(
+                self.say(f"/start {payload}"), (True, self.tr("owner_already"))
+            )
         self.assertTrue(self.registration.is_owner(ALICE))
 
     def test_only_one_of_many_simultaneous_correct_codes_wins(self):
@@ -151,9 +155,14 @@ class OwnerRegistrationTest(unittest.TestCase):
 
     def test_five_wrong_codes_from_any_accounts_replace_the_code(self):
         (code,) = self.codes()
-        for user in (ALICE, BOB, 9, 10):
+        for user, text in (
+            (ALICE, "22222222"),
+            (BOB, "/start \ud800"),
+            (9, "/start ２２２２２２２２"),
+            (10, "zzzzzzzz"),
+        ):
             self.assertEqual(
-                self.say("22222222", user), (True, self.tr("owner_code_invalid"))
+                self.say(text, user), (True, self.tr("owner_code_invalid"))
             )
         self.assertEqual(len(self.codes()), 1)
         self.assertEqual(
@@ -215,16 +224,36 @@ class OwnerRegistrationTest(unittest.TestCase):
         self.assertEqual(self.say(code), (True, self.tr("owner_registered")))
 
     def test_private_prompt_editing_continues_around_registration(self):
-        prompts = bot.PrivatePromptSettings(API, {})
-        prompts.pending[ALICE] = (-100, "negative", 4)
         (code,) = self.codes()
-        self.say(f"/start {code}")
-        self.assertEqual(prompts.pending[ALICE], (-100, "negative", 4))
-        update = self.message("NSFWNSFW", reply_to_message={"message_id": 4})
-        self.assertFalse(self.registration.handle_update(update))
-        with patch.object(bot, "telegram_request", self.request):
-            self.assertTrue(prompts.handle_update(update))
-        self.assertNotIn(ALICE, prompts.pending)
+        with (
+            patch.object(bot, "ROOMS_FILE", self.path.with_name("rooms.json")),
+            patch.object(bot, "telegram_request", self.request),
+            patch.object(bot.Bot, "is_admin", return_value=True),
+        ):
+            group = bot.Bot(API, -100, None, None, None)
+            group.initialized = True
+            prompts = bot.PrivatePromptSettings(API, {-100: group})
+            for registered, text in ((False, "NSFWNSFW"), (True, "23456789")):
+                with self.subTest(registered=registered):
+                    if registered:
+                        self.say(code)
+                    self.assertEqual(self.registration.is_owner(ALICE), registered)
+                    prompts.pending[ALICE] = (-100, "negative", 4)
+                    self.assertTrue(self.say("/start wrong")[0])
+                    self.assertEqual(prompts.pending[ALICE], (-100, "negative", 4))
+                    update = self.message(text, reply_to_message={"message_id": 4})
+                    self.assertFalse(self.registration.handle_update(update))
+                    self.request.reset_mock()
+                    self.assertTrue(prompts.handle_update(update))
+                    saved = {"negative": text.lower()}
+                    self.assertEqual(group.forced_prompts, saved)
+                    reloaded = bot.Bot(API, -100, None, None, None)
+                    self.assertEqual(reloaded.forced_prompts, saved)
+                    self.assertIn(
+                        group.tr("forced_saved"),
+                        self.request.call_args.args[2]["text"],
+                    )
+                    self.assertNotIn(ALICE, prompts.pending)
 
     def test_damaged_owner_file_never_reopens_registration(self):
         damaged = [b"", b"{", b"\xff", b"[]", b"{}", b"null", b"[" * 100000] + [
@@ -246,11 +275,12 @@ class OwnerRegistrationTest(unittest.TestCase):
                 self.assertTrue(self.tap_new_code())
                 self.assertEqual(self.codes(), [])
                 self.assertEqual(self.path.read_bytes(), content)
-        self.path.unlink()
-        self.path.symlink_to(self.path.with_name("missing"))
-        self.host.truncate(0)
-        self.start()
-        self.assertEqual(self.codes(), [])
+        if os.name != "nt":  # Creating links on Windows can require extra rights.
+            self.path.unlink()
+            self.path.symlink_to(self.path.with_name("missing"))
+            self.host.truncate(0)
+            self.start()
+            self.assertEqual(self.codes(), [])
         self.path.unlink()
         self.path.write_text('{"owner_id": 7}')
         with patch.object(Path, "read_bytes", side_effect=PermissionError):
@@ -342,6 +372,7 @@ class OwnerRegistrationTest(unittest.TestCase):
             patch.object(bot, "DIRECTORY", root),
             patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
             patch.object(bot, "comfy_configured", return_value=False),
+            patch.object(bot, "startup_issues", return_value=[]),
             patch.object(bot, "telegram_request", side_effect=telegram),
             patch.object(
                 bot,

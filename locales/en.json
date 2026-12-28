@@ -215,6 +215,7 @@
   "tune_hint_seed": "Reply with a whole seed from 0 to 18446744073709551615.",
   "tune_hint_size": "Reply with width × height, both multiples of 8 from 64 to 4096.",
   "owner_registered": "You are registered as the owner of this bot.",
+  "owner_already": "You are already the owner of this bot. This code is no longer active.",
   "owner_code_invalid": "This code is invalid or no longer active.",
   "owner_code_replaced": "This code is invalid. After five failed attempts, a new code was printed on the host.",
   "owner_code_expired": "The code has expired. Request a new one, then read it on the host.",
