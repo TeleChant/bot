@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import tempfile
@@ -8,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from queue import SimpleQueue
 from urllib.parse import parse_qs
 from unittest.mock import patch
 
@@ -503,3 +505,271 @@ class PtbTransportTest(unittest.TestCase):
             self.assertTrue(client.loop.is_closed())
             urllib.assert_not_called()
             self.assertEqual(sleep.call_count, int(gate == "rate limit"))
+
+    def test_shutdown_and_transport_switch_preserve_unhandled_updates(self):
+        for start_mode, next_mode in (("ptb", "urllib"), ("urllib", "ptb")):
+            for stop_during_poll in (False, True):
+                with self.subTest(start=start_mode, stop_during_poll=stop_during_poll):
+                    self.check_batch_restart(start_mode, next_mode, stop_during_poll)
+
+    def check_batch_restart(self, start_mode, next_mode, stop_during_poll):
+        pending = [8, 10, 14]
+        delivered, polls = [], []
+        phase = "before"
+        stop = None
+
+        def register(_signal, handler):
+            nonlocal stop
+            stop = handler
+
+        def dispatch(update, *_args):
+            update_id = update["update_id"]
+            if (phase == "before" and update_id == 10) or update_id == 14:
+                stop()
+            delivered.append((phase, update_id))
+
+        def server(path, fields):
+            if path.endswith("/getMe"):
+                return {"id": 42, "username": "test_bot"}
+            if path.endswith("/getWebhookInfo"):
+                return {"url": ""}
+            if path.endswith("/getUpdates"):
+                offset = fields["offset"]
+                polls.append((phase, offset, fields["timeout"]))
+                pending[:] = [update_id for update_id in pending if update_id >= offset]
+                updates = pending[: fields.get("limit")]
+                if phase == "before" and stop_during_poll:
+                    stop()
+                if fields["timeout"] == 0:
+                    expected = 11 if phase == "before" else 15
+                    self.assertEqual(offset, expected)
+                    self.assertEqual(
+                        delivered[-1], (phase, 10 if phase == "before" else 14)
+                    )
+                return [{"update_id": update_id} for update_id in updates]
+            return True
+
+        def ptb_network(request):
+            fields = {
+                key: int(value[0])
+                for key, value in form(request).items()
+                if key in ("offset", "timeout", "limit")
+            }
+            return response(server(request.url.path, fields))
+
+        def urllib_network(request, **_):
+            fields = json.loads(request.data) if request.data else {}
+            return io.BytesIO(
+                json.dumps({"result": server(request.full_url, fields)}).encode()
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+            patch.object(bot, "DIRECTORY", Path(tmp)),
+            patch.object(bot, "comfy_configured", return_value=False),
+            patch.object(bot, "handle_update", side_effect=dispatch),
+            patch.object(bot.signal, "signal", register),
+            self.assertLogs(level="INFO"),
+        ):
+            for phase, mode in (("before", start_mode), ("after", next_mode)):
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "TELEGRAM_BOT_TOKEN": "TEST",
+                            "TELECOMFY_TELEGRAM_TRANSPORT": mode,
+                        },
+                    ),
+                    patch(
+                        "telegram_ptb.PtbTransport",
+                        return_value=transport(ptb_network, ptb_network),
+                    ) as ptb,
+                    patch.object(
+                        telegram_api, "urlopen", side_effect=urllib_network
+                    ) as urllib,
+                ):
+                    bot.main()
+                if mode == "ptb":
+                    ptb.assert_called_once()
+                    urllib.assert_not_called()
+                else:
+                    ptb.assert_not_called()
+                    self.assertTrue(urllib.called)
+
+        self.assertFalse(pending)
+        expected_polls = [("before", 0, 25)]
+        if stop_during_poll:
+            expected_delivered = [("after", update_id) for update_id in (8, 10, 14)]
+        else:
+            expected_polls.append(("before", 11, 0))
+            expected_delivered = [("before", 8), ("before", 10), ("after", 14)]
+        self.assertEqual(polls, [*expected_polls, ("after", 0, 25), ("after", 15, 0)])
+        self.assertEqual(delivered, expected_delivered)
+
+    def test_rate_limit_in_group_a_does_not_block_group_b_command_or_button(self):
+        chat_a, chat_b, topic = -42, -43, 40
+        panel = None
+        stop = None
+        calls = []
+
+        def message(chat, message_id):
+            return {
+                "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+                "message_id": message_id,
+                "message_thread_id": topic,
+                "from": {"id": 7},
+            }
+
+        def register(_signal, handler):
+            nonlocal stop
+            stop = handler
+
+        def bot_api(request):
+            nonlocal panel
+            method = request.url.path.rsplit("/", 1)[-1]
+            fields = form(request)
+            if method == "getMe":
+                return response({"id": 42, "username": "test_bot"})
+            if method == "getWebhookInfo":
+                return response({"url": ""})
+            if method == "getChatMember":
+                return response({"status": "member"})
+            if method == "sendMessage":
+                chat = int(fields["chat_id"][0])
+                self.assertEqual(fields["message_thread_id"], [str(topic)])
+                calls.append(("send", chat))
+                if chat == chat_a:
+                    return httpx.Response(429, json={"parameters": {"retry_after": 60}})
+                self.assertEqual(chat, chat_b)
+                self.assertEqual(
+                    json.loads(fields["reply_parameters"][0]), {"message_id": 21}
+                )
+                panel = json.loads(fields["reply_markup"][0])
+                return response({"message_id": 22})
+            if method == "answerCallbackQuery":
+                self.assertEqual(fields["callback_query_id"], ["b-menu"])
+                calls.append(("answer", chat_b))
+            if method == "editMessageText":
+                self.assertEqual(fields["chat_id"], [str(chat_b)])
+                self.assertEqual(fields["message_id"], ["22"])
+                calls.append(("edit", chat_b))
+                stop()
+            return response(True)
+
+        def poll(request):
+            fields = form(request)
+            if fields["offset"] == ["0"]:
+                return response(
+                    [
+                        {
+                            "update_id": 8,
+                            "message": {
+                                **message(chat_a, 20),
+                                "text": "/topic_settings",
+                            },
+                        },
+                        {
+                            "update_id": 9,
+                            "message": {
+                                **message(chat_b, 21),
+                                "text": "/topic_settings",
+                            },
+                        },
+                    ]
+                )
+            if fields["offset"] == ["10"]:
+                callback = next(
+                    entry["callback_data"]
+                    for row in panel["inline_keyboard"]
+                    for entry in row
+                    if entry.get("callback_data", "").endswith(":menu:negative")
+                )
+                return response(
+                    [
+                        {
+                            "update_id": 10,
+                            "callback_query": {
+                                "id": "b-menu",
+                                "from": {"id": 7},
+                                "data": callback,
+                                "message": {
+                                    **message(chat_b, 22),
+                                    "reply_markup": panel,
+                                },
+                            },
+                        }
+                    ]
+                )
+            self.assertEqual(fields["offset"], ["11"])
+            return response([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for chat in (chat_a, chat_b):
+                (root / f"rooms.{chat}.json").write_text(
+                    '{"initialized": true}', encoding="utf-8"
+                )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "TELEGRAM_BOT_TOKEN": "TEST",
+                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
+                    },
+                ),
+                patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+                patch.object(bot, "DIRECTORY", root),
+                patch.object(
+                    bot,
+                    "WORKFLOW",
+                    Path(bot.__file__).with_name("examples")
+                    / "text-to-image-hires.json",
+                ),
+                patch.object(bot, "comfy_configured", return_value=False),
+                patch.object(bot.signal, "signal", register),
+                patch(
+                    "telegram_ptb.PtbTransport", return_value=transport(bot_api, poll)
+                ),
+                patch.object(telegram_api, "urlopen") as urllib,
+                self.assertLogs(level="INFO"),
+            ):
+                bot.main()
+            urllib.assert_not_called()
+        self.assertEqual(
+            calls,
+            [
+                ("send", chat_a),
+                ("send", chat_b),
+                ("answer", chat_b),
+                ("edit", chat_b),
+            ],
+        )
+
+    def test_command_menu_retry_is_scoped_to_the_rate_limited_chat(self):
+        scopes = []
+
+        def receive(request):
+            self.assertTrue(request.url.path.endswith("/setMyCommands"))
+            fields = form(request)
+            scope = json.loads(fields["scope"][0])
+            scopes.append(scope["chat_id"])
+            if scope["chat_id"] == -42:
+                return httpx.Response(429, json={"parameters": {"retry_after": 60}})
+            self.assertEqual(
+                [item["command"] for item in json.loads(fields["commands"][0])],
+                ["start", "topic_settings", "help"],
+            )
+            return response(True)
+
+        updates = SimpleQueue()
+        bot.queue_commands(updates, chat_id=-42)
+        bot.queue_commands(updates, chat_id=-43)
+        updates.put(None)
+        with (
+            patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+            telegram_api.telegram_transport("ptb"),
+            self.assertLogs(level="WARNING"),
+        ):
+            bot.run_command_updates(API, updates, threading.Event())
+        self.assertEqual(scopes, [-42, -43])

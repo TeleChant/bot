@@ -30,6 +30,8 @@ uv run --locked --no-dev bot.py
 
 啟動前在 `.env` 設定 `TELEGRAM_BOT_TOKEN`。如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleComfy 內的 `ComfyUI/`。若允許在 Telegram 執行安裝，請在主機將 `TELECOMFY_SETUP_ADMINS` 設成以逗號分隔的 Telegram 數字使用者 ID。名單中的使用者也必須是發起群組的管理員。
 
+若要試用 PTB 傳輸，在 `.env` 設定 `TELECOMFY_TELEGRAM_TRANSPORT=ptb`。切回預設時改為 `urllib` 或移除此設定。請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
+
 在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，由獲授權的管理員在 Telegram 核對套件與下載大小後在 General 確認。安裝在背景執行，Bot 在 General 更新同一則進度，啟用後刪除。失敗時可再送出 `/start`。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 
 內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。若要選配放大或 WDTagger，請在啟動 Bot 前於主機分別設定 `COMFY_SETUP_WITH_UPSCALE=1` 或 `COMFY_SETUP_WITH_TAGGER=1`。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，可在主機將 `COMFY_SETUP_BACKEND` 設為適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。

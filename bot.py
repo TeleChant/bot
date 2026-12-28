@@ -5209,6 +5209,8 @@ def poll_bot(api, idle, workers, *, ptb):
             time.sleep(5)
             continue
         for update in updates:
+            if stopping.is_set():
+                break
             try:
                 if not private_prompts.handle_update(update) and handle_update(
                     update,
