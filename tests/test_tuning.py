@@ -12,6 +12,7 @@ from comfy_cli.workflow_to_api import process_dynamic_prompt
 from PIL import Image, PngImagePlugin
 
 import bot
+import covers as covers_module
 import telegram_api
 import topic_sessions
 from tune_graph import MAX_SEED
@@ -140,6 +141,7 @@ class TuningTest(unittest.TestCase):
                 args["chat_id"], args["message_thread_id"], self.next_id, self.bot_id
             )
             message["text"] = args["text"]
+            message["entities"] = args.get("entities", [])
             if "reply_markup" in args:
                 message["reply_markup"] = args["reply_markup"]
             self.messages[self.next_id] = message
@@ -159,6 +161,7 @@ class TuningTest(unittest.TestCase):
             self.messages[args["message_id"]] = {
                 **original,
                 "text": args["text"],
+                "entities": args.get("entities", []),
                 "reply_markup": args["reply_markup"],
             }
             if error is not None:
@@ -437,65 +440,16 @@ class TuningTest(unittest.TestCase):
                 self.reply(source, "/tune@TestBot")
                 panel_id = self.panels[-1]["message_id"]
                 self.press(panel_id, "defaults")
-                self.enter(panel_id, "positive", "cat")
+                # Formatting in a prompt never changes this.
+                mark = [{"type": "spoiler", "offset": 0, "length": 3}]
+                self.enter(panel_id, "positive", "cat", entities=mark)
+                self.assertFalse(self.messages[panel_id].get("entities"))
                 self.enter(panel_id, "negative", "-")
+                self.jobs.reset_mock()
                 self.press(panel_id, "submit")
+                self.jobs.assert_called_once()
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
                 self.assertEqual(self.jobs.call_args.kwargs["owner"], self.alice)
-
-    def test_spoiler_formatting_on_a_tuned_prompt_hides_the_image(self):
-        self.write_png("blank.png", None)
-
-        def spoiler(offset, length):
-            return [{"type": "spoiler", "offset": offset, "length": length}]
-
-        whole, part = spoiler(0, 7), spoiler(4, 3)
-        for name, hidden_source, inputs, expected in (
-            ("whole", False, [("positive", whole)], True),
-            ("part", False, [("positive", part)], True),
-            ("other formatting", False, [("positive", [{"type": "bold"}])], False),
-            ("entered again", False, [("positive", whole), ("positive", [])], False),
-            ("hidden source", True, [("positive", whole), ("positive", [])], True),
-            ("negative", False, [("positive", []), ("negative", whole)], False),
-            ("later field", False, [("positive", whole), ("steps", [])], True),
-        ):
-            with self.subTest(name=name):
-                source = self.source("blank.png", native=False)
-                if hidden_source:
-                    source["has_media_spoiler"] = True
-                self.reply(source, "/tune@TestBot")
-                panel_id = self.panels[-1]["message_id"]
-                self.press(panel_id, "defaults")
-                self.enter(panel_id, "negative", "-")
-                for field, entities in inputs:
-                    text = "30" if field == "steps" else "red hat"
-                    self.enter(panel_id, field, text, entities=entities)
-                self.press(panel_id, "submit")
-                self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
-                prompt = bot.prompt_node(self.jobs.call_args.args[2], "positive")
-                self.assertTrue(bot.get_widget(prompt, "text").endswith("red hat"))
-
-    def test_failed_panel_update_keeps_the_previous_spoiler_choice(self):
-        self.write_png("blank.png", None)
-        entities = [{"type": "spoiler", "offset": 0, "length": 3}]
-        for first, second in ((entities, []), ([], entities)):
-            with self.subTest(first=bool(first)):
-                self.reply(self.source("blank.png", native=False), "/tune@TestBot")
-                panel_id = self.panels[-1]["message_id"]
-                self.press(panel_id, "defaults")
-                self.enter(panel_id, "negative", "-")
-                self.enter(panel_id, "positive", "cat", entities=first)
-                self.press(panel_id, "menu:positive")
-                self.press(panel_id, "ask:positive")
-                prompt = self.deliveries[-1]
-                self.edit_errors = [(403, False)]
-                self.reply(prompt, "dog", entities=second)
-                self.assertEqual(self.edit_errors, [])
-                (draft,) = self.groups[self.chat].tuning.drafts.values()
-                self.assertEqual(draft.values["positive"], "cat")
-                self.press(panel_id, "menu:main")
-                self.press(panel_id, "submit")
-                self.assertIs(self.jobs.call_args.kwargs["spoiler"], bool(first))
 
     def test_tuning_applies_shared_prompts_without_showing_them(self):
         group = self.groups[self.chat]
@@ -595,15 +549,18 @@ class TuningTest(unittest.TestCase):
             (["fine", ""], None),
         ):
             with self.subTest(notice=notice):
-                progress = Mock()
+                progress = Mock(cover=bot.JobState(False))
                 with (
                     patch.object(bot, "render", return_value=paths),
                     patch.object(bot, "tag_image", side_effect=responses) as tag,
                     patch.object(bot, "send_photo") as upload,
                 ):
-                    upload.side_effect = lambda *args, **kwargs: self.assertEqual(
-                        tag.call_count, 2
-                    )
+
+                    def send(*args, **kwargs):
+                        self.assertEqual(tag.call_count, 2)
+                        return {"message_id": 1}, False
+
+                    upload.side_effect = send
                     job(reply, workflow, progress)
                 self.assertEqual(
                     [call.args[1] for call in tag.call_args_list], [0.55, 0.55]
@@ -613,6 +570,7 @@ class TuningTest(unittest.TestCase):
                     progress.show.assert_called_with(group.tr(notice), final=True)
                 else:
                     self.assertEqual(upload.call_count, 2)
+                    progress.close.assert_called_once_with()
                     for call in upload.call_args_list:
                         destination = call.args[1]
                         self.assertEqual(destination["chat_id"], self.chat)
@@ -1189,7 +1147,7 @@ class TuningTest(unittest.TestCase):
             ("one empty string", success, [""], 3),
         ):
             with self.subTest(name=name):
-                progress = Mock()
+                progress = Mock(cover=bot.JobState(False))
                 histories = [
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
@@ -1209,7 +1167,9 @@ class TuningTest(unittest.TestCase):
                             {str(i): history} for i, history in enumerate(histories)
                         ],
                     ),
-                    patch.object(bot, "send_photo") as upload,
+                    patch.object(
+                        bot, "send_photo", return_value=({"message_id": 1}, False)
+                    ) as upload,
                 ):
                     job(
                         {"reply_parameters": {"message_id": self.source_id}},
@@ -1224,10 +1184,108 @@ class TuningTest(unittest.TestCase):
                     ],
                     [f"test-{i}.png [output]" for i in range(3)],
                 )
-                if not uploads:
+                if uploads:
+                    progress.close.assert_called_once_with()
+                else:
                     progress.show.assert_called_with(
                         group.tr("filter_unavailable"), final=True
                     )
+
+    def test_tuned_image_follows_the_source_image_after_the_panel_opened(self):
+        group = self.groups[self.chat]
+        self.write_png("blank.png", None)
+        shown = {}  # What Telegram shows for each photo.
+        broken = []
+
+        def request(api, method, fields, **kwargs):
+            if broken:
+                raise broken[0]
+            if method == "editMessageMedia":
+                key = fields["chat_id"], fields["message_id"]
+                shown[key] = fields["media"]["has_spoiler"]
+
+        covers = group.covers = bot.CoverUpdates(request, threaded=False)
+
+        def change(source, covered, *, batch=False, chat=group, move=0):
+            message_id = source["message_id"] + move
+            key = chat.chat_id, message_id
+            before = shown.setdefault(key, source.get("has_media_spoiler") is True)
+            photo = {
+                **source,
+                "message_id": message_id,
+                "chat": {**source["chat"], "id": chat.chat_id},
+                "photo": [{"file_id": "a"}],
+                "has_media_spoiler": before,
+                "reply_markup": {
+                    "inline_keyboard": [[bot.cover_button(str, before, self.alice)]]
+                },
+            }
+            if batch:
+                progress = Mock(cover=bot.JobState(before))
+                covers.add_photo(chat, photo, progress.cover, before)
+                covers.set_job(chat, progress, covered)
+                covers.end_job(progress.cover)
+            else:
+                covers.set_photo(chat, photo, covered)
+            while covers.step():
+                pass
+
+        def failed(source, covered, **kwargs):
+            broken.append(RuntimeError("bug"))
+            with (
+                self.assertLogs(level="WARNING"),
+                patch.object(covers_module, "RETRY_DELAY", 0),
+            ):
+                change(source, covered, **kwargs)
+            broken.clear()
+
+        def many_others(source, covered):
+            change(source, covered)
+            # Scanning every photo each time is only slow in a test this large.
+            with patch.object(covers, "forget_old_photos"):
+                for number in range(1, 1500):
+                    change(source, covered, move=number)
+
+        other = self.groups[self.other_chat]
+        actions = {
+            "photo": (True, lambda s, c: change(s, c)),
+            "batch": (True, lambda s, c: change(s, c, batch=True)),
+            "back": (False, lambda s, c: (change(s, c), change(s, not c, batch=True))),
+            "other photo": (False, lambda s, c: change(s, c, move=1)),
+            "other group": (False, lambda s, c: change(s, c, chat=other)),
+            "failed": (False, lambda s, c: failed(s, c)),
+            "photo, then failed": (True, lambda s, c: (change(s, c), failed(s, not c))),
+            "batch, then failed": (
+                True,
+                lambda s, c: (change(s, c, batch=True), failed(s, not c, batch=True)),
+            ),
+            "many others": (True, many_others),
+        }
+        for start in (False, True):
+            for default in (False, True):
+                for name, (changed, action) in actions.items():
+                    with self.subTest(start=start, default=default, action=name):
+                        covers.latest.clear()
+                        covers.photos.clear()
+                        shown.clear()
+                        group.save_topic_settings(self.topic, {"spoiler": default})
+                        source = self.source("blank.png", native=False)
+                        if start:
+                            source["has_media_spoiler"] = True
+                        self.reply(source, "/tune@TestBot")
+                        panel_id = self.panels[-1]["message_id"]
+                        self.press(panel_id, "defaults")
+                        self.enter(panel_id, "positive", "cat")
+                        self.enter(panel_id, "negative", "-")
+                        action(source, not start)
+                        visible = shown.get((self.chat, source["message_id"]), start)
+                        self.assertIs(visible, start ^ changed)
+                        self.jobs.reset_mock()
+                        self.press(panel_id, "submit")
+                        self.jobs.assert_called_once()
+                        self.assertIs(
+                            self.jobs.call_args.kwargs["spoiler"], default or visible
+                        )
 
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())
@@ -1319,7 +1377,7 @@ class TuningTest(unittest.TestCase):
                     group.tr,
                 )
             image = self.source("tuned.png")
-            image["reply_markup"] = upload.call_args.args[2]["reply_markup"]
+            image["reply_markup"] = upload.call_args.args[2]()["reply_markup"]
             group.forced_prompts = {
                 "positive": "later-force",
                 "negative": "later-negative",
@@ -1428,14 +1486,14 @@ class TuningTest(unittest.TestCase):
             )
         args = upload.call_args.args
         self.assertEqual(args[1], "sendPhoto")
-        keyboard = args[2]["reply_markup"]
+        keyboard = args[2]()["reply_markup"]
         self.assertEqual(
             {
                 entry["callback_data"].split(":")[0]
                 for row in keyboard["inline_keyboard"]
                 for entry in row
             },
-            {"again", "again4", "hires", "original", "tune"},
+            {"again", "again4", "hires", "original", "tune", "cover"},
         )
         source = self.source("canvas.png")
         source["reply_markup"] = keyboard

@@ -130,8 +130,11 @@ class TelegramTransportTest(unittest.TestCase):
                 {"ok": True},
             )
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 15])
-        first = network.call_args_list[0].args[0]
-        self.assertTrue(all(call.args[0] is first for call in network.call_args_list))
+        for call in network.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.full_url, API + "/sendPhoto")
+            self.assertIn(b"-101", request.data)
+            self.assertIn(b"\r\n\r\nphoto\r\n", request.data)
 
         rejected = error(400)
         with (

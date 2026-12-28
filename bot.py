@@ -59,6 +59,13 @@ from telegram_api import (
     telegram_transport,
     upload,
 )
+from covers import (
+    KEEP_SECONDS,
+    CoverUpdates,
+    JobState,
+    cover_button,
+    cover_owner,
+)
 from owner import OwnerRegistration
 from telegram_setup import TelegramSetup
 from content_filter import ContentFilter, normalize_term, parse_terms
@@ -1636,15 +1643,16 @@ def submitter_id(message):
     return sender.get("id")
 
 
-def spoiler_requested(message):
-    """A prompt with any spoiler formatting asks for a hidden image."""
-    return any(
-        entity.get("type") == "spoiler" for entity in message.get("entities") or ()
-    )
-
-
 def send_photo(
-    api, reply, path, tr, output_ref=None, *, can_upscale=False, spoiler=False
+    api,
+    reply,
+    path,
+    tr,
+    output_ref=None,
+    *,
+    can_upscale=False,
+    cover=None,
+    owner=None,
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
@@ -1672,10 +1680,22 @@ def send_photo(
         tune_data = "tune:"
     if (thread := reply.get("message_thread_id")) is not None and thread > 1:
         keyboard.append([button(tr("tune"), tune_data)])
-    fields = {**reply, "reply_markup": {"inline_keyboard": keyboard}}
-    if spoiler:
-        fields["has_spoiler"] = True
-    return upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
+    cover = cover or JobState(False)
+    covered = cover.covered
+
+    def fields():
+        """Read the choice again for every attempt. A retry can come much later."""
+        nonlocal covered
+        covered = cover.covered
+        row = [cover_button(tr, covered, owner)]
+        return {
+            **reply,
+            "reply_markup": {"inline_keyboard": [*keyboard, row]},
+            **({"has_spoiler": True} if covered else {}),
+        }
+
+    sent = upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
+    return sent["result"], covered
 
 
 def output_file(name):
@@ -1700,10 +1720,22 @@ class Progress:
 
     INTERVAL = 5
 
-    def __init__(self, api, reply, text, tr, *, spoiler=False, owner=None):
+    def __init__(
+        self,
+        api,
+        reply,
+        text,
+        tr,
+        *,
+        spoiler=None,
+        owner=None,
+    ):
         self.api = api
         self.tr = tr
-        self.spoiler = spoiler  # Read when each photo is sent.
+        self.cover = None if spoiler is None else JobState(spoiler)
+        self.sending = False
+        self.closed = None
+        self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.chat_id = reply["chat_id"]
         self.message_id = None
@@ -1739,7 +1771,44 @@ class Progress:
             )
 
     def keyboard(self):
-        return {"inline_keyboard": [[button(self.tr("cancel"), "cancel:")]]}
+        keyboard = []
+        if not self.sending:
+            keyboard.append([button(self.tr("cancel"), "cancel:")])
+        if self.cover is not None:
+            # Each button sets one state, so an outdated message cannot reverse it.
+            covered = self.cover.covered
+            keyboard.append(
+                [
+                    button(
+                        ("✅ " if chosen else "") + self.tr(label), f"cover:{change}"
+                    )
+                    for label, change, chosen in (
+                        ("cover_all", "on", covered),
+                        ("uncover_all", "off", not covered),
+                    )
+                ]
+            )
+        return {"inline_keyboard": keyboard}
+
+    def draw_buttons(self):
+        """Show the current choice. Return False if the message is being edited."""
+        if not self.message_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.message_id and self.closed is None:
+                telegram_request(
+                    self.api,
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": self.chat_id,
+                        "message_id": self.message_id,
+                        "reply_markup": self.keyboard(),
+                    },
+                    timeout=5,
+                )
+        finally:
+            self.message_lock.release()
+        return True
 
     def check(self):
         if self.cancelled:
@@ -1758,13 +1827,16 @@ class Progress:
         post_comfy("interrupt", {"prompt_id": self.prompt_id})
 
     def show(self, text, final=False):
-        if self.message_id and text != self.shown:
-            markup = {} if final else {"reply_markup": self.keyboard()}
-            self.call(
-                "editMessageText",
-                {"message_id": self.message_id, "text": text, **markup},
-            )
-            self.shown, self.edited = text, time.monotonic()
+        with self.message_lock:
+            if final:
+                self.closed = time.monotonic()
+            if self.message_id and text != self.shown:
+                markup = {} if final else {"reply_markup": self.keyboard()}
+                self.call(
+                    "editMessageText",
+                    {"message_id": self.message_id, "text": text, **markup},
+                )
+                self.shown, self.edited = text, time.monotonic()
 
     def on_event(self, event):
         now = time.monotonic()
@@ -1799,8 +1871,10 @@ class Progress:
             self.show(text)
 
     def close(self):
-        if self.message_id:
-            self.call("deleteMessage", {"message_id": self.message_id})
+        with self.message_lock:
+            self.closed = time.monotonic()
+            if self.message_id:
+                self.call("deleteMessage", {"message_id": self.message_id})
 
 
 def online_checkpoints():
@@ -2103,7 +2177,6 @@ class TuneDraft:
     prompt_id: int | None = None
     field: str | None = None
     source_hidden: bool = False
-    prompt_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -2818,11 +2891,13 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            spoiler = (
-                draft.source_hidden
-                or draft.prompt_hidden
-                or self.group.spoiler_default(draft.route.source)
+            # Someone may have changed the source image since the panel was opened.
+            hidden = self.group.covers.state(
+                self.group.chat_id, draft.route.source_image
             )
+            if hidden is None:
+                hidden = draft.source_hidden
+            spoiler = hidden or self.group.spoiler_default(draft.route.source)
             self.group.queue_image_reply(
                 reply, workflow, job, spoiler=spoiler, owner=user["id"]
             )
@@ -2938,11 +3013,6 @@ class TunePanels:
                 prompt_id=None,
                 field=None,
                 page="main",
-                prompt_hidden=(
-                    spoiler_requested(message)
-                    if draft.field == "positive"
-                    else draft.prompt_hidden
-                ),
             )
             self.publish(
                 token,
@@ -3051,6 +3121,7 @@ class Bot:
         *,
         transfers=None,
         shared_prompts=None,
+        covers=None,
     ):
         self.api = api
         self.chat_id = chat_id
@@ -3061,6 +3132,7 @@ class Bot:
         self.renderer = renderer
         self.transfers = transfers
         self.shared_prompts = shared_prompts
+        self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
@@ -3116,13 +3188,13 @@ class Bot:
                 {"chat_id": self.chat_id, "user_id": user_id},
                 timeout=5,
             )["result"]
-        except OSError as error:
+            return member["status"] in ("administrator", "creator")
+        except (HTTPException, OSError, KeyError, TypeError, ValueError) as error:
             logging.warning(
                 "Could not check Telegram administrator status (%s)",
                 type(error).__name__,
             )
             return False
-        return member["status"] in ("administrator", "creator")
 
     def is_message_admin(self, message):
         return message.get("sender_chat", {}).get(
@@ -4871,31 +4943,73 @@ class Bot:
             self.tuning.send(reply, str(error))
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
-        self.queue_image_reply(reply, workflow, job, spoiler=spoiler, owner=owner)
+        self.queue_image_reply(
+            reply,
+            workflow,
+            job,
+            spoiler=spoiler,
+            owner=owner,
+        )
         return True
 
-    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, owner=None):
+    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, **submission):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow):
             job = partial(job, can_upscale=True)
-        self.queue_job(reply, job, workflow, spoiler=spoiler, owner=owner)
+        self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
-    def queue_job(self, reply, job, argument, *, spoiler=False, owner=None):
+    def queue_job(self, reply, job, argument, **submission):
         waiting = self.idle.pending()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
-        progress = Progress(
-            self.api, reply, text, self.tr, spoiler=spoiler, owner=owner
-        )
+        progress = Progress(self.api, reply, text, self.tr, **submission)
         future = self.renderer.submit(job, reply, argument, progress)
         self.idle.jobs.append(future)
-        self.running = {
-            key: item for key, item in self.running.items() if not item[0].done()
-        }
-        self.running[progress.message_id] = future, progress
+        self.forget_jobs()
+        # Without a progress message there is nothing to press, but the job still ends.
+        self.running[progress.message_id or progress] = future, progress
+
+    def forget_jobs(self):
+        """Forget ended jobs, but keep them long enough for a press on its way."""
+        recent = time.monotonic() - KEEP_SECONDS
+        for key, (future, progress) in list(self.running.items()):
+            if future.done() and (progress.closed or 0) <= recent:
+                del self.running[key]
+                if progress.cover is not None:
+                    self.covers.end_job(progress.cover)
 
     def controls_job(self, owner, user_id):
         """The submitter and current group administrators control a job."""
         return (owner is not None and owner == user_id) or self.is_admin(user_id)
+
+    def handle_cover(self, query, value):
+        """Hide or show a job's images, or one photo that was already sent."""
+        message = query["message"]
+        user_id = query["from"].get("id")
+        covered = value.partition(":")[0] == "on"
+        self.forget_jobs()
+        _, progress = self.running.get(message["message_id"], (None, None))
+        notice = None
+        if message.get("photo"):
+            if not self.tuning.own_message(message) or not self.controls_job(
+                cover_owner(message), user_id
+            ):
+                notice = "cover_denied"
+            else:
+                self.covers.set_photo(self, message, covered)
+        elif progress is None or progress.cover is None:
+            notice = "finished"
+        elif not self.controls_job(progress.owner, user_id):
+            notice = "cover_denied"
+        else:
+            self.covers.set_job(self, progress, covered)
+            notice = "cover_on" if covered else "cover_off"
+        answer = {"callback_query_id": query["id"]}
+        if notice:
+            answer["text"] = self.tr(notice)
+        try:
+            telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
+        except OSError:
+            pass  # The change is recorded, whether or not the press is answered.
 
     def cancel_denied(self, message_id, user_id):
         future, progress = self.running.get(message_id, (None, None))
@@ -4907,7 +5021,10 @@ class Bot:
         future, progress = self.running.get(message_id, (None, None))
         if future is None or future.done():
             self.edit(message_id, self.tr("finished"), [])
+        elif progress.sending:
+            return  # The images are on their way.
         elif future.cancel():  # 還在排隊
+            progress.closed = time.monotonic()  # Skip waiting button updates.
             progress.show(self.tr("cancelled"), final=True)
         else:
             progress.cancel()
@@ -5020,18 +5137,20 @@ class Bot:
                     if content_filter.matches(tags):
                         return self.tr("filter_image_blocked")
                 progress.check()
-            progress.show(self.tr("uploading"), final=True)
+            progress.sending = True  # Too late to cancel, but not to hide.
+            progress.show(self.tr("uploading"))
             sent = 0
             for path, output_ref in paths:
                 try:
-                    send_photo(
+                    message, covered = send_photo(
                         self.api,
                         reply,
                         path,
                         self.tr,
                         output_ref,
                         can_upscale=can_upscale,
-                        spoiler=progress.spoiler,
+                        cover=progress.cover,
+                        owner=progress.owner,
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
@@ -5040,6 +5159,7 @@ class Bot:
                     )
                 else:
                     sent += 1
+                    self.covers.add_photo(self, message, progress.cover, covered)
             if sent == 0:
                 return self.tr("telegram_failed")
             if sent < len(paths):
@@ -5274,7 +5394,6 @@ class Bot:
                     reply,
                     build_workflow(self.generation_workflow(thread_id), text),
                     fresh_prompt=True,
-                    spoiler=spoiler_requested(message),
                     owner=submitter_id(message),
                 )
         except (
@@ -5312,7 +5431,13 @@ class Bot:
             reply = reply_target(message)
             self.tuning.open(message, query["from"], reply, ("callback", query["id"]))
             return
+        if present and session is None and action == "cover":
+            self.handle_cover(query, value)
+            return
         answer = {"callback_query_id": query["id"]}
+        if action == "cover" and message.get("date") == 0:
+            # Telegram no longer lets the bot read or change this message.
+            answer["text"] = self.tr("cover_failed")
         denied = (
             present
             and action == "cancel"
@@ -5745,6 +5870,9 @@ def handle_update(
                 return
             group.bot_id = bot_id
             thread_id = message.get("message_thread_id")
+            if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
+                group.handle_callback(query)  # Only shows a notice.
+                return False
             if group.is_unresolved_topic(thread_id):
                 return False
             if thread_id in group.topic_sessions.sessions:
@@ -5754,7 +5882,7 @@ def handle_update(
                 return
             if thread_id in group.chat_only_topics and not query.get(
                 "data", ""
-            ).startswith("t:"):
+            ).startswith(("t:", "cover:")):
                 return
             group.handle_callback(query)
             return True
@@ -5796,6 +5924,8 @@ def main():
 
 
 def poll_bot(api, idle, workers, *, ptb):
+    # Leaves last, after the jobs that can still send photos.
+    covers = workers.enter_context(CoverUpdates(telegram_request))
     renderer = workers.enter_context(ThreadPoolExecutor(1))
     transfers = (
         workers.enter_context(ThreadPoolExecutor(4, thread_name_prefix="telegram-file"))
@@ -5814,6 +5944,7 @@ def poll_bot(api, idle, workers, *, ptb):
             command_updates,
             transfers=transfers,
             shared_prompts=shared_prompts,
+            covers=covers,
         )
 
     if ROOMS_FILE.exists():
@@ -5879,6 +6010,7 @@ def poll_bot(api, idle, workers, *, ptb):
         try:
             if online:
                 for group in groups.values():
+                    group.forget_jobs()
                     group.topic_sessions.tick()
                     group.tuning.prune()
             if online:
