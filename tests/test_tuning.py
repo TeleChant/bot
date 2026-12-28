@@ -294,8 +294,8 @@ class TuningTest(unittest.TestCase):
                 },
             )
             self.assertEqual(workflow["10"]["inputs"]["batch_size"], 1)
-            self.assertEqual(workflow["5"]["inputs"]["text"], "cat, current-force")
-            self.assertEqual(workflow["7"]["inputs"]["text"], "blur, current-negative")
+            self.assertEqual(workflow["5"]["inputs"]["text"], "current-force, cat")
+            self.assertEqual(workflow["7"]["inputs"]["text"], "current-negative, blur")
         self.assertEqual(group.rooms_file.read_bytes(), original_rooms)
         self.assertEqual((self.root / "source.png").read_bytes(), original_png)
 
@@ -352,7 +352,7 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(reply["reply_parameters"]["message_id"], self.source_id)
         self.assertEqual(
             bot.get_widget(bot.prompt_node(workflow, "positive"), "text"),
-            "new cat, current-force",
+            "current-force, new cat",
         )
         self.assertEqual(
             bot.get_widget(bot.prompt_node(workflow, "negative"), "text"),
@@ -394,7 +394,7 @@ class TuningTest(unittest.TestCase):
                         self.assertEqual(queued["5"]["_meta"][bot.TUNE_PROMPT], "cat")
                         self.assertEqual(
                             queued["5"]["inputs"]["text"],
-                            "cat, current-force" if forced else "cat",
+                            "current-force, cat" if forced else "cat",
                         )
                         self.assertNotIn(bot.TUNE_PROMPT, queued["13"].get("_meta", {}))
                         if action == "hires":
@@ -550,8 +550,8 @@ class TuningTest(unittest.TestCase):
             [hires["103"]["inputs"][axis] for axis in ("width", "height")],
             bot.hires_size(768, 1024),
         )
-        self.assertEqual(hires["5"]["inputs"]["text"], "owl, later-force")
-        self.assertEqual(hires["7"]["inputs"]["text"], "mist, later-negative")
+        self.assertEqual(hires["5"]["inputs"]["text"], "later-force, owl")
+        self.assertEqual(hires["7"]["inputs"]["text"], "later-negative, mist")
         self.assertEqual(
             group.topic_overrides(self.topic)["negative"], "topic-negative"
         )
@@ -608,10 +608,9 @@ class TuningTest(unittest.TestCase):
         self.assertNotIn(bot.TUNE_PROMPT, bot.load_workflow().get("extra", {}))
         actual["5"]["inputs"]["text"] = "owl, opaque force"
         actual["7"]["inputs"]["text"] = "soft focus"
+        positive_id = str(bot.prompt_node(plan, "positive")["id"])
         mapped_base = {
-            "5": bot.get_widget(bot.prompt_node(plan, "positive"), "text").split(
-                ", opaque"
-            )[0],
+            "5": plan["extra"][bot.TUNE_PROMPT][positive_id],
             "7": "soft focus",
         }
         info = PngImagePlugin.PngInfo()
@@ -970,7 +969,7 @@ class TuningTest(unittest.TestCase):
         self.press(panel, "submit")
         self.assertEqual(
             self.jobs.call_args.args[2]["5"]["inputs"]["text"],
-            expected + ", current-force",
+            "current-force, " + expected,
         )
 
 

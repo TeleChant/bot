@@ -754,7 +754,7 @@ def apply_group_prompts(
                         workflow["extra"].setdefault(BASE_PROMPT, {})[node_id] = text
                     if side in record_base:
                         workflow["extra"].setdefault(TUNE_PROMPT, {})[node_id] = text
-                set_widget(node, "text", ", ".join(filter(None, (text, forced))))
+                set_widget(node, "text", ", ".join(filter(None, (forced, text))))
         else:
             prompt_ids = {
                 workflow[key]["inputs"][side][0]
@@ -781,7 +781,7 @@ def apply_group_prompts(
                     if verified:
                         metadata[TUNE_PROMPT] = text
                     node["_meta"] = metadata
-                node["inputs"]["text"] = ", ".join(filter(None, (text, forced)))
+                node["inputs"]["text"] = ", ".join(filter(None, (forced, text)))
 
 
 def reroll(graph):

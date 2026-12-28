@@ -719,7 +719,7 @@ class TopicSettingsTest(unittest.TestCase):
                 )
                 self.assertEqual(graph_job["6"]["inputs"]["steps"], 52)
                 self.assertEqual(
-                    graph_job["7"]["inputs"]["text"], "topic negative, private a"
+                    graph_job["7"]["inputs"]["text"], "private a, topic negative"
                 )
                 if action == "hires":
                     source = graph_job["102"]["inputs"]["image"][0]
