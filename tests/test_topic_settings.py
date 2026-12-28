@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PIL import Image, PngImagePlugin
 
 import bot
+import telegram_api
 
 
 class TopicSettingsTest(unittest.TestCase):
@@ -43,6 +44,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
+        stack.enter_context(patch.object(telegram_api, "_request_json", self.requests))
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.groups = {}
         for chat_id, label in ((self.first_chat, "a"), (self.second_chat, "b")):

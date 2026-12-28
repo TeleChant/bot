@@ -8,6 +8,7 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 import bot
+import telegram_api
 import comfy_launch
 
 
@@ -300,7 +301,7 @@ class LaunchTest(unittest.TestCase):
         with (
             patch.object(bot, "ROOMS_FILE", rooms),
             patch.object(bot, "COMFY_PROFILE", self.profile),
-            patch.object(bot, "request_json", side_effect=network),
+            patch.object(telegram_api, "_request_json", side_effect=network),
             patch.object(bot.platform, "system", return_value="Linux"),
             patch.object(bot.Bot, "handle_power") as power,
         ):

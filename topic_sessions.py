@@ -10,6 +10,8 @@ from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 
+from telegram_api import telegram_error
+
 START_WINDOW = 5 * 60
 IDLE_WINDOW = 5 * 60
 RETURN_WINDOW = 30
@@ -33,22 +35,6 @@ def forum_link(chat_id, thread_id):
 def forum_message_link(chat_id, thread_id, message_id):
     if positive_id(message_id) and (topic := forum_link(chat_id, thread_id)):
         return f"{topic}/{message_id}?single"
-
-
-def telegram_error(error):
-    try:
-        payload = json.load(error)
-    except SEND_ERRORS:
-        return "", RETRY_DELAY
-    if not isinstance(payload, dict):
-        return "", RETRY_DELAY
-    retry = RETRY_DELAY
-    if error.code == 429:
-        try:
-            retry = max(1, int(payload["parameters"]["retry_after"]))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
-    return str(payload.get("description", "")).casefold(), retry
 
 
 @dataclass
@@ -212,7 +198,7 @@ class TopicSessions:
 
     def call(self, method, **fields):
         return self.request(
-            f"{self.api}/{method}", {"chat_id": self.chat_id, **fields}, timeout=5
+            self.api, method, {"chat_id": self.chat_id, **fields}, timeout=5
         )["result"]
 
     def open(self, source, owner, command, bot_id, panel_fields):

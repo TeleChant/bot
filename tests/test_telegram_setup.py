@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import bot
+import telegram_api
 import telegram_setup
 from setup_host import SetupPlan
 
@@ -30,7 +31,12 @@ class TelegramSetupTest(unittest.TestCase):
         self.addCleanup(self.pending.set)
         self.clock = 100
         self.route = telegram_setup.TelegramSetup(
-            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+            "api",
+            telegram_api.request,
+            self.activate,
+            lambda *args: True,
+            self.root,
+            None,
         )
         self.addCleanup(self.route.executor.shutdown)
         self.addCleanup(self.pending.set)
@@ -45,7 +51,7 @@ class TelegramSetupTest(unittest.TestCase):
             patch.object(
                 bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"
             ),
-            patch.object(bot, "request_json", self.telegram),
+            patch.object(telegram_api, "_request_json", self.telegram),
             patch.object(
                 bot.Bot,
                 "open_rooms",
@@ -317,7 +323,12 @@ class TelegramSetupTest(unittest.TestCase):
         panel = self.route.panels[-101]
         self.groups[-101] = self.create_group(-101)
         self.route = telegram_setup.TelegramSetup(
-            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+            "api",
+            telegram_api.request,
+            self.activate,
+            lambda *args: True,
+            self.root,
+            None,
         )
         self.addCleanup(self.route.executor.shutdown)
         with patch.object(bot, "comfy_configured", return_value=True):
@@ -367,7 +378,12 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertEqual(group.start_progress_id, panel)
         self.calls.clear()
         self.route = telegram_setup.TelegramSetup(
-            "api", self.telegram, self.activate, lambda *args: True, self.root, None
+            "api",
+            telegram_api.request,
+            self.activate,
+            lambda *args: True,
+            self.root,
+            None,
         )
         self.addCleanup(self.route.executor.shutdown)
         self.route.restore_completed_progress(self.create_group(-102))
@@ -479,7 +495,7 @@ class TelegramPollingRecoveryTest(unittest.TestCase):
                     patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
                     patch.object(bot, "comfy_configured", return_value=False),
                     patch.object(bot.signal, "signal", register_signal),
-                    patch.object(bot, "urlopen", urlopen),
+                    patch.object(telegram_api, "urlopen", urlopen),
                     patch.object(bot.threading, "Thread"),
                     patch.object(bot.time, "sleep") as sleep,
                     self.assertLogs(level="INFO"),
