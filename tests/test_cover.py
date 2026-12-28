@@ -807,23 +807,19 @@ class CoverTest(unittest.TestCase):
         updates.stop()
         self.assertEqual(self.covered(), [True] * 3)
 
-    def test_buttons_carry_the_prompts_to_hide(self):
-        mark = [{"type": "spoiler", "offset": 0, "length": 1}]
-        for entities, hidden in ((mark, {"positive"}), ([], set())):
-            with self.subTest(hidden=hidden):
-                self.messages.clear()
-                self.submit(entities=entities)[0].result(5)
-                photo = self.photos()[0]
-                self.assertEqual(covers.cover_details(photo), (ALICE, hidden))
-                self.press(photo["message_id"])
-                self.drain()
-                shown = self.messages[photo["message_id"]]
-                self.assertEqual(covers.cover_details(shown), (ALICE, hidden))
-                data = self.buttons(shown)[-1]
-                self.assertLessEqual(len(data.encode()), 64)
-        longest = covers.cover_button(
-            str, True, 2**52, frozenset({"positive", "negative"})
-        )
+    def test_buttons_name_the_submitter(self):
+        for data, owner in (
+            ("cover:on:7", 7),
+            ("cover:off:", None),
+            ("cover:on", None),
+            ("cover:on:x", None),
+            ("again:7:7", None),
+        ):
+            with self.subTest(data=data):
+                markup = {"inline_keyboard": [[{"callback_data": data}]]}
+                self.assertEqual(covers.cover_owner({"reply_markup": markup}), owner)
+        self.assertIsNone(covers.cover_owner({}))
+        longest = covers.cover_button(str, True, 2**52)
         self.assertLessEqual(len(longest["callback_data"].encode()), 64)
 
 

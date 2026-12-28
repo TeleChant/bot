@@ -142,26 +142,16 @@ class SpoilerTest(unittest.TestCase):
             self.update(GROUP, SETTINGS, data="spoiler:on")
         self.assertEqual(self.generated(), [False])
 
-    def test_spoiler_formatting_hides_one_job_and_leaves_its_prompt_alone(self):
-        def prompt():
-            workflow = self.jobs.call_args.args[2]
-            node = bot.prompt_node(workflow, "positive")
-            return bot.get_widget(node, "text"), workflow["extra"]
-
-        self.assertEqual(self.generated(text="Red Hat, cat"), [False])
-        plain = prompt()
-        for kind, offset, length, expected in (
-            ("spoiler", 0, 12, True),
-            ("spoiler", 4, 3, True),
-            ("bold", 0, 12, False),
-        ):
-            with self.subTest(kind=kind, length=length):
-                entity = {"type": kind, "offset": offset, "length": length}
-                self.assertEqual(
-                    self.generated(text="Red Hat, cat", entities=[entity]), [expected]
-                )
-                self.assertEqual(prompt(), plain)
-        self.assertEqual(self.generated(), [False])
+    def test_spoiler_formatting_in_a_prompt_never_hides_the_image(self):
+        entity = {"type": "spoiler", "offset": 0, "length": 7}
+        for default in (False, True):
+            self.groups[GROUP].save_generation_settings(spoiler=default)
+            for entities in ([], [entity]):
+                with self.subTest(default=default, entities=entities):
+                    states = self.generated(text="Red Hat, cat", entities=entities)
+                    self.assertEqual(states, [default])
+                    node = bot.prompt_node(self.jobs.call_args.args[2], "positive")
+                    self.assertEqual(bot.get_widget(node, "text"), "red hat, cat")
 
     def test_rerenders_keep_a_hidden_source_hidden(self):
         workflow = {
@@ -221,9 +211,7 @@ class SpoilerTest(unittest.TestCase):
             path = self.root / f"{number}.png"
             Image.new("RGB", (8, 8)).save(path)
             paths.append((path, None))
-        progress = Mock(
-            cover=bot.JobState(False), message_id=1, owner=7, hidden_prompts=frozenset()
-        )
+        progress = Mock(cover=bot.JobState(False), message_id=1, owner=7)
         uploads = []
 
         def upload(api, method, fields, *_):
@@ -310,7 +298,7 @@ class SpoilerTest(unittest.TestCase):
             "reply_markup": {
                 "inline_keyboard": [
                     [{"text": "Again", "callback_data": "again:"}],
-                    [bot.cover_button(str, False, 7, frozenset({"positive"}))],
+                    [bot.cover_button(str, False, 7)],
                 ]
             },
         }
@@ -358,7 +346,7 @@ class SpoilerTest(unittest.TestCase):
                     )
                     again, cover = fields["reply_markup"]["inline_keyboard"]
                     self.assertEqual(again[0]["callback_data"], "again:")
-                    self.assertEqual(cover[0]["callback_data"], "cover:off:7:p")
+                    self.assertEqual(cover[0]["callback_data"], "cover:off:7")
         self.assertEqual(bodies, [])
 
     @staticmethod

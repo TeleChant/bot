@@ -64,7 +64,7 @@ from covers import (
     CoverUpdates,
     JobState,
     cover_button,
-    cover_details,
+    cover_owner,
 )
 from owner import OwnerRegistration
 from telegram_setup import TelegramSetup
@@ -230,8 +230,6 @@ BASE_PROMPT = "telecomfy_base_prompt"
 TUNE_PROMPT = "telecomfy_verified_prompt"
 TUNE_RESULT = "telecomfy_tuned"
 TUNE_PROMPT_FIELDS = ("positive", "negative")
-# A photo without the button does not say which prompts to hide, so hide both.
-UNKNOWN_COVER = None, frozenset(TUNE_PROMPT_FIELDS)
 TUNE_OPTION_FIELDS = ("ckpt_name", "sampler_name")
 TUNE_PAGED_FIELDS = (*TUNE_PROMPT_FIELDS, *TUNE_OPTION_FIELDS)
 TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
@@ -1645,18 +1643,6 @@ def submitter_id(message):
     return sender.get("id")
 
 
-def utf16_length(text):
-    """Count text as Telegram does for entity offsets."""
-    return len(text.encode("utf-16-le", "surrogatepass")) // 2
-
-
-def spoiler_requested(message):
-    """A prompt with any spoiler formatting asks for a hidden image."""
-    return any(
-        entity.get("type") == "spoiler" for entity in message.get("entities") or ()
-    )
-
-
 def send_photo(
     api,
     reply,
@@ -1667,7 +1653,6 @@ def send_photo(
     can_upscale=False,
     cover=None,
     owner=None,
-    hidden_prompts=frozenset(),
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     jpeg = photo_jpeg(path)
@@ -1702,7 +1687,7 @@ def send_photo(
         """Read the choice again for every attempt. A retry can come much later."""
         nonlocal covered
         covered = cover.covered
-        row = [cover_button(tr, covered, owner, hidden_prompts)]
+        row = [cover_button(tr, covered, owner)]
         return {
             **reply,
             "reply_markup": {"inline_keyboard": [*keyboard, row]},
@@ -1744,12 +1729,10 @@ class Progress:
         *,
         spoiler=None,
         owner=None,
-        hidden_prompts=frozenset(),
     ):
         self.api = api
         self.tr = tr
         self.cover = None if spoiler is None else JobState(spoiler)
-        self.hidden_prompts = hidden_prompts
         self.sending = False
         self.closed = None
         self.message_lock = threading.Lock()  # Only one thread edits the message.
@@ -2183,11 +2166,7 @@ class TuneDraft:
     template: dict | None = None
     prompt_id: int | None = None
     field: str | None = None
-    source_covered: bool = False  # The source photo when tuning started.
-    cover_requested: bool = False  # Spoiler formatting on the new positive prompt.
-    # Prompts to show as spoilers, in the source and in this draft.
-    source_hidden: frozenset = frozenset()
-    hidden_prompts: frozenset = frozenset()
+    source_hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -2476,7 +2455,6 @@ class TunePanels:
             plan = None
 
         token = uuid4().hex[:16]
-        _, hidden = cover_details(source) or UNKNOWN_COVER
         self.opening_triggers.add(trigger)
         draft = None
 
@@ -2491,9 +2469,7 @@ class TunePanels:
                 plan,
                 values,
                 plan is not None and plan.batch,
-                source_covered=source.get("has_media_spoiler") is True,
-                source_hidden=hidden,
-                hidden_prompts=hidden,
+                source_hidden=source.get("has_media_spoiler") is True,
             )
             return self.view(token, draft)
 
@@ -2557,46 +2533,19 @@ class TunePanels:
             return " × ".join(map(str, value))
         return str(value)
 
-    def add_parameters(self, text, values, hidden):
-        """Append a summary and return the spans of its hidden prompts."""
-        spoilers = []
-        for number, field in enumerate(TUNE_FIELDS):
+    def parameter_text(self, values):
+        lines = []
+        for field in TUNE_FIELDS:
             value = self.display(field, values.get(field))
-            text += ("\n" if number else "") + f"{self.label(field)}: "
-            start = len(text)
-            text += value[:100] + ("…" if len(value) > 100 else "")
-            if field in hidden and values.get(field):
-                spoilers.append((start, len(text)))
-        return text, spoilers
-
-    @staticmethod
-    def spoiler_entities(text, spans):
-        return [
-            {
-                "type": "spoiler",
-                "offset": utf16_length(text[:start]),
-                "length": utf16_length(text[start:end]),
-            }
-            for start, end in spans
-        ]
-
-    @staticmethod
-    def add_note(fields, note):
-        """Put a note before a panel and move its hidden spans along."""
-        note += "\n\n"
-        shift = utf16_length(note)
-        fields["text"] = note + fields["text"]
-        fields["entities"] = [
-            {**entity, "offset": entity["offset"] + shift}
-            for entity in fields["entities"]
-        ]
+            preview = value[:100] + ("…" if len(value) > 100 else "")
+            lines.append(f"{self.label(field)}: {preview}")
+        return "\n".join(lines)
 
     def view(self, token, draft):
         def action(label, operation):
             return button(label, f"u:{token}:{draft.revision:x}:{operation}")
 
         source_values = draft.source.values if draft.source is not None else {}
-        spoilers = []
         source_link = {
             "text": self.tr("tune_origin_link"),
             "url": forum_message_link(
@@ -2614,10 +2563,10 @@ class TunePanels:
                 keyboard.append([action(self.tr("tune_keep"), "keep")])
             text = self.label("seed")
         elif draft.page == "source":
-            text, spoilers = self.add_parameters(
-                self.tr("tune_origin_values") + "\n\n",
-                source_values,
-                draft.source_hidden,
+            text = (
+                self.tr("tune_origin_values")
+                + "\n\n"
+                + self.parameter_text(source_values)
             )
             keyboard = [[source_link]]
             for field in TUNE_PROMPT_FIELDS:
@@ -2639,11 +2588,7 @@ class TunePanels:
                 pages = ceil(len(value) / size)
                 if pages > 1:
                     text += f" ({draft.option_page + 1}/{pages})"
-                text += "\n\n"
-                hidden = draft.source_hidden if original else draft.hidden_prompts
-                if field in hidden and values.get(field):
-                    spoilers = [(len(text), len(text + value[start : start + size]))]
-                text += value[start : start + size]
+                text += "\n\n" + value[start : start + size]
                 keyboard = (
                     [] if original else [[action(self.tr("tune_edit"), f"ask:{field}")]]
                 )
@@ -2664,9 +2609,7 @@ class TunePanels:
             if navigation:
                 keyboard.append(navigation)
         else:
-            text, spoilers = self.add_parameters(
-                self.tr("tune_title") + "\n\n", draft.values, draft.hidden_prompts
-            )
+            text = self.tr("tune_title") + "\n\n" + self.parameter_text(draft.values)
             entries = []
             for field in TUNE_FIELDS:
                 operation = (
@@ -2694,18 +2637,10 @@ class TunePanels:
                     action(self.tr("tune_cancel"), "cancel"),
                 ]
             )
-            return {
-                "text": text,
-                "entities": self.spoiler_entities(text, spoilers),
-                "reply_markup": {"inline_keyboard": keyboard},
-            }
+            return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
         back = "menu:source" if draft.page in TUNE_SOURCE_PROMPTS else "menu:main"
         keyboard.append([action(self.tr("back"), back)])
-        return {
-            "text": text,
-            "entities": self.spoiler_entities(text, spoilers),
-            "reply_markup": {"inline_keyboard": keyboard},
-        }
+        return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
 
     def options(self, field):
         if field == "ckpt_name":
@@ -2722,7 +2657,7 @@ class TunePanels:
 
     def restore_panel(self, token, draft):
         fields = self.panel_edit(token, draft)
-        self.add_note(fields, self.tr("tune_panel_retry"))
+        fields["text"] = self.tr("tune_panel_retry") + "\n\n" + fields["text"]
         self.request(
             "editMessageText",
             fields,
@@ -2736,7 +2671,7 @@ class TunePanels:
         candidate.revision = candidate.issued_revision = visible.issued_revision
         fields = self.panel_edit(token, candidate)
         if note:
-            self.add_note(fields, note)
+            fields["text"] = note + "\n\n" + fields["text"]
         self.pending_edits[token] = candidate
 
         def pending():
@@ -2946,18 +2881,11 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            spoiler = (
-                draft.source_covered
-                or draft.cover_requested
-                or self.group.spoiler_default(draft.route.source)
+            spoiler = draft.source_hidden or self.group.spoiler_default(
+                draft.route.source
             )
             self.group.queue_image_reply(
-                reply,
-                workflow,
-                job,
-                spoiler=spoiler,
-                owner=user["id"],
-                hidden_prompts=draft.hidden_prompts,
+                reply, workflow, job, spoiler=spoiler, owner=user["id"]
             )
             return
         if action == "cancel":
@@ -3071,16 +2999,6 @@ class TunePanels:
                 prompt_id=None,
                 field=None,
                 page="main",
-                cover_requested=(
-                    spoiler_requested(message)
-                    if draft.field == "positive"
-                    else draft.cover_requested
-                ),
-                hidden_prompts=(
-                    draft.hidden_prompts | {draft.field}
-                    if draft.field in TUNE_PROMPT_FIELDS and spoiler_requested(message)
-                    else draft.hidden_prompts - {draft.field}
-                ),
             )
             self.publish(
                 token,
@@ -4988,7 +4906,6 @@ class Bot:
         verified_positive=(),
         spoiler=False,
         owner=None,
-        hidden_prompts=frozenset(),
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -5018,7 +4935,6 @@ class Bot:
             job,
             spoiler=spoiler,
             owner=owner,
-            hidden_prompts=hidden_prompts,
         )
         return True
 
@@ -5060,11 +4976,8 @@ class Bot:
         _, progress = self.running.get(message["message_id"], (None, None))
         notice = None
         if message.get("photo"):
-            details = cover_details(message)
-            if (
-                details is None
-                or not self.tuning.own_message(message)
-                or not self.controls_job(details[0], user_id)
+            if not self.tuning.own_message(message) or not self.controls_job(
+                cover_owner(message), user_id
             ):
                 notice = "cover_denied"
             else:
@@ -5113,7 +5026,6 @@ class Bot:
         else:
             graph, verified, tuned = load_graph_with_base(path)
             spoiler = message.get("has_media_spoiler") is True
-            _, hidden_prompts = cover_details(message) or UNKNOWN_COVER
             model, _ = self.upscale_selection(reply.get("message_thread_id"))
             if action == "hires":
                 negatives = (
@@ -5152,7 +5064,6 @@ class Bot:
                     verified_positive=verified,
                     spoiler=spoiler,
                     owner=user_id,
-                    hidden_prompts=hidden_prompts,
                 )
             else:
                 apply_upscalers(graph, model)
@@ -5164,7 +5075,6 @@ class Bot:
                             verified_positive=verified,
                             spoiler=spoiler,
                             owner=user_id,
-                            hidden_prompts=hidden_prompts,
                         )
                         is False
                     ):
@@ -5226,7 +5136,6 @@ class Bot:
                         can_upscale=can_upscale,
                         cover=progress.cover,
                         owner=progress.owner,
-                        hidden_prompts=progress.hidden_prompts,
                     )
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
@@ -5466,14 +5375,11 @@ class Bot:
             elif room == STATUS:
                 self.show_status()
             else:
-                hidden = spoiler_requested(message)
                 self.queue_render(
                     reply,
                     build_workflow(self.generation_workflow(thread_id), text),
                     fresh_prompt=True,
-                    spoiler=hidden,
                     owner=submitter_id(message),
-                    hidden_prompts=frozenset({"positive"} if hidden else ()),
                 )
         except (
             FileNotFoundError,

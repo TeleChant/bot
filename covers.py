@@ -20,29 +20,23 @@ MAX_RATE_LIMITS = 5
 STOP_SECONDS = 20
 # A press can arrive after a job ends, or before its photo is handed over.
 KEEP_SECONDS = 60
-PROMPT_MARKS = {"p": "positive", "n": "negative"}
 
 
-def cover_button(tr, covered, owner, hidden_prompts):
-    """Store the submitter and the hidden prompts in the button itself."""
-    marks = "".join(
-        mark for mark, name in PROMPT_MARKS.items() if name in hidden_prompts
-    )
+def cover_button(tr, covered, owner):
+    """Store the submitter in the button itself, so it still works after a restart."""
+    change = "off" if covered else "on"
     return button(
-        tr("uncover" if covered else "cover"),
-        f"cover:{'off' if covered else 'on'}:{owner or ''}:{marks}",
+        tr("uncover" if covered else "cover"), f"cover:{change}:{owner or ''}"
     )
 
 
-def cover_details(message):
-    """Read the submitter and hidden prompts, or None if the photo has no button."""
+def cover_owner(message):
+    """Return who submitted a photo, or None if only administrators can change it."""
     for row in (message.get("reply_markup") or {}).get("inline_keyboard", ()):
         for entry in row:
             action, *details = entry.get("callback_data", "").split(":")
-            if action == "cover" and len(details) == 3:
-                _, owner, marks = details
-                hidden = frozenset(PROMPT_MARKS[mark] for mark in marks)
-                return int(owner) if owner else None, hidden
+            if action == "cover" and len(details) > 1 and details[1].isdecimal():
+                return int(details[1])
     return None
 
 
@@ -337,11 +331,11 @@ class CoverUpdates:
 
 def cover_fields(message, covered, tr):
     """Edit a sent photo in place, keeping its file and other buttons."""
-    owner, hidden = cover_details(message)
+    owner = cover_owner(message)
     keyboard = [
         [
             (
-                cover_button(tr, covered, owner, hidden)
+                cover_button(tr, covered, owner)
                 if entry.get("callback_data", "").startswith("cover:")
                 else entry
             )
