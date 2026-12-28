@@ -200,10 +200,23 @@ class CoverTest(unittest.TestCase):
         rows = (message.get("reply_markup") or {}).get("inline_keyboard", [])
         return [entry["callback_data"] for row in rows for entry in row]
 
+    def choice(self, message):
+        """Return the marked choice of a progress message."""
+        row = message["reply_markup"]["inline_keyboard"][-1]
+        self.assertEqual(
+            [entry["callback_data"] for entry in row], ["cover:on", "cover:off"]
+        )
+        hide, show = (entry["text"].startswith("✅ ") for entry in row)
+        self.assertNotEqual(hide, show)
+        return hide
+
     def press(self, message_id, user=ALICE, *, message=None):
         """Press the cover button and return the text shown to that person."""
         message = message or dict(self.messages[message_id])
-        data = next(d for d in self.buttons(message) if d.startswith("cover:"))
+        data = [d for d in self.buttons(message) if d.startswith("cover:")]
+        if len(data) == 2:  # A progress message. Switch to the other choice.
+            data = ["cover:off" if self.choice(message) else "cover:on"]
+        (data,) = data
         self.answers.clear()
         self.dispatch(
             {
@@ -300,10 +313,12 @@ class CoverTest(unittest.TestCase):
         self.send_gate.clear()
         job, progress = self.submit(count=3)
         self.assertTrue(self.sending.wait(5))
-        self.assertEqual(self.buttons(self.messages[progress]), ["cover:on"])
+        self.assertIs(self.choice(self.messages[progress]), False)
+        self.assertNotIn("cancel:", self.buttons(self.messages[progress]))
         self.assertIsNone(self.press(progress))
         self.drain()
-        self.assertEqual(self.buttons(self.messages[progress]), ["cover:off"])
+        self.assertIs(self.choice(self.messages[progress]), True)
+        self.assertNotIn("cancel:", self.buttons(self.messages[progress]))
         self.send_gate.set()
         job.result(5)
         self.assertEqual(self.covered(), [True] * 3)
@@ -439,6 +454,15 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(self.covered(), [True, True, False])
         self.assertEqual(self.covers.photos, {}, "Ended jobs are not kept")
 
+    def test_photo_buttons_work_in_a_topic_that_became_chat_only(self):
+        self.submit()[0].result(5)
+        photo = self.photos()[0]["message_id"]
+        with patch.object(self.groups[GROUP], "chat_only_topics", {TOPIC}):
+            denied = self.groups[GROUP].tr("cover_denied")
+            self.assertEqual(self.press(photo, BOB), denied)
+            self.assertIsNone(self.press(photo))
+        self.assertEqual(self.covered(), [True])
+
     def test_photos_change_one_at_a_time_and_keep_their_other_buttons(self):
         self.submit(count=3)[0].result(5)
         first, second, third = self.photos()
@@ -543,7 +567,7 @@ class CoverTest(unittest.TestCase):
     def submit_photo_press(self):
         """Press another photo, which also forgets old ones."""
         photo = {
-            "message_id": 9000,
+            "message_id": 9000 + int(self.now),
             "message_thread_id": TOPIC,
             "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
             "from": {"id": 42},
@@ -553,7 +577,7 @@ class CoverTest(unittest.TestCase):
             },
         }
         with patch.object(self.covers, "add_task"):
-            self.press(9000, message=photo)
+            self.press(photo["message_id"], message=photo)
 
     def test_a_failure_notice_survives_server_errors(self):
         for failures, sent in ((2, 1), (3, 0)):
@@ -613,10 +637,12 @@ class CoverTest(unittest.TestCase):
         with running.message_lock:
             self.press(progress)
             self.assertTrue(self.covers.step())
-            self.assertEqual(self.buttons(self.messages[progress]), ["cover:on"])
+            self.assertIs(self.choice(self.messages[progress]), False)
+        self.assertNotIn("cancel:", self.buttons(self.messages[progress]))
         self.now += 1
         self.drain()
-        self.assertEqual(self.buttons(self.messages[progress]), ["cover:off"])
+        self.assertIs(self.choice(self.messages[progress]), True)
+        self.assertNotIn("cancel:", self.buttons(self.messages[progress]))
         self.send_gate.set()
         job.result(5)
         self.assertEqual(self.covered(), [True])
@@ -800,36 +826,32 @@ class CoverTest(unittest.TestCase):
                 for _ in range(12):
                     self.drain()
                     self.now += 1
-                self.assertIn("cover:off", self.buttons(self.messages[progress]))
+                self.assertIs(self.choice(self.messages[progress]), True)
                 self.press(progress)
                 self.drain()
-                self.assertIn("cover:on", self.buttons(self.messages[progress]))
+                self.assertIs(self.choice(self.messages[progress]), False)
                 self.render_gate.set()
                 job.result(5)
                 self.assertEqual(self.covered(), [False])
 
-        # If the button never updates, pressing it again still switches back.
+        # If the buttons never update, each one still sets its own state.
         for start in (False, True):
             self.messages.clear()
             self.groups[GROUP].generation_settings["spoiler"] = start
             self.render_gate.clear()
             job, progress = self.submit()
             self.assertTrue(self.rendering.wait(5))
-            before = self.buttons(self.messages[progress])
-            for number in range(1, 5):
-                with self.subTest(start=start, press=number):
+            before = self.messages[progress]["reply_markup"]
+            for want in (True, True, False, False, True, not start):
+                with self.subTest(start=start, want=want):
                     self.button_failures = [self.error(API, 502) for _ in range(6)]
-                    self.press(progress)
-                    self.assertIs(self.told, start ^ (number % 2 == 1))
+                    self.press_batch(progress, want)
+                    self.assertIs(self.told, want)
                     for _ in range(15):
                         self.drain()
                         self.now += 1
                     self.assertEqual(self.button_failures, [])
-                    self.assertEqual(self.buttons(self.messages[progress]), before)
-            # Two quick presses of the same button ask for the same thing.
-            for _ in range(2):
-                self.press(progress)
-                self.assertIs(self.told, not start)
+                    self.assertEqual(self.messages[progress]["reply_markup"], before)
             self.render_gate.set()
             job.result(5)
             self.assertEqual(self.covered(), [not start])
@@ -895,8 +917,6 @@ class CoverTest(unittest.TestCase):
         for future, _ in group.running.values():
             future.result(5)
         self.now += covers.KEEP_SECONDS + 1
-        for _, progress in group.running.values():
-            progress.closed = 0
         group.forget_jobs()
         self.assertEqual(group.running, {})
 

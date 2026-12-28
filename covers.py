@@ -20,6 +20,7 @@ MAX_RATE_LIMITS = 5
 STOP_SECONDS = 20
 # A press can arrive a little after a job ends.
 KEEP_SECONDS = 60
+RECENT_PRESSES = 1000
 # A slow upload can report a photo long after people can press its button.
 UNCLAIMED_SECONDS = 30 * 60
 
@@ -76,7 +77,6 @@ class JobState:
     covered: bool
     order: int = 0
     failures: int = 0  # Failed updates of the progress button since the last press.
-    outdated: bool = False  # The progress button may show an older choice.
     photos: list = field(default_factory=list)
 
 
@@ -86,6 +86,7 @@ class CoverUpdates:
         self.threaded = threaded
         self.changed = Condition()  # Guards everything below and every JobState.
         self.photos = {}
+        self.latest = OrderedDict()  # The last requested state of each photo.
         self.tasks = OrderedDict()
         self.active = None  # The task that is running now.
         self.resume = {}  # When each rate-limited chat can be used again.
@@ -104,21 +105,15 @@ class CoverUpdates:
     # Called by the polling and sending threads. None of these use the network.
 
     def set_job(self, group, progress, covered):
-        """Record a choice for all images of a job and return it."""
         with self.changed:
             self.order += 1
             job = progress.cover
-            if job.outdated and covered == job.covered:
-                # The button still offers the choice that was already made.
-                covered = not covered
             job.covered, job.order, job.failures = covered, self.order, 0
-            job.outdated = False
             for photo in job.photos:
                 self.want(photo, covered)
             self.add_task(
                 ("buttons", id(progress)), group, lambda: self.draw(group, progress)
             )
-            return covered
 
     def set_photo(self, group, message, covered):
         with self.changed:
@@ -143,6 +138,11 @@ class CoverUpdates:
             if photo.order < job.order and (photo.order or job.covered != sent):
                 self.want(photo, job.covered, job.order)
 
+    def state(self, chat_id, message_id):
+        """Return the last requested state of a photo, or None if nobody changed it."""
+        with self.changed:
+            return self.latest.get((chat_id, message_id))
+
     def end_job(self, job):
         """Stop keeping a job's photos. Changes already asked for still finish."""
         with self.changed:
@@ -164,8 +164,13 @@ class CoverUpdates:
     def want(self, photo, covered, order=None):
         photo.covered, photo.order = covered, order or self.order
         photo.failures = photo.limits = 0
+        key = photo.group.chat_id, photo.message["message_id"]
+        self.latest[key] = covered
+        self.latest.move_to_end(key)
+        if len(self.latest) > RECENT_PRESSES:
+            self.latest.popitem(last=False)
         self.add_task(
-            ("photo", photo.group.chat_id, photo.message["message_id"]),
+            ("photo", *key),
             photo.group,
             lambda: self.edit(photo),
         )
@@ -239,6 +244,7 @@ class CoverUpdates:
             self.active = None
             photo = self.photos.get(ready[1:])
             if failed and photo is not None:
+                self.latest.pop(ready[1:], None)
                 self.notify(photo.group, photo.message, photo.order)
             if delay is not None and ready not in self.tasks:
                 # Go behind the tasks of other groups.
@@ -300,6 +306,9 @@ class CoverUpdates:
                 return RETRY_DELAY
             if outcome != "done":
                 logging.warning("Could not change a photo after a press")
+                self.latest.pop(
+                    (photo.group.chat_id, photo.message["message_id"]), None
+                )
                 self.notify(photo.group, photo.message, order)
         return None
 
@@ -315,7 +324,6 @@ class CoverUpdates:
         except Exception as error:
             outcome = self.failure(group, error)
         with self.changed:
-            job.outdated = outcome != "done"
             if job.order != order:
                 return 0
             if outcome not in ("limited", "retry") or job.failures >= MAX_RATE_LIMITS:

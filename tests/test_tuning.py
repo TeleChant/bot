@@ -12,6 +12,7 @@ from comfy_cli.workflow_to_api import process_dynamic_prompt
 from PIL import Image, PngImagePlugin
 
 import bot
+import covers as covers_module
 import telegram_api
 import topic_sessions
 from tune_graph import MAX_SEED
@@ -569,6 +570,7 @@ class TuningTest(unittest.TestCase):
                     progress.show.assert_called_with(group.tr(notice), final=True)
                 else:
                     self.assertEqual(upload.call_count, 2)
+                    progress.close.assert_called_once_with()
                     for call in upload.call_args_list:
                         destination = call.args[1]
                         self.assertEqual(destination["chat_id"], self.chat)
@@ -1182,10 +1184,87 @@ class TuningTest(unittest.TestCase):
                     ],
                     [f"test-{i}.png [output]" for i in range(3)],
                 )
-                if not uploads:
+                if uploads:
+                    progress.close.assert_called_once_with()
+                else:
                     progress.show.assert_called_with(
                         group.tr("filter_unavailable"), final=True
                     )
+
+    def test_tuned_image_follows_the_source_image_after_the_panel_opened(self):
+        group = self.groups[self.chat]
+        self.write_png("blank.png", None)
+        covers = group.covers = bot.CoverUpdates(Mock(), threaded=False)
+
+        def change(source, covered, *, batch=False, chat=group):
+            photo = {
+                **source,
+                "photo": [{"file_id": "a"}],
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [bot.cover_button(str, not covered, self.alice)]
+                    ]
+                },
+            }
+            if batch:
+                progress = Mock(cover=bot.JobState(not covered))
+                covers.add_photo(chat, photo, progress.cover, not covered)
+                covers.set_job(chat, progress, covered)
+                covers.end_job(progress.cover)
+            else:
+                covers.set_photo(chat, photo, covered)
+            while covers.step():
+                pass
+
+        def other_photo(source, covered):
+            change({**source, "message_id": source["message_id"] + 1}, covered)
+
+        def other_group(source, covered):
+            change(source, covered, chat=self.groups[self.other_chat])
+
+        def batch(source, covered):
+            change(source, covered, batch=True)
+
+        def twice(source, covered):
+            change(source, not covered)
+            change(source, covered, batch=True)
+
+        def failed(source, covered):
+            covers.request.side_effect = RuntimeError("bug")
+            with (
+                self.assertLogs(level="WARNING"),
+                patch.object(covers_module, "RETRY_DELAY", 0),
+            ):
+                change(source, covered)
+            covers.request.side_effect = None
+
+        for start in (False, True):
+            for default in (False, True):
+                for action, applies in (
+                    (change, True),
+                    (batch, True),
+                    (twice, True),
+                    (other_photo, False),
+                    (other_group, False),
+                    (failed, False),
+                ):
+                    with self.subTest(start, default=default, action=action.__name__):
+                        covers.latest.clear()
+                        group.save_topic_settings(self.topic, {"spoiler": default})
+                        source = self.source("blank.png", native=False)
+                        if start:
+                            source["has_media_spoiler"] = True
+                        self.reply(source, "/tune@TestBot")
+                        panel_id = self.panels[-1]["message_id"]
+                        self.press(panel_id, "defaults")
+                        self.enter(panel_id, "positive", "cat")
+                        self.enter(panel_id, "negative", "-")
+                        action(source, not start)
+                        self.press(panel_id, "submit")
+                        self.assertIs(
+                            self.jobs.call_args.kwargs["spoiler"],
+                            default or (start ^ applies),
+                        )
 
     def test_old_photo_reply_requires_own_bot_and_same_topic(self):
         self.write_png("source.png", graph())

@@ -107,6 +107,8 @@
   "cover": "🙈 遮住",
   "uncover": "👁 取消遮住",
   "cover_denied": "只有提交者或群組管理員能切換遮住。",
+  "cover_all": "🙈 遮住",
+  "uncover_all": "👁 不遮",
   "cover_on": "這次的圖會遮住。",
   "cover_off": "這次的圖不會遮住。",
   "cover_failed": "無法更新圖片，可能已被刪除或無法再編輯。",

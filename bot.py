@@ -1775,9 +1775,19 @@ class Progress:
         if not self.sending:
             keyboard.append([button(self.tr("cancel"), "cancel:")])
         if self.cover is not None:
-            state, change = ("on", "off") if self.cover.covered else ("off", "on")
-            label = f"{self.tr('spoiler')}: {self.tr(state)}"
-            keyboard.append([button(label, f"cover:{change}")])
+            # Each button sets one state, so an outdated message cannot reverse it.
+            covered = self.cover.covered
+            keyboard.append(
+                [
+                    button(
+                        ("✅ " if chosen else "") + self.tr(label), f"cover:{change}"
+                    )
+                    for label, change, chosen in (
+                        ("cover_all", "on", covered),
+                        ("uncover_all", "off", not covered),
+                    )
+                ]
+            )
         return {"inline_keyboard": keyboard}
 
     def draw_buttons(self):
@@ -2881,9 +2891,13 @@ class TunePanels:
                 self.answer(query, "tune_stale")
                 return
             self.answer(query)
-            spoiler = draft.source_hidden or self.group.spoiler_default(
-                draft.route.source
+            # Someone may have changed the source image since the panel was opened.
+            hidden = self.group.covers.state(
+                self.group.chat_id, draft.route.source_image
             )
+            if hidden is None:
+                hidden = draft.source_hidden
+            spoiler = hidden or self.group.spoiler_default(draft.route.source)
             self.group.queue_image_reply(
                 reply, workflow, job, spoiler=spoiler, owner=user["id"]
             )
@@ -4987,7 +5001,7 @@ class Bot:
         elif not self.controls_job(progress.owner, user_id):
             notice = "cover_denied"
         else:
-            covered = self.covers.set_job(self, progress, covered)
+            self.covers.set_job(self, progress, covered)
             notice = "cover_on" if covered else "cover_off"
         answer = {"callback_query_id": query["id"]}
         if notice:
@@ -5868,7 +5882,7 @@ def handle_update(
                 return
             if thread_id in group.chat_only_topics and not query.get(
                 "data", ""
-            ).startswith("t:"):
+            ).startswith(("t:", "cover:")):
                 return
             group.handle_callback(query)
             return True
