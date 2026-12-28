@@ -12,6 +12,7 @@ from urllib.parse import parse_qs
 from unittest.mock import patch
 
 import httpx
+from PIL import Image
 
 import bot
 import telegram_api
@@ -348,3 +349,157 @@ class PtbTransportTest(unittest.TestCase):
                 ("poll", {"offset": ["79"], "timeout": ["0"], "limit": ["1"]}),
             ],
         )
+
+    def test_shutdown_drains_both_file_callbacks_before_acknowledging(self):
+        for route in ("original", "negative"):
+            for gate in ("preparation", "rate limit", "502", "disconnect"):
+                with self.subTest(route=route, gate=gate):
+                    self.check_file_shutdown(route, gate)
+
+    def check_file_shutdown(self, route, gate):
+        blocked, draining, release, ack = (threading.Event() for _ in range(4))
+        original_dispatch = bot.handle_update
+        uploads = []
+        stop = None
+        callback = (
+            "original:shown.png"
+            if route == "original"
+            else f"t:{-42:x}:{40:x}:negative:show"
+        )
+
+        class Executor(ThreadPoolExecutor):
+            def shutdown(self, wait=True, *, cancel_futures=False):
+                if self.is_transfer:
+                    draining.set()
+                super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+            def __init__(self, *args, **kwargs):
+                self.is_transfer = kwargs.get("thread_name_prefix") == "telegram-file"
+                super().__init__(*args, **kwargs)
+
+        def register(_signum, handler):
+            nonlocal stop
+            stop = handler
+
+        def pause():
+            blocked.set()
+            if not release.wait(5):
+                raise AssertionError("File worker was not released")
+
+        def dispatch(*args):
+            result = original_dispatch(*args)
+            self.assertTrue(blocked.wait(5), "File callback did not reach the gate")
+            stop()
+            return result
+
+        handler_name = (
+            "reply_original" if route == "original" else "send_topic_negative_file"
+        )
+        original_send = getattr(bot.Bot, handler_name)
+
+        def prepare(group, *args):
+            if gate != "rate limit":
+                pause()
+            return original_send(group, *args)
+
+        def backoff(seconds):
+            self.assertEqual(seconds, 9)
+            pause()
+
+        def api(request):
+            method = request.url.path.rsplit("/", 1)[-1]
+            if method == "getMe":
+                return response({"username": "test_bot", "id": 42})
+            if method == "getWebhookInfo":
+                return response({"url": ""})
+            if method == "sendDocument":
+                uploads.append(request.content)
+                if gate == "rate limit" and len(uploads) == 1:
+                    return httpx.Response(429, json={"parameters": {"retry_after": 9}})
+                if gate == "502":
+                    return httpx.Response(502)
+                if gate == "disconnect":
+                    raise httpx.ReadError("Connection interrupted after sending")
+                return response({"message_id": 11})
+            return response(True)
+
+        def poll(request):
+            offset = form(request)["offset"]
+            if offset == ["0"]:
+                return response(
+                    [
+                        {
+                            "update_id": 8,
+                            "callback_query": {
+                                "id": "call",
+                                "from": {"id": 7},
+                                "data": callback,
+                                "message": {
+                                    "chat": {
+                                        "id": -42,
+                                        "type": "supergroup",
+                                        "is_forum": True,
+                                    },
+                                    "message_id": 9,
+                                    "message_thread_id": 40,
+                                    "reply_markup": {
+                                        "inline_keyboard": [
+                                            [{"callback_data": callback}]
+                                        ]
+                                    },
+                                },
+                            },
+                        }
+                    ]
+                )
+            self.assertEqual(offset, ["9"])
+            self.assertEqual(len(uploads), 2 if gate == "rate limit" else 1)
+            ack.set()
+            return response([])
+
+        client = transport(api, poll)
+
+        def verify_drain():
+            try:
+                self.assertTrue(draining.wait(5))
+                self.assertFalse(ack.is_set())
+                self.assertTrue(client.loop.is_running())
+            finally:
+                release.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "rooms.-42.json").write_text(
+                json.dumps({"initialized": True, "default_negative": "甲" * 4100}),
+                encoding="utf-8",
+            )
+            Image.new("RGB", (2, 2)).save(root / "shown.png")
+            with (
+                ThreadPoolExecutor(1) as coordinator,
+                patch.dict(
+                    os.environ,
+                    {
+                        "TELEGRAM_BOT_TOKEN": "TEST",
+                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
+                    },
+                ),
+                patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+                patch.object(bot, "DIRECTORY", root),
+                patch.object(bot, "OUTPUT", root),
+                patch.object(bot, "ThreadPoolExecutor", Executor),
+                patch.object(bot.Bot, handler_name, prepare),
+                patch.object(bot, "comfy_configured", return_value=False),
+                patch.object(bot, "handle_update", side_effect=dispatch),
+                patch.object(bot.signal, "signal", register),
+                patch("telegram_ptb.PtbTransport", return_value=client),
+                patch.object(bot.time, "sleep", side_effect=backoff) as sleep,
+                patch.object(telegram_api, "urlopen") as urllib,
+                self.assertLogs(level="INFO"),
+            ):
+                checked = coordinator.submit(verify_drain)
+                bot.main()
+                checked.result(5)
+            self.assertTrue(ack.is_set())
+            self.assertTrue(client.loop.is_closed())
+            urllib.assert_not_called()
+            self.assertEqual(sleep.call_count, int(gate == "rate limit"))
