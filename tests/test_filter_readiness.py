@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import tempfile
@@ -7,6 +8,7 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from PIL import Image
 
@@ -91,6 +93,143 @@ class FilterReadinessTest(unittest.TestCase):
                 "data": f"filter:{scope}",
             }
         )
+
+    def test_filter_back_cancels_only_matching_input_even_when_delete_fails(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.check_filter_back(legacy)
+
+    def check_filter_back(self, legacy):
+        second_admin = 18
+        self.admins.add((self.chat, second_admin))
+        self.group, self.other = self.load(), self.load(self.other_chat)
+        groups = {item.chat_id: item for item in (self.group, self.other)}
+        self.group.save_generation_settings(
+            content_filter_terms=["cat"], content_filter_enabled=True
+        )
+        sent, deleted, next_id = {}, [], 100
+
+        def request(url, fields=None, **kwargs):
+            nonlocal next_id
+            if url.endswith("/deleteMessage"):
+                self.assertEqual(len(self.group.filter_inputs), 2)
+                deleted.append((fields["chat_id"], fields["message_id"]))
+                raise HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+            if url.endswith("/sendMessage") and fields.get("reply_markup", {}).get(
+                "force_reply"
+            ):
+                next_id += 1
+                sent[next_id] = fields["text"]
+                return {"result": {"message_id": next_id}}
+            if url.endswith("/deleteMessages"):
+                deleted.append((fields["chat_id"], *fields["message_ids"]))
+            return self.request(url, fields, **kwargs)
+
+        def message(chat, msg_id, thread=17):
+            return {
+                "message_id": msg_id,
+                "message_thread_id": thread,
+                "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+            }
+
+        def callback(group, actor, panel, action, thread=17):
+            _, markup = group.filter_view()
+            if legacy:
+                markup[-1][0]["callback_data"] = "menu:main"
+            callback_data = (
+                "menu:main"
+                if legacy and action == "back"
+                else f"filter:{group.chat_id:x}:{action}"
+            )
+            panel_message = {
+                **message(group.chat_id, panel, thread),
+                "from": {"id": 9},
+                "reply_markup": {"inline_keyboard": markup},
+            }
+            bot.handle_update(
+                {
+                    "callback_query": {
+                        "id": "callback",
+                        "from": {"id": actor},
+                        "message": panel_message,
+                        "data": callback_data,
+                    }
+                },
+                groups,
+                self.load,
+                self.api,
+                "test",
+                9,
+            )
+
+        def answer(prompt, actor, user_message_id, text):
+            original = {
+                **message(self.chat, prompt),
+                "from": {"id": 9},
+                "text": sent[prompt],
+            }
+            bot.handle_update(
+                {
+                    "message": {
+                        **message(self.chat, user_message_id),
+                        "from": {"id": actor},
+                        "text": text,
+                        "reply_to_message": original,
+                    }
+                },
+                groups,
+                self.load,
+                self.api,
+                "test",
+                9,
+            )
+
+        # Simulate a still-visible panel after restart; no pending input is
+        # inferred from its keyboard alone.
+        self.requests.side_effect = request
+        with patch.object(bot.Bot, "queue_job") as generation:
+            callback(self.group, self.admin, self.panel, "back")
+            self.assertEqual(deleted, [])
+            callback(self.group, self.admin, self.panel, "edit")
+            first = next_id
+            callback(self.group, second_admin, self.panel, "edit")
+            second = next_id
+            callback(self.group, self.admin, self.panel + 1, "edit")
+            different_panel = next_id
+            callback(self.other, self.admin, self.panel, "edit")
+            different_chat = next_id
+            callback(self.group, self.admin, self.panel, "back", thread=99)
+            callback(self.group, 45, self.panel, "back")
+            self.assertFalse(deleted)
+
+            callback(self.group, self.admin, self.panel, "back")
+            callback(self.group, self.admin, self.panel, "back")
+            self.assertEqual(deleted, [(self.chat, first)])
+            self.assertEqual(set(self.group.filter_inputs), {second, different_panel})
+            self.assertIn(different_chat, self.other.filter_inputs)
+            answer(first, self.admin, 201, "elephant")
+            self.assertIn(
+                self.group.tr("filter_input_stale"),
+                self.requests.call_args.args[1]["text"],
+            )
+            self.assertEqual(
+                self.group.generation_settings["content_filter_terms"], ["cat"]
+            )
+            self.assertTrue(self.group.generation_settings["content_filter_enabled"])
+
+            callback(self.group, self.admin, self.panel, "edit")
+            renewed = next_id
+            answer(renewed, self.admin, 202, "dog")
+            self.assertEqual(deleted[-1], (self.chat, renewed, 202))
+            self.assertEqual(
+                self.group.generation_settings["content_filter_terms"], ["dog"]
+            )
+            self.assertNotIn(renewed, self.group.filter_inputs)
+            self.assertIn(second, self.group.filter_inputs)
+            self.assertEqual(
+                self.other.generation_settings["content_filter_terms"], ["cat"]
+            )
+            generation.assert_not_called()
 
     def prepare_probe(self):
         future = Future()
