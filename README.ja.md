@@ -10,7 +10,7 @@ Telegram からローカルの ComfyUI で画像を生成できます。トピ�
 
 ## クイックスタート
 
-動作する [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、対応するチェックポイントと拡大モデル、[uv](https://docs.astral.sh/uv/getting-started/installation/)、[BotFather](https://t.me/BotFather) で取得した Bot トークンが必要です。以下は macOS または Linux 向けのコマンドです。先に ComfyUI で使用している Python 環境を有効にしてください。
+[uv](https://docs.astral.sh/uv/getting-started/installation/) をインストールし、[BotFather](https://t.me/BotFather) で Bot トークンを取得してください。ホストのセットアップでは、既存の ComfyUI を使うか、新しい作業領域に固定バージョンをインストールできます。
 
 ### アクセス権とローカル GPU の使用
 
@@ -25,17 +25,18 @@ Bot の運用や画像の生成・共有にあたっては、適用される法�
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
-cp .env.example .env
+uv run --locked --no-dev setup_host.py --workspace /path/to/ComfyUI
 ```
 
-`.env` の `COMFYUI_DIR` に ComfyUI の絶対パス、`TELEGRAM_BOT_TOKEN` にトークンを設定します。
+確認する前に、使用するパスとダウンロード内容、容量を確認してください。`--workspace` で既存の ComfyUI や Windows Portable のフォルダーを指定できます。新規インストールは Apple Silicon、Linux の AMD／NVIDIA、Windows の NVIDIA に対応します。Windows の AMD では公式 ROCm Portable を指定してください。GPU を検出できない場合は、表示された `--backend` を指定します。CPU も明示的に指定できますが、生成は低速です。
+
+高画質化には `--upscale`、画像のタグ付けには `--tagger` を追加してください。互換性のあるチェックポイントがすでにあれば再利用します。既定の SDXL は約 6.94 GB で、動作に十分なメモリが必要です。`.env` に `TELEGRAM_BOT_TOKEN` を設定してから起動します。
 
 ```sh
-python bot.py
+uv run --locked --no-dev bot.py
 ```
 
-Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。General に `/start@YourBotUsername` を送信し、言語を選びます。`/settings` でインストール済みのチェックポイントを指定してから、グループにトピックを作成し、プロンプトを送信してください。
+Telegram グループでトピックを有効にし、Bot を管理者にしてトピックの管理を許可します。General に `/start@YourBotUsername` を送信し、言語を選びます。グループにトピックを作成し、最初のプロンプトを送信してください。
 
 `/start` はグループごとに一度だけ実行すれば十分です。操作用トピックと画像生成・タグ付け設定はグループごとに管理されます。言語は `/settings` で変更できます。ComfyUI の実行エンジン、生成キュー、起動・停止はすべてのグループで共有されます。
 
@@ -53,7 +54,7 @@ Telegram グループでトピックを有効にし、Bot を管理者にして�
 
 各グループの `negative` トピックで、画像生成・再生成・高画質化の既定ネガティブプロンプトを設定できます。グループの初期値にはワークフローの既定値を使用します。`-` を送るとグループの既定値を空にできます。個別チャットで設定した強制ネガティブプロンプトは、有効なネガティブプロンプトの前に入ります。
 
-初回起動時に[サンプルワークフロー](examples/text-to-image-hires.json)が `workflow.local.json` にコピーされます。生成する前に、このファイルを ComfyUI で開き、インストール済みのチェックポイントと拡大モデルを選んで保存してください。初期解像度は 1024 × 1024 です。**Direct High-Resolution Redraw** を有効にすると再描画が実行されます。
+ホストのセットアップでは、選択したチェックポイントで `workflow.local.json` を準備します。基本ワークフローで最初の画像を生成できます。初回のセットアップで拡大モデルを選ぶと、例の高画質化分岐も含まれます。手動で設定する場合は、[ワークフロー例](examples/text-to-image-hires.json)を基にモデル名を指定してください。
 
 別の編集可能な ComfyUI ワークフロー JSON を使う場合は、`COMFY_WORKFLOW` に指定します。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。ワークフローの値が各グループの初期設定になり、Telegram での変更はグループごとに保存されます。再生成と高画質化では元画像の生成パラメーターを使用し、リクエスト元グループの現在のネガティブプロンプトと強制プロンプトを適用します。
 

@@ -10,7 +10,7 @@
 
 ## 快速開始
 
-準備一份可正常執行的 [ComfyUI](https://github.com/Comfy-Org/ComfyUI)、相容的生圖模型和放大模型、[uv](https://docs.astral.sh/uv/getting-started/installation/)，以及向 [BotFather](https://t.me/BotFather) 取得的 Bot token。以下指令適用 macOS 或 Linux，請先啟用 ComfyUI 使用的 Python 環境。
+請安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)，並透過 [BotFather](https://t.me/BotFather) 取得 Bot token。主機設定可沿用既有 ComfyUI，或在新工作區安裝固定版本。
 
 ### 存取權限與本機 GPU 使用
 
@@ -25,17 +25,18 @@
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
-uv export --locked --no-dev --no-emit-project | uv pip install --python "$(command -v python)" -r -
-cp .env.example .env
+uv run --locked --no-dev setup_host.py --workspace /path/to/ComfyUI
 ```
 
-在 `.env` 填入 `COMFYUI_DIR`（ComfyUI 的絕對路徑）和 `TELEGRAM_BOT_TOKEN`（Bot token）。
+先核對將使用的路徑、下載項目與大小，再確認安裝。`--workspace` 可指向既有 ComfyUI 或 Windows Portable 目錄。自動新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請指定官方 ROCm Portable 目錄。偵測不明時可用 `--backend` 指定列出的方案，也可明確選 CPU，出圖速度會較慢。
+
+加上 `--upscale` 可準備高清重繪，`--tagger` 則準備圖片轉標籤。已有相容 checkpoint 時會沿用。預設 SDXL 約 6.94 GB，執行時需要足夠記憶體。在 `.env` 填入 `TELEGRAM_BOT_TOKEN` 後執行：
 
 ```sh
-python bot.py
+uv run --locked --no-dev bot.py
 ```
 
-在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。在 General 傳送 `/start@YourBotUsername` 並選擇語言。用 `/settings` 選擇已安裝的模型，再建立一個群組話題並傳送提示詞。
+在 Telegram 群組啟用話題，將 Bot 加為管理員並允許管理話題。在 General 傳送 `/start@YourBotUsername` 並選擇語言。建立一個群組話題並傳送第一個提示詞。
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
@@ -53,7 +54,7 @@ python bot.py
 
 各群組的 `negative` 話題可設定一般生圖、再生和高清重繪的預設負向提示詞。群組初次設定時採用工作流當時的預設，傳送 `-` 可將群組預設清空。在私訊設定的強制負向提示詞會放在本次生效的負向詞之前。
 
-首次執行時，TeleComfy 會將[範例工作流](examples/text-to-image-hires.json)複製成 `workflow.local.json`。生圖前，請在 ComfyUI 開啟本機副本，選擇已安裝的生圖模型和放大模型後儲存。範例的初始尺寸為 1024 × 1024，開啟 **Direct High-Resolution Redraw** 即可多跑一次高清重繪。
+主機設定會選好 checkpoint 並建立 `workflow.local.json`，基礎工作流足以產出第一張圖。首次設定時選配放大模型，也會保留範例的直出高清分支。手動安裝可從[範例工作流](examples/text-to-image-hires.json)開始，自行設定模型名稱。
 
 透過 `COMFY_WORKFLOW` 可指定其他可編輯的 ComfyUI 工作流 JSON。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。工作流提供群組初始設定，在 Telegram 調整的設定各自存於所屬群組。再生及高清重繪沿用原圖的生圖參數，並套用請求群組目前的負向預設及強制詞。
 

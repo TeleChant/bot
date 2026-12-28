@@ -48,6 +48,12 @@ from topic_sessions import (
     telegram_error,
 )
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+from workflow_defaults import (
+    CHECKPOINT_PLACEHOLDER,
+    UPSCALER_PLACEHOLDER,
+    omit_example_hires,
+    upscale_loaders,
+)
 from tune_graph import (
     FIELDS as TUNE_FIELDS,
     MissingSelectedImage,
@@ -72,8 +78,16 @@ TAG_WORKFLOW = (
 )
 ROOMS_FILE = DIRECTORY / "rooms.json"
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
-OUTPUT = COMFY_DIR / "output"
-INPUT = COMFY_DIR / "input"
+OUTPUT = (
+    Path(os.environ.get("COMFY_OUTPUT_DIR") or COMFY_DIR / "output")
+    .expanduser()
+    .resolve()
+)
+INPUT = (
+    Path(os.environ.get("COMFY_INPUT_DIR") or COMFY_DIR / "input")
+    .expanduser()
+    .resolve()
+)
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
 COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
 if not COMFY_CLI.is_file():
@@ -103,6 +117,7 @@ WIDGETS = {
     ],
     "EmptyLatentImage": ["width", "height", "batch_size"],
     "ImageScale": ["upscale_method", "width", "height", "crop"],
+    "UpscaleModelLoader": ["model_name"],
     "ComfySwitchNode": ["switch"],
 }
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
@@ -161,6 +176,9 @@ SCALES = ["1", "1.5", "2", "3", "4"]
 # 高清重繪：放大後用低強度重畫補細節，再用放大模型輸出成重繪尺寸的 2 倍
 HIRES_SCALE, HIRES_DENOISE = 1.5, 0.4
 HIRES_MODEL = os.environ.get("COMFY_UPSCALE_MODEL")
+SETUP_UPSCALER = os.environ.get("COMFY_SETUP_UPSCALER")
+SETUP_CHECKPOINT = os.environ.get("COMFY_SETUP_CHECKPOINT")
+SETUP_MISSING_CHECKPOINT = os.environ.get("COMFY_SETUP_MISSING_CHECKPOINT")
 # IDs used by workflows with a direct high-resolution pass.
 HIRES_NODES, HIRES_RESIZE, HIRES_SAMPLER, HIRES_SWITCH = range(101, 109), 103, 105, 108
 RETRY_DELAYS = (5, 15, 30, 60)  # 傳圖失敗後每次重試前等待的秒數
@@ -835,6 +853,13 @@ def add_hires(graph, path):
     else:
         selected = None
     if str(HIRES_SWITCH) in graph:  # 工作流已有高清那組節點，打開開關就好
+        if HIRES_MODEL or SETUP_UPSCALER:
+            for loader in upscale_loaders(graph):
+                if (
+                    HIRES_MODEL
+                    or loader["inputs"]["model_name"] == UPSCALER_PLACEHOLDER
+                ):
+                    loader["inputs"]["model_name"] = HIRES_MODEL or SETUP_UPSCALER
         graph[str(HIRES_SWITCH)]["inputs"]["switch"] = True
         if selected is not None:
             graph["102"]["inputs"]["image"] = selected
@@ -856,7 +881,7 @@ def add_hires(graph, path):
         graph[key] = {"class_type": name, "inputs": inputs}
         return [key, 0]
 
-    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL)
+    model = add("101", "UpscaleModelLoader", model_name=HIRES_MODEL or SETUP_UPSCALER)
     image = add(
         "102",
         "ImageUpscaleWithModel",
@@ -943,7 +968,9 @@ def send_photo(api, reply, path, tr, output_ref=None):
                 button(tr("again4"), f"again4:{name}"),
             ]
         )
-        if (HIRES_MODEL or str(HIRES_SWITCH) in graph) and not is_hires(graph):
+        if (
+            HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph
+        ) and not is_hires(graph):
             files.append(button(tr("hires"), f"hires:{name}"))
     keyboard.append([*files, button(tr("original"), f"original:{name}")])
     tune_data = "tune:" + ":".join(map(str, output_ref or ()))
@@ -1117,13 +1144,34 @@ def button(text, data, selected=False):
     return {"text": f"✅ {text}" if selected else text, "callback_data": data}
 
 
+def online_checkpoints():
+    try:
+        info = request_json(
+            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/CheckpointLoaderSimple",
+            timeout=5,
+        )
+        names = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
+        if not isinstance(names, list) or not all(
+            isinstance(name, str) for name in names
+        ):
+            return None
+        return names
+    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 def checkpoints():
     """代號：模型檔名。按鈕資料上限 64 bytes，檔名可能太長，所以用代號。"""
-    names = sorted(
-        str(path.relative_to(CHECKPOINTS))
-        for path in CHECKPOINTS.rglob("*")
-        if path.suffix in (".safetensors", ".ckpt") and not path.name.startswith(".")
-    )
+    names = online_checkpoints()
+    if names is None:
+        names = sorted(
+            str(path.relative_to(CHECKPOINTS))
+            for path in CHECKPOINTS.rglob("*")
+            if path.suffix in (".safetensors", ".ckpt")
+            and not path.name.startswith(".")
+        )
+        if SETUP_CHECKPOINT and SETUP_CHECKPOINT not in names:
+            names.append(SETUP_CHECKPOINT)
     return {f"{crc32(name.encode()):08x}": name for name in names}
 
 
@@ -2517,6 +2565,26 @@ class Bot:
         for widget, node_type in GENERATION_WIDGETS.items():
             if widget in settings:
                 set_widget(find_node(workflow, node_type), widget, settings[widget])
+        if SETUP_CHECKPOINT:
+            checkpoint = find_node(workflow, "CheckpointLoaderSimple")
+            selected = get_widget(checkpoint, "ckpt_name")
+            if selected == CHECKPOINT_PLACEHOLDER or (
+                SETUP_MISSING_CHECKPOINT and selected == SETUP_MISSING_CHECKPOINT
+            ):
+                set_widget(checkpoint, "ckpt_name", SETUP_CHECKPOINT)
+        upscalers = upscale_loaders(workflow)
+        if HIRES_MODEL or SETUP_UPSCALER:
+            for upscaler in upscalers:
+                if (
+                    HIRES_MODEL
+                    or get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
+                ):
+                    set_widget(upscaler, "model_name", HIRES_MODEL or SETUP_UPSCALER)
+        elif SETUP_CHECKPOINT and any(
+            get_widget(upscaler, "model_name") == UPSCALER_PLACEHOLDER
+            for upscaler in upscalers
+        ):
+            omit_example_hires(workflow)
         if "size" in settings:
             width, height, output_width, output_height = settings["size"]
             latent = find_node(workflow, "EmptyLatentImage")
@@ -3477,7 +3545,7 @@ class Bot:
         else:
             graph, verified, tuned = load_graph_with_base(path)
             if action == "hires":
-                if HIRES_MODEL or str(HIRES_SWITCH) in graph:
+                if HIRES_MODEL or SETUP_UPSCALER or str(HIRES_SWITCH) in graph:
                     negatives = (
                         {
                             verified.get(graph[key]["inputs"]["negative"][0])
