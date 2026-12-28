@@ -310,6 +310,45 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(list(self.root.glob(".telecomfy-*")), [])
 
+    def test_unclosed_choices_in_saved_prompts_keep_the_later_layers(self):
+        for saved, sent in (
+            ("{a|b // note, }, sharp", "{a|b}"),
+            ("sharp, {a|{b|c", "sharp, {a|{b|c}}"),
+            ("{a|b\\", "{a|b\\ }"),
+            ("{a|b\\\\", "{a|b\\\\}"),
+            ("{a|b\\}", "{a|b\\}}"),
+            ("a}, {b", "a}, {b}"),
+            ("\\{a", "\\{a"),
+            ("{a|b}", "{a|b}"),
+        ):
+            for level in ("bot", "group"):
+                bot_text, group_text = (
+                    (saved, "") if level == "bot" else ("best", saved)
+                )
+                self.path.write_text(
+                    json.dumps({"positive": bot_text}), encoding="utf-8"
+                )
+                rooms = self.groups[GROUP].rooms_file
+                room = {**json.loads(rooms.read_text(encoding="utf-8"))}
+                room["forced_prompts"] = {"positive": group_text}
+                rooms.write_text(json.dumps(room), encoding="utf-8")
+                before = self.path.read_bytes(), rooms.read_bytes()
+                shared = bot.SharedPrompts(self.path)
+                group = bot.Bot(API, GROUP, None, None, None, shared_prompts=shared)
+                layers = [text for text in group.forced_layers()["positive"] if text]
+                merged = bot.merge_prompts(layers, "cat, {hat")
+                with self.subTest(saved=saved, level=level):
+                    prefix = "" if level == "bot" else "best, "
+                    self.assertEqual(merged, f"{prefix}{sent}, cat, {{hat")
+                    for pick in (0, -1):
+                        with patch("random.choice", lambda options: options[pick]):
+                            converted = process_dynamic_prompt(merged)
+                        self.assertTrue(converted.endswith(", cat, hat"), converted)
+                        self.assertTrue(converted.startswith(prefix))
+                    self.assertEqual(
+                        (self.path.read_bytes(), rooms.read_bytes()), before
+                    )
+
     def test_edited_prompts_keep_everything_outside_comments_when_sent(self):
         for typed, saved in (
             ("{a|b // note\n}, Sharp", "{a|b, }, sharp"),

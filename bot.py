@@ -439,6 +439,19 @@ def prompt_parts(text):
     return [] if open_brackets else parts
 
 
+def close_braces(text):
+    """Close open choice groups, which would otherwise absorb the next layer."""
+    depth, mark = 0, ""
+    for mark in re.findall(r"\\.?|[{}]", text, re.DOTALL):
+        if mark == "{":
+            depth += 1
+        elif mark == "}" and depth:
+            depth -= 1
+    if depth and mark == "\\":  # Keep a final backslash from escaping the brace.
+        text += " "
+    return text + "}" * depth
+
+
 def merge_prompts(forced, text):
     """Put forced layers before the prompt and send each repeated plain term once."""
     # Comments never reach the model, but they could hide the layers that follow.
@@ -447,7 +460,7 @@ def merge_prompts(forced, text):
         PROMPT_COMMENT.sub("", layer).replace("/*", "/ *").strip() for layer in forced
     ]
     sent, merged = set(), []
-    for layer in [*layers, text]:
+    for index, layer in enumerate([*layers, text]):
         parts = prompt_parts(layer)
         kept = [part for part in parts if not part[2] or part[2] not in sent]
         if not any(term.strip() for term, _, _ in kept):
@@ -461,6 +474,8 @@ def merge_prompts(forced, text):
                 layer = layer.removesuffix(kept[-1][1])
             if kept[0] is not parts[0]:
                 layer = layer.lstrip()
+        if index < len(layers):
+            layer = close_braces(layer)
         if layer.strip():
             merged.append(layer)
         sent.update(key for _, _, key in parts if key)
