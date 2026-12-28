@@ -9,8 +9,16 @@ from dataclasses import dataclass, field
 from threading import Lock, Thread
 from urllib.error import HTTPError
 
+import httpx
 from telegram.error import NetworkError
 from telegram.request import HTTPXRequest
+
+from telegram_api import RequestNotSent
+
+CONNECT_TIMEOUT = 30
+# HTTPX raises these before it writes any part of the HTTP request. This holds for
+# HTTP/1.1 without redirects. Recheck it before enabling HTTP/2 or following redirects.
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 class TransportError(OSError):
@@ -68,16 +76,17 @@ class PtbTransport:
         self.accepting = True
         return self
 
-    async def open_clients(self):
-        self.poll = HTTPXRequest(
-            connection_pool_size=1,
-            httpx_kwargs={"follow_redirects": False, **self.poll_options},
+    @staticmethod
+    def new_client(size, options):
+        return HTTPXRequest(
+            connection_pool_size=size,
+            httpx_kwargs={**options, "follow_redirects": False},
         )
+
+    async def open_clients(self):
+        self.poll = self.new_client(1, self.poll_options)
         try:
-            self.api = HTTPXRequest(
-                connection_pool_size=4,
-                httpx_kwargs={"follow_redirects": False, **self.api_options},
-            )
+            self.api = self.new_client(4, self.api_options)
             try:
                 await self.poll.initialize()
                 await self.api.initialize()
@@ -133,9 +142,11 @@ class PtbTransport:
                 request_data=data,
                 read_timeout=timeout,
                 write_timeout=timeout,
-                connect_timeout=timeout,
+                connect_timeout=min(timeout, CONNECT_TIMEOUT),
             )
-        except NetworkError:
+        except NetworkError as error:
+            if isinstance(error.__cause__, NOT_SENT_ERRORS):
+                raise RequestNotSent(type(error.__cause__).__name__) from None
             raise TransportError("Telegram network request failed") from None
         if not 200 <= code < 300:
             raise ResponseError(
@@ -143,9 +154,15 @@ class PtbTransport:
             )
         return body
 
-    def request(self, api, method, fields, timeout, files=None):
+    async def exchange_upload(self, url, data, timeout):
+        # A failed TLS handshake through a proxy permanently occupies a pool slot in
+        # httpcore. A separate client keeps upload retries from blocking messages.
+        async with self.new_client(1, self.api_options) as client:
+            return await self.exchange(client, url, "POST", data, timeout)
+
+    def request(self, api, method, fields, timeout):
         client = self.poll if method == "getUpdates" else self.api
-        data = BotAPIData(fields or {}, files or {}) if fields is not None else None
+        data = BotAPIData(fields) if fields is not None else None
         body = self.run(
             self.exchange,
             client,
@@ -154,6 +171,10 @@ class PtbTransport:
             data,
             timeout,
         )
+        return self.read_result(body)
+
+    @staticmethod
+    def read_result(body):
         try:
             payload = json.loads(body)
         except ValueError:
@@ -173,7 +194,10 @@ class PtbTransport:
 
     def upload(self, api, method, fields, kind, filename, data):
         files = {kind: (filename, data, "application/octet-stream")}
-        return self.request(api, method, fields, 300, files)
+        data = BotAPIData(fields, files)
+        return self.read_result(
+            self.run(self.exchange_upload, f"{api}/{method}", data, 300)
+        )
 
     def download(self, url):
         return self.run(self.exchange, self.api, url, "GET", None, 60)
