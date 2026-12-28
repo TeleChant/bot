@@ -202,11 +202,10 @@ class CoverTest(unittest.TestCase):
 
     def choice(self, message):
         """Return the state that the button on a progress message shows."""
-        rows = message["reply_markup"]["inline_keyboard"]
-        ((entry,),) = [r for r in rows if r[0]["callback_data"].startswith("cover:")]
-        tr = self.groups[message["chat"]["id"]].tr
-        covered = entry["text"] == tr("uncover")
-        self.assertEqual(entry["text"], tr("uncover" if covered else "cover"))
+        (row,) = message["reply_markup"]["inline_keyboard"]
+        entry = row[0]
+        covered = entry["text"] == "🙈"
+        self.assertEqual(entry["text"], "🙈" if covered else "🙉")
         change = "off" if covered else "on"
         self.assertTrue(entry["callback_data"].startswith(f"cover:{change}"))
         return covered
@@ -229,8 +228,11 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(len(self.answers), 1)
         answer = self.answers[0]
         chat = message["chat"]["id"]
-        states = {self.groups[chat].tr(f"cover_{x}"): x == "on" for x in ("on", "off")}
-        if answer in states:  # A batch press tells its result. That is no failure.
+        scope = "cover_photo" if message.get("photo") else "cover"
+        states = {
+            self.groups[chat].tr(f"{scope}_{x}"): x == "on" for x in ("on", "off")
+        }
+        if answer in states:  # Every accepted press tells its result.
             self.told = states[answer]
             return None
         return answer
@@ -326,6 +328,86 @@ class CoverTest(unittest.TestCase):
                     self.assertEqual(self.covered(), [shown] * 2)
         self.groups[GROUP].generation_settings["spoiler"] = False
 
+    def test_cover_buttons_stay_beside_their_neighbours(self):
+        def layout(message):
+            rows = message["reply_markup"]["inline_keyboard"]
+            return [[e["callback_data"].split(":")[0] for e in row] for row in rows]
+
+        self.render_gate.clear()
+        job, progress = self.submit()
+        self.assertTrue(self.rendering.wait(5))
+        self.assertEqual(layout(self.messages[progress]), [["cover", "cancel"]])
+        self.send_gate.clear()
+        self.render_gate.set()
+        self.assertTrue(self.sending.wait(5))
+        self.assertEqual(layout(self.messages[progress]), [["cover"]])
+        self.send_gate.set()
+        job.result(5)
+        photo = self.photos()[0]
+        for covered in (False, True, False):
+            shown = self.messages[photo["message_id"]]
+            self.assertEqual(layout(shown), [["original"], ["tune", "cover"]])
+            entry = shown["reply_markup"]["inline_keyboard"][-1][-1]
+            self.assertEqual(entry["text"], "🙈" if covered else "🙉")
+            self.press(photo["message_id"])
+            self.drain()
+
+        # General has no Tune button. A very long name leaves no other button.
+        long = self.root / f"{'n' * 60}.png"
+        long.write_bytes(self.paths[0][0].read_bytes())
+        with patch.object(bot, "upload") as upload:
+            upload.return_value = {"result": {"message_id": 1}}
+            for thread, path, rows in (
+                (None, self.paths[0][0], [["original", "cover"]]),
+                (TOPIC, self.paths[0][0], [["original"], ["tune", "cover"]]),
+                (TOPIC, long, [["cover"]]),
+                (None, long, [["cover"]]),
+            ):
+                reply = {"chat_id": GROUP}
+                if thread is not None:
+                    reply["message_thread_id"] = thread
+                with self.subTest(thread=thread, long=path == long):
+                    bot.send_photo(API, reply, path, str)
+                    self.assertEqual(layout(upload.call_args.args[2]()), rows)
+
+    def test_switching_replaces_only_the_cover_button(self):
+        def entry(text, data):
+            return {"text": text, "callback_data": data}
+
+        original = entry("Original", "original:a.png")
+        tune = entry("Tune", "tune:12:0:1")
+        hires = entry("Hires", "hires:a.png")
+        for covered in (False, True):
+            now = covers.cover_button(covered, ALICE)
+            after = covers.cover_button(not covered, ALICE)
+            words = {**now, "text": "Show" if covered else "Hide"}
+            for name, build in {
+                "with tune": lambda b: [[hires, original], [tune, b]],
+                "without tune": lambda b: [[hires, original, b]],
+                "alone": lambda b: [[b]],
+                "earlier layout": lambda b: [[hires, original], [tune], [b]],
+                "in the middle": lambda b: [[original, b, tune]],
+            }.items():
+                for button in (now, words):
+                    with self.subTest(name, covered=covered, text=button["text"]):
+                        message = self.store(
+                            {
+                                "chat_id": GROUP,
+                                "reply_markup": {"inline_keyboard": build(button)},
+                            },
+                            photo=[{"file_id": "a"}],
+                            **({"has_media_spoiler": True} if covered else {}),
+                        )
+                        self.assertIsNone(self.press(message["message_id"]))
+                        self.assertIs(self.told, not covered)
+                        self.drain()
+                        shown = self.messages[message["message_id"]]
+                        self.assertEqual(
+                            shown["reply_markup"]["inline_keyboard"], build(after)
+                        )
+                        state = shown.get("has_media_spoiler", False)
+                        self.assertIs(state, not covered)
+
     def test_two_buttons_on_an_earlier_progress_message_still_work(self):
         for start, want in itertools.product((False, True), repeat=2):
             with self.subTest(start=start, want=want):
@@ -335,9 +417,12 @@ class CoverTest(unittest.TestCase):
                 job, progress = self.submit()
                 self.assertTrue(self.rendering.wait(5))
                 old = json.loads(json.dumps(self.messages[progress]))
-                old["reply_markup"]["inline_keyboard"][-1] = [
-                    {"text": "Hide", "callback_data": "cover:on"},
-                    {"text": "Show", "callback_data": "cover:off"},
+                old["reply_markup"]["inline_keyboard"] = [
+                    [{"text": "Cancel", "callback_data": "cancel:"}],
+                    [
+                        {"text": "Hide", "callback_data": "cover:on"},
+                        {"text": "Show", "callback_data": "cover:off"},
+                    ],
                 ]
                 self.messages[progress] = old
                 data = f"cover:{'on' if want else 'off'}"
@@ -393,7 +478,9 @@ class CoverTest(unittest.TestCase):
                                 presses["batch"](want)
                             else:
                                 shown = json.loads(json.dumps(message))
-                                button = shown["reply_markup"]["inline_keyboard"][-1][0]
+                                button = shown["reply_markup"]["inline_keyboard"][-1][
+                                    -1
+                                ]
                                 data = button["callback_data"].split(":")
                                 data[1] = "on" if want else "off"
                                 button["callback_data"] = ":".join(data)
@@ -421,7 +508,7 @@ class CoverTest(unittest.TestCase):
             if presses:
                 change = "on" if presses.pop(0) else "off"
                 shown = json.loads(json.dumps(photo))
-                button = shown["reply_markup"]["inline_keyboard"][-1][0]
+                button = shown["reply_markup"]["inline_keyboard"][-1][-1]
                 button["callback_data"] = f"cover:{change}:{ALICE}:"
                 self.press(photo["message_id"], message=shown)
 
@@ -483,7 +570,7 @@ class CoverTest(unittest.TestCase):
                     job.result(5)
                 self.assertEqual([state for state, _ in sent], [None, True])
                 for state, markup in sent:
-                    button = markup["inline_keyboard"][-1][0]["callback_data"]
+                    button = markup["inline_keyboard"][-1][-1]["callback_data"]
                     self.assertTrue(
                         button.startswith("cover:off" if state else "cover:on")
                     )
@@ -624,9 +711,7 @@ class CoverTest(unittest.TestCase):
             "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
             "from": {"id": 42},
             "photo": [{"file_id": "other"}],
-            "reply_markup": {
-                "inline_keyboard": [[covers.cover_button(str, False, ALICE)]]
-            },
+            "reply_markup": {"inline_keyboard": [[covers.cover_button(False, ALICE)]]},
         }
         with patch.object(self.covers, "add_task"):
             self.press(photo["message_id"], message=photo)
@@ -765,7 +850,7 @@ class CoverTest(unittest.TestCase):
     def press_state(self, photo, covered):
         """Press a photo's button as it looked when it asked for this state."""
         shown = json.loads(json.dumps(photo))
-        button = shown["reply_markup"]["inline_keyboard"][-1][0]
+        button = shown["reply_markup"]["inline_keyboard"][-1][-1]
         data = button["callback_data"].split(":")
         button["callback_data"] = ":".join(
             [data[0], "on" if covered else "off", *data[2:]]
@@ -1178,7 +1263,7 @@ class CoverTest(unittest.TestCase):
                 markup = {"inline_keyboard": [[{"callback_data": data}]]}
                 self.assertEqual(covers.cover_owner({"reply_markup": markup}), owner)
         self.assertIsNone(covers.cover_owner({}))
-        longest = covers.cover_button(str, True, 2**52)
+        longest = covers.cover_button(True, 2**52)
         self.assertLessEqual(len(longest["callback_data"].encode()), 64)
 
 
