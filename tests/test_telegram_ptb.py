@@ -20,7 +20,7 @@ from PIL import Image
 
 import bot
 import telegram_api
-from telegram_ptb import PtbTransport
+from telegram_ptb import PtbTransport, ResponseError, TransportError
 from topic_sessions import TopicSession, TopicSessions
 
 API = "https://api.telegram.org/botTEST"
@@ -310,6 +310,61 @@ class PtbTransportTest(unittest.TestCase):
         count, delays, result = self.attempt_upload([httpx.ConnectError] * 5)
         self.assertIsInstance(result, OSError)
         self.assertEqual((count, delays), (5, [5, 15, 30, 60]))
+
+    def test_close_failure_never_replaces_the_upload_result(self):
+        class FailingClose(httpx.MockTransport):
+            async def aclose(self):
+                raise close_error(f"close failed: {API}")
+
+        limited = httpx.Response(429, json={"parameters": {"retry_after": 9}})
+        # Each case lists the outcomes, the expected requests and delays, and success.
+        for name, outcomes, count, delays, delivered in (
+            ("sent", [response(True)], 1, [], True),
+            ("retried", [httpx.ConnectError, response(True)], 2, [5], True),
+            ("limited", [limited, response(True)], 2, [9], True),
+            ("uncertain", [httpx.ReadError], 1, [], False),
+            ("rejected", [httpx.Response(400, json={"ok": False})], 1, [], False),
+        ):
+            for close_error in (
+                httpx.ConnectError,
+                telegram_api.RequestNotSent,
+                OSError,
+                RuntimeError,
+            ):
+                with self.subTest(name=name, close_error=close_error.__name__):
+                    remaining, requests = iter(outcomes), []
+
+                    def receive(request):
+                        requests.append(request)
+                        outcome = next(remaining)
+                        if isinstance(outcome, type):
+                            raise outcome("offline")
+                        return outcome
+
+                    client = PtbTransport(poll_options={"trust_env": False})
+                    with (
+                        patch("telegram_ptb.PtbTransport", return_value=client),
+                        telegram_api.telegram_transport("ptb"),
+                        patch.object(telegram_api.time, "sleep") as sleep,
+                        self.assertLogs(level="WARNING") as logs,
+                    ):
+                        client.api_options = {"transport": FailingClose(receive)}
+                        args = (API, "sendPhoto", {}, "photo", "a.jpg", b"JPEG")
+                        if delivered:
+                            self.assertTrue(telegram_api.upload(*args)["result"])
+                        else:
+                            with self.assertRaises(OSError) as raised:
+                                telegram_api.upload(*args)
+                            expected = (
+                                ResponseError if name == "rejected" else TransportError
+                            )
+                            self.assertIs(type(raised.exception), expected)
+                    self.assertEqual(len(requests), count)
+                    self.assertEqual(
+                        [call.args[0] for call in sleep.call_args_list], delays
+                    )
+                    self.assertIn(close_error.__name__, "".join(logs.output))
+                    self.assertNotIn("botTEST", "".join(logs.output))
 
     def test_messages_are_not_resent_after_connection_failure(self):
         requests = []

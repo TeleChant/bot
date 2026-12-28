@@ -157,8 +157,18 @@ class PtbTransport:
     async def exchange_upload(self, url, data, timeout):
         # A failed TLS handshake through a proxy permanently occupies a pool slot in
         # httpcore. A separate client keeps upload retries from blocking messages.
-        async with self.new_client(1, self.api_options) as client:
+        client = self.new_client(1, self.api_options)
+        try:
+            await client.initialize()
             return await self.exchange(client, url, "POST", data, timeout)
+        finally:
+            try:
+                await client.shutdown()
+            except Exception as error:
+                # Telegram may already have the file, so keep the upload result.
+                logging.warning(
+                    "Could not close an upload connection (%s)", type(error).__name__
+                )
 
     def request(self, api, method, fields, timeout):
         client = self.poll if method == "getUpdates" else self.api

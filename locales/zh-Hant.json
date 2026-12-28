@@ -35,6 +35,7 @@
   "filter_edit": "編輯過濾詞",
   "filter_input_title": "編輯本群組的過濾詞",
   "filter_input_hint": "請回覆要比對的字詞，每行一項，也可用逗號分隔。停用過濾時可輸入 - 清空清單。",
+  "filter_term_too_long": "有過濾詞超過單張卡片容量（最多 {limit} 字，部分字元會以多個字計算），清單未變更。請拆短後再回覆同一則提示。",
   "filter_empty": "啟用前請先加入過濾詞。要清空清單，請先停用過濾。",
   "filter_requires_tagger": "請先安裝圖轉標籤並設定其工作流，再啟用產圖後審核。",
   "filter_input_stale": "這次編輯已過期。請重新開啟內容過濾設定。",
