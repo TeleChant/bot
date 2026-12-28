@@ -15,6 +15,7 @@ from uuid import uuid4
 from setup_host import (
     HOST_LOCK,
     AssetVerificationError,
+    MissingUpscalerError,
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
@@ -388,12 +389,15 @@ class TelegramSetup:
             elif isinstance(error, HTTPError):
                 detail = f"HTTP {error.code} from installer"
             logging.warning("Host setup failed (%s)", detail)
+            values = {}
             if isinstance(error, SetupDenied):
                 reason = "setup_denied"
             elif isinstance(error, SetupCliUnavailable):
                 reason = "setup_needs_cli"
             elif isinstance(error, HostSetupBusy):
                 reason = "setup_failed_busy"
+            elif isinstance(error, MissingUpscalerError):
+                reason, values = "setup_failed_upscaler", {"models": error.models}
             elif isinstance(error, AssetVerificationError):
                 reason = "setup_failed_asset"
             elif isinstance(
@@ -402,7 +406,7 @@ class TelegramSetup:
                 reason = "setup_failed_download"
             else:
                 reason = "setup_failed"
-            self.show(start.group, reason)
+            self.show(start.group, reason, **values)
             return
         if not installed and result.items:
             self.job = None

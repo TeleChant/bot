@@ -18,7 +18,7 @@ from dotenv import dotenv_values, load_dotenv
 import bot
 import setup_host
 from tests.workflows import filled_example
-from upgrade import REMOVED
+from upgrade import REMOVED, upgrade_settings
 from workflow_defaults import CHECKPOINT_PLACEHOLDER, fill_models
 
 
@@ -347,6 +347,61 @@ class HostSetupTest(unittest.TestCase):
                 setup_host.setup(self.args, root=self.project, preview=preview)
         self.assertFalse(self.workflow.exists())
 
+    def test_setup_waits_for_old_files_that_could_not_be_read(self):
+        """After a repair, the next start would replace what setup chooses now."""
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        gone = str(self.root / "gone.json")
+
+        def start_and_install(env):
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(
+                    setup_host, "inspect_workspace", return_value=self.inspection()
+                ),
+                patch.object(setup_host, "install_tagger"),
+                patch("builtins.print"),
+            ):
+                upgrade_settings(self.project, dict(os.environ))
+                setup_host.setup(self.args, root=self.project)
+
+        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
+            start_and_install({"COMFY_WORKFLOW": gone})
+        self.assertFalse(self.workflow.exists())
+        # Without the setting, there is nothing left to wait for.
+        start_and_install({})
+        self.assertTrue(self.workflow.exists())
+
+        # A broken tagger only holds back an installation of the tagger.
+        (self.project / "upgrade.local.json").unlink()
+        start_and_install({"COMFY_TAG_WORKFLOW": gone})
+        self.args.tagger = True
+        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
+            start_and_install({"COMFY_TAG_WORKFLOW": gone})
+
+    def test_a_custom_workflow_needs_an_upscaler_that_is_chosen(self):
+        """Only the usual switch lets generation leave out an unset upscaler."""
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        example = self.project / "examples/text-to-image-hires.json"
+        workflow = json.loads(example.read_bytes())
+        with (
+            patch.object(
+                setup_host, "inspect_workspace", return_value=self.inspection()
+            ),
+            patch("builtins.print"),
+        ):
+            self.workflow.write_text(json.dumps(workflow))
+            self.apply()
+            bot.hires_node(workflow, bot.HIRES_SWITCH)["type"] = "OtherSwitch"
+            content = json.dumps(workflow)
+            self.workflow.write_text(content)
+            with self.assertRaisesRegex(setup_host.SetupError, "needs an upscaler"):
+                self.apply()
+            self.assertEqual(self.workflow.read_text(), content)
+
     def test_the_installer_reads_settings_like_the_bot(self):
         self.config.write_text("BASE=/file\nCOMFYUI_DIR=${BASE}/ComfyUI\n")
         with patch.dict(os.environ, {"BASE": "/process"}, clear=True):
@@ -367,9 +422,19 @@ class HostSetupTest(unittest.TestCase):
             patch("builtins.print"),
         ):
             for self.args.upscale in (True, False):
-                with self.assertRaisesRegex(setup_host.SetupError, "upscaler"):
+                with self.assertRaisesRegex(setup_host.SetupError, "have: gone.pth"):
                     self.apply()
                 self.assertEqual(self.workflow.read_bytes(), content)
+
+    def test_missing_upscalers_are_named_without_their_folders(self):
+        error = setup_host.MissingUpscalerError(
+            {"b.pth", "folder/a.pth", "C:\\secret\\c.pth", "/secret/d.pth"}
+        )
+        self.assertEqual(error.models, "a.pth, b.pth, c.pth, d.pth")
+        self.assertIn(error.models, str(error))
+        self.assertNotIn("secret", str(error))
+        long = setup_host.MissingUpscalerError({"x" * 5000})
+        self.assertLessEqual(len(long.models), 500)
 
     def test_every_upscaler_of_a_custom_workflow_is_checked(self):
         """Generation checks all of them too, also without the usual hires switch."""
@@ -401,7 +466,7 @@ class HostSetupTest(unittest.TestCase):
             ),
             patch("builtins.print"),
         ):
-            with self.assertRaisesRegex(setup_host.SetupError, "upscaler"):
+            with self.assertRaisesRegex(setup_host.SetupError, "have: gone.pth"):
                 self.apply()
             models["gone.pth"] = str(self.root / "gone.pth")
             self.apply()
@@ -412,6 +477,8 @@ class HostSetupTest(unittest.TestCase):
         self.existing_checkpoint()
         results = []
         removed = {name: "/nowhere" for name in REMOVED}
+        finished = {"workflow.local.json": None, "tagger.local.json": None}
+        (self.project / "upgrade.local.json").write_text(json.dumps(finished))
         for env in ({}, removed):
             for path in (self.workflow, self.config):
                 path.unlink(missing_ok=True)

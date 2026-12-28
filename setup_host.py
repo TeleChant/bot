@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from importlib.metadata import version
 from math import prod
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
 
@@ -155,6 +155,21 @@ class SetupError(RuntimeError):
 
 class AssetVerificationError(SetupError):
     pass
+
+
+class MissingUpscalerError(SetupError):
+    """The workflow names upscalers that this ComfyUI does not have."""
+
+    def __init__(self, names):
+        # Only file names, because groups see this too.
+        files = sorted({PureWindowsPath(name).name for name in map(str, names)})
+        self.models = ", ".join(files)
+        if len(self.models) > 500:
+            self.models = self.models[:499] + "…"
+        super().__init__(
+            f"The workflow needs an upscaler that ComfyUI does not have: {self.models}. "
+            "Install it, or choose another one in the workflow."
+        )
 
 
 class SetupCliUnavailable(SetupError):
@@ -626,12 +641,16 @@ def asset_label(asset):
 def setup(args, root=ROOT, *, preview=False, progress=None):
     from upgrade import unfinished_upgrade
 
-    if unfinished_upgrade(root):
-        # What is left to write would replace the models that are chosen here.
-        raise SetupError("The upgrade is not finished. Restart TeleComfy first.")
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
     values = read_settings(config)
+    parts = (WORKFLOW, TAGGER_WORKFLOW) if args.tagger else (WORKFLOW,)
+    if unfinished_upgrade(root, values, parts):
+        # The next start would replace what is chosen here.
+        raise SetupError(
+            "The upgrade is not finished. Correct or remove the old workflow settings "
+            "that TeleComfy named at its start, then restart it."
+        )
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
     if not requested or requested == "/path/to/ComfyUI":
@@ -759,10 +778,20 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         get_widget(node, "model_name")
         for node in upscale_loaders(workflow, include_custom_outputs=True)
     } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER, UPSCALER_PLACEHOLDER)}
-    if selected_upscalers - available_upscalers - {UPSCALER_PLACEHOLDER}:
-        raise SetupError(
-            "The configured upscaler is not on this workspace's loader list."
+    if missing := selected_upscalers - available_upscalers - {UPSCALER_PLACEHOLDER}:
+        raise MissingUpscalerError(missing)
+    if (
+        not args.upscale
+        and any(
+            get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
+            for node in upscale_loaders(workflow, include_custom_outputs=True)
         )
+        and not any(
+            node["id"] == 108 and node["type"] == "ComfySwitchNode"
+            for node in workflow["nodes"]
+        )
+    ):
+        raise SetupError("The workflow needs an upscaler. Choose one in the workflow.")
     upscaler = None
     if args.upscale and UPSCALER_PLACEHOLDER in selected_upscalers:
         upscaler = next(iter(sorted(available_upscalers)), None)

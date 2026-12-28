@@ -402,7 +402,12 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertIsNone(self.create_group(-101).start_progress_id)
 
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from setup_host import CHECKPOINT, AssetVerificationError, install_asset
+        from setup_host import (
+            CHECKPOINT,
+            AssetVerificationError,
+            MissingUpscalerError,
+            install_asset,
+        )
         from urllib.error import URLError
 
         self.pending.set()
@@ -424,6 +429,7 @@ class TelegramSetupTest(unittest.TestCase):
             (interrupted.exception, "download was interrupted"),
             (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
+            (MissingUpscalerError({"/secret/gone.pth"}), "not have: gone.pth."),
             (URLError("/secret/downloader"), "download was interrupted"),
         ):
             with self.subTest(error=type(error).__name__):
@@ -431,7 +437,7 @@ class TelegramSetupTest(unittest.TestCase):
                 self.confirm(self.offer())
                 try:
                     self.route.job[2].result(timeout=3)
-                except (OSError, AssetVerificationError):
+                except (OSError, AssetVerificationError, MissingUpscalerError):
                     pass
                 self.route.tick()
                 text = self.methods("editMessageText")[-1]["text"]

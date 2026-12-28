@@ -250,6 +250,7 @@
   "setup_failed": "主機設定未能完成。請重新送出 /start。若問題持續，請主機管理者查看安裝日誌。",
   "setup_needs_cli": "請在主機執行 uv sync --locked 安裝 comfy-cli，重啟 Bot 後再送出 /start。",
   "setup_failed_busy": "主機正由另一個程序安裝，請稍後重新送出 /start。",
+  "setup_failed_upscaler": "ComfyUI 缺少工作流指定的放大模型：{models}。請主機管理者安裝該模型，或在工作流改選其他模型，再送出 /start。",
   "setup_failed_asset": "模型或資產不完整，或未通過完整性驗證。請送出 /start 重試。",
   "setup_failed_download": "下載中斷或來源暫時無法連線。請送出 /start 重試。",
   "setup_activation_wait": "群組已啟用。Telegram 暫緩語言選單，Bot 會重送。",

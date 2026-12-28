@@ -250,6 +250,7 @@
   "setup_failed": "ホストのセットアップに失敗しました。/start を再送してください。解決しない場合はホスト管理者にログの確認を依頼してください。",
   "setup_needs_cli": "ホストで uv sync --locked を実行して comfy-cli をインストールし、Bot を再起動してから /start を送信してください。",
   "setup_failed_busy": "別のプロセスがホストをセットアップ中です。完了後に /start を再送してください。",
+  "setup_failed_upscaler": "ワークフローで指定された拡大モデルが ComfyUI にありません：{models}。ホスト管理者にモデルの追加、またはワークフローでの選び直しを依頼してから、/start を再送してください。",
   "setup_failed_asset": "モデルまたはファイルが不完全か、検証に失敗しました。/start を再送してください。",
   "setup_failed_download": "ダウンロードが中断されたか、配布元に接続できません。/start を再送してください。",
   "setup_activation_wait": "グループは有効です。Telegram が言語メニューの送信を制限したため、再送します。",

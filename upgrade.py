@@ -169,11 +169,20 @@ def valid(part, content):
     return content if isinstance(content.get("nodes"), list) else None
 
 
-def unfinished_upgrade(root):
+def unfinished_upgrade(root, values, parts):
+    """Return whether a later start still writes one of these files."""
     try:
-        return any(read_state(root / DONE).values())
+        state = read_state(root / DONE)
     except OSError:
         return True
+    return any(
+        (
+            state[part] is not None
+            if part in state
+            else any(values.get(name) for name in PARTS[part])
+        )
+        for part in parts
+    )
 
 
 def old_path(root, values, part):
