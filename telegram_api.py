@@ -36,6 +36,13 @@ def telegram_transport(mode):
         _active_transport = None
 
 
+class RequestNotSent(OSError):
+    """The connection failed before any part of the HTTP request was sent."""
+
+    # Only uploads retry this failure. Other callers keep their existing handling.
+    delivery_uncertain = True
+
+
 def delivery_uncertain(error):
     return getattr(error, "delivery_uncertain", False)
 
@@ -55,11 +62,20 @@ def request(api, method, fields=None, timeout=30):
 
 def upload(api, method, fields, kind, filename, data):
     if (transport := _active_transport) is not None:
-        for attempt in range(len(UPLOAD_RETRY_DELAYS) + 1):
+        for retry_delay in (*UPLOAD_RETRY_DELAYS, None):
             try:
                 return transport.upload(api, method, fields, kind, filename, data)
+            except RequestNotSent as error:
+                if retry_delay is None:
+                    raise
+                logging.warning(
+                    "Could not connect for an image upload (%s). Retrying in %s seconds.",
+                    error,
+                    retry_delay,
+                )
+                time.sleep(retry_delay)
             except HTTPError as error:
-                if error.code != 429 or attempt == len(UPLOAD_RETRY_DELAYS):
+                if error.code != 429 or retry_delay is None:
                     raise
                 with error:
                     _, delay = telegram_error(error)

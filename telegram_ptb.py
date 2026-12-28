@@ -9,8 +9,15 @@ from dataclasses import dataclass, field
 from threading import Lock, Thread
 from urllib.error import HTTPError
 
+import httpx
 from telegram.error import NetworkError
 from telegram.request import HTTPXRequest
+
+from telegram_api import RequestNotSent
+
+CONNECT_TIMEOUT = 30
+# HTTPX raises these before it writes any part of the HTTP request.
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 class TransportError(OSError):
@@ -133,9 +140,11 @@ class PtbTransport:
                 request_data=data,
                 read_timeout=timeout,
                 write_timeout=timeout,
-                connect_timeout=timeout,
+                connect_timeout=min(timeout, CONNECT_TIMEOUT),
             )
-        except NetworkError:
+        except NetworkError as error:
+            if isinstance(error.__cause__, NOT_SENT_ERRORS):
+                raise RequestNotSent(type(error.__cause__).__name__) from None
             raise TransportError("Telegram network request failed") from None
         if not 200 <= code < 300:
             raise ResponseError(

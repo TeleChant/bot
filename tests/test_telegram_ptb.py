@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -236,6 +237,111 @@ class PtbTransportTest(unittest.TestCase):
                         )
                     urllib.assert_not_called()
 
+    def attempt_upload(self, outcomes, method="sendPhoto", kind="photo"):
+        """Play one outcome per request and return bodies, delays, and the result."""
+        bodies, outcomes = [], iter(outcomes)
+
+        def receive(request):
+            bodies.append(request.content.split(b"\r\n", 1)[1])
+            self.assertLessEqual(request.extensions["timeout"]["connect"], 30)
+            self.assertEqual(request.extensions["timeout"]["read"], 300)
+            outcome = next(outcomes)
+            if isinstance(outcome, type):
+                raise outcome(f"failed: {request.url}")
+            return outcome
+
+        with (
+            patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
+            telegram_api.telegram_transport("ptb"),
+            patch.object(telegram_api.time, "sleep") as sleep,
+        ):
+            try:
+                result = telegram_api.upload(
+                    API, method, {"chat_id": -42}, kind, "image", b"IMAGE"
+                )
+            except OSError as error:
+                result = error
+        self.assertEqual(
+            len({body.count(b"IMAGE") for body in bodies}), 1, "Every body is complete"
+        )
+        return len(bodies), [call.args[0] for call in sleep.call_args_list], result
+
+    def test_upload_retries_only_requests_that_were_not_sent(self):
+        for method, kind in (("sendPhoto", "photo"), ("sendDocument", "document")):
+            for error in (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                with (
+                    self.subTest(method=method, error=error.__name__),
+                    self.assertLogs(level="WARNING") as logs,
+                ):
+                    count, delays, result = self.attempt_upload(
+                        [error, error, response(True)], method, kind
+                    )
+                    self.assertTrue(result["result"])
+                    self.assertEqual((count, delays), (3, [5, 15]))
+                    self.assertIn(error.__name__, logs.output[0])
+                    self.assertNotIn("botTEST", "".join(logs.output))
+            for error in (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.WriteTimeout,
+                httpx.RemoteProtocolError,
+                httpx.ProxyError,
+            ):
+                with self.subTest(method=method, error=error.__name__):
+                    count, delays, result = self.attempt_upload([error], method, kind)
+                    self.assertIsInstance(result, OSError)
+                    self.assertEqual((count, delays), (1, []))
+                    self.assertNotIn("botTEST", str(result))
+
+    def test_upload_stops_when_a_retry_may_have_been_sent(self):
+        count, delays, result = self.attempt_upload(
+            [httpx.ConnectError, httpx.ReadError]
+        )
+        self.assertIsInstance(result, OSError)
+        self.assertEqual((count, delays), (2, [5]))
+
+    def test_upload_connection_and_rate_limit_retries_share_one_limit(self):
+        limited = httpx.Response(429, json={"parameters": {"retry_after": 9}})
+        count, delays, result = self.attempt_upload(
+            [httpx.ConnectError, limited, httpx.ConnectError, response(True)]
+        )
+        self.assertTrue(result["result"])
+        self.assertEqual((count, delays), (4, [5, 9, 30]))
+        count, delays, result = self.attempt_upload([httpx.ConnectError] * 5)
+        self.assertIsInstance(result, OSError)
+        self.assertEqual((count, delays), (5, [5, 15, 30, 60]))
+
+    def test_messages_are_not_resent_after_connection_failure(self):
+        requests = []
+
+        def receive(request):
+            requests.append(request)
+            raise httpx.ConnectError("offline")
+
+        with transport(receive) as client, self.assertRaises(OSError):
+            client.request(API, "sendMessage", {"text": "test"}, 3)
+        self.assertEqual(len(requests), 1)
+
+    def test_real_connection_failures_are_recognized_as_not_sent(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = server.getsockname()[1]
+
+            def reset_handshake():
+                connection, _ = server.accept()
+                connection.recv(1)
+                connection.close()
+
+            with PtbTransport() as client, ThreadPoolExecutor(1) as worker:
+                closed = worker.submit(reset_handshake)
+                url = f"https://127.0.0.1:{port}/botTEST"
+                with self.assertRaises(telegram_api.RequestNotSent):
+                    client.upload(url, "sendPhoto", {}, "photo", "a.jpg", b"JPEG")
+                closed.result(5)
+                server.close()
+                with self.assertRaises(telegram_api.RequestNotSent):
+                    client.upload(url, "sendPhoto", {}, "photo", "a.jpg", b"JPEG")
+
     def test_uncertain_topic_return_is_not_sent_again(self):
         for failure in ("502", "disconnect", "429"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
@@ -354,7 +460,7 @@ class PtbTransportTest(unittest.TestCase):
 
     def test_shutdown_drains_both_file_callbacks_before_acknowledging(self):
         for route in ("original", "negative"):
-            for gate in ("preparation", "rate limit", "502", "disconnect"):
+            for gate in ("preparation", "rate limit", "connect", "502", "disconnect"):
                 with self.subTest(route=route, gate=gate):
                     self.check_file_shutdown(route, gate)
 
@@ -400,12 +506,12 @@ class PtbTransportTest(unittest.TestCase):
         original_send = getattr(bot.Bot, handler_name)
 
         def prepare(group, *args):
-            if gate != "rate limit":
+            if gate not in ("rate limit", "connect"):
                 pause()
             return original_send(group, *args)
 
         def backoff(seconds):
-            self.assertEqual(seconds, 9)
+            self.assertEqual(seconds, 9 if gate == "rate limit" else 5)
             pause()
 
         def api(request):
@@ -418,6 +524,8 @@ class PtbTransportTest(unittest.TestCase):
                 uploads.append(request.content)
                 if gate == "rate limit" and len(uploads) == 1:
                     return httpx.Response(429, json={"parameters": {"retry_after": 9}})
+                if gate == "connect" and len(uploads) == 1:
+                    raise httpx.ConnectError("Connection refused")
                 if gate == "502":
                     return httpx.Response(502)
                 if gate == "disconnect":
@@ -455,7 +563,9 @@ class PtbTransportTest(unittest.TestCase):
                     ]
                 )
             self.assertEqual(offset, ["9"])
-            self.assertEqual(len(uploads), 2 if gate == "rate limit" else 1)
+            self.assertEqual(
+                len(uploads), 2 if gate in ("rate limit", "connect") else 1
+            )
             ack.set()
             return response([])
 
@@ -504,7 +614,7 @@ class PtbTransportTest(unittest.TestCase):
             self.assertTrue(ack.is_set())
             self.assertTrue(client.loop.is_closed())
             urllib.assert_not_called()
-            self.assertEqual(sleep.call_count, int(gate == "rate limit"))
+            self.assertEqual(sleep.call_count, int(gate in ("rate limit", "connect")))
 
     def test_shutdown_and_transport_switch_preserve_unhandled_updates(self):
         for start_mode, next_mode in (("ptb", "urllib"), ("urllib", "ptb")):
