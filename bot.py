@@ -68,7 +68,7 @@ from topic_sessions import (
     forum_message_link,
     positive_id,
 )
-from translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+from translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 from workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
     UPSCALER_PLACEHOLDER,
@@ -400,11 +400,86 @@ def prompt_node(workflow, side, sampler=None):
     return node
 
 
+# Comfy CLI removes these comments when it converts a workflow.
+PROMPT_COMMENT = re.compile(r"/\*[\s\S]*?\*/|//.*")
+
+
 def tidy_prompt(text):
     """整理成 "aaa, bbb, ccc"：小寫，換行與全形逗號當成逗號，去掉多餘的空白與逗號。"""
     text = re.sub(r"([(\[])\s+|\s+(?=[)\]])", r"\1", text.lower())
     tags = (" ".join(tag.split()) for tag in re.split(r"[,，、\r\n]", text))
     return ", ".join(tag for tag in tags if tag)
+
+
+def prompt_parts(text):
+    """Split into (term, separator, key) at commas and line breaks outside brackets.
+
+    Terms with brackets or escapes have no key and are always kept. Return an empty
+    list if comments or unmatched brackets make the boundaries uncertain.
+    """
+    if PROMPT_COMMENT.search(text):
+        return []
+    parts, open_brackets = [], []
+    start, plain = 0, True
+    token = r"\\.?|[(\[{)\]}]|\r\n|[,，、\r\n]|\Z"
+    for match in re.finditer(token, text, re.DOTALL):
+        mark = match[0]
+        if mark.startswith("\\"):
+            plain = False
+        elif mark and mark in "([{":
+            open_brackets.append(")]}"["([{".index(mark)])
+            plain = False
+        elif mark and mark in ")]}":
+            if not open_brackets or open_brackets.pop() != mark:
+                return []
+        elif not open_brackets:
+            term = text[start : match.start()]
+            parts.append((term, mark, term.strip().casefold() if plain else None))
+            start, plain = match.end(), True
+    return [] if open_brackets else parts
+
+
+def close_braces(text):
+    """Close open choice groups, which would otherwise absorb the next layer."""
+    depth, mark = 0, ""
+    for mark in re.findall(r"\\.?|[{}]", text, re.DOTALL):
+        if mark == "{":
+            depth += 1
+        elif mark == "}" and depth:
+            depth -= 1
+    if depth and mark == "\\":  # Keep a final backslash from escaping the brace.
+        text += " "
+    return text + "}" * depth
+
+
+def merge_prompts(forced, text):
+    """Put forced layers before the prompt and send each repeated plain term once."""
+    # Comments never reach the model, but they could hide the layers that follow.
+    # A space disables an opening marker that has no end.
+    layers = [
+        PROMPT_COMMENT.sub("", layer).replace("/*", "/ *").strip() for layer in forced
+    ]
+    sent, merged = set(), []
+    for index, layer in enumerate([*layers, text]):
+        parts = prompt_parts(layer)
+        kept = [part for part in parts if not part[2] or part[2] not in sent]
+        if not any(term.strip() for term, _, _ in kept):
+            layer = "" if parts else layer
+        elif len(kept) < len(parts):
+            tail_dropped = kept[-1] is not parts[-1]
+            while tail_dropped and not kept[-1][0].strip():
+                kept.pop()
+            layer = "".join(term + separator for term, separator, _ in kept)
+            if tail_dropped:
+                layer = layer.removesuffix(kept[-1][1])
+            if kept[0] is not parts[0]:
+                layer = layer.lstrip()
+        if index < len(layers):
+            layer = close_braces(layer)
+        if layer.strip():
+            merged.append(layer)
+        sent.update(key for _, _, key in parts if key)
+    return ", ".join(merged)
 
 
 def build_workflow(workflow, text):
@@ -1238,8 +1313,9 @@ def positive_prompts(workflow):
 def apply_group_prompts(
     workflow, default_negative, forced_prompts, *, record_base=(), verified_positive=()
 ):
+    """Record each original prompt in full, then add the forced layers before it."""
     for side in ("positive", "negative"):
-        forced = forced_prompts.get(side)
+        forced = [text for text in forced_prompts[side] if text]
         if side == "positive" and not (
             forced or side in record_base or verified_positive
         ):
@@ -1263,7 +1339,7 @@ def apply_group_prompts(
                         workflow["extra"].setdefault(BASE_PROMPT, {})[node_id] = text
                     if side in record_base:
                         workflow["extra"].setdefault(TUNE_PROMPT, {})[node_id] = text
-                set_widget(node, "text", ", ".join(filter(None, (forced, text))))
+                set_widget(node, "text", merge_prompts(forced, text))
         else:
             prompt_ids = {
                 workflow[key]["inputs"][side][0]
@@ -1290,7 +1366,7 @@ def apply_group_prompts(
                     if verified:
                         metadata[TUNE_PROMPT] = text
                     node["_meta"] = metadata
-                node["inputs"]["text"] = ", ".join(filter(None, (forced, text)))
+                node["inputs"]["text"] = merge_prompts(forced, text)
 
 
 def reroll(graph):
@@ -2551,7 +2627,7 @@ class TunePanels:
         apply_group_prompts(
             workflow,
             values["negative"],
-            self.group.forced_prompts,
+            self.group.forced_layers(),
             record_base=("positive", "negative"),
         )
         return workflow
@@ -2759,9 +2835,98 @@ class TunePanels:
         return False
 
 
+class SharedPrompts:
+    """Forced prompts that the Bot owner applies to every group.
+
+    Only sides the owner has edited are saved. An empty string means cleared.
+    """
+
+    DEFAULTS = {"positive": "", "negative": "NSFW"}
+
+    def __init__(self, path):
+        self.path = path
+        self.language = DEFAULT_LANGUAGE
+        self.forced_prompts = {}
+        try:
+            if path.is_symlink():
+                raise ValueError("Links are not supported")
+            saved = json.loads(path.read_bytes(), object_pairs_hook=self.unique_keys)
+            if (
+                not isinstance(saved, dict)
+                or not saved.keys() <= self.DEFAULTS.keys()
+                or not all(isinstance(text, str) for text in saved.values())
+            ):
+                raise ValueError("Unexpected forced prompts")
+            "".join(saved.values()).encode()  # Reject text that cannot be saved again.
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError):
+            # These prompts can restrict content, so never continue without them.
+            raise SystemExit(
+                f"Could not read the forced prompts for all groups in {path}. "
+                "Restore it as a regular file, or delete it to return to the defaults, "
+                "then restart."
+            ) from None
+        self.forced_prompts = saved
+
+    @staticmethod
+    def unique_keys(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Repeated key")
+        return dict(pairs)
+
+    def tr(self, key, **values):
+        return translate(self.language, key, **values)
+
+    def prompt(self, side):
+        return self.forced_prompts.get(side, self.DEFAULTS[side])
+
+    def forced_title(self):
+        lines = [self.tr("forced_all")]
+        for side, default in self.DEFAULTS.items():
+            saved = self.forced_prompts.get(side)
+            if saved is None:
+                state = self.tr("forced_state_default") + " "
+                state += default or self.tr("none")
+            else:
+                state = self.tr(f"forced_state_{'custom' if saved else 'cleared'}")
+            lines.append(f"{self.tr(f'forced_{side}')}: {state}")
+        return "\n".join(lines)
+
+    def save_forced_prompts(self, prompts):
+        if self.path.is_symlink():
+            raise OSError("The forced prompts file must be a regular file")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=self.path.parent,
+                prefix=".telecomfy-",
+                encoding="utf-8",
+                delete=False,
+            ) as file:
+                temporary = Path(file.name)
+                json.dump(prompts, file, ensure_ascii=False, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.forced_prompts = prompts
+
+
 class Bot:
     def __init__(
-        self, api, chat_id, idle, renderer, command_updates, *, transfers=None
+        self,
+        api,
+        chat_id,
+        idle,
+        renderer,
+        command_updates,
+        *,
+        transfers=None,
+        shared_prompts=None,
     ):
         self.api = api
         self.chat_id = chat_id
@@ -2771,6 +2936,7 @@ class Bot:
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
         self.transfers = transfers
+        self.shared_prompts = shared_prompts
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
@@ -2891,6 +3057,24 @@ class Bot:
             encoding="utf-8",
         )
         temporary.replace(self.rooms_file)
+
+    def forced_title(self):
+        return self.tr("forced_group", chat_id=self.chat_id)
+
+    def save_forced_prompts(self, prompts):
+        self.save_rooms(forced_prompts=prompts)
+        self.forced_prompts = prompts
+
+    def prompt(self, side):
+        return self.forced_prompts.get(side, "")
+
+    def forced_layers(self):
+        """Put the prompts for all groups before this group's own prompts."""
+        sources = [self] if self.shared_prompts is None else [self.shared_prompts, self]
+        return {
+            side: [source.prompt(side) for source in sources]
+            for side in ("positive", "negative")
+        }
 
     def save_start_progress(self, message_id):
         try:
@@ -4526,7 +4710,7 @@ class Bot:
         apply_group_prompts(
             workflow,
             negative,
-            self.forced_prompts,
+            self.forced_layers(),
             record_base=proven,
             verified_positive=verified_positive,
         )
@@ -5089,9 +5273,11 @@ class Bot:
 
 
 class PrivatePromptSettings:
-    def __init__(self, api, groups):
+    def __init__(self, api, groups, shared, is_owner):
         self.api = api
         self.groups = groups
+        self.shared = shared
+        self.is_owner = is_owner
         self.pending = {}
 
     def send(self, user_id, text, reply_markup=None):
@@ -5101,6 +5287,8 @@ class PrivatePromptSettings:
         return telegram_request(self.api, "sendMessage", fields)["result"]
 
     def authorized_group(self, chat_id, user_id):
+        if chat_id == "all":
+            return self.shared if self.is_owner(user_id) else None
         group = self.groups.get(chat_id)
         if group is None or not group.initialized:
             return
@@ -5115,6 +5303,10 @@ class PrivatePromptSettings:
     def show_groups(self, user_id):
         self.pending.pop(user_id, None)
         keyboard = []
+        language = DEFAULT_LANGUAGE
+        if self.is_owner(user_id):
+            language = self.shared.language
+            keyboard.append([button(self.shared.tr("forced_all"), "force:group:all")])
         for chat_id in self.groups:
             group = self.authorized_group(chat_id, user_id)
             if group is None:
@@ -5131,7 +5323,7 @@ class PrivatePromptSettings:
         if keyboard:
             self.send(
                 user_id,
-                translate(DEFAULT_LANGUAGE, "forced_groups"),
+                translate(language, "forced_groups"),
                 {
                     "inline_keyboard": keyboard,
                 },
@@ -5139,12 +5331,16 @@ class PrivatePromptSettings:
         else:
             self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_no_groups"))
 
-    def show_group(self, user_id, group, notice=None):
-        text = group.tr("forced_group", chat_id=group.chat_id)
+    def show_group(self, user_id, chat_id, group, notice=None):
+        text = group.forced_title()
+        if group is not self.shared and any(
+            map(self.shared.prompt, self.shared.DEFAULTS)
+        ):
+            text += f"\n{group.tr('forced_shared_note')}"
         if notice:
             text = f"{group.tr(notice)}\n\n{text}"
         keyboard = [
-            [button(group.tr(f"forced_{side}"), f"force:{side}:{group.chat_id}")]
+            [button(group.tr(f"forced_{side}"), f"force:{side}:{chat_id}")]
             for side in ("positive", "negative")
         ]
         keyboard.append([button(group.tr("back"), "force:groups")])
@@ -5164,29 +5360,32 @@ class PrivatePromptSettings:
             self.show_groups(user_id)
             return
         action, _, chat = data.removeprefix("force:").partition(":")
-        if (
-            action not in ("group", "positive", "negative")
-            or not chat.removeprefix("-").isdecimal()
-        ):
+        if action not in ("group", "positive", "negative"):
+            return
+        if chat == "all":
+            chat_id = chat
+        elif chat.removeprefix("-").isdecimal():
+            chat_id = int(chat)
+        else:
             return
         self.pending.pop(user_id, None)
-        group = self.authorized_group(int(chat), user_id)
+        group = self.authorized_group(chat_id, user_id)
         if group is None:
             self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
             return
         if action == "group":
-            self.show_group(user_id, group)
+            self.show_group(user_id, chat_id, group)
             return
-        text = group.forced_prompts.get(action) or group.tr("none")
+        text = group.prompt(action) or group.tr("none")
         for start in range(0, len(text), 2000):
             self.send(user_id, text[start : start + 2000])
         instructions = group.tr(f"forced_{action}_edit")
         prompt = self.send(
             user_id,
-            f"{group.tr('forced_group', chat_id=group.chat_id)}\n\n{instructions}",
+            f"{group.forced_title()}\n\n{instructions}",
             force_reply(),
         )
-        self.pending[user_id] = group.chat_id, action, prompt["message_id"]
+        self.pending[user_id] = chat_id, action, prompt["message_id"]
 
     def handle_message(self, user_id, message):
         text = message.get("text", "").strip()
@@ -5206,11 +5405,12 @@ class PrivatePromptSettings:
             return
         prompts = {
             **group.forced_prompts,
-            side: "" if text == "-" else tidy_prompt(text),
+            # Remove comments first. Tidying joins lines, which would extend them.
+            side: "" if text == "-" else tidy_prompt(PROMPT_COMMENT.sub("", text)),
         }
         try:
-            group.save_rooms(forced_prompts=prompts)
-        except OSError as error:
+            group.save_forced_prompts(prompts)
+        except (OSError, ValueError) as error:
             logging.warning(
                 "Could not save forced prompts for chat %s (%s)",
                 chat_id,
@@ -5218,9 +5418,8 @@ class PrivatePromptSettings:
             )
             self.send(user_id, group.tr("forced_save_failed"))
             return
-        group.forced_prompts = prompts
         self.pending.pop(user_id, None)
-        self.show_group(user_id, group, "forced_saved")
+        self.show_group(user_id, chat_id, group, "forced_saved")
 
     def handle_update(self, update):
         query = update.get("callback_query")
@@ -5230,8 +5429,11 @@ class PrivatePromptSettings:
         if message.get("message_thread_id") is not None:
             return True
         sender = query if query else message
-        user_id = sender.get("from", {}).get("id")
+        user = sender.get("from", {})
+        user_id = user.get("id")
         if user_id is not None and user_id == message["chat"]["id"]:
+            if self.is_owner(user_id):
+                self.shared.language = user_language(user.get("language_code"))
             if query:
                 self.handle_callback(user_id, query)
             else:
@@ -5403,9 +5605,18 @@ def poll_bot(api, idle, workers, *, ptb):
         else None
     )
     command_updates = SimpleQueue()
+    shared_prompts = SharedPrompts(DIRECTORY / "forced-prompts.local.json")
 
     def create_group(chat_id):
-        return Bot(api, chat_id, idle, renderer, command_updates, transfers=transfers)
+        return Bot(
+            api,
+            chat_id,
+            idle,
+            renderer,
+            command_updates,
+            transfers=transfers,
+            shared_prompts=shared_prompts,
+        )
 
     if ROOMS_FILE.exists():
         chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
@@ -5447,7 +5658,9 @@ def poll_bot(api, idle, workers, *, ptb):
         registration.is_owner,
     )
     workers.enter_context(host_setup.executor)
-    private_prompts = PrivatePromptSettings(api, groups)
+    private_prompts = PrivatePromptSettings(
+        api, groups, shared_prompts, registration.is_owner
+    )
     offset = 0
     online = False
     command_worker = None

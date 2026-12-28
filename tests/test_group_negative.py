@@ -52,6 +52,13 @@ class GroupNegativeTest(unittest.TestCase):
                 bot, "checkpoints", return_value={"test": "group-a.safetensors"}
             )
         )
+        for name in (
+            "SETUP_CHECKPOINT",
+            "SETUP_MISSING_CHECKPOINT",
+            "SETUP_UPSCALER",
+            "HIRES_MODEL",
+        ):
+            stack.enter_context(patch.object(bot, name, None))
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
@@ -227,6 +234,196 @@ class GroupNegativeTest(unittest.TestCase):
                         else:
                             self.assertEqual(replay["10"]["inputs"]["batch_size"], 1)
         self.assertEqual(self.template.read_bytes(), self.template_bytes)
+
+    def test_shared_prompts_come_first_and_never_stack_on_replayed_images(self):
+        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        first, second = self.groups.values()
+        for group in (first, second):
+            group.shared_prompts = shared
+        first.forced_prompts = {"positive": "group pos", "negative": "group neg"}
+        second.forced_prompts = {}
+
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "4": node("CheckpointLoaderSimple", ckpt_name="original.safetensors"),
+            "5": node("CLIPTextEncode", text="old bot, old group, landscape"),
+            "7": node("CLIPTextEncode", text="old bot, old group, stale default"),
+            "6": node(
+                "KSampler",
+                model=["4", 0],
+                positive=["5", 0],
+                negative=["7", 0],
+                latent_image=["10", 0],
+                sampler_name="euler",
+                scheduler="normal",
+                denoise=1,
+                steps=20,
+                cfg=5,
+                seed=7,
+            ),
+            "8": node("VAEDecode", samples=["6", 0], vae=["4", 2]),
+            "10": node("EmptyLatentImage", width=64, height=64, batch_size=1),
+            "11": node("ImageScale", image=["8", 0], width=64, height=64),
+            "12": node("SaveImage", images=["11", 0]),
+        }
+        graph["5"]["_meta"] = {bot.BASE_PROMPT: "landscape"}
+        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale default"}
+
+        def save_image(value):
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("prompt", json.dumps(value))
+            Image.new("RGB", (8, 8)).save(self.root / "layers.png", pnginfo=metadata)
+
+        save_image(graph)
+        baseline = "shared baseline"
+        # Each round replays the image from the round before it.
+        for prompts, group, positive, negative in (
+            (
+                {"positive": "bot pos", "negative": "bot neg"},
+                first,
+                "bot pos, group pos, ",
+                "bot neg, group neg, ",
+            ),
+            (
+                {"positive": "bot new", "negative": ""},
+                first,
+                "bot new, group pos, ",
+                "group neg, ",
+            ),
+            ({"positive": "", "negative": "bot neg"}, second, "", "bot neg, "),
+            ({"negative": ""}, second, "", ""),
+            # A side the owner never set uses its default.
+            ({"positive": "bot pos"}, second, "bot pos, ", "NSFW, "),
+            ({}, first, "group pos, ", "NSFW, group neg, "),
+        ):
+            with self.subTest(prompts=prompts, chat=group.chat_id):
+                queued = [call.args[2] for call in self.jobs.call_args_list]
+                frozen = json.dumps(queued)
+                shared.save_forced_prompts(prompts)
+                self.assertEqual(json.dumps(queued), frozen)
+                self.jobs.reset_mock()
+                self.update(group.chat_id, self.image_topic, text="a cat")
+                self.assertEqual(self.jobs.call_count, 1)
+                workflow = self.jobs.call_args.args[2]
+                hires = bot.hires_node(workflow, bot.HIRES_SAMPLER)
+                self.assertIsNotNone(hires)
+                for sampler in (bot.find_node(workflow, "KSampler"), hires):
+                    for side, text in (
+                        ("positive", f"{positive}a cat"),
+                        ("negative", f"{negative}{baseline}"),
+                    ):
+                        prompt = bot.prompt_node(workflow, side, sampler)
+                        self.assertEqual(bot.get_widget(prompt, "text"), text)
+                with patch.object(bot, "HIRES_MODEL", "upscale.pth"):
+                    for action in ("hires", "again"):
+                        self.jobs.reset_mock()
+                        self.update(
+                            group.chat_id,
+                            self.image_topic,
+                            callback=f"{action}:layers.png",
+                        )
+                        self.assertEqual(self.jobs.call_count, 1)
+                        replay = self.jobs.call_args.args[2]
+                        self.assertEqual(
+                            replay["5"]["inputs"]["text"], f"{positive}landscape"
+                        )
+                        self.assertEqual(
+                            replay["7"]["inputs"]["text"], f"{negative}{baseline}"
+                        )
+                save_image(replay)
+
+    def test_forced_layers_reach_separate_hires_prompts(self):
+        def node(kind, **inputs):
+            return {"class_type": kind, "inputs": inputs}
+
+        graph = {
+            "5": node("CLIPTextEncode", text="cat"),
+            "7": node("CLIPTextEncode", text="old"),
+            "13": node("CLIPTextEncode", text="sharp cat"),
+            "17": node("CLIPTextEncode", text="old hires"),
+            "6": node("KSampler", positive=["5", 0], negative=["7", 0]),
+            "105": node("KSampler", positive=["13", 0], negative=["17", 0]),
+        }
+        canvas = bot.load_workflow(self.template)
+        nodes = {item["id"]: item for item in canvas["nodes"]}
+        for source, copy, link in ((5, 205, 21), (7, 207, 22)):
+            canvas["nodes"].append(
+                {**json.loads(json.dumps(nodes[source])), "id": copy}
+            )
+            next(item for item in canvas["links"] if item[0] == link)[1] = copy
+            text = "sharp cat" if source == 5 else "old hires"
+            bot.set_widget(canvas["nodes"][-1], "text", text)
+        bot.set_widget(nodes[5], "text", "cat")
+        forced = {"positive": ["bot", "group"], "negative": ["NSFW", ""]}
+        for workflow in (graph, canvas):
+            bot.apply_group_prompts(workflow, "blurry", forced)
+        positive = {"5": "bot, group, cat", "13": "bot, group, sharp cat"}
+        for key, text in {
+            **positive,
+            "7": "NSFW, blurry",
+            "17": "NSFW, blurry",
+        }.items():
+            self.assertEqual(graph[key]["inputs"]["text"], text)
+        for sampler, text in (
+            (bot.find_node(canvas, "KSampler"), positive["5"]),
+            (bot.hires_node(canvas, bot.HIRES_SAMPLER), positive["13"]),
+        ):
+            for side, expected in (("positive", text), ("negative", "NSFW, blurry")):
+                prompt = bot.prompt_node(canvas, side, sampler)
+                self.assertEqual(bot.get_widget(prompt, "text"), expected)
+
+    def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
+        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        group = self.groups[-101]
+        group.shared_prompts = shared
+        group.default_negative = "blurry, nsfw, (nsfw:1.2), hat, hat"
+        group.forced_prompts = {"positive": "best, sharp", "negative": "Nsfw, blurry"}
+        shared.save_forced_prompts({"positive": "Best"})
+        typed = "sharp, cat, (best, cat), BEST, cat"
+        self.update(-101, self.image_topic, text=typed)
+        workflow = self.jobs.call_args.args[2]
+        text = {
+            side: bot.get_widget(bot.prompt_node(workflow, side), "text")
+            for side in ("positive", "negative")
+        }
+        self.assertEqual(
+            text,
+            {
+                "positive": "Best, sharp, cat, (best, cat), cat",
+                "negative": "NSFW, blurry, (nsfw:1.2), hat, hat",
+            },
+        )
+        self.assertEqual(shared.forced_prompts, {"positive": "Best"})
+        self.assertEqual(group.forced_prompts["negative"], "Nsfw, blurry")
+
+        # Save the image as ComfyUI does, with the canvas that holds the full prompt.
+        graph = {
+            str(node["id"]): {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": bot.get_widget(node, "text")},
+            }
+            for node in (
+                bot.prompt_node(workflow, "positive"),
+                bot.prompt_node(workflow, "negative"),
+            )
+        }
+        positive, negative = graph
+        graph["90"] = {
+            "class_type": "KSampler",
+            "inputs": {"positive": [positive, 0], "negative": [negative, 0], "seed": 1},
+        }
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(graph))
+        metadata.add_text("workflow", json.dumps(workflow))
+        Image.new("RGB", (8, 8)).save(self.root / "typed.png", pnginfo=metadata)
+        shared.save_forced_prompts({"positive": "", "negative": ""})
+        group.forced_prompts = {}
+        self.update(-101, self.image_topic, callback="again:typed.png")
+        replay = self.jobs.call_args.args[2]
+        self.assertEqual(replay[positive]["inputs"]["text"], typed.lower())
+        self.assertEqual(replay[negative]["inputs"]["text"], group.default_negative)
 
     def test_first_start_and_upgrade_seed_defaults_without_resetting_existing_values(
         self,

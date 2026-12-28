@@ -232,7 +232,10 @@ class OwnerRegistrationTest(unittest.TestCase):
         ):
             group = bot.Bot(API, -100, None, None, None)
             group.initialized = True
-            prompts = bot.PrivatePromptSettings(API, {-100: group})
+            shared = bot.SharedPrompts(self.path.with_name("shared.local.json"))
+            prompts = bot.PrivatePromptSettings(
+                API, {-100: group}, shared, self.registration.is_owner
+            )
             for registered, text in ((False, "NSFWNSFW"), (True, "23456789")):
                 with self.subTest(registered=registered):
                     if registered:
