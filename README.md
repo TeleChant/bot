@@ -82,6 +82,18 @@ On a manual installation, TeleComfy looks for the workspace's `.venv` or `venv`,
 
 Use **Upscale model** in the group settings or `/topic_settings` to choose from models recognized by the running ComfyUI. A topic can inherit its group default. With both set to inherit, the bot uses the workflow or host settings, including `COMFY_UPSCALE_MODEL`. Upscale factor has its own control.
 
+### Image folders
+
+Images are saved in ComfyUI's output folder, with one folder for each topic:
+
+```
+TeleComfy/Group name (1234567890)/Topic name (33)/
+```
+
+The bot finds a folder by the number in parentheses. You can change the name in front of it, but keep the number, or the buttons on its images stop working. A folder keeps its first name when the group or topic is renamed. If the bot has not seen a topic's name yet, the folder is called `Topic (33)`. Tuned images are saved with their source topic. A custom filename prefix in the workflow is used inside the topic's folder. If you change the prefix, these cases are not guaranteed to work: a very long prefix, a prefix that starts with `@`, or one that looks like the folders above. Do not use links as folders.
+
+Images from earlier versions and images that you create in ComfyUI stay where they are.
+
 ### Image to text
 
 On a fresh installation, set `COMFY_SETUP_WITH_TAGGER=1` on the host before starting TeleComfy. Then run `/start` in the forum group and confirm the optional Image-to-Tag installation if prompted.
