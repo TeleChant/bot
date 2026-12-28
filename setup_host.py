@@ -456,7 +456,10 @@ def json_new(path, value):
 
 def install_tagger(root, assets, node, python, cwd, env, flags):
     for asset, target in assets:
-        install_asset(asset, target)
+        # Existing models may be a compatible local build. The loader probe
+        # below verifies them without replacing them with the pinned download.
+        if missing_tagger_asset(target):
+            install_asset(asset, target)
     source = root / "custom_nodes" / NODE_NAME
     entry = node / "__init__.py"
     dependencies = subprocess.run(
@@ -479,8 +482,15 @@ def install_tagger(root, assets, node, python, cwd, env, flags):
         )
     if not entry.exists():
         atomic_new(entry, lambda file: file.write((source / entry.name).read_bytes()))
-    # Verify the installed extension can import and define the WDTagger node.
-    subprocess.run(
+    verify_tagger_installation(entry, source / entry.name, python, cwd, env, flags)
+
+
+def missing_tagger_asset(path):
+    return not path.exists() and not path.is_symlink()
+
+
+def verify_tagger_installation(entry, reference, python, cwd, env, flags):
+    result = subprocess.run(
         [
             str(python),
             "-s",
@@ -488,26 +498,43 @@ def install_tagger(root, assets, node, python, cwd, env, flags):
             """
 import runpy, sys
 sys.path.insert(0, sys.argv.pop(1))
-entry = sys.argv.pop(1)
+entry, reference = sys.argv.pop(1), sys.argv.pop(1)
 import comfy.options
 comfy.options.enable_args_parsing()
 from safetensors import safe_open
+import torch
 extension = runpy.run_path(entry)
-assert extension["WDTagger"].define_schema().node_id == "WDTagger"
-assert extension["load_tags"]()
+if extension["WDTagger"].define_schema().node_id != "WDTagger":
+    raise ValueError("Unexpected WDTagger schema")
+tags = extension["load_tags"]()
+if not tags or any(not name or not category for name, category in tags):
+    raise ValueError("Invalid WDTagger CSV")
+# An older installed copy has the same architecture but no exported factory.
+build_model = extension.get("build_model")
+if build_model is None:
+    build_model = runpy.run_path(reference)["build_model"]
+with torch.device("meta"):
+    expected = {key: tuple(tensor.shape) for key, tensor in build_model(len(tags)).state_dict().items()}
 with safe_open(str(extension["MODEL"]), framework="pt", device="cpu") as model:
-    assert model.keys()
+    actual = {key: tuple(model.get_slice(key).get_shape()) for key in model.keys()}
+if actual != expected:
+    raise ValueError("WDTagger weights do not match the model and CSV")
 """,
             str(workspace_path(cwd)),
             str(entry),
+            str(reference),
             *flags,
         ],
         cwd=cwd,
         env=env,
-        check=True,
         capture_output=True,
         timeout=90,
     )
+    if result.returncode:
+        raise AssetVerificationError(
+            "WDTagger could not load its existing node, model or tag CSV. "
+            "Review the installed files before retrying."
+        )
 
 
 def confirm(lines, yes):
@@ -726,11 +753,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         tagger_files = [
             (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
         ]
-        if (
-            all(target.is_file() for _, target in tagger_files)
-            and (tagger / "__init__.py").is_file()
-        ):
-            tagger_files = []  # Preserve an existing complete installation.
         tag_workflow = tag_workflow or root / TAGGER_WORKFLOW
 
     described_upscalers = sorted(
@@ -778,10 +800,16 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             or "--listen 127.0.0.1 --preview-method auto"
         ) + " --cpu"
     if preview:
-        items = [asset_label(asset) for asset, _ in [*todo, *tagger_files]]
+        items = [asset_label(asset) for asset, _ in todo]
+        tagger_downloads = [
+            asset_label(asset)
+            for asset, target in tagger_files
+            if missing_tagger_asset(target)
+        ]
+        items.extend(tagger_downloads)
         if tagger is not None:
             entry = tagger / "__init__.py"
-            if not (
+            if (
                 entry.is_file()
                 and Path(tag_workflow).is_file()
                 and subprocess.run(
@@ -793,6 +821,12 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 ).returncode
                 == 0
             ):
+                if not tagger_downloads:
+                    reference = root / "custom_nodes" / NODE_NAME / entry.name
+                    verify_tagger_installation(
+                        entry, reference, python, cwd, process_env, flags
+                    )
+            else:
                 items.append("WDTagger node / dependencies (sizes vary)")
         if marker.is_file():
             items.append("TeleComfy installation configuration")

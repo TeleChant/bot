@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from dotenv import dotenv_values
@@ -345,6 +346,109 @@ class HostSetupTest(unittest.TestCase):
             bot.get_widget(bot.hires_node(workflow, 101), "model_name"),
             setup_host.UPSCALER.name,
         )
+
+    def test_tagger_setup_verifies_existing_assets_and_preserves_custom_configuration(
+        self,
+    ):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        checkpoint = self.existing_checkpoint()
+        self.args.tagger = True
+        shutil.copytree(setup_host.ROOT / "custom_nodes", self.project / "custom_nodes")
+        custom_tagger = self.project / "my-tagger.json"
+        custom_tagger.write_text('{"existing": true}')
+        self.config.write_text(
+            f"COMFY_TAG_WORKFLOW={custom_tagger}\n"
+            "TELEGRAM_BOT_TOKEN=synthetic-local-token\n"
+        )
+        data = (b"pinned upstream weights", b"name,category\nexample,0\n")
+        local_weights = b"compatible locally saved weights"
+        assets = tuple(
+            replace(
+                asset, size=len(contents), sha256=hashlib.sha256(contents).hexdigest()
+            )
+            for asset, contents in zip(setup_host.TAGGER_ASSETS, data)
+        )
+        paths = [
+            Path(self.catalog["models"]) / asset.kind / asset.name for asset in assets
+        ]
+        node = self.workspace / "custom_nodes" / setup_host.NODE_NAME / "__init__.py"
+        # Start with the first complete asset present. Windows copies regular
+        # files into the catalog; symbolic-link creation is never needed.
+        paths[0].parent.mkdir(parents=True)
+        paths[0].write_bytes(local_weights)
+
+        def run_probe(command, **options):
+            if any("safe_open" in part for part in command):
+                return CompletedProcess(
+                    command, int(paths[0].read_bytes() != local_weights)
+                )
+            return CompletedProcess(command, 0)
+
+        with (
+            patch.object(
+                setup_host, "inspect_workspace", return_value=self.inspection()
+            ),
+            patch.object(setup_host, "TAGGER_ASSETS", assets),
+            patch.object(
+                setup_host, "urlopen", return_value=io.BytesIO(data[1])
+            ) as download,
+            patch.object(setup_host.subprocess, "run", side_effect=run_probe) as probe,
+            patch.object(setup_host, "os", wraps=os) as windows,
+            patch.object(Path, "symlink_to", side_effect=AssertionError("symlink")),
+            patch.dict(os.environ, clear=True),
+            patch("builtins.print"),
+        ):
+            windows.name = "nt"
+            plan = setup_host.setup(self.args, root=self.project, preview=True)
+            self.assertNotIn(setup_host.asset_label(assets[0]), plan.items)
+            self.assertIn(setup_host.asset_label(assets[1]), plan.items)
+            setup_host.setup(self.args, root=self.project)
+            download.assert_called_once_with(assets[1].url, timeout=60)
+            self.assertEqual(
+                node.read_bytes(),
+                (
+                    self.project / "custom_nodes" / setup_host.NODE_NAME / "__init__.py"
+                ).read_bytes(),
+            )
+            self.assertFalse(node.is_symlink())
+            self.assertEqual(paths[1].read_bytes(), data[1])
+            complete = setup_host.setup(self.args, root=self.project, preview=True)
+            self.assertEqual(complete.items, ())
+            setup_host.setup(self.args, root=self.project)
+            download.assert_called_once()
+            dependency_probes = [
+                call for call in probe.call_args_list if "import timm" in call.args[0]
+            ]
+            self.assertTrue(dependency_probes)
+            self.assertTrue(
+                all(
+                    call.args[0][0] == str(self.inspection()[0])
+                    for call in dependency_probes
+                )
+            )
+            self.assertEqual(
+                dotenv_values(self.config)["COMFY_SETUP_CHECKPOINT"], checkpoint
+            )
+            self.assertEqual(
+                dotenv_values(self.config)["COMFY_TAG_WORKFLOW"], str(custom_tagger)
+            )
+            self.assertEqual(
+                dotenv_values(self.config)["TELEGRAM_BOT_TOKEN"],
+                "synthetic-local-token",
+            )
+            self.assertEqual(custom_tagger.read_text(), '{"existing": true}')
+
+            self.assertEqual(paths[0].read_bytes(), local_weights)
+            paths[0].write_bytes(b"x" * len(local_weights))
+            config = self.config.read_bytes()
+            with self.assertRaises(setup_host.AssetVerificationError):
+                setup_host.setup(self.args, root=self.project, preview=True)
+            with self.assertRaises(setup_host.AssetVerificationError):
+                setup_host.setup(self.args, root=self.project)
+            self.assertEqual(paths[0].read_bytes(), b"x" * len(local_weights))
+            self.assertEqual(self.config.read_bytes(), config)
+            download.assert_called_once()
 
     def test_new_install_platform_choices_are_bounded(self):
         self.assertEqual(setup_host.host_backend("Darwin", "arm64", None), "mac")
