@@ -11,6 +11,7 @@ from PIL import Image, PngImagePlugin
 
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport
 
 
 class GroupNegativeTest(unittest.TestCase):
@@ -62,7 +63,11 @@ class GroupNegativeTest(unittest.TestCase):
         self.requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", self.requests))
+        stack.enter_context(
+            patch.object(
+                telegram_api, "_active_transport", FakeTransport(self.requests)
+            )
+        )
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.groups = {}
         for chat_id, suffix in ((-101, "a"), (-102, "b")):

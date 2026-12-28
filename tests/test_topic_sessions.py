@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport
 import topic_sessions
 
 
@@ -33,7 +34,9 @@ class TemporaryTopicTest(unittest.TestCase):
         self.network = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
-        stack.enter_context(patch.object(telegram_api, "_request_json", self.network))
+        stack.enter_context(
+            patch.object(telegram_api, "_active_transport", FakeTransport(self.network))
+        )
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.messages = {}
         self.events = []

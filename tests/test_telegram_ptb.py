@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import os
 import socket
@@ -12,7 +11,6 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from queue import SimpleQueue
-from urllib.parse import parse_qs
 from unittest.mock import patch
 
 import httpx
@@ -20,30 +18,11 @@ from PIL import Image
 
 import bot
 import telegram_api
+from tests.fake_telegram import form, response, transport
 from telegram_ptb import PtbTransport, ResponseError, TransportError
 from topic_sessions import TopicSession, TopicSessions
 
 API = "https://api.telegram.org/botTEST"
-
-
-def response(result):
-    return httpx.Response(200, json={"ok": True, "result": result})
-
-
-def form(request):
-    return parse_qs(request.content.decode(), keep_blank_values=True)
-
-
-def transport(api_handler, poll_handler=None):
-    if poll_handler is None:
-
-        def poll_handler(request):
-            raise AssertionError("Unexpected request to the polling pool")
-
-    return PtbTransport(
-        api_options={"transport": httpx.MockTransport(api_handler)},
-        poll_options={"transport": httpx.MockTransport(poll_handler)},
-    )
 
 
 class PtbTransportTest(unittest.TestCase):
@@ -121,7 +100,7 @@ class PtbTransportTest(unittest.TestCase):
             return response({"message_id": 4})
 
         with patch("telegram_ptb.PtbTransport", return_value=transport(receive)):
-            with telegram_api.telegram_transport("ptb"):
+            with telegram_api.telegram_transport():
                 for fields in (
                     {},
                     {"message_thread_id": None},
@@ -211,9 +190,8 @@ class PtbTransportTest(unittest.TestCase):
 
                 with (
                     patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-                    telegram_api.telegram_transport("ptb"),
+                    telegram_api.telegram_transport(),
                     patch.object(telegram_api.time, "sleep") as sleep,
-                    patch.object(telegram_api, "urlopen") as urllib,
                 ):
                     args = (
                         API,
@@ -236,7 +214,6 @@ class PtbTransportTest(unittest.TestCase):
                         self.assertTrue(
                             telegram_api.delivery_uncertain(raised.exception)
                         )
-                    urllib.assert_not_called()
 
     def attempt_upload(self, outcomes, method="sendPhoto", kind="photo"):
         """Play one outcome per request and return bodies, delays, and the result."""
@@ -253,7 +230,7 @@ class PtbTransportTest(unittest.TestCase):
 
         with (
             patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-            telegram_api.telegram_transport("ptb"),
+            telegram_api.telegram_transport(),
             patch.object(telegram_api.time, "sleep") as sleep,
         ):
             try:
@@ -344,7 +321,7 @@ class PtbTransportTest(unittest.TestCase):
                     client = PtbTransport(poll_options={"trust_env": False})
                     with (
                         patch("telegram_ptb.PtbTransport", return_value=client),
-                        telegram_api.telegram_transport("ptb"),
+                        telegram_api.telegram_transport(),
                         patch.object(telegram_api.time, "sleep") as sleep,
                         self.assertLogs(level="WARNING") as logs,
                     ):
@@ -440,7 +417,7 @@ class PtbTransportTest(unittest.TestCase):
             )
             with (
                 patch("telegram_ptb.PtbTransport", return_value=client),
-                telegram_api.telegram_transport("ptb"),
+                telegram_api.telegram_transport(),
                 patch.object(telegram_api.time, "sleep"),
                 self.assertLogs(level="WARNING"),
             ):
@@ -476,7 +453,7 @@ class PtbTransportTest(unittest.TestCase):
 
                 with (
                     patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-                    telegram_api.telegram_transport("ptb"),
+                    telegram_api.telegram_transport(),
                     patch("topic_sessions.time.time", return_value=100),
                 ):
                     scope = TopicSessions(
@@ -530,7 +507,7 @@ class PtbTransportTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(
                 os.environ,
-                {"TELEGRAM_BOT_TOKEN": "TEST", "TELECOMFY_TELEGRAM_TRANSPORT": "ptb"},
+                {"TELEGRAM_BOT_TOKEN": "TEST"},
             ),
             patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
             patch.object(bot, "DIRECTORY", Path(tmp)),
@@ -538,13 +515,12 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
             patch("telegram_ptb.PtbTransport", return_value=transport(api, poll)),
-            patch.object(telegram_api, "urlopen") as urllib,
             patch.object(bot.time, "sleep") as sleep,
             self.assertLogs(level="INFO") as logs,
         ):
             bot.main()
-        urllib.assert_not_called()
         sleep.assert_called_once_with(11)
+        self.assertIsNone(telegram_api._active_transport)
         self.assertFalse(any("botTEST" in msg for msg in logs.output))
         self.assertEqual(
             trace,
@@ -702,10 +678,7 @@ class PtbTransportTest(unittest.TestCase):
                 ThreadPoolExecutor(1) as coordinator,
                 patch.dict(
                     os.environ,
-                    {
-                        "TELEGRAM_BOT_TOKEN": "TEST",
-                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
-                    },
+                    {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
                 patch.object(bot, "DIRECTORY", root),
@@ -717,7 +690,6 @@ class PtbTransportTest(unittest.TestCase):
                 patch.object(bot.signal, "signal", register),
                 patch("telegram_ptb.PtbTransport", return_value=client),
                 patch.object(bot.time, "sleep", side_effect=backoff) as sleep,
-                patch.object(telegram_api, "urlopen") as urllib,
                 self.assertLogs(level="INFO"),
             ):
                 checked = coordinator.submit(verify_drain)
@@ -725,16 +697,23 @@ class PtbTransportTest(unittest.TestCase):
                 checked.result(5)
             self.assertTrue(ack.is_set())
             self.assertTrue(client.loop.is_closed())
-            urllib.assert_not_called()
             self.assertEqual(sleep.call_count, int(gate in ("rate limit", "connect")))
 
-    def test_shutdown_and_transport_switch_preserve_unhandled_updates(self):
-        for start_mode, next_mode in (("ptb", "urllib"), ("urllib", "ptb")):
-            for stop_during_poll in (False, True):
-                with self.subTest(start=start_mode, stop_during_poll=stop_during_poll):
-                    self.check_batch_restart(start_mode, next_mode, stop_during_poll)
+    def test_a_restart_preserves_unhandled_updates(self):
+        for stop_during_poll in (False, True):
+            with self.subTest(stop_during_poll=stop_during_poll):
+                self.check_batch_restart(stop_during_poll)
 
-    def check_batch_restart(self, start_mode, next_mode, stop_during_poll):
+    def test_a_removed_transport_setting_is_ignored_and_reported(self):
+        for value in ("urllib", "ptb", "other", ""):
+            with self.subTest(value=value):
+                logs = self.check_batch_restart(
+                    False, {"TELECOMFY_TELEGRAM_TRANSPORT": value}
+                )
+                [line] = [x for x in logs if "TELECOMFY_TELEGRAM_TRANSPORT" in x]
+                self.assertIn("You can delete it", line)
+
+    def check_batch_restart(self, stop_during_poll, old_settings=None):
         pending = [8, 10, 14]
         delivered, polls = [], []
         phase = "before"
@@ -771,19 +750,13 @@ class PtbTransportTest(unittest.TestCase):
                 return [{"update_id": update_id} for update_id in updates]
             return True
 
-        def ptb_network(request):
+        def network(request):
             fields = {
                 key: int(value[0])
                 for key, value in form(request).items()
                 if key in ("offset", "timeout", "limit")
             }
             return response(server(request.url.path, fields))
-
-        def urllib_network(request, **_):
-            fields = json.loads(request.data) if request.data else {}
-            return io.BytesIO(
-                json.dumps({"result": server(request.full_url, fields)}).encode()
-            )
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -792,32 +765,23 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
-            self.assertLogs(level="INFO"),
+            self.assertLogs(level="INFO") as logs,
         ):
-            for phase, mode in (("before", start_mode), ("after", next_mode)):
+            for phase in ("before", "after"):
                 with (
                     patch.dict(
                         os.environ,
                         {
                             "TELEGRAM_BOT_TOKEN": "TEST",
-                            "TELECOMFY_TELEGRAM_TRANSPORT": mode,
+                            **(old_settings or {} if phase == "before" else {}),
                         },
                     ),
                     patch(
                         "telegram_ptb.PtbTransport",
-                        return_value=transport(ptb_network, ptb_network),
-                    ) as ptb,
-                    patch.object(
-                        telegram_api, "urlopen", side_effect=urllib_network
-                    ) as urllib,
+                        return_value=transport(network, network),
+                    ),
                 ):
                     bot.main()
-                if mode == "ptb":
-                    ptb.assert_called_once()
-                    urllib.assert_not_called()
-                else:
-                    ptb.assert_not_called()
-                    self.assertTrue(urllib.called)
 
         self.assertFalse(pending)
         expected_polls = [("before", 0, 25)]
@@ -828,6 +792,7 @@ class PtbTransportTest(unittest.TestCase):
             expected_delivered = [("before", 8), ("before", 10), ("after", 14)]
         self.assertEqual(polls, [*expected_polls, ("after", 0, 25), ("after", 15, 0)])
         self.assertEqual(delivered, expected_delivered)
+        return logs.output
 
     def test_rate_limit_in_group_a_does_not_block_group_b_command_or_button(self):
         chat_a, chat_b, topic = -42, -43, 40
@@ -935,10 +900,7 @@ class PtbTransportTest(unittest.TestCase):
             with (
                 patch.dict(
                     os.environ,
-                    {
-                        "TELEGRAM_BOT_TOKEN": "TEST",
-                        "TELECOMFY_TELEGRAM_TRANSPORT": "ptb",
-                    },
+                    {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
                 patch.object(bot, "DIRECTORY", root),
@@ -953,11 +915,9 @@ class PtbTransportTest(unittest.TestCase):
                 patch(
                     "telegram_ptb.PtbTransport", return_value=transport(bot_api, poll)
                 ),
-                patch.object(telegram_api, "urlopen") as urllib,
                 self.assertLogs(level="INFO"),
             ):
                 bot.main()
-            urllib.assert_not_called()
         self.assertEqual(
             calls,
             [
@@ -990,7 +950,7 @@ class PtbTransportTest(unittest.TestCase):
         updates.put(None)
         with (
             patch("telegram_ptb.PtbTransport", return_value=transport(receive)),
-            telegram_api.telegram_transport("ptb"),
+            telegram_api.telegram_transport(),
             self.assertLogs(level="WARNING"),
         ):
             bot.run_command_updates(API, updates, threading.Event())

@@ -11,8 +11,11 @@ from queue import SimpleQueue
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import httpx
+
 import bot
 import telegram_api
+from tests.fake_telegram import FakeTransport, response, transport
 import telegram_setup
 from setup_host import SetupPlan
 
@@ -52,7 +55,9 @@ class TelegramSetupTest(unittest.TestCase):
             patch.object(
                 bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"
             ),
-            patch.object(telegram_api, "_request_json", self.telegram),
+            patch.object(
+                telegram_api, "_active_transport", FakeTransport(self.telegram)
+            ),
             patch.object(
                 bot.Bot,
                 "open_rooms",
@@ -481,16 +486,16 @@ class TelegramPollingRecoveryTest(unittest.TestCase):
                     nonlocal stop
                     stop = handler
 
-                def urlopen(request, timeout):
-                    method = request.full_url.rsplit("/", 1)[-1]
+                def network(request):
+                    method = request.url.path.rsplit("/", 1)[-1]
+                    if method not in phases:
+                        return response(True)
                     attempts.append(method)
                     if method == failed_phase and attempts.count(method) == 1:
-                        stream = io.BytesIO()
-                        stream.read = lambda *args: self.raise_incomplete_read()
-                        return stream
+                        raise httpx.RemoteProtocolError("partial Telegram response")
                     if method == "getUpdates":
                         stop()
-                    return io.BytesIO(json.dumps({"result": phases[method]}).encode())
+                    return response(phases[method])
 
                 with (
                     patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "isolated-test"}),
@@ -498,8 +503,10 @@ class TelegramPollingRecoveryTest(unittest.TestCase):
                     patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
                     patch.object(bot, "comfy_configured", return_value=False),
                     patch.object(bot.signal, "signal", register_signal),
-                    patch.object(telegram_api, "urlopen", urlopen),
-                    patch.object(bot.threading, "Thread"),
+                    patch(
+                        "telegram_ptb.PtbTransport",
+                        return_value=transport(network, network),
+                    ),
                     patch.object(bot.time, "sleep") as sleep,
                     self.assertLogs(level="INFO"),
                 ):
@@ -507,7 +514,3 @@ class TelegramPollingRecoveryTest(unittest.TestCase):
                 self.assertEqual(attempts.count(failed_phase), 2)
                 self.assertEqual(attempts[-1], "getUpdates")
                 sleep.assert_called_once_with(5)
-
-    @staticmethod
-    def raise_incomplete_read():
-        raise IncompleteRead(b"partial Telegram response")

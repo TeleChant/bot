@@ -65,7 +65,6 @@ class StartupCheckTest(unittest.TestCase):
                 os.environ,
                 {
                     "TELEGRAM_BOT_TOKEN": "local-fake",
-                    "TELECOMFY_TELEGRAM_TRANSPORT": "urllib",
                 },
             ),
             self.assertLogs(level="INFO") as logs,
@@ -189,7 +188,6 @@ class StartupCheckTest(unittest.TestCase):
                         os.environ,
                         {
                             "TELEGRAM_BOT_TOKEN": "local-fake",
-                            "TELECOMFY_TELEGRAM_TRANSPORT": "urllib",
                         },
                     ),
                     self.assertLogs(level="INFO") as logs,
