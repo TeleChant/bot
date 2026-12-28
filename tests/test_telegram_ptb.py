@@ -4,6 +4,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,7 +12,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from queue import SimpleQueue
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
@@ -505,12 +506,138 @@ class PtbTransportTest(unittest.TestCase):
                     self.assertIs(client.api, pool)
                 self.assertEqual(len(requests), 1)
 
-    def test_a_socks_proxy_from_the_environment_is_supported(self):
-        with (
-            patch.dict(os.environ, {"ALL_PROXY": "socks5://127.0.0.1:9"}),
-            PtbTransport() as client,
-        ):
-            self.assertTrue(client.accepting)
+    @contextmanager
+    def socks_proxy(self):
+        """Offer a SOCKS proxy in the environment. Its mode decides how it behaves."""
+        mode, seen = ["works"], []
+
+        def proxy(connection):
+            seen.append(connection.recv(100)[:1])
+            if mode[0] == "closes":
+                return
+            if mode[0] == "partial":
+                connection.sendall(b"\x05")
+                return
+            if mode[0] == "silent":
+                connection.recv(1)
+                return
+            connection.sendall(b"\x05\x00")
+            connection.recv(300)
+            if mode[0] == "refuses":
+                connection.sendall(b"\x05\x05\x00\x01" + bytes(6))
+                return
+            if mode[0] == "silent later":
+                connection.recv(1)
+                return
+            connection.sendall(b"\x05\x00\x00\x01" + bytes(6))
+            with connection.makefile("rb") as stream:
+                seen.append(stream.readline().split(b"/")[2].split()[0])
+                length = 0
+                while (line := stream.readline().strip()) != b"":
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                stream.read(length)
+            if mode[0] == "loses the answer":
+                return
+            if mode[0] == "slow":
+                time.sleep(0.6)
+            connection.sendall(
+                b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                b'Content-Length: 26\r\n\r\n{"ok": true, "result": 11}'
+            )
+
+        clean = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+        with self.tcp_server(proxy) as port:
+            clean["ALL_PROXY"] = f"socks5://127.0.0.1:{port}"
+            with (
+                patch.dict(os.environ, clean, clear=True),
+                patch("telegram_ptb.CONNECT_TIMEOUT", 0.3),
+            ):
+                yield mode, seen
+
+    def test_polling_and_messages_recover_after_failed_socks_handshakes(self):
+        url = "http://telegram.test/botTEST"
+        for failure in ("closes", "partial", "refuses", "silent", "silent later"):
+            for method in ("getUpdates", "sendMessage"):
+                with (
+                    self.subTest(failure=failure, method=method),
+                    self.socks_proxy() as (mode, seen),
+                    PtbTransport() as client,
+                ):
+                    mode[0] = failure
+                    for _ in range(2):
+                        with self.assertRaises(telegram_api.RequestNotSent):
+                            client.request(url, method, {}, 5)
+                    self.assertEqual(seen, [b"\x05"] * 2)
+                    mode[0] = "works"
+                    result = client.request(url, method, {}, 5)
+                    self.assertEqual(result["result"], 11)
+                    self.assertEqual(seen[2:], [b"\x05", method.encode()])
+
+    def test_shutdown_does_not_wait_for_a_silent_socks_proxy(self):
+        with self.socks_proxy() as (mode, seen), ThreadPoolExecutor(1) as worker:
+            mode[0] = "silent"
+            with PtbTransport() as client:
+                future = worker.submit(client.request, API, "getUpdates", {}, 35)
+                while not seen:
+                    time.sleep(0.01)
+                start = time.monotonic()
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertIsInstance(future.exception(5), telegram_api.RequestNotSent)
+
+    def test_requests_that_reached_telegram_through_socks_are_not_repeated(self):
+        with self.socks_proxy() as (mode, seen), PtbTransport() as client:
+            url, pool = "http://telegram.test/botTEST", client.api
+            mode[0] = "loses the answer"
+            with self.assertRaises(TransportError):
+                client.request(url, "sendMessage", {}, 5)
+            # The limit is only for the handshake, not for a slow answer.
+            mode[0] = "slow"
+            result = client.request(url, "sendDocument", {}, 5)
+            self.assertEqual(result["result"], 11)
+            self.assertIs(client.api, pool)
+        self.assertEqual(seen, [b"\x05", b"sendMessage", b"\x05", b"sendDocument"])
+
+    def test_a_failed_renewal_keeps_the_first_error_and_leaves_nothing_open(self):
+        def refuse(request):
+            raise httpx.ConnectError("no route")
+
+        with transport(refuse) as client:
+            pool, new_client, created = client.api, client.new_client, []
+
+            def record(size, options):
+                created.append(new_client(size, options))
+                return created[-1]
+
+            client.new_client = record
+            with (
+                patch.object(
+                    type(pool), "initialize", AsyncMock(side_effect=RuntimeError)
+                ),
+                self.assertRaisesRegex(telegram_api.RequestNotSent, "ConnectError"),
+                self.assertLogs(level="WARNING"),
+            ):
+                client.request(API, "sendMessage", {}, 3)
+            self.assertIs(client.api, pool)
+            self.assertTrue(created[0]._client.is_closed)
+
+    def test_slow_requests_do_not_hold_up_another_message(self):
+        entered, release = threading.Semaphore(0), asyncio.Event()
+
+        async def answer(request):
+            if request.url.path.endswith("/slow"):
+                entered.release()
+                await release.wait()
+            else:
+                release.set()
+            return response(11)
+
+        with transport(answer) as client, ThreadPoolExecutor(8) as worker:
+            slow = [worker.submit(client.request, API, "slow", {}, 5) for _ in range(8)]
+            for _ in slow:
+                self.assertTrue(entered.acquire(timeout=5))
+            self.assertEqual(client.request(API, "sendMessage", {}, 5)["result"], 11)
+            self.assertTrue(all(item.result(5) for item in slow))
 
     def test_uncertain_topic_return_is_not_sent_again(self):
         for failure in ("502", "disconnect", "429"):
