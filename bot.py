@@ -36,6 +36,7 @@ from comfy_launch import (
     PROFILE_LABELS,
     LaunchError,
     host_profiles,
+    interpreter,
     launch_environment,
     load_profile,
     parse_launch_args,
@@ -223,12 +224,7 @@ TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
 
 
 def comfy_configured():
-    return (
-        COMFY_CLI
-        and (COMFY_DIR / "main.py").is_file()
-        and WORKFLOW.is_file()
-        and (TAG_WORKFLOW is None or TAG_WORKFLOW.is_file())
-    )
+    return COMFY_CLI and (COMFY_DIR / "main.py").is_file() and WORKFLOW.is_file()
 
 
 def apply_setup_config(values, idle):
@@ -458,6 +454,8 @@ class ComfyError(RuntimeError):
 
 def comfy(*args, timeout=120, progress=None, environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
+    if not COMFY_CLI:
+        raise ComfyError("cli_failed")
     last = ""
     env = (
         launch_environment(os.environ, environment)
@@ -826,6 +824,211 @@ def tagger_readiness():
     except (HTTPException, OSError, AttributeError, TypeError, ValueError):
         return "filter_tagger_unavailable"
     return None
+
+
+def startup_node_types(workflow, catalog):
+    # Use the locked CLI converter so native subgraphs, virtual widgets and
+    # bypassed nodes are treated the same way as a real submission.
+    from comfy_cli.workflow_to_api import WorkflowConversionError, convert_ui_to_api
+
+    try:
+        graph = convert_ui_to_api(workflow, catalog, report_widget_disagreements=False)
+    except WorkflowConversionError as error:
+        raise ValueError("Workflow conversion failed") from error
+    return {node["class_type"] for node in graph.values()}
+
+
+def startup_model_catalog(catalog, node, field):
+    try:
+        entry = catalog[node]["input"]["required"][field]
+        choices = entry[0] if isinstance(entry[0], list) else entry[1]["options"]
+        if isinstance(choices, list) and all(isinstance(name, str) for name in choices):
+            return set(choices)
+    except (KeyError, IndexError, TypeError):
+        pass
+    return None
+
+
+def startup_issues():
+    required, optional = [], []
+    installed = (COMFY_DIR / "main.py").is_file()
+    if not COMFY_CLI:
+        required.append(
+            "comfy-cli executable missing. Run uv sync --locked in TeleComfy and start from that environment."
+        )
+    if not installed:
+        required.append(
+            "ComfyUI workspace missing. Set COMFYUI_DIR to its workspace, or run the authorized group /start setup."
+        )
+    else:
+        try:
+            interpreter(COMFY_DIR, platform.system(), os.environ)
+        except LaunchError:
+            required.append(
+                "ComfyUI Python is unavailable. Restore its .venv or Windows Portable Python."
+            )
+
+    workflow = None
+    try:
+        workflow = load_workflow()
+        if not isinstance(workflow["nodes"], list) or not isinstance(
+            workflow["links"], list
+        ):
+            raise TypeError("Expected a canvas workflow")
+    except (OSError, KeyError, TypeError, ValueError):
+        workflow = None
+        required.append(
+            "Generation workflow is missing or unreadable. Set COMFY_WORKFLOW to a valid ComfyUI canvas JSON, or use /start to prepare the default."
+        )
+
+    catalog = None
+    if installed and (workflow is not None or TAG_WORKFLOW is not None):
+        try:
+            info = request_json(
+                f"http://{COMFY_HOST}:{COMFY_PORT}/object_info", timeout=2
+            )
+            if isinstance(info, dict) and info:
+                catalog = info
+        except (HTTPException, OSError, ValueError):
+            pass
+
+    if workflow is None and not any(
+        path.is_file() and path.suffix.lower() in (".safetensors", ".ckpt")
+        for path in CHECKPOINTS.rglob("*")
+    ):
+        required.append(
+            "No checkpoint found in the default folder. Check any extra model folders or use /start to prepare the default model."
+        )
+    if workflow is not None:
+        try:
+            checkpoint = get_widget(
+                find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name"
+            )
+            if not isinstance(checkpoint, str) or not checkpoint:
+                raise ValueError("Expected a checkpoint name")
+        except (KeyError, IndexError, StopIteration, TypeError, ValueError):
+            required.append(
+                "Generation workflow has no usable checkpoint selection. Set the model in its CheckpointLoaderSimple node."
+            )
+        else:
+            if SETUP_CHECKPOINT and checkpoint in (
+                CHECKPOINT_PLACEHOLDER,
+                SETUP_MISSING_CHECKPOINT,
+            ):
+                checkpoint = SETUP_CHECKPOINT
+            known = startup_model_catalog(
+                catalog, "CheckpointLoaderSimple", "ckpt_name"
+            )
+            if checkpoint == CHECKPOINT_PLACEHOLDER or (
+                known is not None and checkpoint not in known
+            ):
+                required.append(
+                    f"Generation checkpoint {checkpoint!r} is unavailable. Install it in a configured ComfyUI checkpoint folder or select an installed model."
+                )
+            elif known is None and not (CHECKPOINTS / checkpoint).is_file():
+                required.append(
+                    f"Generation checkpoint {checkpoint!r} could not be verified. Check the configured checkpoint folders, including extra_model_paths.yaml, then start ComfyUI to verify."
+                )
+
+        try:
+            loaders = upscale_names(workflow)
+            upscalers = (
+                {HIRES_MODEL}
+                if HIRES_MODEL
+                else {
+                    SETUP_UPSCALER if name == UPSCALER_PLACEHOLDER else name
+                    for name in loaders
+                }
+            )
+            upscalers.discard(None)
+            if not upscalers and SETUP_UPSCALER:
+                upscalers.add(SETUP_UPSCALER)
+            known_upscalers = startup_model_catalog(
+                catalog, "UpscaleModelLoader", "model_name"
+            )
+            if not upscalers:
+                optional.append(
+                    "No hires upscaler selected. Set COMFY_UPSCALE_MODEL or install one with setup_host.py --upscale."
+                )
+            elif known_upscalers is not None and upscalers - known_upscalers:
+                names = ", ".join(
+                    repr(name) for name in sorted(upscalers - known_upscalers)
+                )
+                optional.append(
+                    f"Hires models unavailable: {names}. Select an installed upscaler or run setup_host.py --upscale."
+                )
+        except (KeyError, IndexError, TypeError, ValueError):
+            optional.append(
+                "Hires model wiring could not be read. Check the custom workflow's upscale branch."
+            )
+
+        if catalog is None:
+            required.append(
+                "Workflow node registration could not be checked while the API is unavailable. Open ComfyUI and check the workflow's nodes."
+            )
+        else:
+            plain = deepcopy(workflow)
+            try:
+                omit_example_hires(plain)
+            except (KeyError, IndexError, TypeError, ValueError):
+                plain = workflow
+            try:
+                regular = startup_node_types(plain, catalog)
+                hires = startup_node_types(workflow, catalog) - regular
+                for issue_list, missing, label in (
+                    (required, regular - catalog.keys(), "Generation"),
+                    (optional, hires - catalog.keys(), "Hires"),
+                ):
+                    if missing:
+                        names = ", ".join(repr(name) for name in sorted(missing))
+                        issue_list.append(
+                            f"{label} nodes are missing: {names}. Install and enable their ComfyUI nodes, or edit the workflow."
+                        )
+            except (
+                ImportError,
+                AttributeError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+            ):
+                required.append(
+                    "Workflow node registration could not be checked. Verify the canvas in ComfyUI and check the comfy-cli installation."
+                )
+
+    if not tag_workflow_configured():
+        optional.append(
+            "WDTagger workflow is missing or invalid. Run setup_host.py --tagger or correct COMFY_TAG_WORKFLOW."
+        )
+    elif catalog is None:
+        optional.append(
+            "WDTagger registration could not be checked. Start ComfyUI after installing the tagger."
+        )
+    else:
+        try:
+            node_types = startup_node_types(load_workflow(TAG_WORKFLOW), catalog)
+            missing = (node_types | {"WDTagger", "PreviewAny"}) - catalog.keys()
+            if missing:
+                names = ", ".join(repr(name) for name in sorted(missing))
+                optional.append(
+                    f"WDTagger nodes are missing: {names}. Run setup_host.py --tagger and check custom-node settings."
+                )
+        except (
+            OSError,
+            ImportError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ):
+            optional.append(
+                "WDTagger workflow nodes could not be checked. Verify the tagger workflow in ComfyUI."
+            )
+    return [
+        *(f"Required: {issue}" for issue in required),
+        *(f"Optional: {issue}" for issue in optional),
+    ]
 
 
 class TaggerProbeProgress:
@@ -5039,8 +5242,11 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    if not COMFY_CLI:
-        raise SystemExit("Install comfy-cli in the active Python environment.")
+    if issues := startup_issues():
+        logging.warning(
+            "ComfyUI startup checks (Telegram onboarding remains available):\n%s",
+            "\n".join(issues),
+        )
     try:
         token = os.environ["TELEGRAM_BOT_TOKEN"]
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
