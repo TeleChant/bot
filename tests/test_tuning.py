@@ -490,7 +490,7 @@ class TuningTest(unittest.TestCase):
                     patch.object(bot, "tag_image", side_effect=responses) as tag,
                     patch.object(bot, "send_photo") as upload,
                 ):
-                    upload.side_effect = lambda *args: self.assertEqual(
+                    upload.side_effect = lambda *args, **kwargs: self.assertEqual(
                         tag.call_count, 2
                     )
                     job(reply, workflow, progress)

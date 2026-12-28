@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -787,6 +787,57 @@ def render(workflow, progress):
 
 def get_threshold():
     return get_widget(find_node(load_workflow(TAG_WORKFLOW), "WDTagger"), "threshold")
+
+
+def tag_workflow_configured():
+    if TAG_WORKFLOW is None:
+        return False
+    try:
+        threshold = get_threshold()
+    except (OSError, KeyError, IndexError, StopIteration, TypeError, ValueError):
+        return False
+    return type(threshold) in (int, float) and 0.05 <= threshold <= 1
+
+
+def tagger_readiness():
+    """Check the workflow and the registered nodes without starting ComfyUI."""
+    if not tag_workflow_configured():
+        return "filter_requires_tagger"
+    try:
+        for name in ("WDTagger", "PreviewAny"):
+            if not request_json(
+                f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/{name}", timeout=2
+            ).get(name):
+                return "filter_tagger_unavailable"
+    except (HTTPException, OSError, AttributeError, TypeError, ValueError):
+        return "filter_tagger_unavailable"
+    return None
+
+
+class TaggerProbeProgress:
+    prompt_id = None
+    process = None
+
+    @staticmethod
+    def tr(key):
+        return key
+
+    def check(self):
+        pass
+
+    def show(self, text):
+        pass
+
+    def on_event(self, event):
+        if event.get("type") == "queued":
+            self.prompt_id = event["prompt_id"]
+
+
+def verify_tagger(threshold):
+    sample = io.BytesIO()
+    Image.new("RGB", (32, 32), "white").save(sample, format="PNG")
+    # A successful, well-formed empty result also proves the node ran.
+    describe(sample.getvalue(), threshold, TaggerProbeProgress())
 
 
 def describe(data, threshold, progress):
@@ -1703,6 +1754,15 @@ class FilterInput:
     revision: int
 
 
+@dataclass(frozen=True)
+class FilterProbe:
+    owner: int
+    panel: int
+    revision: int
+    workflow: Path
+    future: Future[None]
+
+
 @dataclass
 class TopicInput:
     source: int
@@ -2528,6 +2588,8 @@ class Bot:
         self.topic_settings = saved.get("topic_settings") or {}
         self.topic_inputs = {}
         self.filter_inputs = {}
+        self.filter_probe = None
+        self.verified_filter_workflow = None
         self.topic_panels = {}
         self.bot_id = None
         self.topic_sessions = TopicSessions(
@@ -2646,7 +2708,7 @@ class Bot:
             (NEGATIVE, self.show_negative),
             (TAGGER, self.show_threshold),
         ):
-            if name == TAGGER and TAG_WORKFLOW is None:
+            if name == TAGGER and not tag_workflow_configured():
                 continue
             if name in self.rooms:
                 if name == STATUS and not self.rooms[STATUS].get("panel"):
@@ -3012,25 +3074,65 @@ class Bot:
             )
         return text, keyboard
 
+    def filter_output_enabled(self):
+        # Settings from the combined toggle still enable both checks.
+        return self.generation_settings.get(
+            "content_filter_output_enabled",
+            self.generation_settings.get("content_filter_enabled", False),
+        )
+
     def filter_view(self, note=None):
         scope = f"filter:{self.chat_id:x}:"
         enabled = self.generation_settings.get("content_filter_enabled") is True
+        output_enabled = self.filter_output_enabled() is True
         terms = self.generation_settings.get("content_filter_terms") or []
         preview = "\n".join(term for term in terms if isinstance(term, str))
         if len(preview) > 1400:
             preview = preview[:1400] + "…"
         mode = self.tr("on" if enabled else "off")
-        text = self.tr("filter_status", mode=mode) + "\n" + self.tr("filter_help")
+        output_mode = self.tr("on" if output_enabled else "off")
+        if self.filter_probe is not None:
+            status = "filter_probe_running"
+        else:
+            status = tagger_readiness()
+            if status is None:
+                status = (
+                    "filter_probe_ready"
+                    if self.verified_filter_workflow == TAG_WORKFLOW
+                    else "filter_probe_available"
+                )
+        text = "\n".join(
+            (
+                self.tr("filter_status", mode=mode),
+                self.tr("filter_output_status", mode=output_mode),
+                self.tr(status),
+                self.tr("filter_help"),
+            )
+        )
         text += "\n\n" + (preview or self.tr("none"))
-        if note:
+        if note and note != status:
             text = self.tr(note) + "\n\n" + text
-        return text, [
+        keyboard = [
             [
                 button(
                     self.tr("filter_turn_off" if enabled else "filter_turn_on"),
                     scope + ("off" if enabled else "on"),
                 )
-            ],
+            ]
+        ]
+        if output_enabled or self.filter_probe is not None:
+            label = (
+                "filter_probe_cancel"
+                if self.filter_probe is not None
+                else "filter_output_turn_off"
+            )
+            keyboard.append([button(self.tr(label), scope + "image-off")])
+        elif status in ("filter_probe_ready", "filter_probe_available"):
+            keyboard.append(
+                [button(self.tr("filter_output_turn_on"), scope + "image-on")]
+            )
+        return text, [
+            *keyboard,
             [button(self.tr("filter_edit"), scope + "edit")],
             [button(self.tr("back"), "menu:main")],
         ]
@@ -3071,16 +3173,87 @@ class Bot:
             )
             return
         note = None
-        if action == "on" and not self.generation_settings.get("content_filter_terms"):
+        if action in ("on", "image-on") and not self.generation_settings.get(
+            "content_filter_terms"
+        ):
             note = "filter_empty"
-        elif action == "on" and (TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file()):
-            note = "filter_requires_tagger"
         elif action in ("on", "off"):
-            if not self.save_generation_settings(content_filter_enabled=action == "on"):
+            if not self.save_generation_settings(
+                content_filter_enabled=action == "on",
+                content_filter_output_enabled=self.filter_output_enabled(),
+            ):
                 note = "settings_save_failed"
-        elif action != "menu":
+        elif (
+            action == "image-on"
+            and self.filter_probe is None
+            and not self.filter_output_enabled()
+        ):
+            note = tagger_readiness()
+            if note is None:
+                try:
+                    threshold = self.tagging_threshold()
+                except (
+                    OSError,
+                    KeyError,
+                    IndexError,
+                    StopIteration,
+                    TypeError,
+                    ValueError,
+                ):
+                    note = "filter_requires_tagger"
+                else:
+                    if (
+                        type(threshold) not in (int, float)
+                        or not 0.05 <= threshold <= 1
+                    ):
+                        note = "filter_requires_tagger"
+                    else:
+                        future = self.renderer.submit(verify_tagger, threshold)
+                        self.idle.jobs.append(future)
+                        self.filter_probe = FilterProbe(
+                            user_id,
+                            message["message_id"],
+                            self.generation_settings.get("content_filter_revision", 0),
+                            TAG_WORKFLOW,
+                            future,
+                        )
+        elif action == "image-off":
+            if self.filter_probe is not None:
+                self.filter_probe.future.cancel()
+                self.filter_probe = None
+            if not self.save_generation_settings(content_filter_output_enabled=False):
+                note = "settings_save_failed"
+        elif action not in ("menu", "image-on"):
             return
         self.edit(message["message_id"], *self.filter_view(note))
+
+    def tick_filter_probe(self):
+        probe = self.filter_probe
+        if probe is None or not probe.future.done():
+            return
+        self.filter_probe = None
+        try:
+            probe.future.result()
+        except Exception as error:
+            self.verified_filter_workflow = None
+            logging.warning("Output tagger check failed (%s)", type(error).__name__)
+            note = "filter_probe_failed"
+        else:
+            if (
+                probe.workflow != TAG_WORKFLOW
+                or probe.revision
+                != self.generation_settings.get("content_filter_revision", 0)
+                or not self.is_admin(probe.owner)
+            ):
+                note = "filter_probe_stale"
+            else:
+                self.verified_filter_workflow = probe.workflow
+                note = (
+                    None
+                    if self.save_generation_settings(content_filter_output_enabled=True)
+                    else "settings_save_failed"
+                )
+        self.edit(probe.panel, *self.filter_view(note))
 
     def handle_filter_input(self, message, text, reply):
         original = message.get("reply_to_message") or {}
@@ -3112,7 +3285,9 @@ class Bot:
             return True
         terms = parse_terms(text)
         if not terms and (
-            text != "-" or self.generation_settings.get("content_filter_enabled")
+            text != "-"
+            or self.generation_settings.get("content_filter_enabled")
+            or self.filter_output_enabled()
         ):
             self.tuning.send(reply, "filter_empty")
             return True
@@ -4030,14 +4205,14 @@ class Bot:
     # 其他房間：生圖
 
     def prepare_render(self, workflow):
-        enabled = self.generation_settings.get("content_filter_enabled", False)
-        if enabled is False:
+        prompt_enabled = self.generation_settings.get("content_filter_enabled", False)
+        output_enabled = self.filter_output_enabled()
+        if prompt_enabled is False and output_enabled is False:
             return self.render_and_reply
         terms = self.generation_settings.get("content_filter_terms")
         if (
-            enabled is not True
-            or TAG_WORKFLOW is None
-            or not TAG_WORKFLOW.is_file()
+            type(prompt_enabled) is not bool
+            or type(output_enabled) is not bool
             or not isinstance(terms, list)
             or not terms
             or not all(
@@ -4046,22 +4221,29 @@ class Bot:
             )
         ):
             raise ComfyError("filter_unavailable")
+        threshold = None
         try:
-            threshold = self.tagging_threshold()
             prompts, outputs = positive_prompts(workflow)
+            if output_enabled:
+                if TAG_WORKFLOW is None or not TAG_WORKFLOW.is_file():
+                    raise ComfyError("filter_unavailable")
+                threshold = self.tagging_threshold()
+                if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
+                    raise ComfyError("filter_unavailable")
         except (OSError, KeyError, IndexError, StopIteration, TypeError, ValueError):
             raise ComfyError("filter_unavailable") from None
-        if (
-            type(threshold) not in (int, float)
-            or not 0.05 <= threshold <= 1
-            or not prompts
-            or not all(isinstance(prompt, str) for prompt in prompts)
+        if prompt_enabled and (
+            not prompts or not all(isinstance(prompt, str) for prompt in prompts)
         ):
             raise ComfyError("filter_unavailable")
         policy = ContentFilter.from_terms(terms, threshold, outputs)
-        if any(policy.matches(prompt) for prompt in prompts):
+        if prompt_enabled and any(policy.matches(prompt) for prompt in prompts):
             raise ComfyError("filter_prompt_blocked")
-        return partial(self.render_and_reply, content_filter=policy)
+        return (
+            partial(self.render_and_reply, content_filter=policy)
+            if output_enabled
+            else self.render_and_reply
+        )
 
     def queue_render(
         self,
@@ -4377,7 +4559,7 @@ class Bot:
             and not command
             and (
                 room == NEGATIVE
-                or (room == TAGGER and TAG_WORKFLOW is not None)
+                or (room == TAGGER and tag_workflow_configured())
                 or (
                     room == SETTINGS
                     and self.asking is not None
@@ -4396,7 +4578,7 @@ class Bot:
             if self.handle_topic_input(message, text, reply):
                 return
             if image:
-                if TAG_WORKFLOW is None:
+                if not tag_workflow_configured():
                     request_json(
                         f"{self.api}/sendMessage",
                         {**reply, "text": self.tr("tagger_disabled")},
@@ -4416,8 +4598,8 @@ class Bot:
                 fields = {"text": self.tr("help")}
                 if command == "/start" or (
                     command == "/settings"
-                    and TAG_WORKFLOW is not None
                     and TAGGER not in self.rooms
+                    and tag_workflow_configured()
                 ):
                     try:
                         self.open_rooms()
@@ -4460,7 +4642,7 @@ class Bot:
                 self.handle_settings(text, user_id)
             elif room == NEGATIVE:
                 self.handle_negative(text)
-            elif room == TAGGER and TAG_WORKFLOW is not None:
+            elif room == TAGGER and tag_workflow_configured():
                 self.handle_threshold(text)
             elif room == STATUS:
                 self.show_status()
@@ -4551,7 +4733,9 @@ class Bot:
             self.ask(value, query["from"]["id"])
         elif action == "negative":
             self.show_negative()
-        elif action == "threshold" and TAG_WORKFLOW is not None and value in THRESHOLDS:
+        elif (
+            action == "threshold" and value in THRESHOLDS and tag_workflow_configured()
+        ):
             saved = self.save_generation_settings(tag_threshold=float(value))
             self.edit(
                 message["message_id"],
@@ -4997,8 +5181,9 @@ def main():
                 for group in groups.values():
                     group.tuning.pump()
                     try:
+                        group.tick_filter_probe()
                         group.refresh_status()
-                    except OSError as error:
+                    except (OSError, HTTPException, ValueError) as error:
                         logging.warning(
                             "Could not refresh group status (%s)", type(error).__name__
                         )
@@ -5024,7 +5209,9 @@ def main():
             poll_timeout = min(
                 (
                     min(
-                        group.tuning.poll_timeout(), group.topic_sessions.poll_timeout()
+                        group.tuning.poll_timeout(),
+                        group.topic_sessions.poll_timeout(),
+                        2 if group.filter_probe is not None else 25,
                     )
                     for group in groups.values()
                 ),

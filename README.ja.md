@@ -62,27 +62,25 @@ TeleComfy は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0
 
 ### 画像からテキスト
 
-[画像からテキストに変換するワークフロー](examples/image-to-text.json)は同梱の WDTagger ノードを使います。ComfyUI の Python 環境を有効にして、TeleComfy のディレクトリで実行してください。
+新規セットアップでは、起動前にホストで `COMFY_SETUP_WITH_TAGGER=1` を設定し、フォーラムグループで `/start` を送信して画像タグ付けの追加インストールを確認します。
+
+既存の環境に追加する場合は、TeleComfy のチェックアウトで実行します。
 
 ```sh
-COMFYUI_DIR=/path/to/ComfyUI
-uv pip install --python "$(command -v python)" -r custom_nodes/telecomfy_wd_tagger/requirements.txt
-ln -s "$PWD/custom_nodes/telecomfy_wd_tagger" "$COMFYUI_DIR/custom_nodes/telecomfy_wd_tagger"
-mkdir -p "$COMFYUI_DIR/models/wd_tagger"
-cp examples/image-to-text.json tagger.local.json
+uv run --locked --no-dev setup_host.py --tagger
 ```
 
-[SmilingWolf の WD EVA02-Large Tagger v3](https://huggingface.co/SmilingWolf/wd-eva02-large-tagger-v3/tree/main)（Apache 2.0）から `model.safetensors` と `selected_tags.csv` をダウンロードし、`ComfyUI/models/wd_tagger/` にそれぞれ `wd-eva02-large-tagger-v3.safetensors` と `wd-eva02-large-tagger-v3.csv` として保存します。
+`.env` の `COMFYUI_DIR` が使用されます。未設定なら `--workspace /path/to/ComfyUI` を指定します。完了後に TeleComfy を再起動して設定を再読み込みします。ComfyUI が起動中だった場合は、追加したノードを登録するため ComfyUI も再起動します。ホストが準備済みで初期化済みのグループで `/start` を送信しても、追加インストールは実行されません。準備後、既存グループでは `/settings` で `wd tagger` トピックを作成できます。
 
-ComfyUI を再起動してノードを読み込み、ワークフローを開いて画像を選びます。Telegram で使う場合は `.env` の `COMFY_TAG_WORKFLOW` に `tagger.local.json` の絶対パスを指定して TeleComfy を再起動します。既存グループでは `/settings` で `wd tagger` トピックを作ります。そのトピックまたは自分で作ったトピックに画像を送ると、タグが返ります。
+独自の画像タグ付けワークフローを使う場合は `COMFY_TAG_WORKFLOW` に絶対パスを指定し、TeleComfy を再起動します。[ワークフロー例](examples/image-to-text.json)で WDTagger のしきい値を確認できます。起動中の ComfyUI で WDTagger と PreviewAny が必要です。
 
 Bot に管理者権限の **メッセージの削除** を許可すると、`settings` トピックに投稿された写真や画像ファイルが自動で削除されます。Bot からの返信はありません。
 
 ## コンテンツフィルター
 
-グループ管理者は、グループの `settings` トピックにある設定パネルで**コンテンツフィルター**を選べます。パネルを更新するには、そのトピックに通常のテキストメッセージを送ってください。[リストの例](examples/content-filter.txt)を参考に照合する語句を登録し、フィルターを有効にできます。初期状態は無効で、グループごとにリストを保存します。ジョブにはキュー登録時のリストと、そのグループの WDTagger しきい値を使用します。
+管理者はグループの `settings` トピックにある設定パネルから **コンテンツフィルター** を開けます。通常のテキストを送るとパネルを更新できます。[リストの例](examples/content-filter.txt)を参考に、ブロックする語句を設定します。グループごとにリストと画像タグ付けのしきい値を保存し、キュー登録時の設定を各ジョブに適用します。
 
-生成前に対応ワークフローのポジティブプロンプトを確認し、生成後に画像ごとに WDTagger のタグを確認します。照合に一致した場合、確認に失敗した場合、または出力を検証できない場合、そのジョブの画像は送信されません。使用前に上記の WDTagger 設定が必要です。
+プロンプトのフィルタリングは生成前に有効なポジティブプロンプトを確認します。生成後の画像審査は各画像のタグを確認します。画像タグ付けをインストールした後、**WDTagger を確認して画像審査を有効化** を選びます。テストに成功した場合のみ画像審査が有効になります。有効な検査に該当するか、検査を完了できなかった場合、そのジョブの画像は送信されません。
 
 ## 開発
 

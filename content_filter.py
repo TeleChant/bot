@@ -29,7 +29,7 @@ def parse_terms(text):
 @dataclass(frozen=True)
 class ContentFilter:
     patterns: tuple[re.Pattern, ...]
-    threshold: float
+    threshold: float | None
     outputs: frozenset[str]
 
     @classmethod

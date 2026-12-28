@@ -236,13 +236,9 @@ class TemporaryTopicTest(unittest.TestCase):
             group.tr("filter_requires_tagger"),
             self.messages[self.chat, panel_id]["text"],
         )
-        tag_workflow = self.root / "tagger.json"
-        tag_workflow.touch()
-        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
-            click("on")
-        self.assertTrue(
-            self.open_group(self.chat).generation_settings["content_filter_enabled"]
-        )
+        restarted = self.open_group(self.chat)
+        self.assertTrue(restarted.generation_settings["content_filter_enabled"])
+        self.assertFalse(restarted.filter_output_enabled())
         self.assertEqual(
             self.open_group(self.chat).generation_settings["content_filter_terms"],
             ["first rule", "後製字樣"],
