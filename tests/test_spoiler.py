@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -249,11 +250,11 @@ class SpoilerTest(unittest.TestCase):
         started, uploads = threading.Event(), []
 
         def network(request):
-            uploads.append(request.content)
+            uploads.append(("ptb", request.content))
             return httpx.Response(200, json={"ok": True, "result": {}})
 
         def open_url(request, timeout):
-            uploads.append(request.data)
+            uploads.append(("urllib", request.data))
             return io.BytesIO(b'{"ok": true, "result": {}}')
 
         client = PtbTransport(
@@ -271,7 +272,7 @@ class SpoilerTest(unittest.TestCase):
                     started.clear()
                     group.generation_settings["spoiler"] = hidden
                     with ThreadPoolExecutor(1) as group.renderer:
-                        group.renderer.submit(started.wait, 5)
+                        gate = group.renderer.submit(started.wait, 5)
                         self.update(GROUP, TOPIC, text="a cat")
                         group.generation_settings["spoiler"] = not hidden
                         with (
@@ -279,11 +280,19 @@ class SpoilerTest(unittest.TestCase):
                             patch.object(bot, "telegram_request", self.telegram),
                         ):
                             started.set()
+                            self.assertTrue(gate.result(5), "The job started early")
                             group.idle.jobs[-1].result(5)
                     with self.subTest(ptb=transport is not None, hidden=hidden):
-                        body = uploads.pop()
+                        route, body = uploads.pop()
+                        self.assertEqual(route, "ptb" if transport else "urllib")
                         self.assertEqual(body.count(b'name="photo"'), 1)
-                        self.assertEqual(b'name="has_spoiler"' in body, hidden)
+                        value = re.search(
+                            rb'name="has_spoiler"\r\n(?:[^\r\n]+\r\n)*\r\n([^\r]*)',
+                            body,
+                        )
+                        self.assertEqual(
+                            value and value[1], b"true" if hidden else None
+                        )
         self.assertEqual(uploads, [])
 
     @staticmethod

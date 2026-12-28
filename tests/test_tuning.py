@@ -441,7 +441,9 @@ class TuningTest(unittest.TestCase):
                 self.press(panel_id, "defaults")
                 self.enter(panel_id, "positive", "cat")
                 self.enter(panel_id, "negative", "-")
+                self.jobs.reset_mock()
                 self.press(panel_id, "submit")
+                self.jobs.assert_called_once()
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
                 self.assertEqual(self.jobs.call_args.kwargs["owner"], self.alice)
 
@@ -472,7 +474,9 @@ class TuningTest(unittest.TestCase):
                 for field, entities in inputs:
                     text = "30" if field == "steps" else "red hat"
                     self.enter(panel_id, field, text, entities=entities)
+                self.jobs.reset_mock()
                 self.press(panel_id, "submit")
+                self.jobs.assert_called_once()
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], expected)
                 prompt = bot.prompt_node(self.jobs.call_args.args[2], "positive")
                 self.assertTrue(bot.get_widget(prompt, "text").endswith("red hat"))
@@ -580,7 +584,9 @@ class TuningTest(unittest.TestCase):
                 (draft,) = self.groups[self.chat].tuning.drafts.values()
                 self.assertEqual(draft.values["positive"], "cat")
                 self.press(panel_id, "menu:main")
+                self.jobs.reset_mock()
                 self.press(panel_id, "submit")
+                self.jobs.assert_called_once()
                 self.assertIs(self.jobs.call_args.kwargs["spoiler"], bool(first))
 
     def test_tuning_applies_shared_prompts_without_showing_them(self):
