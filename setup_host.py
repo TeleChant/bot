@@ -780,18 +780,21 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     } or {(workflow.get("extra") or {}).get(HIRES_UPSCALER, UPSCALER_PLACEHOLDER)}
     if missing := selected_upscalers - available_upscalers - {UPSCALER_PLACEHOLDER}:
         raise MissingUpscalerError(missing)
-    if (
-        not args.upscale
-        and any(
-            get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
-            for node in upscale_loaders(workflow, include_custom_outputs=True)
-        )
-        and not any(
-            node["id"] == 108 and node["type"] == "ComfySwitchNode"
-            for node in workflow["nodes"]
-        )
+    if not args.upscale and any(
+        get_widget(node, "model_name") == UPSCALER_PLACEHOLDER
+        for node in upscale_loaders(workflow, include_custom_outputs=True)
     ):
-        raise SetupError("The workflow needs an upscaler. Choose one in the workflow.")
+        # Images without hires need a workflow that works without this path.
+        plain = json.loads(json.dumps(workflow))
+        try:
+            omit_example_hires(plain)
+            left = upscale_loaders(plain, include_custom_outputs=True)
+        except (KeyError, ValueError):
+            left = True
+        if left:
+            raise SetupError(
+                "The workflow needs an upscaler. Choose one in the workflow."
+            )
     upscaler = None
     if args.upscale and UPSCALER_PLACEHOLDER in selected_upscalers:
         upscaler = next(iter(sorted(available_upscalers)), None)

@@ -175,6 +175,12 @@ def unfinished_upgrade(root, values, parts):
         state = read_state(root / DONE)
     except OSError:
         return True
+    # A part that waits for one of these files would take the new one for its own.
+    parts = {
+        part
+        for part in PARTS
+        if any(p == part or reads(root, values, part, p) for p in parts)
+    }
     return any(
         (
             state[part] is not None

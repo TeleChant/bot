@@ -380,6 +380,14 @@ class HostSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
             start_and_install({"COMFY_TAG_WORKFLOW": gone})
 
+        # An old tagger with the name of the new workflow would read that one later.
+        self.args.tagger = False
+        self.workflow.unlink()
+        (self.project / "upgrade.local.json").unlink()
+        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
+            start_and_install({"COMFY_TAG_WORKFLOW": str(self.workflow)})
+        self.assertFalse(self.workflow.exists())
+
     def test_a_custom_workflow_needs_an_upscaler_that_is_chosen(self):
         """Only the usual switch lets generation leave out an unset upscaler."""
         self.workspace.mkdir()
@@ -401,6 +409,20 @@ class HostSetupTest(unittest.TestCase):
             with self.assertRaisesRegex(setup_host.SetupError, "needs an upscaler"):
                 self.apply()
             self.assertEqual(self.workflow.read_text(), content)
+
+            # A preview of the hires pass keeps that pass, also with the usual switch.
+            workflow = json.loads(example.read_bytes())
+            preview = {
+                "id": 300,
+                "type": "PreviewImage",
+                "inputs": [{"name": "images", "link": 900}],
+                "widgets_values": [],
+            }
+            workflow["nodes"].append(preview)
+            workflow["links"].append([900, 107, 0, 300, 0, "IMAGE"])
+            self.workflow.write_text(json.dumps(workflow))
+            with self.assertRaisesRegex(setup_host.SetupError, "needs an upscaler"):
+                self.apply()
 
     def test_the_installer_reads_settings_like_the_bot(self):
         self.config.write_text("BASE=/file\nCOMFYUI_DIR=${BASE}/ComfyUI\n")
