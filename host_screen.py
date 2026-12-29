@@ -1,108 +1,365 @@
-"""Show a link on the host's screen, also as a QR code if the terminal can do it."""
+"""What the host's terminal shows during the first setup.
 
-import atexit
+Without a suitable terminal, only plain text is shown. Nothing here goes to a log.
+"""
+
+import functools
 import logging
+import math
 import os
+import random
 import sys
 
+import live
+import mascot
+import still_screen
+from live import RESET, Live, beside, can_draw, extent, say, terminal_size, width
+from translations import LANGUAGES, translate
+
 QUIET_ZONE = 4  # Light cells around the code, which a camera needs.
-GAP = 3
+NEEDED = "▀▄─│╭╮╰╯━┏┓┗┛┃•█繁简日本語"  # A drawing needs all of these characters.
 # Fixed colors, so that the code looks the same on a dark and a light background.
-COLORS, RESET = (231, 16), "\033[0m"
-UPPER_HALF = "▀"
+LIGHT, DARK = (255, 255, 255), (0, 0, 0)
+VIOLET, RED, GREEN, YELLOW = (
+    (150, 110, 215),
+    (225, 80, 80),
+    (40, 160, 110),
+    (200, 145, 20),
+)
+GRAY, DIM = (125, 125, 135), (110, 95, 150)
+LANGUAGE_SECONDS = 4
+STEP = 0.17  # Seconds for each picture of a character.
+# In a window of 80 by 24, the character is shown to the waist, without its margin.
+SHORT, MARGIN = 20, 4
+CHANT_SECONDS = 2.2
+# Strokes of the runes, because fonts often lack them.
+RUNES = (
+    ((-1, -2, -1, 2), (-1, -2, 1, -1), (-1, 0, 1, 1)),
+    ((-1, -2, -1, 2), (-1, -2, 1, 0), (1, 0, 1, 2)),
+    ((0, -2, 0, 2), (0, -1, 1, 0), (1, 0, 0, 1)),
+    ((-1, -2, 1, 2), (1, -2, -1, 2)),
+    ((1, -2, -1, 0), (-1, 0, 1, 2)),
+    ((0, -2, 0, 2), (0, -2, -1, -1), (0, -2, 1, -1)),
+)
 
 
-def paint(upper, lower):
-    """Draw two cells. The background color also fills the space between lines."""
-    mark = " " if upper == lower else UPPER_HALF
-    return f"\033[38;5;{COLORS[upper]}m\033[48;5;{COLORS[lower]}m{mark}"
+def many_colors():
+    """Return whether the terminal shows any color, and not only 256."""
+    return (
+        os.environ.get("COLORTERM") in ("truecolor", "24bit")
+        or bool(os.environ.get("WT_SESSION"))
+        or os.name == "nt"
+    )
 
 
-def understands_colors(stream):
-    """Return whether a terminal reads control sequences. Windows must turn them on."""
-    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
-        return False
-    if os.name != "nt":
-        return bool(os.environ.get("TERM"))
-    import ctypes
-    import msvcrt
-
-    handle = msvcrt.get_osfhandle(stream.fileno())
-    mode = ctypes.c_uint32()
-    console = ctypes.windll.kernel32
-    if not console.GetConsoleMode(handle, ctypes.byref(mode)):
-        return False
-    return bool(console.SetConsoleMode(handle, mode.value | 0x0004))
+def nearest(rgb):
+    """Return the closest of the 256 colors that every terminal shows alike."""
+    steps = (0, 95, 135, 175, 215, 255)
+    cube = [min(range(6), key=lambda i: abs(steps[i] - part)) for part in rgb]
+    return 16 + 36 * cube[0] + 6 * cube[1] + cube[2]
 
 
-def draw(link):
-    """Return a QR code as lines of half blocks, two cells of the code in each."""
+def code(rgb):
+    return "2;{};{};{}".format(*rgb) if many_colors() else f"5;{nearest(rgb)}"
+
+
+def color(text, rgb):
+    return f"\033[38;{code(rgb)}m{text}{RESET}" if text else ""
+
+
+def halves(grid):
+    """Draw two rows of colors in each line. None is the terminal's own background.
+
+    The lower color is the background, which also fills the space between lines.
+    """
+    lines = []
+    for upper, lower in zip(grid[::2], grid[1::2]):
+        line, last = "", None
+        for top, bottom in zip(upper, lower):
+            if top is None and bottom is None:
+                style, mark = RESET, " "
+            elif bottom is None:
+                style, mark = f"{RESET}\033[38;{code(top)}m", "▀"
+            elif top is None:
+                style, mark = f"{RESET}\033[38;{code(bottom)}m", "▄"
+            else:
+                style = f"\033[38;{code(top)}m\033[48;{code(bottom)}m"
+                mark = " " if top == bottom else "▀"
+            line += (style if style != last else "") + mark
+            last = style
+        lines.append(line + RESET)
+    return lines
+
+
+def draw_code(link):
+    """Return a QR code as lines and its width. Each line holds two of its rows."""
     import segno  # Only here, so that the Bot starts without it.
 
-    code = segno.make(link, error="l", micro=False)
-    cells = [[int(bool(cell)) for cell in row] for row in code.matrix]
+    made = segno.make(link, error="l", micro=False)
+    cells = [[DARK if cell else LIGHT for cell in row] for row in made.matrix]
     side = len(cells) + 2 * QUIET_ZONE
-    empty, edge = [0] * side, [0] * QUIET_ZONE
+    empty, edge = [LIGHT] * side, [LIGHT] * QUIET_ZONE
     grid = [empty] * QUIET_ZONE + [edge + row + edge for row in cells]
     grid += [empty] * (QUIET_ZONE + side % 2)
-    return [
-        "".join(paint(*pair) for pair in zip(*pairs)) + RESET
-        for pairs in zip(grid[::2], grid[1::2])
-    ], side
+    return halves(grid), side
 
 
-def beside_code(words, link, stream):
-    """Return a QR code with words beside it, or nothing if it cannot be shown.
+class Actor:
+    """A character, chosen by chance or by its number."""
 
-    The link is alone in the last line. All of it fits in a window of 80 by 24.
-    """
-    try:
-        if not stream.isatty() or not understands_colors(stream):
-            return ""
-        size = os.get_terminal_size(stream.fileno())  # Not what COLUMNS claims.
-        lines, side = draw(link)
-        columns = max(side + GAP + max(map(len, words)), len(link))
-        # The next message needs a row, and nothing may scroll away.
-        if columns > size.columns or len(lines) + 2 > size.lines:
-            return ""
-        top = (len(lines) - len(words)) // 2
-        for number, word in enumerate(words, top):
-            lines[number] += " " * GAP + word
-        text = "\n".join([*lines, link]) + "\n"
-        text.encode(stream.encoding or "ascii")
-        return text
-    except UnicodeEncodeError:
-        return ""
-    except Exception as error:
-        # The error can contain the link, and with it the code.
-        logging.info("Could not draw the QR code (%s)", type(error).__name__)
-        return ""
+    def __init__(self, number=None):
+        self.character = mascot.choose(number)
+
+    def grid(self, state, step, *, short=False):
+        grid = self.character.picture(state, step)
+        return [row[MARGIN:] for row in grid[2 : 2 + 2 * SHORT]] if short else grid
+
+    def block(self, state, seconds, *, short=False):
+        step = int(seconds / STEP)
+        grid = self.grid(state, step, short=short)
+        return halves(grid), len(grid[0])
+
+    def narrow(self, seconds):
+        grid = self.grid("scan", int(seconds / STEP))
+        return halves([row[10:51] for row in grid[2:40]]), 41
+
+    def says(self, language, key):
+        return translate(language, f"host_{self.character.kind}_{key}")
 
 
-def show(text, words, link):
-    """Print a link as a QR code with some words, or only the text."""
-    stream = sys.stdout
-    if stream is not None:  # There is none without a console.
-        text = beside_code(words, link, stream) or text
-    say(text)
+@functools.cache
+def shared_actor():
+    """Return this start's character, or None without enough colors for it."""
+    colors = many_colors() or "256color" in os.environ.get("TERM", "")
+    return Actor() if colors else None
 
 
-def say(text):
-    """Print a text. The Bot also works if nobody can read it."""
-    try:
-        print(text, end="", flush=True)
-    except (OSError, ValueError) as error:
-        logging.info("Could not write to the screen (%s)", type(error).__name__)
+def spoken(seconds):
+    """Return the language to show now. All of them take turns."""
+    return list(LANGUAGES)[int(seconds // LANGUAGE_SECONDS) % len(LANGUAGES)]
 
 
-@atexit.register
-def finish():
-    """Drop what still cannot be written, or Python would end with an error."""
-    try:
-        if sys.stdout is not None:
-            sys.stdout.flush()
-    except (OSError, ValueError):
+def fits(lines, columns, rows):
+    """The last column stays free, because terminals differ in when they wrap."""
+    return len(lines) <= rows and max(map(extent, lines)) < columns
+
+
+def framed(picture, side, seconds):
+    """Put moving corners around a code. They stay outside its light border."""
+    shade = (YELLOW, GRAY)[int(seconds / STEP) // 2 % 2]
+    length = 5
+    space = " " * (side + 2 - 2 * length)
+
+    def edge(left, right):
+        bar = "━" * (length - 1)
+        return [(1, color(left + bar + space + bar + right, shade))]
+
+    body = []
+    for number, line in enumerate(picture):
+        near = number < 2 or number >= len(picture) - 2
+        side_mark = color("┃" if near else " ", shade)
+        body.append([(1, side_mark), (2, line), (side + 2, side_mark)])
+    return [edge("┏", "┓"), *body, edge("┗", "┛")], side + 2
+
+
+class OwnerScreen:
+    """Show how to link the bot, until somebody has done it."""
+
+    def __init__(self, actor=None):
+        self.live, self.actor = None, actor
+        self.shows_code = False
+
+    def show(self, frame, text):
+        """Draw frames, or show the text while that is impossible."""
+        if self.live is not None and not self.live.ended:
+            self.live.show(frame, text)
+            return
+        if self.live is not None:  # The terminal took nothing more.
+            say(text)
+            return
         try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        except (OSError, ValueError):
-            pass
+            if can_draw(sys.stdout, NEEDED):
+                self.live = Live(sys.stdout, frame, text).start()
+        except Exception as error:
+            # The error can contain the link, and with it the code.
+            logging.info("Could not draw on the screen (%s)", type(error).__name__)
+        if self.live is None:
+            say(text)
+
+    def waiting(self, username, secret, seconds_left, valid, text, link, words=()):
+        """Show a new code. `text` is for a terminal without a drawing.
+
+        `words` stand beside a code that does not change.
+        """
+        if not live.DRAWS:
+            still_screen.show(text, words, link)
+            return
+        replaced, self.shows_code = self.shows_code, True
+        try:
+            picture, side = draw_code(link)
+            self.actor = self.actor or shared_actor()
+        except Exception as error:
+            # The error can contain the link, and with it the code.
+            logging.info("Could not draw the QR code (%s)", type(error).__name__)
+            self.show(lambda *_: None, text)
+            return
+
+        def frame(seconds, columns, rows):
+            language, left = spoken(seconds), max(0, seconds_left())
+
+            def tr(key):
+                return translate(language, f"host_{key}")
+
+            clock = f"{left // 60}:{left % 60:02}"
+            bar = "█" * round(24 * left / valid)
+            state = (
+                color(f"{clock} {bar}", GREEN) if left else color(tr("expired"), RED)
+            )
+            words = [
+                color(tr("owner"), YELLOW),
+                "",
+                f"1. {tr('scan')}",
+                f"2. {tr('press')}",
+                "",
+                color(tr("or_send"), GRAY),
+                f"@{username}",
+                color(secret, GREEN),
+                "",
+                state,
+                color(tr("replaced"), GRAY) if replaced else "",
+            ]
+            size = max(map(width, words))
+            if self.actor:
+                words = [color(self.actor.says(language, "scan"), VIOLET), "", *words]
+                code_block = framed(picture, side, seconds)
+                for short in (False, True):
+                    actor = self.actor.block("scan", seconds, short=short)
+                    drawn = [*beside(actor, code_block, (words, size)), "", link]
+                    if fits(drawn, columns, rows):
+                        return drawn
+                below = [
+                    [(1, color(tr("owner"), YELLOW)), (30, state)],
+                    f"1. {tr('scan')}   2. {tr('press')}",
+                    f"{color(tr('or_send'), GRAY)} @{username}: {color(secret, GREEN)}",
+                    link,
+                ]
+                for short in (False, True):
+                    actor = self.actor.block("scan", seconds, short=short)
+                    drawn = [*beside(actor, code_block), *below]
+                    if fits(drawn, columns, rows):
+                        return drawn
+                # At 80 by 24, a code of 37 columns leaves 41 for the character.
+                drawn = [*beside(self.actor.narrow(seconds), (picture, side), gap=1)]
+                if fits([*drawn, *below], columns, rows):
+                    return [*drawn, *below]
+                words = words[2:]
+            drawn = [*beside((picture, side), (words, size)), link]
+            return drawn if fits(drawn, columns, rows) else None
+
+        self.show(frame, text)
+
+    def linked(self, username, language, steps):
+        """Replace the code with a short animation, then with what to do next."""
+        self.shows_code = False
+        done = translate(language, "host_done")
+        ready = translate(language, "host_ready", name=f"@{username}")
+        words = [done, "", ready, "", *steps]
+        plain = "\n".join(words) + "\n"
+        actor = self.actor
+        if self.live is None:
+            return  # Telegram tells it. Nothing here may wait for the terminal.
+        if actor is None:
+            self.live.show(lambda *_: None, plain, seconds=0)
+            return
+        words[0] = color(done, YELLOW)
+        try:
+            frame, final = self.celebrate(actor, language, words)
+        except Exception as error:
+            logging.info("Could not draw on the screen (%s)", type(error).__name__)
+            frame, final = (lambda *_: None), plain
+        self.live.show(frame, final, seconds=CHANT_SECONDS)
+
+    @staticmethod
+    def celebrate(actor, language, words):
+        """Return the frames of the animation, and what they leave."""
+        final = "\n".join(words) + "\n"
+        cheer = actor.says(language, "ok")
+        columns, rows = terminal_size(sys.stdout)
+        short = rows <= mascot.HEIGHT // 2 + 2
+        size = max(map(width, words))
+        if fits(beside(([""] * SHORT, mascot.WIDTH), (words, size)), columns, rows):
+            last = beside(actor.block("ok", 1, short=short), (words, size))
+            final = "".join(
+                "".join(f"\033[{column}G{text}" for column, text in line) + "\n"
+                for line in last
+            )
+
+        def frame(seconds, columns, rows):
+            shown = chant(actor, seconds, columns - 1, rows - 2)
+            if not shown:
+                return None
+            middle = max(1, (extent(shown[0]) - width(cheer)) // 2)
+            shown.append([(middle, color(cheer, YELLOW))])
+            return shown if fits(shown, columns, rows) else None
+
+        return frame, final
+
+    def give_up(self):
+        """Remove a code that nobody can use any more."""
+        if self.shows_code and self.live is not None:
+            self.live.show(lambda *_: None, "", seconds=0)
+        self.shows_code = False
+
+    def close(self):
+        if self.live is not None:
+            self.live.close()
+            self.live = None
+
+
+def stroke(grid, x0, y0, x1, y1, shade):
+    steps = max(1, round(max(abs(x1 - x0), abs(y1 - y0))))
+    for i in range(steps + 1):
+        x, y = round(x0 + (x1 - x0) * i / steps), round(y0 + (y1 - y0) * i / steps)
+        if 0 <= y < len(grid) and 0 <= x < len(grid[0]):
+            grid[y][x] = shade
+
+
+def chant(actor, seconds, columns, rows):
+    """Return a frame of the magic circle that opens around the character."""
+    wide, high = min(columns, 110), 2 * min(rows, 34)
+    if wide < mascot.WIDTH or rows < SHORT:
+        return []
+    grid = [[None] * wide for _ in range(high)]
+    x, y = wide // 2, high // 2
+    largest = min(wide, high) / 2 - 1
+    radius = largest * min(1, 0.3 + seconds)
+    turn = seconds * 0.8
+
+    def on(share, angle):
+        away = radius * share
+        return x + away * math.cos(angle), y + away * math.sin(angle)
+
+    for share in (1, 0.76):
+        points = [on(share, i * math.pi / 48) for i in range(97)]
+        for start, end in zip(points, points[1:]):
+            stroke(grid, *start, *end, VIOLET)
+    corners = [on(0.76, turn + i * math.pi / 3) for i in range(6)]
+    for i, corner in enumerate(corners):
+        stroke(grid, *corner, *corners[(i + 2) % 6], DIM)
+    for i in range(12):
+        left, top = on(0.88, i * math.pi / 6 - turn)
+        shade = YELLOW if seconds * 8 > i else DIM
+        for x0, y0, x1, y1 in RUNES[i % 6]:
+            stroke(grid, left + x0, top + y0, left + x1, top + y1, shade)
+    picture = actor.grid("ok", int(seconds / STEP), short=high < mascot.HEIGHT)
+    left, top = (wide - mascot.WIDTH) // 2, (high - len(picture)) // 2
+    for number, row in enumerate(picture):
+        for column, shade in enumerate(row, MARGIN if high < mascot.HEIGHT else 0):
+            if shade is not None:
+                grid[top + number][left + column] = shade
+    confetti = random.Random(int(seconds / STEP))
+    for _ in range(12):
+        row, column = confetti.randrange(high), confetti.randrange(wide)
+        if grid[row][column] is None:
+            grid[row][column] = confetti.choice((YELLOW, VIOLET, GREEN, RED))
+    return halves(grid)
