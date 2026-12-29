@@ -28,12 +28,14 @@ from data_files import DataFolderError, data_folder, prepare_data
 from comfy_launch import (
     child_environment,
     comfy_folders,
+    configured_port,
     environments,
     interpreter,
     launch_environment,
     model_folders,
     parse_launch_args,
     probe_backend,
+    running_workspace,
     workspace_path,
 )
 from workflow_defaults import (
@@ -698,17 +700,20 @@ def git_value(workspace, *args):
     ).strip()
 
 
-def inspect_workspace(workspace, args):
+def inspect_workspace(workspace, args, port=None):
     python, environment, portable = interpreter(
         workspace, platform.system(), os.environ
     )
     env = launch_environment(os.environ, environment)
     cwd = workspace.parent if portable else workspace
-    probe = probe_backend(python, cwd, args, env)
-    if probe is None and "--cpu" not in args:
-        raise SetupError(
-            "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
-        )
+    if not running_workspace(
+        workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))
+    ):
+        probe = probe_backend(python, cwd, args, env)
+        if probe is None and "--cpu" not in args:
+            raise SetupError(
+                "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
+            )
     result = subprocess.run(
         [str(python), "-s", "-c", CATALOG, str(workspace), *args],
         cwd=cwd,
@@ -1304,6 +1309,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
     values = read_settings(config)
+    try:
+        port = configured_port(values.get("COMFYUI_PORT"))
+    except ValueError as error:
+        raise SetupError(str(error)) from None
     # The next start would replace what is chosen here.
     unfinished = SetupError(
         "The upgrade is not finished. Correct or remove the old workflow settings "
@@ -1369,7 +1378,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
         ):
             try:
-                inspected = inspect_workspace(workspace, flags)
+                inspected = inspect_workspace(workspace, flags, port)
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if inspected is None:
@@ -1477,7 +1486,9 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
             install_comfy(workspace, backend, environment, restore=workspace.exists())
 
-    python, cwd, process_env, catalog = inspected or inspect_workspace(workspace, flags)
+    python, cwd, process_env, catalog = inspected or inspect_workspace(
+        workspace, flags, port
+    )
     models = Path(catalog["models"])
     loaders = catalog["loaders"]
 

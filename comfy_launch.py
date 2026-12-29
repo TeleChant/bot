@@ -9,10 +9,15 @@ import shlex
 import subprocess
 from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import psutil  # Installed by comfy-cli.
+
 DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
+DEFAULT_PORT = "8188"
+LOCAL_HOST = "127.0.0.1"
 FOLDERS = "comfy-folders.local.json"
 PROFILE_LABELS = {
     "auto": "launch_auto",
@@ -46,6 +51,158 @@ print(json.dumps(backend))
 
 class LaunchError(RuntimeError):
     """Carries a translated startup diagnostic key."""
+
+
+def configured_port(value):
+    value = (value or "").strip() or DEFAULT_PORT
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 5 and int(digits) <= 65535:
+            return digits
+    raise ValueError("Set COMFYUI_PORT to an integer from 1 to 65535 in .env.")
+
+
+def queue_busy(queue):
+    running, pending = queue["queue_running"], queue["queue_pending"]
+    if not isinstance(running, list) or not isinstance(pending, list):
+        raise ValueError("Invalid ComfyUI queue")
+    return bool(running or pending)
+
+
+def listens_locally(connection, port):
+    return (
+        connection.status == psutil.CONN_LISTEN
+        and connection.laddr.port == port
+        and connection.laddr.ip in (LOCAL_HOST, "0.0.0.0", "::ffff:127.0.0.1")
+    )
+
+
+def listener_process(port):
+    """Find the listener as the current user, including on macOS without root."""
+    username = psutil.Process().username()
+    try:
+        pids = {
+            connection.pid
+            for connection in psutil.net_connections(kind="tcp")
+            if listens_locally(connection, port)
+        }
+    except psutil.AccessDenied:  # macOS only permits per-process inspection here.
+        pids = set()
+        for process in psutil.process_iter():
+            try:
+                if process.username() == username and any(
+                    listens_locally(connection, port)
+                    for connection in process.net_connections(kind="tcp")
+                ):
+                    pids.add(process.pid)
+            except psutil.Error:
+                continue
+    if len(pids) == 1 and None not in pids:
+        process = psutil.Process(pids.pop())
+        if process.username() == username:
+            return process
+    return None
+
+
+def process_main(process):
+    """Resolve the script passed to Python, including a relative or linked main.py."""
+    command = iter(process.cmdline()[1:])
+    for arg in command:
+        if arg in ("-X", "-W"):
+            next(command, None)
+        elif arg in ("-m", "-c", "-"):
+            return None
+        elif arg == "--":
+            arg = next(command, "")
+            break
+        elif not arg.startswith("-"):
+            break
+    else:
+        return None
+    script = Path(arg)
+    if script.name == "main.py":
+        return (
+            script if script.is_absolute() else Path(process.cwd()) / script
+        ).resolve(strict=True)
+    return None
+
+
+class ComfyListener:
+    """Keep the script lookup until the process no longer listens on this port."""
+
+    def __init__(self):
+        self.cached = None, None, None
+
+    def main(self, port):
+        port = int(port)
+        cached_port, process, script = self.cached
+        try:
+            if cached_port == port and process is not None:
+                if process.is_running() and any(
+                    listens_locally(connection, port)
+                    for connection in process.net_connections(kind="tcp")
+                ):
+                    return script
+            process = listener_process(port)
+        except (psutil.Error, OSError):
+            return None
+        try:
+            script = process_main(process) if process is not None else None
+        except (psutil.Error, OSError, ValueError, RuntimeError):
+            script = None
+        self.cached = port, process, script
+        return script
+
+
+def same_workspace(workspace, script):
+    """Compare the script files, or return None when their identity is unknown."""
+    if script is not None:
+        try:
+            return os.path.samefile(workspace / "main.py", script)
+        except OSError:
+            pass
+    return None
+
+
+def running_workspace(workspace, port):
+    """Confirm both the running ComfyUI API and its workspace for host setup."""
+    try:
+        listener = ComfyListener()
+        if same_workspace(workspace, listener.main(port)) is not True:
+            return False
+        connection = HTTPConnection(LOCAL_HOST, int(port), timeout=2)
+        try:
+            connection.request("GET", "/queue")
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    return False
+                queue_busy(json.load(response))
+        finally:
+            connection.close()
+    except (HTTPException, OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+    return same_workspace(workspace, listener.main(port)) is True
+
+
+def forget_background(pid):
+    """Remove a matching comfy-cli background record under its config lock."""
+    from comfy_cli import constants, utils
+    from comfy_cli.locking import file_lock
+
+    path = Path(constants.DEFAULT_CONFIG[utils.get_os()]) / "config.ini"
+    if not path.is_file():
+        return
+    # ConfigManager.load() also cleans stale PIDs. Read under the CLI lock so
+    # this change only removes the PID we stopped, even during another launch.
+    with file_lock(path.with_name("config.ini.lock")):
+        config = ConfigParser()
+        config.read(path, encoding="utf-8")
+        key = constants.CONFIG_KEY_BACKGROUND
+        background = config["DEFAULT"].get(key, "")
+        fields = background.strip("()").rsplit(",", 1)
+        if len(fields) == 2 and fields[1].strip() == str(pid):
+            del config["DEFAULT"][key]
+            write_file(path, config.write)
 
 
 @dataclass(frozen=True)
@@ -136,10 +293,17 @@ def model_folders(workspace, args):
     return base.resolve(), bool(chosen.extra_model_paths_config) or extra.exists()
 
 
-def known_folders(path, workspace, args):
+def folders_path(path, port):
+    if str(port) == DEFAULT_PORT:
+        return path
+    name = path.name.removesuffix(".local.json")
+    return path.with_name(f"{name}-{port}.local.json")
+
+
+def known_folders(path, workspace, args, port=DEFAULT_PORT):
     """Return the folders that ComfyUI last reported for the same setup, or its own."""
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(folders_path(path, port).read_text(encoding="utf-8"))
         if saved["for"] == [str(workspace), *args]:
             return Path(saved["input"]), Path(saved["output"])
     except (OSError, KeyError, TypeError, ValueError):
@@ -155,9 +319,9 @@ def folder_record(workspace, args, folders):
     }
 
 
-def remember_folders(path, workspace, args, folders):
+def remember_folders(path, workspace, args, folders, port=DEFAULT_PORT):
     """Keep reported folders, because someone else can start ComfyUI with others."""
-    write_json(path, folder_record(workspace, args, folders))
+    write_json(folders_path(path, port), folder_record(workspace, args, folders))
 
 
 def host_profiles(system, machine):
@@ -189,7 +353,7 @@ def load_profile(path):
     return value
 
 
-def write_json(path, value):
+def write_file(path, write):
     temp = None
     try:
         with NamedTemporaryFile(
@@ -200,11 +364,15 @@ def write_json(path, value):
             delete=False,
         ) as file:
             temp = Path(file.name)
-            json.dump(value, file)
+            write(file)
         temp.replace(path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    write_file(path, lambda file: json.dump(value, file))
 
 
 def save_profile(path, value):

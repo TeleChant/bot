@@ -63,15 +63,15 @@ class World:
         if self.launch_error:
             raise LaunchError(self.launch_error)
 
-    def comfy(self, *args, **kwargs):
+    def stop_owned(self, saved):
         self.test.assertEqual(self.state, "idle")
         self.test.assertIsNone(self.blocker())
-        self.test.assertEqual(args, ("--json", "stop"))
+        self.test.assertEqual(saved, {"pid": 12})
         self.stops.append("own")
         if self.stop_error:
-            return {"ok": False, "error": {"code": self.stop_error}}
+            raise bot.ComfyError(self.stop_error)
         self.state = "off"
-        return {"ok": True}
+        return True
 
     def ensure_comfy(self):
         self.slow("start")
@@ -96,9 +96,11 @@ class RestartCase(ChoiceCase):
             patch.object(bot, "engine_state", lambda: self.world.state),
             patch.object(bot, "tagger_loaded", self.world.tagger_loaded),
             patch.object(bot, "select_launch", self.world.select_launch),
-            patch.object(bot, "restart_blocker", lambda: self.world.blocker()),
-            patch.object(bot, "stop_direct_comfy", lambda: False),
-            patch.object(bot, "comfy", self.world.comfy),
+            patch.object(
+                bot, "restart_blocker", lambda saved=None: self.world.blocker()
+            ),
+            patch.object(bot, "own_comfy", return_value={"pid": 12}),
+            patch.object(bot, "stop_owned_comfy", self.world.stop_owned),
             patch.object(bot, "ensure_comfy", self.world.ensure_comfy),
             patch.object(bot.time, "sleep", lambda seconds: None),
             patch.object(telegram_setup, "file_lock", lambda *a, **k: nullcontext()),
@@ -510,7 +512,7 @@ class RestartTest(RestartCase):
                         self.assert_ready(-102)
 
     def test_it_cannot_be_given_up_once_comfyui_stops(self):
-        for name in ("stop_direct_comfy", "comfy", "ensure_comfy"):
+        for name in ("stop_owned_comfy", "ensure_comfy"):
             with self.subTest(name):
                 self.fresh()
                 number, shown = self.install()
@@ -996,6 +998,7 @@ class EngineTest(unittest.TestCase):
         self.record = Path(directory.name) / "process.json"
         for patcher in (
             patch.object(bot, "COMFY_STARTED", self.record),
+            patch.object(bot, "COMFY_PROCESS", None),
             patch.object(bot, "COMFY_DIRECT_PROCESS", None),
             patch.object(bot.time, "sleep", lambda seconds: None),
         ):
@@ -1024,38 +1027,25 @@ class EngineTest(unittest.TestCase):
                 self.assertEqual(bot.engine_state(), state)
 
     def test_only_the_recorded_process_belongs_to_the_bot(self):
-        def running(pid=11, port=8188, ok=True):
-            return {"ok": ok, "data": {"pid": pid, "port": port}}
-
         cases = {
-            "the same": (5.0, running(), True),
-            "another process": (5.0, running(pid=12), False),
-            "another port": (5.0, running(port=8189), False),
-            "none in the background": (5.0, {"ok": False, "error": {}}, False),
-            "its ID was used again": (6.0, running(), False),
-            "it ended": (None, running(), False),
-            "comfy-cli fails": (5.0, bot.ComfyError("cli_failed"), False),
+            "the same": (5.0, True, True),
+            "another process answers": (5.0, False, False),
+            "its ID was used again": (6.0, True, False),
+            "it ended": (None, True, False),
         }
         with patch.object(bot, "process_started", return_value=5.0):
             bot.remember_process(11, "same")
-        for name, (started, answer, expected) in cases.items():
+        for name, (started, answers, expected) in cases.items():
             with (
                 self.subTest(name),
                 patch.object(bot, "process_started", return_value=started),
-                patch.object(bot, "answers_from", return_value=True),
-                patch.object(bot, "comfy", side_effect=[answer]) as cli,
+                patch.object(bot, "answers_from", return_value=answers),
+                patch.object(bot, "comfy") as cli,
             ):
                 saved = bot.own_comfy()
                 self.assertEqual(saved and saved["pid"], 11 if expected else None)
-                for call in cli.call_args_list:
-                    self.assertIn("--dry-run", call.args)
-        with (
-            patch.object(bot, "process_started", return_value=5.0),
-            patch.object(bot, "answers_from", return_value=False) as answers,
-            patch.object(bot, "comfy", return_value=running()),
-        ):
-            self.assertFalse(bot.own_comfy())
-            answers.assert_called_once_with(11)
+                cli.assert_not_called()
+        bot.COMFY_PROCESS = None
         for text in ("", "[]", "{}", '{"pid": 11}', '{"pid": 11, "started": null}'):
             self.record.write_text(text)
             with (
@@ -1077,13 +1067,16 @@ class EngineTest(unittest.TestCase):
             ({"ok": False, "error": {"code": "server_already_running"}}, False),
         ):
             self.record.unlink(missing_ok=True)
+            bot.COMFY_PROCESS = None
             with (
                 self.subTest(envelope=envelope),
                 patch.object(bot, "comfy_queue", side_effect=[None, False]),
                 patch.object(bot, "select_launch", return_value=launch),
                 patch.object(bot, "load_profile"),
                 patch.object(bot, "comfy", return_value=envelope),
-                patch.object(bot, "process_started", return_value=5.0),
+                patch.object(
+                    bot, "process_started", side_effect=[5.0] if recorded else []
+                ),
                 patch.object(bot, "comfy_settings", return_value="same"),
             ):
                 bot.ensure_comfy()
@@ -1091,7 +1084,13 @@ class EngineTest(unittest.TestCase):
                 if recorded:
                     saved = json.loads(self.record.read_text())
                     self.assertEqual(
-                        saved, {"pid": 11, "started": 5.0, "settings": "same"}
+                        saved,
+                        {
+                            "pid": 11,
+                            "started": 5.0,
+                            "settings": "same",
+                            "port": bot.COMFY_PORT,
+                        },
                     )
 
     def test_a_process_that_still_answers_is_not_replaced(self):
@@ -1100,7 +1099,8 @@ class EngineTest(unittest.TestCase):
             patch.object(bot, "restart_blocker", return_value=None),
             patch.object(bot, "load_profile"),
             patch.object(bot, "select_launch"),
-            patch.object(bot, "comfy", return_value={"ok": True}) as cli,
+            patch.object(bot, "own_comfy", return_value={"pid": 11}),
+            patch.object(bot, "stop_owned_comfy", return_value=True) as stop,
             patch.object(
                 bot, "engine_state", side_effect=["idle", "idle", "unknown", "idle"]
             ),
@@ -1109,10 +1109,10 @@ class EngineTest(unittest.TestCase):
             self.assertRaisesRegex(bot.ComfyError, "stop_failed"),
         ):
             bot.restart_comfy(lambda: True, lambda: True)
-        cli.assert_called_once_with("--json", "stop")
+        stop.assert_called_once_with({"pid": 11})
         start.assert_not_called()
 
-    def test_a_start_that_never_answers_is_not_recorded(self):
+    def test_a_slow_start_keeps_its_record_and_waits_without_relaunching(self):
         launch = SimpleNamespace(environment=Path("/venv"), args=())
         with (
             patch.object(bot, "comfy_queue", return_value=None),
@@ -1124,24 +1124,52 @@ class EngineTest(unittest.TestCase):
             self.assertRaisesRegex(bot.ComfyError, "launch_timeout"),
         ):
             bot.ensure_comfy()
-        self.assertFalse(self.record.exists())
+        self.assertEqual(json.loads(self.record.read_text())["pid"], 11)
+        bot.COMFY_PROCESS = None
+        with (
+            patch.object(bot, "process_started", return_value=5.0),
+            patch.object(bot, "answers_from", return_value=True),
+        ):
+            self.assertEqual(bot.own_comfy()["pid"], 11)
 
-    def test_the_bots_direct_process_belongs_to_it(self):
-        process = Mock(pid=11)
-        with patch.object(bot, "process_started", return_value=5.0):
-            bot.remember_process(11, "same")
-        for running, answers in ((None, True), (None, False), (0, True)):
-            process.poll.return_value = running
-            with (
-                self.subTest(running=running, answers=answers),
-                patch.object(bot, "COMFY_DIRECT_PROCESS", process),
-                patch.object(bot, "process_started", return_value=5.0),
-                patch.object(bot, "answers_from", return_value=answers),
-                patch.object(bot, "comfy", return_value={"ok": False}) as cli,
-            ):
-                owned = running is None and answers
-                self.assertEqual(bot.own_comfy() is not None, owned)
-                self.assertEqual(cli.called, running is not None)
+        bot.COMFY_PROCESS = None
+        for recorded_port, port in ((None, "8188"), ("9000", "9000")):
+            for answers in (True, False):
+                with self.subTest(recorded_port=recorded_port, answers=answers):
+                    record = {"pid": 11, "started": 5.0, "settings": "same"}
+                    if recorded_port is not None:
+                        record["port"] = recorded_port
+                    original = json.dumps(record)
+                    self.record.write_text(original)
+                    direct = Mock(pid=11) if recorded_port is not None else None
+                    with (
+                        patch.object(bot, "COMFY_PORT", port),
+                        patch.object(bot, "COMFY_DIRECT_PROCESS", direct),
+                        patch.object(bot, "process_started", return_value=5.0),
+                        patch.object(
+                            bot,
+                            "comfy_queue",
+                            side_effect=[None, None, False if answers else None],
+                        ),
+                        patch.object(bot, "select_launch") as launch,
+                        patch.object(bot, "use_comfy_folders"),
+                        patch.object(bot, "check_comfy_workspace") as check,
+                        patch.object(bot, "stop_direct_comfy") as stop,
+                        patch.object(bot.time, "monotonic", side_effect=[0, 1, 21]),
+                    ):
+                        if answers:
+                            bot.ensure_comfy()
+                            check.assert_called_once_with()
+                        else:
+                            with self.assertRaisesRegex(
+                                bot.ComfyError, "launch_timeout"
+                            ):
+                                bot.ensure_comfy()
+                            check.assert_not_called()
+                        self.assertIs(bot.COMFY_DIRECT_PROCESS, direct)
+                    launch.assert_not_called()
+                    stop.assert_not_called()
+                    self.assertEqual(self.record.read_text(), original)
 
     def test_only_the_same_settings_restart(self):
         for saved, now, free, expected in (
@@ -1236,7 +1264,10 @@ class EngineTest(unittest.TestCase):
                     patch.object(bot.socket, "create_connection", connect),
                 ):
                     self.assertEqual(bot.can_listen_again(ours.pid), free)
-        with patch.object(bot, "COMFY_PORT", "1"), allow_port(1):
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            unused_port = unused.getsockname()[1]
+        with patch.object(bot, "COMFY_PORT", str(unused_port)), allow_port(unused_port):
             self.assertFalse(bot.answers_from(ours.pid))
 
 

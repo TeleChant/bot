@@ -454,13 +454,25 @@ class UpgradeTest(unittest.TestCase):
                 raise OSError("disk full")
             real(path, value)
 
-        with patch.object(upgrade, "write_json", fail):
-            upgrade_settings(self.root, names, self.root)
-        reported = json.dumps({"for": [], "input": "/new", "output": "/new"})
-        folders.write_text(reported)
-        upgrade_settings(self.root, names, self.root)
-        self.assertEqual(folders.read_text(), reported)
-        self.assertIsNone(json.loads((self.root / DONE).read_text())[folders.name])
+        reported = {"for": [], "input": "/new", "output": "/new"}
+        state = self.root / DONE
+        for current in (None, reported):
+            with self.subTest(reported=current is not None):
+                folders.unlink(missing_ok=True)
+                state.unlink(missing_ok=True)
+                with patch.object(upgrade, "write_json", fail):
+                    upgrade_settings(self.root, names, self.root)
+                saved = json.loads(state.read_text())[folders.name]
+                self.assertIsNotNone(saved)
+                self.assertFalse(folders.exists())
+                if current is not None:
+                    folders.write_text(json.dumps(current))
+                upgrade_settings(
+                    self.root, {**names, "COMFYUI_PORT": "8000"}, self.root
+                )
+                self.assertFalse((self.root / "comfy-folders-8000.local.json").exists())
+                self.assertEqual(json.loads(folders.read_text()), current or saved)
+                self.assertIsNone(json.loads(state.read_text())[folders.name])
 
     def test_messages_never_contain_a_workflow_or_a_path(self):
         old, old_tagger = self.old_files()
