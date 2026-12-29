@@ -26,6 +26,7 @@ from comfy_launch import LaunchError, launch_fingerprint
 from setup_host import SetupError, SetupPlan
 from tests.test_setup_choice import ChoiceCase, Later, host_setup
 from tests.test_telegram_setup import INSTALLED, UPSCALER, plan
+from tests.bot_env import without_environment
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
 TAGGER_ONLY = plan(upscaler=INSTALLED)
@@ -1225,6 +1226,9 @@ class EngineTest(unittest.TestCase):
 
 class SettingsTest(unittest.TestCase):
     def setUp(self):
+        environment = without_environment()
+        environment.start()
+        self.addCleanup(environment.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)

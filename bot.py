@@ -106,6 +106,7 @@ from workflow_defaults import (
     find_node,
     get_widget,
     omit_example_hires,
+    saves_image,
     set_widget,
     upscale_loaders,
 )
@@ -430,6 +431,53 @@ def set_size(workflow, width, height, scale):
     set_widget(latent, "height", height)
     set_widget(upscale, "width", round(width * scale))
     set_widget(upscale, "height", round(height * scale))
+
+
+def fill_settings(workflow, settings, upscaler=None):
+    """Write the settings of a group into a workflow."""
+    for widget, node_type in GENERATION_WIDGETS.items():
+        # A placeholder saved before the installation means the workflow's model.
+        if widget in settings and settings[widget] != CHECKPOINT_PLACEHOLDER:
+            set_widget(find_node(workflow, node_type), widget, settings[widget])
+    apply_upscalers(workflow, upscaler)
+    switch = hires_node(workflow, HIRES_SWITCH)
+    if (
+        switch
+        and switch["type"] == "ComfySwitchNode"
+        and UPSCALER_PLACEHOLDER in upscale_names(workflow)
+    ):
+        omit_example_hires(workflow)
+    if "size" in settings:
+        width, height, output_width, output_height = settings["size"]
+        latent = find_node(workflow, "EmptyLatentImage")
+        upscale = find_node(workflow, "ImageScale")
+        set_widget(latent, "width", width)
+        set_widget(latent, "height", height)
+        set_widget(upscale, "width", output_width)
+        set_widget(upscale, "height", output_height)
+    if settings.get("direct") is not None and (
+        switch := hires_node(workflow, HIRES_SWITCH)
+    ):
+        set_widget(switch, "switch", settings["direct"])
+
+
+def workflow_works(workflow):
+    """Return whether the Bot can make images with a workflow, by filling it in."""
+    try:
+        trial = deepcopy(workflow)
+        settings = {
+            widget: get_widget(find_node(trial, node), widget)
+            for widget, node in GENERATION_WIDGETS.items()
+        }
+        settings["size"] = workflow_size(trial)
+        if switch := hires_node(trial, HIRES_SWITCH):
+            settings["direct"] = get_widget(switch, "switch")
+        get_widget(prompt_node(trial, "negative"), "text")
+        fill_settings(trial, settings)
+        build_workflow(trial, "")
+        return saves_image(trial)
+    except (AttributeError, LookupError, StopIteration, TypeError, ValueError):
+        return False
 
 
 def request_json(url, fields=None, timeout=30):
@@ -3790,31 +3838,8 @@ class Bot:
         workflow = load_workflow()
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
-        for widget, node_type in GENERATION_WIDGETS.items():
-            # A placeholder saved before the installation means the workflow's model.
-            if widget in settings and settings[widget] != CHECKPOINT_PLACEHOLDER:
-                set_widget(find_node(workflow, node_type), widget, settings[widget])
         model, _ = self.upscale_selection(thread_id)
-        apply_upscalers(workflow, model)
-        switch = hires_node(workflow, HIRES_SWITCH)
-        if (
-            switch
-            and switch["type"] == "ComfySwitchNode"
-            and UPSCALER_PLACEHOLDER in upscale_names(workflow)
-        ):
-            omit_example_hires(workflow)
-        if "size" in settings:
-            width, height, output_width, output_height = settings["size"]
-            latent = find_node(workflow, "EmptyLatentImage")
-            upscale = find_node(workflow, "ImageScale")
-            set_widget(latent, "width", width)
-            set_widget(latent, "height", height)
-            set_widget(upscale, "width", output_width)
-            set_widget(upscale, "height", output_height)
-        if settings.get("direct") is not None and (
-            switch := hires_node(workflow, HIRES_SWITCH)
-        ):
-            set_widget(switch, "switch", settings["direct"])
+        fill_settings(workflow, settings, model)
         if "resolution" in overrides or "scale" in overrides:
             width, height = overrides.get("resolution", workflow_size(workflow)[:2])
             scale = overrides.get("scale", get_scale(workflow))

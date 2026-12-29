@@ -21,12 +21,14 @@ import telegram_setup
 from setup_host import (
     AssetVerificationError,
     EnvironmentsError,
-    MissingUpscalerError,
+    RepairChangedError,
+    RestoreError,
     OptionPlan,
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
     SpaceError,
+    WorkflowAccessError,
 )
 
 INSTALLED = OptionPlan(installed=True)
@@ -106,7 +108,9 @@ class SetupCase(unittest.TestCase):
             )
         return {"result": {"message_id": 1000 + len(self.calls)}}
 
-    def setup_host(self, root, plan=None, choice=0, authorize=None, progress=None):
+    def setup_host(
+        self, root, plan=None, choice=0, authorize=None, progress=None, repairs=None
+    ):
         if plan is None:
             return self.ready_plan if self.ready else self.plan
         self.install_calls.append((plan, choice))
@@ -376,7 +380,7 @@ class TelegramSetupTest(SetupCase):
         self.pending.set()
         environment = [(Path("/secret/.venv"), "3.15.1")]
         errors = {
-            "gone.pth": MissingUpscalerError({"/secret/gone.pth"}),
+            "permissions and links": WorkflowAccessError("/secret"),
             "3.15.1": EnvironmentsError(environment),
             "3.0 GiB": SpaceError("/secret", 3 * 2**30),
             "verification": AssetVerificationError("/secret"),
@@ -395,6 +399,7 @@ class TelegramSetupTest(SetupCase):
             # Before a group is active, and after that, when nobody asked for a check.
             for active in (False, True):
                 self.calls.clear()
+                self.route.offers.clear()
                 self.route.panels.clear()
                 bot.group_rooms_file(-101).unlink(missing_ok=True)
                 self.groups.clear()
@@ -426,7 +431,7 @@ class TelegramSetupTest(SetupCase):
                     if active:
                         # The usual reply, and only a problem that stops images.
                         self.assertIn("already set up", texts[0])
-                        shown = allowed and detail == "gone.pth"
+                        shown = allowed and detail == "permissions and links"
                         self.assertEqual(len(texts), 1 + shown)
                         self.assertEqual(detail in texts[-1], shown)
                     elif allowed:
@@ -628,7 +633,9 @@ class TelegramSetupTest(SetupCase):
             (interrupted.exception, "download was interrupted"),
             (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
-            (MissingUpscalerError({"/secret/gone.pth"}), "not have: gone.pth."),
+            (WorkflowAccessError("/secret"), "permissions and links"),
+            (RepairChangedError("/secret"), "changed after you confirmed"),
+            (RestoreError(Path("/secret/workflow.old-1.json")), "workflow.old-1.json"),
             (URLError("/secret/downloader"), "download was interrupted"),
             (SpaceError("/secret", 3 * 2**30), "at least 3.0 GiB more"),
             (
