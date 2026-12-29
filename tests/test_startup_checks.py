@@ -39,6 +39,8 @@ class StartupCheckTest(unittest.TestCase):
         )
 
     def test_missing_host_dependencies_log_together_and_keep_telegram_onboarding(self):
+        # Deleted parts are a problem once a group was in use.
+        (self.root / "rooms.-100.json").write_text('{"initialized": true}')
         stop = None
 
         def register(_signum, handler):

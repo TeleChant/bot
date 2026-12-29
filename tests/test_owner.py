@@ -100,7 +100,9 @@ class OwnerRegistrationTest(unittest.TestCase):
                     (code,) = self.codes()
                     self.assertRegex(code, r"\A[A-HJKMNP-Z2-9]{8}\Z")
                     lines = self.host.getvalue().splitlines()
-                    self.assertEqual(len([line for line in lines if code in line]), 1)
+                    self.assertEqual(len([line for line in lines if code in line]), 2)
+                    self.assertEqual(lines[-1], f"https://t.me/test_bot?start={code}")
+                    self.assertNotIn("\033", self.host.getvalue())
                     self.assertEqual(
                         self.say(form.format(change(code))),
                         (True, self.tr("owner_registered")),

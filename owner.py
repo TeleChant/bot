@@ -7,6 +7,7 @@ import secrets
 import time
 from threading import Lock
 
+from host_screen import say, show
 from setup_host import atomic_new
 from telegram_api import button
 from topic_sessions import positive_id
@@ -49,11 +50,10 @@ class OwnerRegistration:
         else:
             self.owner = owner
             return
-        print(
+        say(
             f"Could not read the Bot owner record {self.path}. Owner access is disabled "
             "and registration stays closed. Restore the file, or delete it and restart "
-            "the Bot to register again.",
-            flush=True,
+            "the Bot to register again.\n"
         )
 
     def is_owner(self, user_id):
@@ -65,19 +65,36 @@ class OwnerRegistration:
             self.issue()
 
     def issue(self):
-        """Print a new code. It must not reach logs, errors, or Telegram."""
+        """Print a new code. It must not reach logging, errors, or Telegram."""
+        replaced = any(self.deadlines)
         self.code = "".join(secrets.choice(ALPHABET) for _ in range(CODE_LENGTH))
         seconds = CODE_MINUTES * 60
         # A monotonic clock can stop during sleep. The wall clock can move back.
         self.deadlines = (time.time() + seconds, time.monotonic() + seconds)
         self.failures = 0
         until = time.strftime("%H:%M:%S", time.localtime(self.deadlines[0]))
-        print(
+        link = f"https://t.me/{self.username}?start={self.code}"
+        text = (
             f"Bot owner code (valid until {until}): send {self.code} to "
-            f"@{self.username} in a private chat, or open "
-            f"https://t.me/{self.username}?start={self.code}",
-            flush=True,
+            f"@{self.username} in a private chat, or open this link and press Start:\n"
+            f"{link}\n"
         )
+        words = [
+            "Become the owner of this bot",
+            "",
+            "1. Scan the code with your phone",
+            "2. Press Start in Telegram",
+            "",
+            "Or send this code to",
+            f"@{self.username}",
+            self.code,
+            "",
+            f"Valid until {until}",
+        ]
+        if replaced:
+            text = "The previous code and link no longer work.\n" + text
+            words += ["The previous code no longer works"]
+        show(text, words, link)
 
     def expired(self):
         wall, monotonic = self.deadlines

@@ -41,6 +41,7 @@ from comfy_launch import (
     child_environment,
     comfy_folders,
     configured_workspace,
+    names_workspace,
     host_profiles,
     interpreter,
     known_folders,
@@ -87,11 +88,13 @@ from output_folders import (
     topic_folder,
     topic_number,
 )
+from host_screen import say
 from owner import OwnerRegistration
 from data_files import DATA, DataFolderError, prepare_data
 from setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
+from setup_host import install_marker, missing_file
 from telegram_setup import TelegramSetup
-from upgrade import upgrade_settings
+from upgrade import DONE, upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
 from topic_sessions import (
     TopicSession,
@@ -1175,18 +1178,79 @@ def startup_model_catalog(catalog, node, field):
     return None
 
 
-def startup_issues():
+def workspace_gone():
+    """Return whether COMFYUI_DIR names a folder that is not there.
+
+    Setup also saves the default folder there, so this was probably in use before.
+    """
+    return names_workspace(os.environ.get("COMFYUI_DIR")) and not COMFY_DIR.exists()
+
+
+def setup_stage():
+    """Return how far the first setup is, or None if this host was in use before.
+
+    A problem must not look like a new installation, so anything unclear counts as use.
+    """
+    try:
+        groups = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in ROOMS_FILE.parent.glob("rooms*.json")
+        ]
+        if any(group.get("initialized", True) is not False for group in groups):
+            return None
+        owner_file = DATA / "owner.local.json"
+        if owner_file.is_symlink() or owner_file.exists():
+            if not positive_id(json.loads(owner_file.read_bytes())["owner_id"]):
+                return None
+        if install_marker(COMFY_DIR).exists():
+            return "unfinished"
+        if (COMFY_DIR / "main.py").is_file():
+            return "new"
+        return None if workspace_gone() or COMFY_DIR.exists() else "new"
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def next_steps(stage, used_before):
+    """Return what the person at the host does next, for the first setup."""
+    steps = []
+    if not (DATA / "owner.local.json").exists():
+        steps.append(
+            "Register as the owner of this bot. The code for it appears here as soon "
+            "as the bot is connected to Telegram."
+        )
+    if not any(ROOMS_FILE.parent.glob("rooms*.json")):
+        steps.append(
+            "Add the bot to a Telegram group with Topics turned on, as an "
+            "administrator that can manage topics."
+        )
+    steps.append(
+        "Send /start in General of the group to continue the installation."
+        if stage == "unfinished"
+        else "Send /start in General of the group. The bot then offers to install "
+        "what is missing."
+    )
+    lines = ["Next steps:", *(f"{n}. {step}" for n, step in enumerate(steps, 1))]
+    if used_before:
+        lines.append(
+            "If you have used this bot before, stop it and check that data/ is complete."
+        )
+    return "\n".join(lines)
+
+
+def startup_issues(stage=None):
+    """Return the problems of the host. A first setup lacks some parts as expected."""
     required, optional = [], []
     installed = (COMFY_DIR / "main.py").is_file()
     if not COMFY_CLI:
         required.append(
             "comfy-cli executable missing. Run uv sync --locked in TeleChant and start from that environment."
         )
-    if not installed:
+    if not installed and (stage is None or workspace_gone()):
         required.append(
             "ComfyUI workspace missing. Set COMFYUI_DIR to its workspace, or let the Bot owner send /start in a group."
         )
-    else:
+    if installed and stage != "unfinished":
         try:
             interpreter(COMFY_DIR, platform.system(), os.environ)
         except LaunchError:
@@ -1203,9 +1267,10 @@ def startup_issues():
             raise TypeError("Expected a canvas workflow")
     except (OSError, KeyError, TypeError, ValueError):
         workflow = None
-        required.append(
-            "Generation workflow is missing or unreadable. Restore workflow.local.json, or use /start to prepare the default."
-        )
+        if stage is None or not missing_file(WORKFLOW):
+            required.append(
+                "Generation workflow is missing or unreadable. Restore workflow.local.json, or use /start to prepare the default."
+            )
 
     catalog = None
     if installed and (workflow is not None or TAG_WORKFLOW.is_file()):
@@ -1218,9 +1283,13 @@ def startup_issues():
         except (HTTPException, OSError, ValueError):
             pass
 
-    if workflow is None and not any(
-        path.is_file() and path.suffix.lower() in (".safetensors", ".ckpt")
-        for path in CHECKPOINTS.rglob("*")
+    if (
+        workflow is None
+        and stage is None
+        and not any(
+            path.is_file() and path.suffix.lower() in (".safetensors", ".ckpt")
+            for path in CHECKPOINTS.rglob("*")
+        )
     ):
         required.append(
             "No checkpoint found in the default folder. Check any extra model folders or use /start to prepare the default model."
@@ -1259,9 +1328,10 @@ def startup_issues():
                 catalog, "UpscaleModelLoader", "model_name"
             )
             if not upscalers:
-                optional.append(
-                    "No hires upscaler selected. Choose one in the group settings or install one with setup_host.py --upscale."
-                )
+                if stage is None:  # Before that, /start offers it.
+                    optional.append(
+                        "No hires upscaler selected. Choose one in the group settings or install one with setup_host.py --upscale."
+                    )
             elif known_upscalers is None:
                 optional.append(
                     "Selected hires models could not be verified. Start ComfyUI and check its upscaler catalog."
@@ -1335,7 +1405,9 @@ def startup_issues():
                     "Workflow node registration could not be checked. Verify the canvas in ComfyUI and check the comfy-cli installation."
                 )
 
-    if not tag_workflow_configured():
+    if stage is not None and missing_file(TAG_WORKFLOW):
+        pass  # Nobody chose it yet.
+    elif not tag_workflow_configured():
         optional.append(
             "WDTagger workflow is missing or invalid. Run setup_host.py --tagger or correct tagger.local.json."
         )
@@ -6258,12 +6330,17 @@ def main():
         prepare_data(DATA)
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
+    used_before = (DATA / DONE).exists()  # The next step creates it.
     for message in upgrade_settings(DIRECTORY, os.environ, DATA):
         logging.warning("%s", message)
     if comfy_configured():
         use_comfy_folders()
+    if (stage := setup_stage()) is not None:
+        no_owner = not (DATA / "owner.local.json").exists()
+        groups = any(ROOMS_FILE.parent.glob("rooms*.json"))
+        say(next_steps(stage, used_before and no_owner and not groups) + "\n")
     try:
-        issues = startup_issues()
+        issues = startup_issues(stage)
     except Exception as error:
         issues = [
             f"Startup checks could not finish ({type(error).__name__}). "
