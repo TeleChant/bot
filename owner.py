@@ -5,9 +5,9 @@ import logging
 import os
 import secrets
 import time
-from threading import Lock
 
 from host_screen import say, show
+from owner_language import OwnerLanguage
 from setup_host import atomic_new
 from telegram_api import button
 from topic_sessions import positive_id
@@ -24,14 +24,16 @@ class OwnerRegistration:
         self.api = api
         self.request = request
         self.path = path
-        self.lock = Lock()
+        self.languages = OwnerLanguage(path)
+        self.lock = self.languages.lock
+        self.registration_reply = None
         self.username = None
         self.code = None
         self.deadlines = (0, 0)
         self.failures = 0
         self.load()
 
-    def load(self):
+    def load(self, *, registering=None):
         """Read the owner. An unreadable record disables registration."""
         self.owner = None
         self.available = False
@@ -44,12 +46,15 @@ class OwnerRegistration:
         except FileNotFoundError:
             if not self.path.is_symlink():
                 self.available = True
+                self.languages.sync_owner(None)
                 return
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             pass
         else:
             self.owner = owner
+            self.languages.sync_owner(owner, registered=owner == registering)
             return
+        self.languages.sync_owner(None)
         say(
             f"Could not read the Bot owner record {self.path}. Owner access is disabled "
             "and registration stays closed. Restore the file, or delete it and restart "
@@ -100,7 +105,7 @@ class OwnerRegistration:
         wall, monotonic = self.deadlines
         return time.time() >= wall or time.monotonic() >= monotonic
 
-    def claim(self, user_id, text):
+    def claim(self, user_id, text, fallback="en"):
         """Check one attempt and return the reply key."""
         with self.lock:
             if self.is_owner(user_id):
@@ -126,8 +131,9 @@ class OwnerRegistration:
                 logging.warning(
                     "Could not finish saving the Bot owner (%s)", type(error).__name__
                 )
-            self.load()
+            self.load(registering=user_id)
             if self.is_owner(user_id):
+                self.registration_reply = self.languages.registered(user_id, fallback)
                 return "owner_registered"
             if not self.available:
                 return "owner_code_invalid"
@@ -143,7 +149,7 @@ class OwnerRegistration:
             self.issue()
             return "owner_code_printed"
 
-    def handle_update(self, update):
+    def handle_update(self, update, *, on_registered=None):
         """Handle private registration input and leave everything else alone."""
         query = update.get("callback_query")
         message = (query.get("message") if query else update.get("message")) or {}
@@ -159,6 +165,7 @@ class OwnerRegistration:
             or message.get("message_thread_id") is not None
         ):
             return False
+        language = self.languages.for_user(sender)
         if query:
             if query.get("data") != "owner:new":
                 return False
@@ -167,9 +174,12 @@ class OwnerRegistration:
             text = self.attempt(message)
             if text is None:
                 return False
-            key = self.claim(user_id, text)
-        language = user_language(sender.get("language_code"))
+            key = self.claim(user_id, text, user_language(sender.get("language_code")))
+        if key == "owner_registered":
+            language, chosen = self.registration_reply
         fields = {"chat_id": user_id, "text": translate(language, key)}
+        if key == "owner_registered" and self.languages.unsaved_for(user_id):
+            fields["text"] += "\n" + translate(language, "owner_language_unsaved")
         if key == "owner_code_expired":
             label = translate(language, "owner_code_new")
             fields["reply_markup"] = {"inline_keyboard": [[button(label, "owner:new")]]}
@@ -181,6 +191,8 @@ class OwnerRegistration:
         except OSError:
             pass  # The answer only stops the button's progress indicator.
         self.request(self.api, "sendMessage", fields)
+        if key == "owner_registered" and on_registered is not None:
+            on_registered(user_id, language, chosen)
         return True
 
     def attempt(self, message):

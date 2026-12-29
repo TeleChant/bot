@@ -225,18 +225,18 @@ class SharedPromptSettingsTest(unittest.TestCase):
         before = self.path.read_bytes()
         (menu,) = self.update(ADMIN, text="/start")
         self.assertEqual(self.buttons(menu), [f"force:group:{GROUP}"])
-        self.assertEqual(menu["text"], translate("en", "forced_groups"))
+        self.assertEqual(menu["text"], translate("zh-Hant", "forced_groups"))
         for data in ("force:group:all", "force:positive:all", "force:negative:all"):
             (reply,) = self.update(ADMIN, data=data)
-            self.assertEqual(reply["text"], translate("en", "forced_denied"))
+            self.assertEqual(reply["text"], translate("zh-Hant", "forced_denied"))
             self.assertNotIn(ADMIN, self.settings.pending)
         self.settings.pending[ADMIN] = ("all", "negative", 4)
         (reply,) = self.update(ADMIN, text="-", reply=4)
-        self.assertEqual(reply["text"], translate("en", "forced_denied"))
+        self.assertEqual(reply["text"], translate("zh-Hant", "forced_denied"))
         self.assertEqual(self.path.read_bytes(), before)
 
         group = self.groups[GROUP]
-        note = group.tr("forced_shared_note")
+        note = translate("zh-Hant", "forced_shared_note")
         (screen,) = self.update(ADMIN, data=f"force:group:{GROUP}")
         self.assertIn(note, screen["text"])
         for fields in (
@@ -388,7 +388,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         prompt = self.settings.pending[OWNER][2]
         self.owner = ADMIN
         (reply,) = self.update(OWNER, text="-", reply=prompt)
-        self.assertEqual(reply["text"], translate("en", "forced_denied"))
+        self.assertEqual(reply["text"], translate("zh-Hant", "forced_denied"))
         self.assertFalse(self.path.exists())
         self.edit(ADMIN, "negative", "all", "-")
         self.assertEqual(self.shared.forced_prompts, {"negative": ""})

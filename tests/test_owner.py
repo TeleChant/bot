@@ -260,7 +260,7 @@ class OwnerRegistrationTest(unittest.TestCase):
                         for call in self.request.call_args_list
                         if call.args[1] in ("sendMessage", "editMessageText")
                     ]
-                    self.assertIn(group.tr("forced_saved"), confirmation)
+                    self.assertIn(self.tr("forced_saved"), confirmation)
                     self.assertNotIn(ALICE, prompts.pending)
 
     def test_damaged_owner_file_never_reopens_registration(self):
@@ -356,6 +356,7 @@ class OwnerRegistrationTest(unittest.TestCase):
                 return {"result": {"url": ""}}
             if method == "sendMessage":
                 replies.append(fields["text"])
+                return {"result": {"message_id": 1}}
             if method != "getUpdates":
                 return {"result": True}
             if fields["offset"] == 0:

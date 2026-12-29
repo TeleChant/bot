@@ -227,10 +227,12 @@ class TelegramSetup:
         restart=None,
         restart_blocker=lambda: "external",
         files=None,
+        initial_language=lambda user: None,
     ):
         self.api = api
         self.request = request
         self.activate = activate
+        self.initial_language = initial_language
         self.apply_config = apply_config
         self.root = root
         self.files = files
@@ -425,17 +427,32 @@ class TelegramSetup:
 
     # Whose turn it is. The host does one thing at a time, and every panel waits once.
 
+    def set_initial_language(self, start):
+        group = start.group
+        if (
+            not group.initialized
+            and (language := self.initial_language(start.owner)) is not None
+            and not group.rooms
+            and not group.rooms_file.exists()
+        ):
+            group.language = language
+
     def ask(self, start):
         """Check the host now, or as soon as it is free."""
         if self.taken(start) or self.follows_restart(start):
             return
         if self.job is None:
+            self.set_initial_language(start)
             self.check(start)
             return
         running, installs, future = self.job
         if running.panel == start.panel:
             if not installs and self.owns(start) and not self.owns(running):
+                previous = running.group.language
+                self.set_initial_language(start)
                 self.job = (start, installs, future)  # The owner can use the result.
+                if start.group.language != previous:
+                    self.show(start, "setup_checking")
             return
         if installs and not start.optional:  # An installation can take long.
             self.request(
@@ -445,10 +462,12 @@ class TelegramSetup:
                 timeout=5,
             )
             return
-        if start.panel in self.waiting:
-            if not self.owns(start):
-                return
-        elif not start.quiet:
+        waiting = self.waiting.get(start.panel)
+        if waiting is not None and not self.owns(start):
+            return
+        previous = waiting.group.language if waiting is not None else None
+        self.set_initial_language(start)
+        if not start.quiet and (waiting is None or start.group.language != previous):
             self.show(start, "setup_checking")
         self.waiting[start.panel] = start
 
