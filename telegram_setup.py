@@ -2,6 +2,7 @@
 
 import logging
 import os
+import threading
 import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +34,15 @@ from translations import translate, user_language
 OPTIONS = ((1, "Upscaler", "upscaler"), (2, "WDTagger", "tagger"))
 OFFER_SECONDS = 300
 RETRY_SECONDS = 24 * 60 * 60
+RESTART_SECONDS = 5  # Between two looks at a ComfyUI that is in use.
+# ComfyUI must not start while an installation changes its files.
+HOST_BUSY = threading.Lock()
+# What the owner reads if the Bot leaves ComfyUI alone.
+STEPS = {
+    "external": ("setup_restart",),
+    "changed": ("launch_changed", "setup_restart"),
+    "address": ("launch_address", "setup_restart_again"),
+}
 
 
 def chosen_names(choice):
@@ -59,6 +69,8 @@ class StartRequest:
     quiet: bool = False  # Nobody asked, so only what can be installed is shown.
     choice: int = 0
     after: object = None  # What to show once the group is active.
+    # Whether ComfyUI must restart: "own" if the Bot can do it, or a key of STEPS.
+    restart: str | None = None
 
     @property
     def panel(self):
@@ -71,6 +83,18 @@ class InstallOffer:
     start: StartRequest
     deadline: float
     plan: SetupPlan | None  # Without a plan, the offer is to check the host again.
+    restart: object = None  # The restart that this message offers or waits for.
+
+
+@dataclass
+class Restart:
+    """A message that waits until the Bot's own ComfyUI has loaded the image tagger."""
+
+    start: StartRequest
+    text: str
+    retry: int = 0  # The options that failed in the same message.
+    state: str = "wait"
+    blocker: str | None = None  # Why the Bot does not restart it.
 
 
 class SetupDenied(RuntimeError):
@@ -111,6 +135,7 @@ def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
         yes=True,
     )
     with ExitStack() as locks:
+        locks.enter_context(HOST_BUSY)  # A restart ends soon.
         try:
             locks.enter_context(file_lock(HOST_LOCK, timeout=0))
         except TimeoutError:
@@ -165,6 +190,8 @@ class TelegramSetup:
         is_owner,
         has_owner=lambda: True,
         tagger_waits=lambda: False,
+        restart=None,
+        restart_blocker=lambda: "external",
     ):
         self.api = api
         self.request = request
@@ -175,6 +202,8 @@ class TelegramSetup:
         self.is_owner = is_owner
         self.has_owner = has_owner
         self.tagger_waits = tagger_waits
+        self.submit_restart = restart
+        self.restart_blocker = restart_blocker
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="host-setup")
         self.offers = {}
         self.panels = {}
@@ -184,6 +213,13 @@ class TelegramSetup:
         self.activations = {}
         self.waiting = {}
         self.job = None  # The request, whether it installs, and its future.
+        self.restarting = {}  # The messages that wait for the one restart.
+        self.restart = None  # Its future.
+        self.restart_due = 0
+        self.checked = []  # Those whose rights the restart looked at,
+        self.approved = []  # and those who have them.
+        self.committed = False  # From here on, nobody can give up.
+        self.committing = threading.Lock()
 
     # The messages
 
@@ -353,7 +389,7 @@ class TelegramSetup:
 
     def ask(self, start):
         """Check the host now, or as soon as it is free."""
-        if self.taken(start):
+        if self.taken(start) or self.follows_restart(start):
             return
         if self.job is None:
             self.check(start)
@@ -397,7 +433,30 @@ class TelegramSetup:
         if not start.quiet:  # Otherwise, the current buttons work until then.
             self.discard_offer(start)
             self.show(start, "setup_checking")
-        self.job = (start, False, self.executor.submit(host_setup, self.root))
+        self.job = (start, False, self.executor.submit(self.run_setup, start, None))
+
+    def run_setup(self, start, plan, choice=0, authorize=None, progress=None):
+        """Run the setup, then look at ComfyUI, which can be slow to answer."""
+        result = host_setup(self.root, plan, choice, authorize, progress)
+        if plan is None:
+            tagger = result.options.get("WDTagger")
+            installed = tagger is not None and tagger.installed
+        else:
+            names = set(chosen_names(choice)) - result.failures.keys()
+            installed = "WDTagger" in names
+            if installed:
+                progress("setup_checking")
+        return result, self.look_at_engine() if installed else None
+
+    def look_at_engine(self):
+        """Return the need for a restart, as in StartRequest.restart."""
+        try:
+            if self.tagger_waits():
+                return self.restart_blocker() or "own"
+        except Exception as error:  # The owner can still restart it by hand.
+            logging.warning("Could not look at ComfyUI (%s)", type(error).__name__)
+            return "external"
+        return None
 
     def discard_offer(self, start):
         self.offers = {
@@ -428,7 +487,13 @@ class TelegramSetup:
             if option is None:
                 continue
             lines += ["", f"{tr(f'setup_{key}')}: {tr(f'setup_{key}_use')}"]
-            if option.installed:
+            if option.installed and name == "WDTagger" and offer.restart:
+                lines.append(tr("setup_state_restart"))
+                if offer.restart.blocker:
+                    lines += [tr(key) for key in STEPS[offer.restart.blocker]]
+                else:
+                    keyboard.append([self.restart_button(offer.start, token)])
+            elif option.installed:
                 lines.append(tr("setup_state_installed"))
             elif option.error is not None:
                 lines.append(tr("setup_state_blocked"))
@@ -527,13 +592,25 @@ class TelegramSetup:
         if kind == "s" and offer.plan is not None:
             offer.deadline = time.monotonic() + OFFER_SECONDS
             return None, lambda: self.show_choice(token, choice)
-        if kind not in ("i", "r") or (kind == "i") != (offer.plan is not None):
+        if kind == "c" and self.waits(offer):
+            with self.committing:
+                if self.committed:
+                    return tr("setup_restarting"), None
+                del self.restarting[start.panel]
+            return None, lambda: self.end_restart(offer.restart, "setup_restart")
+        if (
+            kind not in ("b", "i", "r")
+            or (kind == "b" and (offer.restart is None or offer.restart.blocker))
+            or (kind != "b" and (kind == "i") != (offer.plan is not None))
+        ):
             return tr("setup_expired"), None
         status = start.group.admin_status(start.owner)
         if status is None:
             return tr("setup_try_again"), None
         if not status:
             return tr("setup_denied"), None
+        if kind == "b":
+            return None, lambda: self.wait_for_restart(offer.restart)
         if self.job is not None:
             return tr("setup_busy"), None
         if kind == "r":
@@ -549,8 +626,8 @@ class TelegramSetup:
             start,
             True,
             self.executor.submit(
-                host_setup,
-                self.root,
+                self.run_setup,
+                start,
                 offer.plan,
                 choice,
                 lambda: self.allowed(start),
@@ -563,8 +640,21 @@ class TelegramSetup:
 
     def show_offer(self, start, plan):
         """Offer what is missing in a group that is active, if there is anything."""
+        if self.follows_restart(start):  # The owner pressed during this check.
+            return
         missing = [option for option in plan.options.values() if not option.installed]
-        if start.quiet and all(option.error is not None for option in missing):
+        hidden = start.quiet and all(option.error is not None for option in missing)
+        restart = None
+        if start.restart:
+            restart = Restart(start, start.group.tr("setup_tagger_present"))
+            restart.blocker = start.restart if start.restart in STEPS else None
+        if restart and (hidden or not missing) and self.allowed(start):
+            if start.quiet:
+                self.drop_panel(start)
+                start.quiet = False
+            self.offer_restart(restart)
+            return
+        if hidden:
             if any(offer.start.panel == start.panel for offer in self.offers.values()):
                 self.discard_offer(start)  # Someone installed them on the host.
                 self.drop_panel(start)
@@ -580,6 +670,7 @@ class TelegramSetup:
             self.drop_panel(start)
             start.quiet = False
         token = self.offer(start, plan)
+        self.offers[token].restart = restart
         choice = start.choice if self.available(plan, start.choice) else 0
         self.show_choice(token, choice)
 
@@ -596,12 +687,17 @@ class TelegramSetup:
                 continue
             if (error := failures.get(name)) is None:
                 lines += ["", f"✅ {tr(f'setup_{key}')}", tr(f"setup_{key}_done")]
-                if name == "WDTagger" and self.tagger_waits():
-                    lines.append(tr("setup_restart"))
             else:
                 failed |= bit
                 reason, values = failure_reason(error)
                 lines += ["", f"❌ {tr(f'setup_{key}')}", tr(reason, **values)]
+        if start.restart:
+            waits = Restart(start, "\n".join(lines), failed)
+            if start.restart in STEPS:
+                self.end_restart(waits, *STEPS[start.restart])
+            else:
+                self.wait_for_restart(waits)
+            return
         self.show(
             start,
             text="\n".join(lines),
@@ -612,6 +708,140 @@ class TelegramSetup:
         start.choice = choice
         token = self.offer(start, None, RETRY_SECONDS)
         return [[button(start.group.tr("setup_retry"), f"host-setup:{token}:r")]]
+
+    # Restarting the Bot's own ComfyUI. All messages wait for the same restart.
+
+    @staticmethod
+    def restart_button(start, token):
+        return button(start.group.tr("setup_restart_button"), f"host-setup:{token}:b")
+
+    def offer_restart(self, restart):
+        """Offer to restart the Bot's own ComfyUI. Others get only the steps."""
+        if restart.blocker:
+            self.end_restart(restart, *STEPS[restart.blocker])
+            return
+        start = restart.start
+        token = self.offer(start, None, RETRY_SECONDS)
+        self.offers[token].restart = restart
+        self.show(
+            start,
+            text=f"{restart.text}\n\n{start.group.tr('setup_restart_offer')}",
+            keyboard=[[self.restart_button(start, token)]],
+        )
+
+    def wait_for_restart(self, restart):
+        self.restarting[restart.start.panel] = restart
+        self.show_restart(restart)
+
+    def waits(self, offer):
+        return (
+            offer.restart is not None
+            and self.restarting.get(offer.start.panel) is offer.restart
+        )
+
+    def show_restart(self, restart):
+        """Show what the restart waits for, with a button to give up."""
+        start, tr = restart.start, restart.start.group.tr
+        token = self.offer(start, None)
+        self.offers[token].restart = restart
+        self.show(
+            start,
+            text=f"{restart.text}\n\n{tr(f'setup_restart_{restart.state}')}",
+            keyboard=[[button(tr("setup_cancel"), f"host-setup:{token}:c")]],
+        )
+
+    def end_restart(self, restart, *keys, **values):
+        """Show how it ended, and what the owner can do."""
+        start, tr = restart.start, restart.start.group.tr
+        self.discard_offer(start)
+        self.show(
+            start,
+            text="\n\n".join([restart.text, *(tr(key, **values) for key in keys)]),
+            keyboard=self.retry_button(start, restart.retry) if restart.retry else (),
+        )
+
+    def follows_restart(self, start):
+        """Move the message about a restart to the end instead of checking the host."""
+        restart = self.restarting.get(start.panel)
+        if restart is None:
+            return False
+        self.drop_panel(start)
+        self.show_restart(restart)
+        return True
+
+    def may_restart(self):
+        """Return whether an owner still waits, or None if Telegram cannot tell."""
+        self.checked = list(self.restarting.values())
+        rights = [
+            self.owns(restart.start)
+            and restart.start.group.admin_status(restart.start.owner)
+            for restart in self.checked
+        ]
+        self.approved = [
+            restart for restart, right in zip(self.checked, rights) if right
+        ]
+        return bool(self.approved) or (None if None in rights else False)
+
+    def commit(self):
+        """Return whether someone with the rights still waits. If so, it goes ahead."""
+        with self.committing:
+            self.committed = any(
+                self.restarting.get(restart.start.panel) is restart
+                for restart in self.approved
+            )
+            return self.committed
+
+    def run_restart(self, engine):
+        """Restart ComfyUI, but never while an installation changes its files."""
+        if not HOST_BUSY.acquire(blocking=False):
+            return "unknown"
+        with ExitStack() as locks:
+            locks.callback(HOST_BUSY.release)
+            try:
+                locks.enter_context(file_lock(HOST_LOCK, timeout=0))
+            except TimeoutError:
+                return "unknown"
+            return engine(self.may_restart, self.commit)
+
+    def tick_restart(self, now):
+        if self.restart is not None and self.restart.done():
+            future, self.restart = self.restart, None
+            self.committed = False
+            self.finish_restart(now, future)
+        if self.restart is None and self.restarting and now >= self.restart_due:
+            self.restart = self.submit_restart(self.run_restart)
+
+    def finish_restart(self, now, future):
+        keys, values = ("setup_restart_ready",), {}
+        if (error := future.exception()) is not None:
+            reason = "setup_restart_failed"
+            if hasattr(error, "values"):  # A ComfyError has a text of its own.
+                reason, values = str(error), error.values
+            logging.warning(
+                "ComfyUI did not restart (%s: %s)", type(error).__name__, reason
+            )
+            keys = (reason, "setup_restart_again")
+        elif (outcome := future.result()) in ("busy", "unknown"):
+            self.restart_due = now + RESTART_SECONDS
+            state = "web" if outcome == "busy" else "wait"
+            for restart in self.restarting.values():
+                if restart.state != state:
+                    restart.state = state
+                    self.show_restart(restart)
+            return
+        elif outcome in STEPS:
+            keys = STEPS[outcome]
+        elif outcome == "denied":
+            for restart in self.checked:
+                if self.restarting.get(restart.start.panel) is restart:
+                    del self.restarting[restart.start.panel]
+                    self.discard_offer(restart.start)
+                    self.show_denied(restart.start)
+            return
+        self.idle.extend()  # A new ComfyUI may be running.
+        waiting, self.restarting = self.restarting, {}
+        for restart in waiting.values():
+            self.end_restart(restart, *keys, **values)
 
     def show_after(self, start):
         """Continue with the options in a message of their own."""
@@ -683,6 +913,9 @@ class TelegramSetup:
             self.show(start, key, **values)
         for key in list(self.progress):
             self.pump_progress(key)
+        for offer in self.offers.values():
+            if self.waits(offer):  # It can be given up as long as it waits.
+                offer.deadline = now + OFFER_SECONDS
         self.offers = {
             token: offer
             for token, offer in self.offers.items()
@@ -692,6 +925,7 @@ class TelegramSetup:
         if self.job is not None and self.job[2].done():
             self.finish_job(*self.job)
         self.check_next()
+        self.tick_restart(now)
 
     def finish_job(self, start, installed, future):
         # Reading the error does not raise it, so waiting adds no tracebacks.
@@ -699,7 +933,7 @@ class TelegramSetup:
             self.job = None
             self.finish_failure(start, installed, error)
             return
-        plan = future.result()
+        plan, start.restart = future.result()
         for name, error in plan.failures.items():
             logging.warning("%s is not installed (%s)", name, failure_text(error))
         if not installed and not start.optional and plan.base:

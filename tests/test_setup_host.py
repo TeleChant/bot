@@ -897,6 +897,11 @@ class HostSetupTest(unittest.TestCase):
             (self.workspace / "main.py").write_bytes(bytes(500))
             with patch.dict(setup_host.ENGINE_SPACE, cpu=500):
                 items = self.apply(preview=True).items
+            # The space that the message names is what the check really needs.
+            self.free = 2**50
+            os.truncate(self.workspace / "main.py", setup_host.GIB)
+            with patch.dict(setup_host.ENGINE_SPACE, cpu=4 * setup_host.GIB):
+                self.assertIn("about 3.0 GiB of disk", self.apply(preview=True).base[0])
         self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
         self.assertIn(setup_host.asset_label(setup_host.UPSCALER), items)
 
