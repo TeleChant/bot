@@ -136,8 +136,10 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertEqual(bot.get_widget(prompt, "text"), "force b, shared baseline")
         self.update(second.chat_id, self.negative_topic, text="Group B")
         self.update(second.chat_id, self.negative_topic, callback="negative:show")
-        response = self.requests.call_args.args[1]
+        url, response = self.requests.call_args.args
+        self.assertTrue(url.endswith("/editMessageText"))
         self.assertEqual(response["chat_id"], second.chat_id)
+        self.assertEqual(response["message_id"], 42)
         self.assertIn("<code>group b</code>", response["text"])
 
         self.update(first.chat_id, self.negative_topic, text="Member edit", user=9)

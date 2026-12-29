@@ -90,6 +90,7 @@ from output_folders import (
 )
 from host_screen import say
 from owner import OwnerRegistration
+from private_menu import PrivateMenu, update_menu
 from data_files import DATA, DataFolderError, prepare_data
 from setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 from setup_host import install_marker, missing_file
@@ -5033,21 +5034,25 @@ class Bot:
             workflow = load_workflow()
         return get_widget(prompt_node(workflow, "negative"), "text")
 
-    def show_negative(self, title="negative"):
+    def show_negative(self, title="negative", *, menu=None):
         text = self.get_default_negative()
-        self.send_room(
-            NEGATIVE,
-            {
-                "parse_mode": "HTML",
-                "text": f"{self.tr(title)} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('none')}</code>\n\n"
-                f"{self.tr('negative_edit')}",
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [button(self.tr("negative_show"), "negative:show")]
-                    ]
-                },
+        fields = {
+            "parse_mode": "HTML",
+            "text": f"{self.tr(title)} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('none')}</code>\n\n"
+            f"{self.tr('negative_edit')}",
+            "reply_markup": {
+                "inline_keyboard": [[button(self.tr("negative_show"), "negative:show")]]
             },
-        )
+        }
+        if menu is None:
+            self.send_room(NEGATIVE, fields)
+        else:
+            update_menu(
+                self.api,
+                telegram_request,
+                {**target(menu), **fields},
+                menu["message_id"],
+            )
 
     def handle_negative(self, text):
         negative = "" if text == "-" else tidy_prompt(text)
@@ -5925,7 +5930,7 @@ class Bot:
         elif action == "ask" and value in NUMBERS:
             self.ask(value, query["from"]["id"])
         elif action == "negative":
-            self.show_negative()
+            self.show_negative(menu=message)
         elif (
             action == "threshold" and value in THRESHOLDS and tag_workflow_configured()
         ):
@@ -6032,12 +6037,10 @@ class PrivatePromptSettings:
         self.shared = shared
         self.is_owner = is_owner
         self.pending = {}
+        self.menu = PrivateMenu(api, telegram_request)
 
     def send(self, user_id, text, reply_markup=None):
-        fields = {"chat_id": user_id, "text": text}
-        if reply_markup is not None:
-            fields["reply_markup"] = reply_markup
-        return telegram_request(self.api, "sendMessage", fields)["result"]
+        return self.menu.send(user_id, text, reply_markup)
 
     def authorized_group(self, chat_id, user_id):
         if chat_id == "all":
@@ -6053,8 +6056,12 @@ class PrivatePromptSettings:
                 "Could not verify prompt settings access to chat %s", chat_id
             )
 
-    def show_groups(self, user_id):
+    def cancel_input(self, user_id):
         self.pending.pop(user_id, None)
+        self.menu.clean_input(user_id)
+
+    def show_groups(self, user_id, *, message_id=None):
+        self.cancel_input(user_id)
         keyboard = []
         language = DEFAULT_LANGUAGE
         if self.is_owner(user_id):
@@ -6074,17 +6081,24 @@ class PrivatePromptSettings:
             label = f"{title} ({chat_id})" if title != str(chat_id) else title
             keyboard.append([button(label, f"force:group:{chat_id}")])
         if keyboard:
-            self.send(
+            self.menu.show(
                 user_id,
                 translate(language, "forced_groups"),
                 {
                     "inline_keyboard": keyboard,
                 },
+                message_id=message_id,
             )
         else:
-            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_no_groups"))
+            self.menu.show(
+                user_id,
+                translate(DEFAULT_LANGUAGE, "forced_no_groups"),
+                message_id=message_id,
+            )
 
-    def show_group(self, user_id, chat_id, group, notice=None):
+    def show_group(
+        self, user_id, chat_id, group, notice=None, *, message_id=None, saved_side=None
+    ):
         text = group.forced_title()
         if group is not self.shared and any(
             map(self.shared.prompt, self.shared.DEFAULTS)
@@ -6092,25 +6106,33 @@ class PrivatePromptSettings:
             text += f"\n{group.tr('forced_shared_note')}"
         if notice:
             text = f"{group.tr(notice)}\n\n{text}"
+        if saved_side:
+            prompt = group.prompt(saved_side) or group.tr("none")
+            text += f"\n\n{group.tr(f'forced_{saved_side}')}: "
+            text += prompt if len(prompt) <= 1000 else prompt[:999] + "…"
         keyboard = [
             [button(group.tr(f"forced_{side}"), f"force:{side}:{chat_id}")]
             for side in ("positive", "negative")
         ]
         keyboard.append([button(group.tr("back"), "force:groups")])
-        self.send(user_id, text, {"inline_keyboard": keyboard})
+        self.menu.show(
+            user_id, text, {"inline_keyboard": keyboard}, message_id=message_id
+        )
 
     def handle_callback(self, user_id, query):
         data = query.get("data", "")
         if not data.startswith("force:"):
             return
+        message_id = query["message"]["message_id"]
         try:
             telegram_request(
                 self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
             )
-        except HTTPError:
-            pass
+        except OSError as error:
+            if isinstance(error, HTTPError):
+                error.close()
         if data == "force:groups":
-            self.show_groups(user_id)
+            self.show_groups(user_id, message_id=message_id)
             return
         action, _, chat = data.removeprefix("force:").partition(":")
         if action not in ("group", "positive", "negative"):
@@ -6121,23 +6143,32 @@ class PrivatePromptSettings:
             chat_id = int(chat)
         else:
             return
-        self.pending.pop(user_id, None)
+        self.cancel_input(user_id)
         group = self.authorized_group(chat_id, user_id)
         if group is None:
-            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
+            self.menu.show(
+                user_id,
+                translate(DEFAULT_LANGUAGE, "forced_denied"),
+                message_id=message_id,
+            )
             return
+        self.show_group(user_id, chat_id, group, message_id=message_id)
         if action == "group":
-            self.show_group(user_id, chat_id, group)
             return
         text = group.prompt(action) or group.tr("none")
-        for start in range(0, len(text), 2000):
-            self.send(user_id, text[start : start + 2000])
         instructions = group.tr(f"forced_{action}_edit")
-        prompt = self.send(
-            user_id,
-            f"{group.forced_title()}\n\n{instructions}",
-            force_reply(),
-        )
+        try:
+            for start in range(0, len(text), 2000):
+                self.menu.send(user_id, text[start : start + 2000], temporary=True)
+            prompt = self.menu.send(
+                user_id,
+                f"{group.forced_title()}\n\n{instructions}",
+                force_reply(),
+                temporary=True,
+            )
+        except OSError:
+            self.menu.clean_input(user_id)
+            raise
         self.pending[user_id] = chat_id, action, prompt["message_id"]
 
     def handle_message(self, user_id, message):
@@ -6153,8 +6184,12 @@ class PrivatePromptSettings:
             return
         group = self.authorized_group(chat_id, user_id)
         if group is None:
-            self.pending.pop(user_id, None)
-            self.send(user_id, translate(DEFAULT_LANGUAGE, "forced_denied"))
+            self.cancel_input(user_id)
+            self.menu.show(
+                user_id,
+                translate(DEFAULT_LANGUAGE, "forced_denied"),
+                message_id=self.menu.current.get(user_id),
+            )
             return
         prompts = {
             **group.forced_prompts,
@@ -6169,10 +6204,27 @@ class PrivatePromptSettings:
                 chat_id,
                 type(error).__name__,
             )
-            self.send(user_id, group.tr("forced_save_failed"))
+            reason = (
+                "forced_save_write_error"
+                if isinstance(error, OSError)
+                else "forced_save_text_error"
+            )
+            self.menu.send(
+                user_id,
+                f"{group.tr('forced_save_failed')}\n{group.tr(reason)}",
+                temporary=True,
+            )
             return
         self.pending.pop(user_id, None)
-        self.show_group(user_id, chat_id, group, "forced_saved")
+        self.show_group(
+            user_id,
+            chat_id,
+            group,
+            "forced_saved",
+            message_id=self.menu.current.get(user_id),
+            saved_side=side,
+        )
+        self.menu.clean_input(user_id, reply_id=message["message_id"])
 
     def handle_update(self, update):
         query = update.get("callback_query")

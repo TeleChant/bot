@@ -134,6 +134,8 @@
   "forced_negative_edit": "回覆新的強制負向提示詞，例如 NSFW。回覆 - 可清空。",
   "forced_saved": "已儲存強制提示詞。",
   "forced_save_failed": "無法儲存強制提示詞。請回覆原輸入訊息再試一次。",
+  "forced_save_write_error": "機器人無法寫入設定檔。",
+  "forced_save_text_error": "機器人無法將輸入儲存為文字。",
   "negative": "群組預設負向提示詞",
   "negative_edit": "在這個話題傳送新的預設負向提示詞，或傳送 - 清空。",
   "negative_show": "顯示群組預設負向提示詞",

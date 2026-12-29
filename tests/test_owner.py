@@ -255,10 +255,12 @@ class OwnerRegistrationTest(unittest.TestCase):
                     self.assertEqual(group.forced_prompts, saved)
                     reloaded = bot.Bot(API, -100, None, None, None)
                     self.assertEqual(reloaded.forced_prompts, saved)
-                    self.assertIn(
-                        group.tr("forced_saved"),
-                        self.request.call_args.args[2]["text"],
-                    )
+                    (confirmation,) = [
+                        call.args[2]["text"]
+                        for call in self.request.call_args_list
+                        if call.args[1] in ("sendMessage", "editMessageText")
+                    ]
+                    self.assertIn(group.tr("forced_saved"), confirmation)
                     self.assertNotIn(ALICE, prompts.pending)
 
     def test_damaged_owner_file_never_reopens_registration(self):

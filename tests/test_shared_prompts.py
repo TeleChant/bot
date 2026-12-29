@@ -46,14 +46,18 @@ class SharedPromptSettingsTest(unittest.TestCase):
             return {"result": {"title": f"Room {fields['chat_id']}"}}
         if method == "sendMessage":
             self.sent.append(fields)
+        if method == "editMessageText":
+            self.edited.append(fields)
         self.next_id += 1
         return {"result": {"message_id": self.next_id}}
 
     def update(self, user, *, text=None, data=None, reply=None):
         self.sent.clear()
+        self.edited = []
         message = {"message_id": 5, "chat": {"id": user, "type": "private"}}
         sender = {"id": user, "language_code": "zh-hant"}
         if data is not None:
+            message["message_id"] = self.settings.menu.current.get(user, 5)
             update = {
                 "callback_query": {
                     "id": "tap",
@@ -68,7 +72,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 message["reply_to_message"] = {"message_id": reply}
             update = {"message": message}
         self.assertTrue(self.settings.handle_update(update))
-        return self.sent
+        return self.sent or self.edited
 
     @staticmethod
     def buttons(fields):
@@ -254,10 +258,10 @@ class SharedPromptSettingsTest(unittest.TestCase):
             self.assertLogs(level="WARNING"),
         ):
             (reply,) = self.edit(OWNER, "negative", "all", "-")
-        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
+        self.assertIn(translate("zh-Hant", "forced_save_failed"), reply["text"])
         with self.assertLogs(level="WARNING"):
             (reply,) = self.edit(OWNER, "negative", "all", "\ud800")
-        self.assertEqual(reply["text"], translate("zh-Hant", "forced_save_failed"))
+        self.assertIn(translate("zh-Hant", "forced_save_failed"), reply["text"])
         self.assertEqual(self.shared.forced_prompts, {"negative": "nsfw"})
         self.assertEqual(
             bot.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
@@ -302,9 +306,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
                     bot.SharedPrompts(self.path)
                 with self.assertLogs(level="WARNING"):
                     (reply,) = self.edit(OWNER, "negative", "all", "-")
-                self.assertEqual(
-                    reply["text"], translate("zh-Hant", "forced_save_failed")
-                )
+                self.assertIn(translate("zh-Hant", "forced_save_failed"), reply["text"])
                 self.assertEqual(self.shared.prompt("negative"), "hat")
                 self.assertTrue(self.path.is_symlink())
                 after = target.read_bytes() if target.exists() else None

@@ -134,6 +134,8 @@
   "forced_negative_edit": "Reply with a new forced negative prompt, for example NSFW. Reply with - to clear it.",
   "forced_saved": "Forced prompt saved.",
   "forced_save_failed": "Could not save the forced prompt. Reply to the original prompt to try again.",
+  "forced_save_write_error": "The bot could not write the settings file.",
+  "forced_save_text_error": "The bot could not store the input as text.",
   "negative": "Group default negative prompt",
   "negative_edit": "Send a new default negative prompt in this topic, or send - to clear it.",
   "negative_show": "Show group default negative prompt",

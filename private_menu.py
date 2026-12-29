@@ -1,0 +1,91 @@
+"""Manage the Telegram messages used by private settings."""
+
+from http.client import HTTPException
+from urllib.error import HTTPError
+
+from telegram_api import telegram_error
+
+
+def discard_message(api, request, chat_id, message_id, *, menu=False):
+    fields = {"chat_id": chat_id, "message_id": message_id}
+    try:
+        request(api, "deleteMessage", fields)
+    except (OSError, HTTPException) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+    else:
+        return
+    if menu:
+        clear_buttons(api, request, fields)
+
+
+def clear_buttons(api, request, fields):
+    try:
+        request(
+            api,
+            "editMessageReplyMarkup",
+            {**fields, "reply_markup": {"inline_keyboard": []}},
+        )
+    except (OSError, HTTPException) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+
+
+def update_menu(api, request, fields, message_id):
+    """Return the ID of the edited menu or its replacement."""
+    address = {"chat_id": fields["chat_id"], "message_id": message_id}
+    edit = {key: value for key, value in fields.items() if key != "message_thread_id"}
+    try:
+        request(api, "editMessageText", {**edit, **address})
+    except HTTPError as error:
+        with error:
+            description, _ = telegram_error(error)
+        if error.code == 400 and "message is not modified" in description:
+            return message_id
+    except (OSError, HTTPException):
+        pass
+    else:
+        return message_id
+    replacement = request(api, "sendMessage", fields)["result"]["message_id"]
+    clear_buttons(api, request, address)
+    return replacement
+
+
+class PrivateMenu:
+    def __init__(self, api, request):
+        self.api = api
+        self.request = request
+        self.current = {}
+        self.temporary = {}
+
+    def send(self, user_id, text, reply_markup=None, *, temporary=False):
+        fields = {"chat_id": user_id, "text": text}
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        message = self.request(self.api, "sendMessage", fields)["result"]
+        if temporary:
+            self.temporary.setdefault(user_id, []).append(message["message_id"])
+        return message
+
+    def show(self, user_id, text, reply_markup=None, *, message_id=None):
+        markup = {"inline_keyboard": []} if reply_markup is None else reply_markup
+        if message_id is None:
+            current = self.send(user_id, text, reply_markup)["message_id"]
+        else:
+            current = update_menu(
+                self.api,
+                self.request,
+                {"chat_id": user_id, "text": text, "reply_markup": markup},
+                message_id,
+            )
+        previous = self.current.get(user_id)
+        self.current[user_id] = current
+        if previous is not None and previous not in (current, message_id):
+            discard_message(self.api, self.request, user_id, previous, menu=True)
+
+    def clean_input(self, user_id, *, reply_id=None):
+        messages = self.temporary.pop(user_id, [])
+        if reply_id is not None:
+            messages.append(reply_id)
+        for message_id in messages:
+            discard_message(self.api, self.request, user_id, message_id)
