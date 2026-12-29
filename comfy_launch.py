@@ -77,17 +77,32 @@ def workspace_path(path):
     return path
 
 
+def is_portable(workspace, system):
+    """Return whether ComfyUI runs with the Python of a Windows Portable bundle."""
+    bundle = workspace.parent
+    return (
+        system == "Windows"
+        and workspace.name.casefold() == "comfyui"
+        and (
+            (bundle / "python_embeded").is_dir()
+            or (bundle / "run_amd_gpu.bat").is_file()
+            or (bundle / "run_nvidia_gpu.bat").is_file()
+        )
+    )
+
+
 def launch_folders(workspace, args):
     """Return ComfyUI's start folder, base folder and folder arguments."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     for name in ("base", "input", "output"):
         parser.add_argument(f"--{name}-directory")
+    parser.add_argument("--extra-model-paths-config", nargs="+", action="append")
     try:
         chosen, _ = parser.parse_known_args(args)
     except (argparse.ArgumentError, SystemExit):
         chosen = parser.parse_args([])  # ComfyUI does not start with these.
-    bundle = workspace.parent
-    start = bundle if (bundle / "python_embeded").is_dir() else workspace
+    portable = is_portable(workspace, platform.system())
+    start = workspace.parent if portable else workspace
     base = start / chosen.base_directory if chosen.base_directory else workspace
     return start, base, chosen
 
@@ -104,8 +119,14 @@ def comfy_folders(workspace, args):
     )
 
 
-def models_folder(workspace, args):
-    return (launch_folders(workspace, args)[1] / "models").resolve()
+def model_folders(workspace, args):
+    """Return ComfyUI's base folder before it can be asked for it.
+
+    The second value tells whether other folders can have models and nodes too.
+    """
+    _, base, chosen = launch_folders(workspace, args)
+    extra = workspace / "extra_model_paths.yaml"
+    return base.resolve(), bool(chosen.extra_model_paths_config) or extra.exists()
 
 
 def known_folders(path, workspace, args):
@@ -185,18 +206,11 @@ def save_profile(path, value):
 
 def interpreter(workspace, system, env):
     windows = system == "Windows"
-    if windows:
-        bundle = workspace.parent
-        embedded = bundle / "python_embeded"
-        if workspace.name.casefold() == "comfyui" and (
-            embedded.is_dir()
-            or (bundle / "run_amd_gpu.bat").is_file()
-            or (bundle / "run_nvidia_gpu.bat").is_file()
-        ):
-            python = embedded / "python.exe"
-            if python.is_file():
-                return python, None, True
-            raise LaunchError("launch_portable_python")
+    if is_portable(workspace, system):
+        python = workspace.parent / "python_embeded" / "python.exe"
+        if python.is_file():
+            return python, None, True
+        raise LaunchError("launch_portable_python")
     binary = Path("Scripts", "python.exe") if windows else Path("bin", "python")
     for folder in (".venv", "venv"):
         root = workspace / folder

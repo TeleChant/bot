@@ -898,83 +898,152 @@ class HostSetupTest(unittest.TestCase):
         self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
         self.assertIn(setup_host.asset_label(setup_host.UPSCALER), items)
 
-    def leftovers(self, folder, size=1):
-        """Add a stopped download and a file of someone else for every model."""
-        files = []
-        for asset in ASSETS:
-            (folder / asset.kind).mkdir(parents=True, exist_ok=True)
-            for ending in ("ab_d1234", "backup", "ab_d1234.txt"):
-                file = folder / asset.kind / f".telecomfy-{asset.name}-{ending}"
-                file.write_bytes(bytes(size))
-                files.append(file)
-        return files
-
     def files(self):
         return {
             path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()
         }
 
-    def test_only_a_confirmed_installation_removes_its_own_leftovers(self):
+    def test_setup_never_removes_files_that_it_did_not_write(self):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
         self.args.upscale = self.args.tagger = True
-        files = self.leftovers(Path(self.catalog["models"]), 1000)
+        for asset in ASSETS:
+            folder = Path(self.catalog["models"]) / asset.kind
+            folder.mkdir(parents=True, exist_ok=True)
+            for ending in ("20261229", "original", "ab_d1234", "backup"):
+                (folder / f".telecomfy-{asset.name}-{ending}").write_bytes(b"mine")
         before = self.files()
         with (
             self.inspected(),
-            patch.object(setup_host, "SPARE_SPACE", 0),
             patch.object(setup_host, "install_asset"),
             patch.object(setup_host, "install_tagger"),
             patch("builtins.input", return_value="n"),
         ):
-            # The leftovers take the space that the retry needs.
-            self.free = sum(asset.size for asset in ASSETS) - 4000
-            self.assertEqual(self.apply(preview=True).failures, {})
+            self.apply(preview=True)
             self.args.yes = False
             with self.assertRaisesRegex(setup_host.SetupError, "unchanged"):
                 self.apply()
             self.assertEqual(self.files(), before)
-            self.free -= 1
-            self.assertEqual(set(self.apply(preview=True).failures), {"WDTagger"})
-            self.free = 10**12
             self.args.yes = True
-            self.apply()
-        self.assertEqual(
-            [file for file in files if file.exists()],
-            [file for file in files if not file.name.endswith("ab_d1234")],
-        )
-
-    def test_locked_leftovers_are_no_free_space_and_stop_nothing_else(self):
-        self.workspace.mkdir()
-        (self.workspace / "main.py").touch()
-        self.args.upscale = self.args.tagger = True
-        self.leftovers(Path(self.catalog["models"]), 1000)
-        real = Path.unlink
-
-        def unlink(path, **options):
-            if path.name.endswith("ab_d1234"):
-                raise PermissionError("locked")
-            real(path, **options)
-
-        with (
-            self.inspected(),
-            patch.object(setup_host, "SPARE_SPACE", 0),
-            patch.object(setup_host, "install_asset") as download,
-            patch.object(setup_host, "install_tagger"),
-            patch.object(Path, "unlink", unlink),
-        ):
             self.assertEqual(self.apply().failures, {})
-            self.workflow.unlink()
-            download.reset_mock()
-            self.free = sum(asset.size for asset in ASSETS) - 4000
-            self.assertEqual(set(self.apply().failures), {"WDTagger"})
-            self.assertEqual(download.call_count, 2)
-            self.workflow.unlink()
-            download.reset_mock()
-            self.free = setup_host.CHECKPOINT.size - 4000
-            with self.assertRaises(setup_host.SpaceError):
-                self.apply()
-            download.assert_not_called()
+        after = self.files()
+        self.assertEqual({path: after.get(path) for path in before}, before)
+
+    def test_a_new_installation_does_not_count_models_that_are_there(self):
+        """Before it is installed, ComfyUI cannot tell what it will find."""
+        self.args.upscale = self.args.tagger = True
+        engine = setup_host.ENGINE_SPACE["cpu"] + setup_host.GIB
+        other = self.root / "other"
+        yaml = self.workspace / "extra_model_paths.yaml"
+        marker = self.root / ".ComfyUI.telecomfy-install.json"
+        self.existing_checkpoint()
+        checkpoint = (self.root / "shared.safetensors").read_bytes()
+        everything = {"Upscaler", "WDTagger"}
+        for place, flags, own, failed in (
+            ("other/models", f"--base-directory {other}", True, set()),
+            ("other/models", "--base-directory ../other", True, set()),
+            ("other/models", f"--base-directory {other}", False, None),
+            ("ComfyUI/models", "", True, set()),
+            ("ComfyUI/models", "", False, None),
+            ("nowhere", "--extra-model-paths-config x.yaml", False, set()),
+            ("nowhere", "yaml", False, set()),
+        ):
+            for folder in (other, self.workspace):
+                shutil.rmtree(folder, ignore_errors=True)
+            self.workspace.mkdir()
+            marker.write_text(
+                json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
+            )
+            if flags == "yaml":
+                yaml.touch()
+                flags = ""
+            self.config.write_text(f"COMFY_LAUNCH_ARGS={flags}\n")
+            if own:
+                for kind, name, data in (
+                    ("checkpoints", "own.safetensors", checkpoint),
+                    ("upscale_models", "own.pth", b"\x80model"),
+                ):
+                    path = self.root / place / kind / "folder" / name
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(data)
+                node = self.root / place / "../custom_nodes/theirs/__init__.py"
+                node.parent.mkdir(parents=True)
+                node.write_text("class WDTagger: pass\n")
+            with (
+                self.subTest(place=place, flags=flags, own=own),
+                patch.object(
+                    setup_host, "git_value", return_value=setup_host.COMFY_SOURCE
+                ),
+            ):
+                self.free = engine
+                if failed is None:
+                    with self.assertRaises(setup_host.SpaceError):
+                        self.apply(preview=True)
+                    self.free += setup_host.CHECKPOINT.size
+                    plan = self.apply(preview=True)
+                    self.assertEqual(set(plan.failures), everything)
+                    continue
+                plan = self.apply(preview=True)
+                self.assertEqual(set(plan.failures), failed)
+                for asset in ASSETS:
+                    label = setup_host.asset_label(asset) + ", if missing"
+                    self.assertIn(label, plan.items)
+
+    def test_a_download_that_nobody_confirmed_stops(self):
+        """The folder before the installation can turn out to be another one."""
+        self.args.upscale = self.args.tagger = True
+        guess = self.root / "guess"
+        self.config.write_text(f"COMFY_LAUNCH_ARGS=--base-directory {guess}\n")
+        for present, stopped in (
+            ((setup_host.CHECKPOINT,), None),
+            ((setup_host.UPSCALER,), {"Upscaler"}),
+            (setup_host.TAGGER_ASSETS[1:], {"WDTagger"}),
+        ):
+            shutil.rmtree(guess, ignore_errors=True)
+            shutil.rmtree(self.workspace, ignore_errors=True)
+            for path in (self.workflow, self.root / ".ComfyUI.telecomfy-install.json"):
+                path.unlink(missing_ok=True)
+            for asset in present:
+                path = guess / "models" / asset.kind / asset.name
+                path.parent.mkdir(parents=True)
+                path.touch()
+
+            def install(*args, **options):
+                self.workspace.mkdir()
+                (self.workspace / "main.py").touch()
+
+            with (
+                self.subTest(present=present),
+                self.inspected(),
+                patch.object(setup_host, "install_comfy", side_effect=install),
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=lambda _, command, *__: (
+                        setup_host.COMFY_COMMIT
+                        if command == "rev-parse"
+                        else setup_host.COMFY_SOURCE
+                    ),
+                ),
+                patch.object(setup_host, "install_asset") as download,
+                patch.object(setup_host, "install_tagger") as tagger,
+            ):
+                if stopped is None:
+                    with self.assertRaisesRegex(setup_host.SetupError, "did not incl"):
+                        self.apply()
+                    download.assert_not_called()
+                    tagger.assert_not_called()
+                    # The next list comes from the installed ComfyUI, and is complete.
+                    items = self.apply(preview=True).items
+                    self.assertIn(setup_host.asset_label(*present), items)
+                    self.assertEqual(self.apply().failures, {})
+                    continue
+                failures = self.apply().failures
+                self.assertEqual(set(failures), stopped)
+                self.assertIn(present[0].name, str(*failures.values()))
+                loaded = [call.args[0] for call in download.call_args_list]
+                self.assertNotIn(present[0], loaded)
+                self.assertEqual(tagger.call_count, "WDTagger" not in stopped)
 
     def test_an_installation_downloads_only_what_was_confirmed(self):
         gib = setup_host.GIB
@@ -1027,7 +1096,16 @@ class HostSetupTest(unittest.TestCase):
                 items = {setup_host.asset_label(asset) for asset in loaded}
                 self.assertIn(setup_host.CHECKPOINT, loaded)
                 self.assertLessEqual(items, set(plan.items))
+                for asset in ASSETS[1:]:
+                    option = "Upscaler" if asset is ASSETS[1] else "WDTagger"
+                    offered = (up if asset is ASSETS[1] else tag) and (
+                        option not in plan.failures
+                    )
+                    label = setup_host.asset_label(asset)
+                    self.assertEqual(label in plan.items, offered)
                 self.assertLessEqual(set(plan.failures), set(result.failures))
+                for name in plan.failures:  # The reason stays the missing space.
+                    self.assertIsInstance(result.failures[name], setup_host.SpaceError)
                 if used <= engine:
                     self.assertEqual(set(plan.failures), set(result.failures))
 

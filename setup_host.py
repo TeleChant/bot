@@ -7,7 +7,6 @@ import json
 import math
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -24,9 +23,10 @@ from dotenv import set_key
 from dotenv.main import DotEnv
 
 from comfy_launch import (
+    comfy_folders,
     interpreter,
     launch_environment,
-    models_folder,
+    model_folders,
     parse_launch_args,
     probe_backend,
     workspace_path,
@@ -58,6 +58,8 @@ GIB = 1024**3
 # Estimates on the safe side, because Python packages differ by platform.
 ENGINE_SPACE = {"mac": 4 * GIB, "cpu": 4 * GIB, "nvidia": 12 * GIB, "amd": 24 * GIB}
 SPARE_SPACE = GIB
+# What ComfyUI lists as a model.
+MODEL_FILES = {".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft"}
 
 
 @dataclass(frozen=True)
@@ -213,7 +215,7 @@ def atomic_new(target, write):
     temp = None
     try:
         with NamedTemporaryFile(
-            dir=target.parent, prefix=partial_prefix(target), delete=False
+            dir=target.parent, prefix=".telecomfy-", delete=False
         ) as file:
             temp = Path(file.name)
             write(file)
@@ -228,28 +230,26 @@ def atomic_new(target, write):
             temp.unlink(missing_ok=True)
 
 
-def check_space(sizes, freed=()):
+def check_space(sizes):
     """Stop before any download if a disk cannot hold everything that is missing.
 
-    `freed` lists what setup removes first. A disk that cannot be read is not checked,
-    because the download itself reports the problem.
+    A disk that cannot be read is not checked. The download itself reports the problem.
     """
     disks = {}
-    for index, entries in enumerate((sizes, freed)):
-        for folder, size in entries:
-            try:
-                folder = Path(folder)
-                while not folder.exists():
-                    if folder.parent == folder:
-                        raise SetupError("The disk for this setup is not available.")
-                    folder = folder.parent
-                disk = disks.setdefault(folder.stat().st_dev, [folder, [0, 0]])
-            except OSError:
-                continue
-            disk[1][index] += size
-    for folder, (size, removed) in disks.values():
+    for folder, size in sizes:
+        try:
+            folder = Path(folder)
+            while not folder.exists():
+                if folder.parent == folder:
+                    raise SetupError("The disk for this setup is not available.")
+                folder = folder.parent
+            disk = disks.setdefault(folder.stat().st_dev, [folder, 0])
+        except OSError:
+            continue
+        disk[1] += size
+    for folder, size in disks.values():
         # Leave a little room, but do not refuse small files because of it.
-        needed = size + min(SPARE_SPACE, size // 10) - removed
+        needed = size + min(SPARE_SPACE, size // 10)
         try:
             missing = needed - shutil.disk_usage(folder).free
         except OSError:
@@ -258,13 +258,13 @@ def check_space(sizes, freed=()):
             raise SpaceError(folder, missing)
 
 
-def options_without_space(base, options, freed=()):
+def options_without_space(base, options):
     """Check the base, then return the options that do not fit on the disk after it."""
-    check_space(base, freed)
+    check_space(base)
     failures, needed = {}, list(base)
     for name, sizes in options.items():
         try:
-            check_space([*needed, *sizes], freed)
+            check_space([*needed, *sizes])
         except SetupError as error:
             failures[name] = error
         else:
@@ -312,31 +312,14 @@ def check_existing(path):
         )
 
 
-def partial_prefix(target):
-    return f".telecomfy-{target.name}-"
-
-
-def partial_downloads(files):
-    """Return what downloads left behind that stopped together with the program."""
-    found = []
-    for _, target in files:
-        # Exactly the names that atomic_new uses, so that no other file matches.
-        name = re.compile(re.escape(partial_prefix(target)) + "[a-z0-9_]{8}")
-        try:
-            for file in target.parent.iterdir():
-                if name.fullmatch(file.name) and file.is_file():
-                    found.append((file, file.lstat().st_size))
-        except OSError:
-            continue  # They are only in the way of the free space.
-    return found
-
-
-def remove_files(files):
-    for file, _ in files:
-        try:
-            file.unlink(missing_ok=True)
-        except OSError:
-            continue
+def has_models(*folders):
+    """Return whether ComfyUI may find a usable model in these folders."""
+    return any(
+        Path(name).suffix.lower() in MODEL_FILES and usable_model(Path(path) / name)
+        for folder in folders
+        for path, _, files in os.walk(folder, followlinks=True)
+        for name in files
+    )
 
 
 def missing_files(files):
@@ -907,6 +890,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     lines = [f"ComfyUI workspace: {workspace}"]
     inspected = None
     failures = {}  # Optional parts that are skipped. Nothing is added back later.
+    offered = None  # The downloads that were confirmed before installing ComfyUI.
     confirmed = args.yes
     cpu_flag = False
     if marker.exists() or not (workspace / "main.py").is_file():
@@ -944,51 +928,67 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if inspected is None:
-            new_models = models_folder(workspace, flags)
+            # ComfyUI reports its folders only after it is installed. Until then, a
+            # model is counted only if nothing else can turn up to be used instead.
+            base, unknown = model_folders(workspace, flags)
+            new_models = base / "models"
+            _, new_output = comfy_folders(workspace, flags)
 
             def new_files(*assets):
-                return [(a, new_models / a.kind / a.name) for a in assets]
+                return missing_files(
+                    [(a, new_models / a.kind / a.name) for a in assets]
+                )
 
-            # An interrupted installation continues, so count only what is missing.
-            planned = missing_files(new_files(CHECKPOINT))
-            options = {}
-            for name, wanted, assets in (
-                ("Upscaler", args.upscale, (UPSCALER,)),
-                ("WDTagger", args.tagger, TAGGER_ASSETS),
+            def own_checkpoint():
+                return has_models(
+                    new_models / "checkpoints", new_output / "checkpoints"
+                )
+
+            def own_upscaler():
+                return has_models(new_models / "upscale_models")
+
+            def own_tagger():
+                entry = find_tagger([base / "custom_nodes"])
+                return entry is not None and not bundled_tagger(entry)
+
+            downloads = {}
+            certain = {}
+            for name, wanted, assets, own in (
+                (None, True, (CHECKPOINT,), own_checkpoint),
+                ("Upscaler", args.upscale, (UPSCALER,), own_upscaler),
+                ("WDTagger", args.tagger, TAGGER_ASSETS, own_tagger),
             ):
-                if wanted:
-                    try:
-                        options[name] = missing_files(new_files(*assets))
-                    except OSError as error:
-                        failures[name] = error
-            leftovers = partial_downloads(
-                new_files(CHECKPOINT, UPSCALER, *TAGGER_ASSETS)
+                if not wanted:
+                    continue
+                try:
+                    downloads[name] = new_files(*assets)
+                    certain[name] = not unknown and not own()
+                except OSError as error:
+                    if name is None:
+                        raise
+                    failures[name] = error
+            sizes = {
+                name: file_sizes(files) if certain[name] else []
+                for name, files in downloads.items()
+                if name not in failures
+            }
+            present = folder_size(workspace, workspace / "models", new_models)
+            engine_space = max(0, ENGINE_SPACE[backend] - present)
+            failures.update(
+                options_without_space(
+                    [(workspace, engine_space), *sizes.pop(None)], sizes
+                )
             )
-
-            def check_new_space(freed=()):
-                present = folder_size(workspace, workspace / "models", new_models)
-                engine_space = max(0, ENGINE_SPACE[backend] - present)
-                failures.update(
-                    options_without_space(
-                        [(workspace, engine_space), *file_sizes(planned)],
-                        {
-                            name: file_sizes(files)
-                            for name, files in options.items()
-                            if name not in failures
-                        },
-                        [(file.parent, size) for file, size in freed],
+            offered = set()
+            planned_items = []
+            for name, files in downloads.items():
+                if name in failures:
+                    continue
+                for asset, _ in files:
+                    offered.add(asset)
+                    planned_items.append(
+                        asset_label(asset) + ("" if certain[name] else ", if missing")
                     )
-                )
-
-            check_new_space(leftovers)
-            planned_items = [
-                asset_label(asset)
-                for files in (
-                    planned,
-                    *(files for name, files in options.items() if name not in failures),
-                )
-                for asset, _ in files
-            ]
             engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
             if preview:
                 return SetupPlan((engine, *planned_items), {}, failures)
@@ -1005,8 +1005,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 confirmed,
             )
             confirmed = True
-            remove_files(leftovers)
-            check_new_space()  # Some of them may still be there.
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
@@ -1108,9 +1106,21 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             return []
         return [(asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS]
 
+    def to_download(files):
+        """Return what is missing. Every download of setup passes this check."""
+        files = missing_files(files)
+        if new := [
+            a.name for a, _ in files if offered is not None and a not in offered
+        ]:
+            raise SetupError(
+                f"The confirmed list did not include {', '.join(new)}. "
+                "Start setup again to review the new list."
+            )
+        return files
+
+    todo = to_download(todo)
     # What each option still has to download. Skipped options are not in here.
     options = {}
-    leftovers = partial_downloads(todo)
     for name, wanted, plan_option in (
         (
             "Upscaler",
@@ -1121,24 +1131,15 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     ):
         if wanted and name not in failures:
             try:
-                files = plan_option()
-                options[name] = missing_files(files)
-                leftovers += partial_downloads(files)
+                options[name] = to_download(plan_option())
             except (SetupError, OSError) as error:
                 failures[name] = error
-    todo = missing_files(todo)
-
-    def check_options_space(freed=()):
-        full = options_without_space(
-            file_sizes(todo),
-            {name: file_sizes(files) for name, files in options.items()},
-            [(file.parent, size) for file, size in freed],
-        )
-        failures.update(full)
-        for name in full:
-            del options[name]
-
-    check_options_space(leftovers)
+    full = options_without_space(
+        file_sizes(todo), {name: file_sizes(files) for name, files in options.items()}
+    )
+    failures.update(full)
+    for name in full:
+        del options[name]
 
     def with_models(upscaler):
         filled = deepcopy(workflow)
@@ -1236,8 +1237,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         return SetupPlan(tuple(items), updates, failures)
 
     confirm(selected, confirmed)
-    remove_files(leftovers)
-    check_options_space()  # Some of them may still be there.
     saved_workflow = original_workflow
 
     def save_workflow(value):
