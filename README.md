@@ -59,7 +59,7 @@ Open `/topic_settings` in a topic used for generation to see its defaults. Group
 
 ### Bot owner
 
-If no owner is registered when the bot starts, it prints an eight-character code and a link on the host. Send the code to the bot in a private chat, or open the link and press **Start**. The first person to submit the correct code becomes the owner and can install host components from Telegram. Image generation and group settings work without an owner.
+If no owner is registered when the bot starts, it prints an eight-character code, a link, and a QR code on the host. Scan the QR code with your phone or open the link, and press **Start**. You can also send the code to the bot in a private chat. The QR code appears only in a terminal that is large enough and supports colors. The first person to submit the correct code becomes the owner and can install host components from Telegram. Image generation and group settings work without an owner.
 
 The code is valid for 10 minutes and works once. Restarting the bot or entering five wrong codes invalidates it. If it has expired, send it to the bot and select **Request a new code**. New codes appear only on the host. If other people keep entering wrong codes before you register, limit access with **Allowed users** in BotFather and restart the bot. When the bot runs in the background, look for the code wherever its output goes, such as `data/bot.log`. Keep that file private.
 

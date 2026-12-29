@@ -67,8 +67,13 @@ class LaunchPlan:
         ]
 
 
+def names_workspace(configured):
+    """Return whether COMFYUI_DIR is set, and not only to the example's value."""
+    return bool(configured) and configured != "/path/to/ComfyUI"
+
+
 def configured_workspace(root, configured):
-    if not configured or configured == "/path/to/ComfyUI":
+    if not names_workspace(configured):
         return root / "ComfyUI"
     return workspace_path(Path(configured).expanduser().resolve())
 

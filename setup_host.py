@@ -389,6 +389,14 @@ def usable_model(path):
         return False
 
 
+def install_marker(workspace):
+    """Return the file that exists while an installation is unfinished."""
+    marker = workspace.parent / f".{workspace.name}.telechant-install.json"
+    earlier = marker.with_name(f".{workspace.name}.telecomfy-install.json")
+    # The installation can have started before the project was renamed.
+    return earlier if earlier.exists() and missing_file(marker) else marker
+
+
 def missing_file(path):
     return not path.exists() and not path.is_symlink()
 
@@ -1322,10 +1330,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         raise SetupError("Use a regular .env file in this TeleChant installation.")
     template = root / "examples" / "text-to-image-hires.json"
     workflow_file = place / WORKFLOW
-    marker = workspace.parent / f".{workspace.name}.telechant-install.json"
-    earlier = marker.with_name(f".{workspace.name}.telecomfy-install.json")
-    if earlier.exists() and missing_file(marker):
-        marker = earlier  # The installation started before the project was renamed.
+    marker = install_marker(workspace)
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
     inspected = None

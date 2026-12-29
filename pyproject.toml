@@ -10,6 +10,7 @@ dependencies = [
     "pillow>=10",
     "python-dotenv>=1",
     "python-telegram-bot[socks]==22.8",
+    "segno>=1.6.6,<2",
 ]
 
 [dependency-groups]
