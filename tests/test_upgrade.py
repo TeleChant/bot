@@ -652,6 +652,7 @@ class UpgradeTest(unittest.TestCase):
             patch.dict(os.environ, {"COMFY_WORKFLOW": "/x"}, clear=True),
         ):
             order.upgrade.return_value = []
+            order.setup.return_value.failures = {}
             setup_host.main()
         self.assertEqual([call[0] for call in order.mock_calls], ["upgrade", "setup"])
         self.assertEqual(order.upgrade.call_args.args[1]["COMFY_WORKFLOW"], "/x")
@@ -686,6 +687,34 @@ class ComfyFolderTest(unittest.TestCase):
         ):
             with self.subTest(args=args):
                 self.assertEqual(comfy_launch.comfy_folders(base, args), expected)
+
+    def test_folders_and_python_agree_about_a_portable_bundle(self):
+        bundle = self.workspace.parent
+        (bundle / "python_embeded").mkdir()
+        (bundle / "python_embeded" / "python.exe").touch()
+        for name, system in product(
+            ("ComfyUI", "Other"), ("Windows", "Linux", "Darwin")
+        ):
+            workspace = bundle / name
+            for python in ("bin/python", "Scripts/python.exe"):
+                path = workspace / ".venv" / python
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            portable = comfy_launch.interpreter(workspace, system, {})[2]
+            self.assertEqual(portable, (name, system) == ("ComfyUI", "Windows"))
+            with (
+                self.subTest(name=name, system=system),
+                patch.object(comfy_launch.platform, "system", return_value=system),
+            ):
+                start = bundle if portable else workspace
+                self.assertEqual(
+                    comfy_launch.comfy_folders(workspace, ["--base-directory", "b"]),
+                    (start / "b" / "input", start / "b" / "output"),
+                )
+                self.assertEqual(
+                    comfy_launch.model_folders(workspace, ["--base-directory", "b"]),
+                    (start / "b", False),
+                )
 
     def use_folders(self, answer, args=()):
         """Return the output and input folders after one look at ComfyUI."""

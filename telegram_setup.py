@@ -6,7 +6,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
@@ -15,10 +15,13 @@ from uuid import uuid4
 from setup_host import (
     HOST_LOCK,
     AssetVerificationError,
+    EnvironmentsError,
     MissingUpscalerError,
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
+    SpaceError,
+    failure_text,
     file_lock,
     setup,
 )
@@ -32,6 +35,7 @@ class StartRequest:
     message: dict
     reply: dict
     owner: int | None
+    failures: dict = field(default_factory=dict)  # Optional parts, and why.
 
 
 @dataclass
@@ -198,6 +202,16 @@ class TelegramSetup:
             and start.group.is_admin(start.owner)
         )
 
+    def show_failure(self, start, installed, reason, **values):
+        """Tell what went wrong. Only someone who may install learns about the host."""
+        # A lost connection also ends the check for administrators. An installation
+        # already passed that check, so the owner still learns why it stopped.
+        if not self.allowed(start) and not (
+            installed and start.owner is not None and self.is_owner(start.owner)
+        ):
+            reason, values = "setup_denied", {}
+        self.show(start.group, reason, **values)
+
     def begin(self, group, message, reply, *, resume=False):
         sender = message.get("from") or {}
         owner = sender.get("id")
@@ -346,7 +360,23 @@ class TelegramSetup:
                 ),
             )
         else:
-            self.show(start.group, None if activated else "setup_failed")
+            if activated and start.failures:
+                self.show(
+                    start.group,
+                    "setup_options_failed",
+                    items=self.failed_options(start),
+                )
+            else:
+                self.show(start.group, None if activated else "setup_failed")
+
+    @staticmethod
+    def failed_options(start):
+        lines = []
+        for name, error in start.failures.items():
+            if isinstance(error, SpaceError):
+                name += start.group.tr("setup_option_space", missing=error.missing)
+            lines.append(name)
+        return "\n".join(lines)
 
     def tick(self):
         now = time.monotonic()
@@ -398,6 +428,11 @@ class TelegramSetup:
                 reason = "setup_failed_busy"
             elif isinstance(error, MissingUpscalerError):
                 reason, values = "setup_failed_upscaler", {"models": error.models}
+            elif isinstance(error, EnvironmentsError):
+                reason = "setup_failed_python"
+                values = {"environments": error.names, "needed": error.needed}
+            elif isinstance(error, SpaceError):
+                reason, values = "setup_failed_space", {"missing": error.missing}
             elif isinstance(error, AssetVerificationError):
                 reason = "setup_failed_asset"
             elif isinstance(
@@ -406,7 +441,7 @@ class TelegramSetup:
                 reason = "setup_failed_download"
             else:
                 reason = "setup_failed"
-            self.show(start.group, reason, **values)
+            self.show_failure(start, installed, reason, **values)
             return
         if not installed and result.items:
             self.job = None
@@ -427,12 +462,23 @@ class TelegramSetup:
                 ],
             )
             return
-        if not self.apply_config(result if installed else result.updates, self.idle):
+        try:
+            if not self.apply_config(result.updates, self.idle):
+                return
+        except Exception as error:  # Do not try again on every tick.
+            logging.error("Could not apply host setup (%s)", type(error).__name__)
+            self.job = None
+            self.discard_offer(start)
+            self.show_failure(start, installed, "setup_failed")
             return
         self.job = None
+        for name, error in result.failures.items():
+            logging.warning("%s is not installed (%s)", name, failure_text(error))
         if installed:
             self.discard_offer(start)
             if not self.allowed(start):
                 self.show(start.group, "setup_denied")
                 return
+        if result.failures and self.allowed(start):
+            start.failures = result.failures
         self.finish_activation(start)
