@@ -6,12 +6,14 @@ import shutil
 import tempfile
 import unittest
 from argparse import Namespace
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
 from subprocess import CompletedProcess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from dotenv import dotenv_values, load_dotenv
 
@@ -50,10 +52,48 @@ class HostSetupTest(unittest.TestCase):
             tagger=False,
             upscale=False,
         )
+        # Tests must not depend on the disk of the computer that runs them.
+        self.free = 10**12
+        disk = patch.object(
+            setup_host.shutil, "disk_usage", side_effect=lambda _: Mock(free=self.free)
+        )
+        disk.start()
+        self.addCleanup(disk.stop)
 
-    def apply(self, args=None):
+    def apply(self, args=None, *, preview=False):
         with patch.dict(os.environ, clear=True):
-            setup_host.setup(args or self.args, root=self.project)
+            return setup_host.setup(
+                args or self.args, root=self.project, preview=preview
+            )
+
+    def existing_workspace(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        return self.existing_checkpoint()
+
+    def add_upscaler(self, name, data=b"\x80model"):
+        path = self.root / name
+        path.write_bytes(data)
+        self.catalog["loaders"]["upscale_models"][name] = str(path)
+        return path
+
+    def add_node(self, name, text):
+        path = self.workspace / "custom_nodes" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    @contextmanager
+    def inspected(self):
+        with (
+            patch.object(
+                setup_host,
+                "inspect_workspace",
+                side_effect=lambda *_: self.inspection(),
+            ),
+            patch("builtins.print"),
+        ):
+            yield
 
     def inspection(self):
         return self.workspace / ".venv/bin/python", self.workspace, {}, self.catalog
@@ -190,6 +230,8 @@ class HostSetupTest(unittest.TestCase):
                 setup_host.install_asset(asset, target)
         self.assertFalse(target.exists())
         self.assertEqual(list(self.root.iterdir()), [self.project])
+        name = "model.csv"
+        target = self.root / name
         with patch.object(
             setup_host, "urlopen", return_value=io.BytesIO(data)
         ) as download:
@@ -248,7 +290,7 @@ class HostSetupTest(unittest.TestCase):
         bad = self.root / "short.safetensors"
         bad.write_bytes((self.root / "shared.safetensors").read_bytes()[:-40])
         self.catalog["loaders"]["checkpoints"]["a-short.safetensors"] = str(bad)
-        self.catalog["loaders"]["upscale_models"]["own.pth"] = str(bad)
+        self.add_upscaler("own.pth")
         workflow = bot.load_workflow(filled_example(self.root, "own.pth"))
         loader = bot.find_node(workflow, "CheckpointLoaderSimple")
         bot.set_widget(loader, "ckpt_name", "old.safetensors")
@@ -263,7 +305,12 @@ class HostSetupTest(unittest.TestCase):
             patch.dict(os.environ, clear=True),
         ):
             plan = setup_host.setup(self.args, root=self.project, preview=True)
-            self.assertEqual(plan.items, ("Models in the TeleComfy workflow",))
+            self.assertEqual(
+                plan.items,
+                (
+                    "workflow.local.json checkpoint: old.safetensors → shared.safetensors",
+                ),
+            )
             self.apply()
             plan = setup_host.setup(self.args, root=self.project, preview=True)
             self.assertEqual(plan.items, ())
@@ -293,9 +340,9 @@ class HostSetupTest(unittest.TestCase):
                 side_effect=lambda *_: self.workflow.write_text("{}"),
             ),
             patch("builtins.print"),
-            self.assertRaisesRegex(setup_host.SetupError, "changed during setup"),
         ):
-            self.apply()
+            failures = self.apply().failures
+        self.assertIn("changed during setup", str(failures["Upscaler"]))
         self.assertEqual(self.workflow.read_text(), "{}")
         self.assertFalse(list(self.project.glob(".telecomfy-*")))
         self.assertEqual(len(list(self.project.glob("workflow.old-*"))), 1)
@@ -364,7 +411,7 @@ class HostSetupTest(unittest.TestCase):
                 patch("builtins.print"),
             ):
                 upgrade_settings(self.project, dict(os.environ))
-                setup_host.setup(self.args, root=self.project)
+                return setup_host.setup(self.args, root=self.project).failures
 
         with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
             start_and_install({"COMFY_WORKFLOW": gone})
@@ -377,8 +424,9 @@ class HostSetupTest(unittest.TestCase):
         (self.project / "upgrade.local.json").unlink()
         start_and_install({"COMFY_TAG_WORKFLOW": gone})
         self.args.tagger = True
-        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
-            start_and_install({"COMFY_TAG_WORKFLOW": gone})
+        failures = start_and_install({"COMFY_TAG_WORKFLOW": gone})
+        self.assertIn("not finished", str(failures["WDTagger"]))
+        self.assertFalse((self.project / setup_host.TAGGER_WORKFLOW).exists())
 
         # An old tagger with the name of the new workflow would read that one later.
         self.args.tagger = False
@@ -429,8 +477,7 @@ class HostSetupTest(unittest.TestCase):
         (self.workspace / "main.py").touch()
         self.existing_checkpoint()
         text = filled_example(self.root, "here.pth").read_text(encoding="utf-8")
-        models = self.catalog["loaders"]["upscale_models"]
-        models["here.pth"] = str(self.root / "here.pth")
+        self.add_upscaler("here.pth")
         with (
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
@@ -467,7 +514,9 @@ class HostSetupTest(unittest.TestCase):
             patch("builtins.print"),
         ):
             for self.args.upscale in (True, False):
-                with self.assertRaisesRegex(setup_host.SetupError, "have: gone.pth"):
+                with self.assertRaisesRegex(
+                    setup_host.SetupError, "incomplete: gone.pth"
+                ):
                     self.apply()
                 self.assertEqual(self.workflow.read_bytes(), content)
 
@@ -503,17 +552,16 @@ class HostSetupTest(unittest.TestCase):
         link[1] = second["id"]
         self.assertEqual(set(bot.upscale_names(workflow)), {"here.pth", "gone.pth"})
         self.workflow.write_text(json.dumps(workflow))
-        models = self.catalog["loaders"]["upscale_models"]
-        models["here.pth"] = str(self.root / "here.pth")
+        self.add_upscaler("here.pth")
         with (
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
             ),
             patch("builtins.print"),
         ):
-            with self.assertRaisesRegex(setup_host.SetupError, "have: gone.pth"):
+            with self.assertRaisesRegex(setup_host.SetupError, "incomplete: gone.pth"):
                 self.apply()
-            models["gone.pth"] = str(self.root / "gone.pth")
+            self.add_upscaler("gone.pth")
             self.apply()
 
     def test_removed_settings_do_not_change_what_setup_does(self):
@@ -678,13 +726,346 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(paths[0].read_bytes(), local_weights)
             paths[0].write_bytes(b"x" * len(local_weights))
             config = self.config.read_bytes()
-            with self.assertRaises(setup_host.AssetVerificationError):
-                setup_host.setup(self.args, root=self.project, preview=True)
-            with self.assertRaises(setup_host.AssetVerificationError):
-                setup_host.setup(self.args, root=self.project)
+            for preview in (True, False):
+                result = setup_host.setup(self.args, root=self.project, preview=preview)
+                self.assertEqual(result.items, ())
+                self.assertIsInstance(
+                    result.failures["WDTagger"], setup_host.AssetVerificationError
+                )
             self.assertEqual(paths[0].read_bytes(), b"x" * len(local_weights))
             self.assertEqual(self.config.read_bytes(), config)
             download.assert_called_once()
+
+    def test_failed_options_keep_the_base_and_can_be_retried_alone(self):
+        chosen = self.existing_workspace()
+        self.args.upscale = self.args.tagger = True
+        broken = {"Upscaler", "WDTagger"}
+
+        def download(asset, target):
+            # The base is saved before any option starts.
+            self.assertTrue(self.config.is_file() and self.workflow.is_file())
+            if "Upscaler" in broken:
+                raise URLError("offline")
+            self.add_upscaler(asset.name).rename(self.root / "installed.pth")
+            self.catalog["loaders"]["upscale_models"] = {
+                asset.name: str(self.root / "installed.pth")
+            }
+
+        def install(*args):
+            if "WDTagger" in broken:
+                raise setup_host.AssetVerificationError("bad node")
+
+        with (
+            self.inspected(),
+            patch.object(setup_host, "install_asset", side_effect=download) as assets,
+            patch.object(setup_host, "install_tagger", side_effect=install) as tagger,
+        ):
+            self.assertEqual(set(self.apply().failures), broken)
+            workflow = bot.load_workflow(self.workflow)
+            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
+            self.assertEqual(bot.get_widget(loader, "ckpt_name"), chosen)
+            self.assertIsNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
+            self.assertFalse((self.project / setup_host.TAGGER_WORKFLOW).exists())
+            broken.remove("Upscaler")
+            self.assertEqual(set(self.apply().failures), {"WDTagger"})
+            # The retry gives the same workflow as an installation without a failure.
+            workflow = bot.load_workflow(self.workflow)
+            self.assertEqual(bot.upscale_names(workflow), (setup_host.UPSCALER.name,))
+            self.assertIsNotNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
+            broken.clear()
+            self.assertEqual(self.apply().failures, {})
+        self.assertEqual((assets.call_count, tagger.call_count), (2, 3))
+        self.assertTrue((self.project / setup_host.TAGGER_WORKFLOW).is_file())
+
+    def test_an_edited_workflow_gets_the_upscaler_without_other_changes(self):
+        self.existing_workspace()
+        with self.inspected():
+            self.apply()
+            workflow = json.loads(self.workflow.read_bytes())
+            bot.set_widget(bot.find_node(workflow, "KSampler"), "steps", 77)
+            self.workflow.write_text(json.dumps(workflow))
+            self.add_upscaler("own.pth")
+            self.args.upscale = True
+            items = self.apply(preview=True).items
+            self.assertEqual(items, ("workflow.local.json upscaler: own.pth",))
+            self.apply()
+            self.assertEqual(self.apply(preview=True).items, ())
+        workflow["extra"] = {**workflow.get("extra", {}), bot.HIRES_UPSCALER: "own.pth"}
+        self.assertEqual(json.loads(self.workflow.read_bytes()), workflow)
+
+    def test_a_failed_base_saves_nothing_and_tries_no_options(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.args.upscale = self.args.tagger = True
+        with (
+            self.inspected(),
+            patch.object(
+                setup_host, "install_asset", side_effect=URLError("offline")
+            ) as assets,
+            patch.object(setup_host, "install_tagger") as tagger,
+            self.assertRaises(URLError),
+        ):
+            self.apply()
+        assets.assert_called_once()
+        tagger.assert_not_called()
+        self.assertFalse(self.config.exists() or self.workflow.exists())
+
+    def test_too_little_space_stops_only_what_does_not_fit(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.args.upscale = self.args.tagger = True
+
+        def needed(*assets):
+            size = sum(asset.size for asset in assets)
+            return size + min(setup_host.SPARE_SPACE, size // 10)
+
+        base = needed(setup_host.CHECKPOINT)
+        both = needed(setup_host.CHECKPOINT, setup_host.UPSCALER)
+        one = needed(setup_host.CHECKPOINT, *setup_host.TAGGER_ASSETS)
+        every = needed(
+            setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS
+        )
+        with (
+            self.inspected(),
+            patch.object(setup_host, "install_asset") as download,
+            patch.object(setup_host, "install_tagger") as node,
+        ):
+            self.free = base - 1
+            for preview in (True, False):
+                with self.assertRaises(setup_host.SpaceError) as raised:
+                    self.apply(preview=preview)
+                self.assertEqual(raised.exception.missing, "0.1 GiB")
+            download.assert_not_called()
+            self.assertFalse(self.config.exists() or self.workflow.exists())
+            for self.free, failed in (
+                (base, {"Upscaler", "WDTagger"}),
+                (both, {"WDTagger"}),
+                # Each option fits alone, but not both of them.
+                (one, {"WDTagger"}),
+                (every, set()),
+            ):
+                with self.subTest(failed=failed):
+                    for path in (self.config, self.workflow):
+                        path.unlink(missing_ok=True)
+                    download.reset_mock()
+                    node.reset_mock()
+                    plan = self.apply(preview=True)
+                    self.assertEqual(set(plan.failures), failed)
+                    for asset in (setup_host.UPSCALER, *setup_host.TAGGER_ASSETS):
+                        option = (
+                            "Upscaler" if asset is setup_host.UPSCALER else "WDTagger"
+                        )
+                        self.assertEqual(
+                            setup_host.asset_label(asset) in plan.items,
+                            option not in failed,
+                        )
+                    self.assertEqual(set(self.apply().failures), failed)
+                    self.assertEqual(
+                        download.call_count, 1 + ("Upscaler" not in failed)
+                    )
+                    self.assertEqual(node.call_count, "WDTagger" not in failed)
+                    self.assertTrue(self.workflow.is_file())
+
+    def test_a_new_installation_counts_only_what_is_missing(self):
+        self.args.upscale = True
+        engine = setup_host.ENGINE_SPACE["cpu"]
+        models = self.workspace / "models"
+        with (
+            patch.object(setup_host, "install_comfy") as install,
+            patch.object(setup_host, "git_value", return_value=setup_host.COMFY_SOURCE),
+            patch("builtins.print"),
+        ):
+            self.free = engine
+            with self.assertRaises(setup_host.SpaceError):
+                self.apply()
+            install.assert_not_called()
+            self.assertFalse(self.workspace.exists())
+            marker = self.root / ".ComfyUI.telecomfy-install.json"
+            marker.write_text(
+                json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
+            )
+            target = models / "checkpoints" / setup_host.CHECKPOINT.name
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"done")
+            stopped = target.with_name(f".telecomfy-{target.name}-abc")
+            stopped.write_bytes(b"half")
+            kept = target.with_name(".telecomfy-other")
+            kept.write_bytes(b"not ours")
+            (self.workspace / "main.py").write_bytes(bytes(500))
+            size = setup_host.UPSCALER.size
+            self.free = size + size // 10
+            with patch.dict(setup_host.ENGINE_SPACE, cpu=500):
+                items = self.apply(preview=True).items
+        self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
+        self.assertIn(setup_host.asset_label(setup_host.UPSCALER), items)
+        self.assertFalse(stopped.exists())
+        self.assertTrue(kept.exists() and target.exists())
+
+    def test_each_disk_is_checked_for_its_own_files(self):
+        first, second = self.root / "one", self.root / "two"
+        first.mkdir()
+        second.mkdir()
+        devices, free = {first: 1, second: 2}, {first: 10, second: 100}
+        real = Path.stat
+
+        def stat(path, **options):
+            if path in devices:
+                return Mock(st_dev=devices[path])
+            return real(path, **options)
+
+        sizes = [(first / "a", 6), (first / "b", 6), (second / "c", 50)]
+        with (
+            patch.object(Path, "stat", stat),
+            patch.object(Path, "exists", lambda path: path in devices),
+            patch.object(setup_host, "SPARE_SPACE", 0),
+            patch.object(
+                setup_host.shutil,
+                "disk_usage",
+                side_effect=lambda path: Mock(free=free[path]),
+            ),
+        ):
+            with self.assertRaisesRegex(setup_host.SpaceError, str(first)):
+                setup_host.check_space(sizes)
+            free[first] = 12
+            setup_host.check_space(sizes)
+
+    def test_broken_model_files_are_not_used_or_replaced(self):
+        chosen = self.existing_workspace()
+        self.add_upscaler("a-empty.pth", b"")
+        self.add_upscaler("b-short.pth", b"PK\x03\x04 half of a file")
+        self.add_upscaler("c-short.safetensors", b"\x10")
+        self.args.upscale = True
+        with (
+            self.inspected(),
+            patch.object(setup_host, "install_asset") as download,
+        ):
+            self.apply()
+            self.assertEqual(download.call_args.args[0], setup_host.UPSCALER)
+            self.workflow.unlink()
+            download.reset_mock()
+            own = Path(self.catalog["models"]) / "upscale_models"
+            own.mkdir(parents=True)
+            target = own / setup_host.UPSCALER.name
+            target.write_bytes(b"half")
+            failures = self.apply().failures
+            self.assertIn("is incomplete", str(failures["Upscaler"]))
+            download.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"half")
+            self.assertTrue(self.workflow.is_file())
+            # A workflow can name a broken checkpoint too.
+            workflow = bot.load_workflow(self.workflow)
+            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
+            bot.set_widget(loader, "ckpt_name", "short.safetensors")
+            self.workflow.write_text(json.dumps(workflow))
+            short = self.root / "short.safetensors"
+            short.write_bytes((self.root / "shared.safetensors").read_bytes()[:-9])
+            loaders = self.catalog["loaders"]["checkpoints"]
+            loaders[short.name] = str(short)
+            self.apply()
+            workflow = bot.load_workflow(self.workflow)
+            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
+            self.assertEqual(bot.get_widget(loader, "ckpt_name"), chosen)
+            # Any complete build is fine, whatever its hash is.
+            self.add_upscaler("d-own.pth")
+            self.workflow.unlink()
+            self.assertEqual(self.apply().failures, {})
+        workflow = bot.load_workflow(self.workflow)
+        self.assertEqual(bot.upscale_names(workflow), ("d-own.pth",))
+
+    def test_a_tagger_is_found_by_its_node_and_not_by_its_name(self):
+        nodes = self.workspace / "custom_nodes"
+        folders = [nodes, self.root / "missing"]
+        source = (
+            setup_host.ROOT / "custom_nodes" / setup_host.NODE_NAME / "__init__.py"
+        ).read_text(encoding="utf-8")
+        self.add_node("notes/__init__.py", '# node_id="WDTagger"\nTEXT = "WDTagger"\n')
+        self.add_node("other/__init__.py", 'node_id = "Other"\nx = "WDTagger"\n')
+        self.add_node("wd_tagger.disabled/__init__.py", source)
+        self.add_node("no_package/nodes.py", source)
+        self.add_node("broken/__init__.py", "def (  # WDTagger")
+        self.assertIsNone(setup_host.find_tagger(folders))
+        mapping = 'NODE_CLASS_MAPPINGS = {"WDTagger": Tagger}\n'
+        for name, text in (
+            ("single.py", source),
+            ("renamed/__init__.py", source),
+            ("mapping/__init__.py", mapping),
+            ("assigned/__init__.py", 'NODE_CLASS_MAPPINGS["WDTagger"] = Tagger\n'),
+            ("class/__init__.py", "class WDTagger:\n    pass\n"),
+            ("id/__init__.py", 'class Node:\n    node_id = "WDTagger"\n'),
+            ("package/parts/nodes.py", source),
+        ):
+            with self.subTest(name=name):
+                self.add_node(name, text)
+                node = nodes / Path(name).parts[0]
+                entry = node
+                if node.is_dir():
+                    entry = node / "__init__.py"
+                    entry.touch()
+                self.assertEqual(setup_host.find_tagger(folders), entry)
+                # A node that ComfyUI does not load is not installed.
+                self.assertIsNone(setup_host.find_tagger(folders, []))
+                self.assertEqual(setup_host.find_tagger(folders, [node.name]), entry)
+                node.unlink() if node.is_file() else shutil.rmtree(node)
+        for name in ("a_copy", setup_host.NODE_NAME, "z_copy"):
+            own = self.add_node(f"{name}/__init__.py", source)
+            self.assertTrue(setup_host.bundled_tagger(own))
+        self.assertEqual(
+            setup_host.find_tagger(folders).parent.name, setup_host.NODE_NAME
+        )
+
+    def test_another_tagger_keeps_its_own_model_and_packages(self):
+        self.existing_workspace()
+        self.args.tagger = True
+        self.add_node("other/__init__.py", 'NODE_CLASS_MAPPINGS = {"WDTagger": T}\n')
+        with (
+            self.inspected(),
+            patch.object(setup_host, "install_tagger") as tagger,
+            patch.object(setup_host, "install_asset") as download,
+            patch.object(setup_host.subprocess, "run") as run,
+        ):
+            self.assertIn("WDTagger workflow", self.apply(preview=True).items)
+            self.assertEqual(self.apply().failures, {})
+            self.assertEqual(self.apply(preview=True).items, ())
+        for call in (tagger, download, run):
+            call.assert_not_called()
+        self.assertTrue((self.project / setup_host.TAGGER_WORKFLOW).is_file())
+
+    def test_a_tagger_that_cannot_be_installed_does_not_stop_the_base(self):
+        self.existing_workspace()
+        self.args.tagger = True
+        entry = self.add_node(f"{setup_host.NODE_NAME}/__init__.py", "mine = True\n")
+        with self.inspected(), patch.object(setup_host, "install_tagger") as tagger:
+            for disabled, reason in (
+                (False, "has no WDTagger"),
+                (True, "flags disable"),
+            ):
+                self.catalog["disabled_nodes"] = disabled
+                for preview in (True, False):
+                    error = self.apply(preview=preview).failures["WDTagger"]
+                    self.assertIn(reason, str(error))
+                self.assertTrue(self.workflow.is_file() and self.config.is_file())
+        tagger.assert_not_called()
+        self.assertEqual(entry.read_text(), "mine = True\n")
+
+    def test_the_command_fails_if_an_option_is_missing(self):
+        failures = {
+            "Upscaler": setup_host.SpaceError(self.root, 1),
+            "WDTagger": URLError("/secret"),
+        }
+        result = setup_host.SetupPlan((), {}, failures)
+        with (
+            patch("sys.argv", ["setup_host.py", "--upscale"]),
+            patch.object(setup_host, "HOST_LOCK", self.root / "lock"),
+            patch.object(setup_host, "ROOT", self.project),
+            patch.object(setup_host, "setup", return_value=result),
+            patch.dict(os.environ, clear=True),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            setup_host.main()
+        text = str(stopped.exception)
+        self.assertIn("Not installed: Upscaler. Free at least 0.1 GiB", text)
+        self.assertIn("Not installed: WDTagger. URLError", text)
+        self.assertNotIn("/secret", text)
 
     def test_new_install_platform_choices_are_bounded(self):
         self.assertEqual(setup_host.host_backend("Darwin", "arm64", None), "mac")
@@ -752,7 +1133,7 @@ class HostSetupTest(unittest.TestCase):
         workflow["nodes"].append(second)
         for node, name in ((first, "first.pth"), (second, "second.pth")):
             bot.set_widget(node, "model_name", name)
-            self.catalog["loaders"]["upscale_models"][name] = str(self.root / name)
+            self.add_upscaler(name)
         self.workflow.write_text(json.dumps(workflow))
         self.args.upscale = True
         with (

@@ -34,9 +34,9 @@ uv run --locked --no-dev bot.py
 
 再起動するときは、稼働中の Bot を正常に停止し、終了を待ってから同じトークンで起動します。更新を処理してから確認するまでの間に Bot が異常終了すると、Telegram がその更新を再配信することがあります。
 
-グループのトピック機能を有効にして、Bot にトピックの管理権限を付与します。General で `/start@YourBotUsername` を送信します。環境が整っていればグループをそのまま有効にします。不足がある場合、許可された管理者が Telegram でパッケージとダウンロードサイズを確認すると、バックグラウンドでインストールが始まります。Bot は General の同じ進捗メッセージを更新し、有効化後に削除します。失敗時は `/start` を再送できます。有効化後に言語を選び、トピックを作成してプロンプトを送信します。
+グループのトピック機能を有効にして、Bot にトピックの管理権限を付与します。General で `/start@YourBotUsername` を送信します。環境が整っていればグループをそのまま有効にします。不足がある場合、許可された管理者が Telegram でパッケージとダウンロードサイズを確認すると、バックグラウンドでインストールが始まります。Bot は General の同じ進捗メッセージを更新し、有効化後に削除します。失敗時は `/start` を再送できます。完了したダウンロードはそのまま使われます。有効化後に言語を選び、トピックを作成してプロンプトを送信します。
 
-標準の SDXL チェックポイントは約 6.94 GB で、実行には十分なメモリが必要です。拡大機能や WDTagger を追加するには、起動前にホストで `COMFY_SETUP_WITH_UPSCALE=1` または `COMFY_SETUP_WITH_TAGGER=1` を設定します。新規インストールは Apple Silicon、Linux AMD／NVIDIA、Windows NVIDIA に対応します。Windows AMD では `COMFYUI_DIR` に公式 ROCm Portable を指定してください。自動検出で決まらない場合は、ホストで `setup_host.py` を実行し、`--backend` に `mac`、`nvidia`、`amd`、`cpu` のいずれかを指定します。CPU での生成には時間がかかる場合があります。
+標準の SDXL チェックポイントは約 6.94 GB で、実行には十分なメモリが必要です。拡大機能や WDTagger を追加するには、起動前にホストで `COMFY_SETUP_WITH_UPSCALE=1` または `COMFY_SETUP_WITH_TAGGER=1` を設定します。ダウンロードの前に空き容量を確認し、足りない場合は不足分を表示します。追加項目をインストールできなくても画像は生成でき、後からホストで `setup_host.py --upscale` または `--tagger` を実行して追加できます。新規インストールは Apple Silicon、Linux AMD／NVIDIA、Windows NVIDIA に対応します。Windows AMD では `COMFYUI_DIR` に公式 ROCm Portable を指定してください。自動検出で決まらない場合は、ホストで `setup_host.py` を実行し、`--backend` に `mac`、`nvidia`、`amd`、`cpu` のいずれかを指定します。CPU での生成には時間がかかる場合があります。
 
 `/start` はグループごとに一度だけ実行すれば十分です。操作用トピックと画像生成・タグ付け設定はグループごとに管理されます。言語は `/settings` で変更できます。ComfyUI の実行エンジン、生成キュー、起動・停止はすべてのグループで共有されます。
 

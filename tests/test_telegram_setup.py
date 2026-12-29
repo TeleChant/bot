@@ -17,7 +17,7 @@ import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport, response, transport
 import telegram_setup
-from setup_host import SetupPlan
+from setup_host import SetupError, SetupPlan, SpaceError
 
 
 class TelegramSetupTest(unittest.TestCase):
@@ -47,6 +47,7 @@ class TelegramSetupTest(unittest.TestCase):
         self.plan = SetupPlan(("SDXL (6,938,078,334 bytes)",), {})
         self.install_calls = []
         self.failure = None
+        self.options = {}
         self.ready = False
 
         for patcher in (
@@ -87,7 +88,7 @@ class TelegramSetupTest(unittest.TestCase):
 
     def setup_host(self, root, plan=None, authorize=None, progress=None):
         if plan is None:
-            return SetupPlan((), {}) if self.ready else self.plan
+            return SetupPlan((), {}, self.options) if self.ready else self.plan
         self.install_calls.append(plan)
         progress("setup_progress", item="SDXL")
         self.install_begun.set()
@@ -98,7 +99,7 @@ class TelegramSetupTest(unittest.TestCase):
         if self.failure:
             raise self.failure
         self.ready = True
-        return {}
+        return SetupPlan((), {}, self.options)
 
     def create_group(self, chat_id):
         return bot.Bot("api", chat_id, None, None, SimpleQueue())
@@ -290,6 +291,45 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertFalse(self.route.offers)
         self.assertFalse(self.install_calls)
 
+    def test_a_failed_option_still_enables_the_group_and_is_named(self):
+        self.options = {
+            "Upscaler": SpaceError("/secret", 3 * 2**30),
+            "WDTagger": OSError("/secret"),
+        }
+        self.pending.set()
+        self.confirm(self.offer())
+        self.tick_after_job()
+        self.start(chat=-102, user=10)  # The host is ready now, and only options lack.
+        self.tick_after_job()
+        for chat in (-101, -102):
+            self.assertTrue(self.groups[chat].initialized)
+            [*_, text] = [
+                fields["text"]
+                for fields in self.methods("editMessageText")
+                if fields["chat_id"] == chat
+            ]
+            self.assertIn("ready to use", text)
+            self.assertIn("Upscaler (needs 3.0 GiB more disk space)\nWDTagger\n", text)
+            self.assertNotIn("/secret", text)
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertEqual(len(self.install_calls), 1)
+
+    def test_settings_that_cannot_be_applied_are_tried_once(self):
+        self.ready = True
+        calls = []
+
+        def apply(*args):
+            calls.append(args)
+            raise OSError("/secret")
+
+        self.route.apply_config = apply
+        self.start()
+        self.tick_after_job()
+        self.route.tick()
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(self.route.job)
+        self.assertNotIn(-101, self.groups)
+
     def test_language_reply_429_retries_in_original_topic_without_reopening_rooms(self):
         self.ready = True
         self.start(thread=83)
@@ -431,13 +471,14 @@ class TelegramSetupTest(unittest.TestCase):
             (AssetVerificationError("/secret/model"), "failed verification"),
             (MissingUpscalerError({"/secret/gone.pth"}), "not have: gone.pth."),
             (URLError("/secret/downloader"), "download was interrupted"),
+            (SpaceError("/secret", 3 * 2**30), "at least 3.0 GiB more"),
         ):
             with self.subTest(error=type(error).__name__):
                 self.failure = error
                 self.confirm(self.offer())
                 try:
                     self.route.job[2].result(timeout=3)
-                except (OSError, AssetVerificationError, MissingUpscalerError):
+                except (OSError, SetupError):
                     pass
                 self.route.tick()
                 text = self.methods("editMessageText")[-1]["text"]

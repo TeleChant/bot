@@ -6,7 +6,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
@@ -19,6 +19,8 @@ from setup_host import (
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
+    SpaceError,
+    failure_text,
     file_lock,
     setup,
 )
@@ -32,6 +34,7 @@ class StartRequest:
     message: dict
     reply: dict
     owner: int | None
+    failures: dict = field(default_factory=dict)  # Optional parts, and why.
 
 
 @dataclass
@@ -346,7 +349,23 @@ class TelegramSetup:
                 ),
             )
         else:
-            self.show(start.group, None if activated else "setup_failed")
+            if activated and start.failures:
+                self.show(
+                    start.group,
+                    "setup_options_failed",
+                    items=self.failed_options(start),
+                )
+            else:
+                self.show(start.group, None if activated else "setup_failed")
+
+    @staticmethod
+    def failed_options(start):
+        lines = []
+        for name, error in start.failures.items():
+            if isinstance(error, SpaceError):
+                name += start.group.tr("setup_option_space", missing=error.missing)
+            lines.append(name)
+        return "\n".join(lines)
 
     def tick(self):
         now = time.monotonic()
@@ -398,6 +417,8 @@ class TelegramSetup:
                 reason = "setup_failed_busy"
             elif isinstance(error, MissingUpscalerError):
                 reason, values = "setup_failed_upscaler", {"models": error.models}
+            elif isinstance(error, SpaceError):
+                reason, values = "setup_failed_space", {"missing": error.missing}
             elif isinstance(error, AssetVerificationError):
                 reason = "setup_failed_asset"
             elif isinstance(
@@ -427,9 +448,19 @@ class TelegramSetup:
                 ],
             )
             return
-        if not self.apply_config(result if installed else result.updates, self.idle):
+        try:
+            if not self.apply_config(result.updates, self.idle):
+                return
+        except Exception as error:  # Do not try again on every tick.
+            logging.error("Could not apply host setup (%s)", type(error).__name__)
+            self.job = None
+            self.discard_offer(start)
+            self.show(start.group, "setup_failed")
             return
         self.job = None
+        start.failures = result.failures
+        for name, error in result.failures.items():
+            logging.warning("%s is not installed (%s)", name, failure_text(error))
         if installed:
             self.discard_offer(start)
             if not self.allowed(start):

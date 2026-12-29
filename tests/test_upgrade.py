@@ -652,6 +652,7 @@ class UpgradeTest(unittest.TestCase):
             patch.dict(os.environ, {"COMFY_WORKFLOW": "/x"}, clear=True),
         ):
             order.upgrade.return_value = []
+            order.setup.return_value.failures = {}
             setup_host.main()
         self.assertEqual([call[0] for call in order.mock_calls], ["upgrade", "setup"])
         self.assertEqual(order.upgrade.call_args.args[1]["COMFY_WORKFLOW"], "/x")

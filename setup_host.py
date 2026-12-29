@@ -1,19 +1,23 @@
 """Prepare TeleComfy on the host. This entry point never contacts Telegram."""
 
 import argparse
+import ast
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from importlib.metadata import version
 from math import prod
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
 from urllib.request import urlopen
+from zipfile import is_zipfile
 
 from dotenv import set_key
 from dotenv.main import DotEnv
@@ -47,6 +51,11 @@ TAGGER_WORKFLOW = "tagger.local.json"
 HOST_LOCK = Path(gettempdir()) / "telecomfy-host-setup.lock"
 
 REMOTE = "https://huggingface.co"
+
+GIB = 1024**3
+# Estimates on the safe side, because Python packages differ by platform.
+ENGINE_SPACE = {"mac": 4 * GIB, "cpu": 4 * GIB, "nvidia": 12 * GIB, "amd": 24 * GIB}
+SPARE_SPACE = GIB
 
 
 @dataclass(frozen=True)
@@ -167,9 +176,18 @@ class MissingUpscalerError(SetupError):
         if len(self.models) > 500:
             self.models = self.models[:499] + "…"
         super().__init__(
-            f"The workflow needs an upscaler that ComfyUI does not have: {self.models}. "
+            f"The workflow needs an upscaler that is missing or incomplete: {self.models}. "
             "Install it, or choose another one in the workflow."
         )
+
+
+class SpaceError(SetupError):
+    """There is not enough free disk space for the next downloads."""
+
+    def __init__(self, folder, missing):
+        # Round up, so freeing this much is always enough.
+        self.missing = f"{math.ceil(missing * 10 / GIB) / 10:.1f} GiB"
+        super().__init__(f"Free at least {self.missing} more in {folder}, then retry.")
 
 
 class SetupCliUnavailable(SetupError):
@@ -193,7 +211,7 @@ def atomic_new(target, write):
     temp = None
     try:
         with NamedTemporaryFile(
-            dir=target.parent, prefix=".telecomfy-", delete=False
+            dir=target.parent, prefix=partial_prefix(target), delete=False
         ) as file:
             temp = Path(file.name)
             write(file)
@@ -208,22 +226,95 @@ def atomic_new(target, write):
             temp.unlink(missing_ok=True)
 
 
-def verify_asset(path, asset):
-    if not path.is_file() or path.stat().st_size != asset.size:
+def check_space(sizes):
+    """Stop before any download if a disk cannot hold everything that is missing."""
+    disks = {}
+    for folder, size in sizes:
+        folder = Path(folder)
+        while not folder.exists():
+            if folder.parent == folder:
+                raise SetupError("The disk for this setup is not available.")
+            folder = folder.parent
+        disk = disks.setdefault(folder.stat().st_dev, [folder, 0])
+        disk[1] += size
+    for folder, size in disks.values():
+        # Leave a little room, but do not refuse small files because of it.
+        needed = size + min(SPARE_SPACE, size // 10)
+        missing = needed - shutil.disk_usage(folder).free
+        if size and missing > 0:
+            raise SpaceError(folder, missing)
+
+
+def options_without_space(base, options):
+    """Check the base, then return the options that do not fit on the disk after it."""
+    check_space(base)
+    failures, needed = {}, list(base)
+    for name, sizes in options.items():
+        try:
+            check_space([*needed, *sizes])
+        except SetupError as error:
+            failures[name] = error
+        else:
+            needed += sizes
+    return failures
+
+
+def folder_size(folder, skip):
+    total = 0
+    for path, folders, files in os.walk(folder):
+        folders[:] = [name for name in folders if Path(path) / name != skip]
+        for name in files:
+            try:
+                total += os.lstat(Path(path) / name).st_size
+            except OSError:
+                continue  # It can disappear while another program runs.
+    return total
+
+
+def usable_model(path):
+    """Return whether a model file is complete enough to load. It can be any build."""
+    path = Path(path)
+    try:
+        if not path.is_file():
+            return False
+        if path.suffix.lower() == ".safetensors":
+            return safetensors_header(path) is not None
+        with path.open("rb") as file:
+            start = file.read(2)
+        # PyTorch saves zip files, whose index is at the end.
+        return is_zipfile(path) if start == b"PK" else bool(start)
+    except OSError:
         return False
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest() == asset.sha256
+
+
+def missing_file(path):
+    return not path.exists() and not path.is_symlink()
+
+
+def check_existing(path):
+    """A file that someone put there stays, so setup cannot repair a broken one."""
+    if not missing_file(path) and not usable_model(path):
+        raise AssetVerificationError(
+            f"The existing {path.name} is incomplete. Move it away, then retry."
+        )
+
+
+def partial_prefix(target):
+    return f".telecomfy-{target.name}-"
+
+
+def remove_partial_downloads(targets):
+    """Free the space of downloads that stopped together with the program."""
+    for target in targets:
+        if target.parent.is_dir():
+            for file in target.parent.iterdir():
+                if file.name.startswith(partial_prefix(target)):
+                    file.unlink(missing_ok=True)
 
 
 def install_asset(asset, target):
-    if target.exists() or target.is_symlink():
-        if not verify_asset(target, asset):
-            raise AssetVerificationError(
-                f"Existing file does not match the pinned download: {target}"
-            )
+    if not missing_file(target):
+        check_existing(target)
         return
 
     def download(file):
@@ -539,18 +630,95 @@ def replace_workflow(path, value, original):
     return kept
 
 
-def install_tagger(root, assets, node, python, cwd, env, flags):
+def defines_tagger(path):
+    """Return whether Python code defines a WDTagger node. Comments do not count."""
+
+    def named(node):
+        return isinstance(node, ast.Constant) and node.value == "WDTagger"
+
+    def matches(node):
+        if isinstance(node, ast.ClassDef):
+            return node.name == "WDTagger"
+        if isinstance(node, ast.keyword):  # Schema(node_id="WDTagger")
+            return node.arg == "node_id" and named(node.value)
+        if isinstance(node, ast.Assign):
+            return any(
+                (isinstance(target, ast.Name) and target.id == "node_id")
+                and named(node.value)
+                # NODE_CLASS_MAPPINGS["WDTagger"] = ...
+                or (isinstance(target, ast.Subscript) and named(target.slice))
+                for target in node.targets
+            )
+        return isinstance(node, ast.Dict) and any(map(named, node.keys))
+
+    try:
+        source = path.read_bytes()
+        # Most files stop here, which keeps large nodes fast.
+        return b"WDTagger" in source and any(map(matches, ast.walk(ast.parse(source))))
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+
+
+def package_files(node):
+    """Yield a node's own Python files, without packages that it brings along."""
+    skipped = {"__pycache__", "node_modules", "site-packages", "venv", "tests"}
+    for folder, folders, files in os.walk(node):
+        folders[:] = [n for n in folders if n not in skipped and n[0] != "."]
+        yield from (Path(folder) / name for name in files if name.endswith(".py"))
+
+
+def find_tagger(folders, allowed=None):
+    """Return the start file of an installed WDTagger, whatever its folder is called.
+
+    `allowed` lists the nodes that ComfyUI loads, or is None if it loads all of them.
+    """
+    found = []
+    for folder in folders:
+        try:
+            nodes = sorted(Path(folder).iterdir())
+        except OSError:
+            continue
+        for node in nodes:
+            if node.name.endswith(".disabled") or (
+                allowed is not None and node.name not in allowed
+            ):
+                continue  # ComfyUI does not load these.
+            entry = node if node.suffix == ".py" else node / "__init__.py"
+            if entry.is_file() and any(
+                map(defines_tagger, [node] if entry == node else package_files(node))
+            ):
+                found.append(entry)
+    return min(found, key=lambda path: path.parent.name != NODE_NAME, default=None)
+
+
+def bundled_tagger(entry):
+    """Return whether this is a copy of the bundled node, which needs our model."""
+    source = entry.read_bytes()
+    return b"def load_tags(" in source and b"\nMODEL = " in source
+
+
+def has_tagger_packages(python, cwd, env):
+    try:
+        result = subprocess.run(
+            [str(python), "-s", "-c", "import timm"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def install_tagger(root, assets, entry, python, cwd, env, flags):
     for asset, target in assets:
         # Existing models may be a compatible local build. The loader probe
         # below verifies them without replacing them with the pinned download.
-        if missing_tagger_asset(target):
+        if missing_file(target):
             install_asset(asset, target)
     source = root / "custom_nodes" / NODE_NAME
-    entry = node / "__init__.py"
-    dependencies = subprocess.run(
-        [str(python), "-s", "-c", "import timm"], cwd=cwd, env=env, capture_output=True
-    )
-    if dependencies.returncode:
+    if not has_tagger_packages(python, cwd, env):
         subprocess.run(
             [
                 "uv",
@@ -566,12 +734,10 @@ def install_tagger(root, assets, node, python, cwd, env, flags):
             check=True,
         )
     if not entry.exists():
-        atomic_new(entry, lambda file: file.write((source / entry.name).read_bytes()))
-    verify_tagger_installation(entry, source / entry.name, python, cwd, env, flags)
-
-
-def missing_tagger_asset(path):
-    return not path.exists() and not path.is_symlink()
+        atomic_new(
+            entry, lambda file: file.write((source / "__init__.py").read_bytes())
+        )
+    verify_tagger_installation(entry, source / "__init__.py", python, cwd, env, flags)
 
 
 def verify_tagger_installation(entry, reference, python, cwd, env, flags):
@@ -632,6 +798,13 @@ def confirm(lines, yes):
 class SetupPlan:
     items: tuple
     updates: dict
+    # Optional parts that are not installed, and why.
+    failures: dict = field(default_factory=dict, compare=False)
+
+
+def failure_text(error):
+    # Subprocess exception arguments can contain host-specific environment details.
+    return str(error) if isinstance(error, SetupError) else type(error).__name__
 
 
 def asset_label(asset):
@@ -644,13 +817,13 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
     values = read_settings(config)
-    parts = (WORKFLOW, TAGGER_WORKFLOW) if args.tagger else (WORKFLOW,)
-    if unfinished_upgrade(root, values, parts):
-        # The next start would replace what is chosen here.
-        raise SetupError(
-            "The upgrade is not finished. Correct or remove the old workflow settings "
-            "that TeleComfy named at its start, then restart it."
-        )
+    # The next start would replace what is chosen here.
+    unfinished = SetupError(
+        "The upgrade is not finished. Correct or remove the old workflow settings "
+        "that TeleComfy named at its start, then restart it."
+    )
+    if unfinished_upgrade(root, values, (WORKFLOW,)):
+        raise unfinished
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
     if not requested or requested == "/path/to/ComfyUI":
@@ -711,23 +884,47 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if inspected is None:
-            planned = [
-                CHECKPOINT,
-                *([UPSCALER] if args.upscale else []),
-                *(TAGGER_ASSETS if args.tagger else ()),
-            ]
+            new_models = workspace / "models"
+
+            def missing_assets(*assets):
+                targets = {a: new_models / a.kind / a.name for a in assets}
+                remove_partial_downloads(targets.values())
+                return [a for a, target in targets.items() if missing_file(target)]
+
+            def sizes(assets):
+                return [(new_models / asset.kind, asset.size) for asset in assets]
+
+            # An interrupted installation continues, so count only what is missing.
+            planned = missing_assets(CHECKPOINT)
+            options = {}
+            if args.upscale:
+                options["Upscaler"] = missing_assets(UPSCALER)
+            if args.tagger:
+                options["WDTagger"] = missing_assets(*TAGGER_ASSETS)
+            engine_space = ENGINE_SPACE[backend] - folder_size(workspace, new_models)
+            failures = options_without_space(
+                [(workspace, max(0, engine_space)), *sizes(planned)],
+                {name: sizes(assets) for name, assets in options.items()},
+            )
+            for name, assets in options.items():
+                if name not in failures:
+                    planned += assets
             engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
             if preview:
                 return SetupPlan(
-                    (engine, *(asset_label(asset) for asset in planned)), {}
+                    (engine, *(asset_label(asset) for asset in planned)), {}, failures
                 )
             confirm(
                 [
                     *lines,
                     f"Install official ComfyUI v{COMFY_VERSION} ({backend}). Python dependencies vary by platform.",
                     *[
-                        f"Download if missing: {asset.name} ({asset.size:,} bytes)"
+                        f"Download: {asset.name} ({asset.size:,} bytes)"
                         for asset in planned
+                    ],
+                    *[
+                        f"Skip {name}: {failure_text(error)}"
+                        for name, error in failures.items()
                     ],
                 ],
                 confirmed,
@@ -746,12 +943,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     available = {
         name: path
         for name, path in loaders["checkpoints"].items()
-        if path
-        and Path(path).is_file()
-        and (
-            Path(path).suffix.lower() != ".safetensors"
-            or safetensors_header(Path(path)) is not None
-        )
+        if path and usable_model(path)
     }
     original_workflow = workflow_file.read_bytes() if workflow_file.exists() else None
     try:
@@ -763,6 +955,15 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             f"{workflow_file.name} is not valid JSON in UTF-8. Save it again as UTF-8."
         ) from None
     current = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
+    from_example = original_workflow is None
+    if args.upscale and not from_example:
+        # Setup leaves out hires until there is an upscaler. Add it to an unedited file.
+        example = json.loads(template.read_text(encoding="utf-8"))
+        fill_models(example, checkpoint=current)
+        plain = deepcopy(example)
+        omit_example_hires(plain)
+        if workflow == plain:
+            workflow, from_example = example, True
     if (
         original_workflow is not None
         and current in available
@@ -776,9 +977,13 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     todo = []
     if not checkpoint:
         checkpoint = CHECKPOINT.name
-        todo.append((CHECKPOINT, models / CHECKPOINT.kind / CHECKPOINT.name))
+        target = models / CHECKPOINT.kind / CHECKPOINT.name
+        check_existing(target)
+        todo.append((CHECKPOINT, target))
     available_upscalers = {
-        name for name, path in loaders["upscale_models"].items() if path
+        name
+        for name, path in loaders["upscale_models"].items()
+        if path and usable_model(path)
     }
     # The workflow also names the upscaler for the Hires button.
     selected_upscalers = {
@@ -792,7 +997,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         for node in upscale_loaders(workflow, include_custom_outputs=True)
     ):
         # Images without hires need a workflow that works without this path.
-        plain = json.loads(json.dumps(workflow))
+        plain = deepcopy(workflow)
         try:
             omit_example_hires(plain)
             left = upscale_loaders(plain, include_custom_outputs=True)
@@ -802,72 +1007,132 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             raise SetupError(
                 "The workflow needs an upscaler. Choose one in the workflow."
             )
+    failures = {}
     upscaler = None
+    upscaler_file = None  # Set if the upscaler must be downloaded first.
     if args.upscale and UPSCALER_PLACEHOLDER in selected_upscalers:
         upscaler = next(iter(sorted(available_upscalers)), None)
         if upscaler is None:
-            upscaler = UPSCALER.name
-            todo.append((UPSCALER, models / UPSCALER.kind / UPSCALER.name))
-    fill_models(
-        workflow,
-        checkpoint=checkpoint,
-        missing=() if current in available else (current,),
-        upscaler=upscaler,
-    )
-    if (
-        original_workflow is None
-        and upscaler is None
-        and UPSCALER_PLACEHOLDER in selected_upscalers
-    ):
-        omit_example_hires(workflow)
-    fills_workflow = original_workflow is not None and workflow != json.loads(
-        original_workflow
-    )
+            upscaler_file = models / UPSCALER.kind / UPSCALER.name
+            try:
+                check_existing(upscaler_file)
+            except SetupError as error:
+                failures["Upscaler"] = error
+
+    def with_models(upscaler):
+        filled = deepcopy(workflow)
+        fill_models(
+            filled,
+            checkpoint=checkpoint,
+            missing=() if current in available else (current,),
+            upscaler=upscaler,
+        )
+        if (
+            from_example
+            and upscaler is None
+            and UPSCALER_PLACEHOLDER in selected_upscalers
+        ):
+            omit_example_hires(filled)
+        return filled
 
     tagger = None
     tagger_files = []
+    bundled = False
     tag_workflow = root / TAGGER_WORKFLOW
     if args.tagger:
-        if catalog["disabled_nodes"] and NODE_NAME not in (catalog["whitelist"] or []):
-            raise SetupError(
-                "The current launch flags disable the bundled WDTagger node."
-            )
-        tagger = next(
-            (
-                Path(directory) / NODE_NAME
-                for directory in catalog["custom_nodes"]
-                if (Path(directory) / NODE_NAME / "__init__.py").is_file()
-            ),
-            Path(catalog["custom_nodes"][0]) / NODE_NAME,
-        )
-        tagger_files = [
-            (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
-        ]
+        folders = catalog["custom_nodes"]
+        allowed = (catalog["whitelist"] or []) if catalog["disabled_nodes"] else None
+        tagger = find_tagger(folders, allowed)
+        if tagger is None:
+            bundled = True
+            tagger = Path(folders[0]) / NODE_NAME / "__init__.py"
+            if allowed is not None and NODE_NAME not in allowed:
+                failures["WDTagger"] = SetupError(
+                    "The current launch flags disable the bundled WDTagger node."
+                )
+            elif tagger.exists():
+                failures["WDTagger"] = AssetVerificationError(
+                    f"The existing {NODE_NAME} folder has no WDTagger. Review it first."
+                )
+        else:
+            bundled = bundled_tagger(tagger)
+        if bundled:
+            tagger_files = [
+                (asset, models / asset.kind / asset.name) for asset in TAGGER_ASSETS
+            ]
+        if unfinished_upgrade(root, values, (TAGGER_WORKFLOW,)):
+            failures["WDTagger"] = unfinished
 
+    def downloads(files):
+        return [(asset, target) for asset, target in files if missing_file(target)]
+
+    def sizes(files):
+        return [(target.parent, asset.size) for asset, target in downloads(files)]
+
+    option_files = {
+        "Upscaler": [(UPSCALER, upscaler_file)] if upscaler_file else [],
+        "WDTagger": tagger_files,
+    }
+    remove_partial_downloads(
+        target for files in (todo, *option_files.values()) for _, target in files
+    )
+    failures |= options_without_space(
+        sizes(todo),
+        {
+            name: sizes(files)
+            for name, files in option_files.items()
+            if name not in failures
+        },
+    )
+    if "Upscaler" in failures:
+        upscaler_file = None
+    planned_upscaler = UPSCALER.name if upscaler_file else upscaler
+
+    def file_name(model):
+        return PureWindowsPath(str(model)).name  # Groups see this too.
+
+    changes = []
+    if original_workflow is not None:
+        filled = with_models(planned_upscaler)
+        new = get_widget(find_node(filled, "CheckpointLoaderSimple"), "ckpt_name")
+        if new != current:
+            changes.append(
+                f"{WORKFLOW} checkpoint: {file_name(current)} → {file_name(new)}"
+            )
+        if filled != with_models(None):
+            changes.append(f"{WORKFLOW} upscaler: {file_name(planned_upscaler)}")
     described_upscalers = sorted(
         selected_upscalers - {UPSCALER_PLACEHOLDER}
-        | ({upscaler} if upscaler else set())
+        | ({planned_upscaler} if planned_upscaler else set())
     )
     selected = [
         *lines,
         f"Checkpoint: {checkpoint}",
         "Upscaler: " + (", ".join(described_upscalers) or "not selected"),
     ]
-    for asset, target in [*todo, *tagger_files]:
-        if not target.exists():
-            selected.append(f"Download {asset.name} ({asset.size:,} bytes) → {target}")
-    if tagger is not None:
+    for asset, target in downloads(
+        [
+            *todo,
+            *(
+                file
+                for name, files in option_files.items()
+                if name not in failures
+                for file in files
+            ),
+        ]
+    ):
+        selected.append(f"Download {asset.name} ({asset.size:,} bytes) → {target}")
+    if tagger is not None and "WDTagger" not in failures:
         selected.append(
             f"Check WDTagger and install missing node/dependencies in {python.parent.parent}; dependency size varies."
+            if bundled
+            else f"Use the installed WDTagger: {tagger}"
         )
-    selected.append(
-        f"Save first-image setup in {root}."
-        + (
-            f" Write the models into {WORKFLOW} and keep the old file."
-            if fills_workflow
-            else ""
-        )
-    )
+    selected += [f"Change {change} (the old file is kept)" for change in changes]
+    selected += [
+        f"Skip {name}: {failure_text(error)}" for name, error in failures.items()
+    ]
+    selected.append(f"Save first-image setup in {root}.")
     updates = {
         "COMFYUI_DIR": (
             requested if configured and configured != "/path/to/ComfyUI" else workspace
@@ -881,70 +1146,93 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             or "--listen 127.0.0.1 --preview-method auto"
         ) + " --cpu"
     if preview:
-        items = [asset_label(asset) for asset, _ in todo]
-        tagger_downloads = [
-            asset_label(asset)
-            for asset, target in tagger_files
-            if missing_tagger_asset(target)
-        ]
-        items.extend(tagger_downloads)
-        if tagger is not None:
-            entry = tagger / "__init__.py"
-            if (
-                entry.is_file()
-                and tag_workflow.is_file()
-                and subprocess.run(
-                    [str(python), "-s", "-c", "import timm"],
-                    cwd=cwd,
-                    env=process_env,
-                    capture_output=True,
-                    timeout=90,
-                ).returncode
-                == 0
-            ):
-                if not tagger_downloads:
-                    reference = root / "custom_nodes" / NODE_NAME / entry.name
-                    verify_tagger_installation(
-                        entry, reference, python, cwd, process_env, flags
-                    )
-            else:
-                items.append("WDTagger node / dependencies (sizes vary)")
+        items = [asset_label(asset) for asset, _ in downloads(todo)]
+        if upscaler_file:
+            items += [asset_label(UPSCALER)]
+        if tagger is not None and "WDTagger" not in failures:
+            tagger_downloads = downloads(tagger_files)
+            items += [asset_label(asset) for asset, _ in tagger_downloads]
+            if bundled:
+                if not tagger.is_file() or not has_tagger_packages(
+                    python, cwd, process_env
+                ):
+                    items.append("WDTagger node / dependencies (sizes vary)")
+                elif not tagger_downloads:
+                    reference = root / "custom_nodes" / NODE_NAME / "__init__.py"
+                    try:
+                        verify_tagger_installation(
+                            tagger, reference, python, cwd, process_env, flags
+                        )
+                    except (SetupError, OSError, subprocess.SubprocessError) as error:
+                        failures["WDTagger"] = error
+            if "WDTagger" not in failures and not tag_workflow.exists():
+                items.append("WDTagger workflow")
         if marker.is_file():
             items.append("TeleComfy installation configuration")
         if not workflow_file.exists():
             items.append("TeleComfy default workflow")
-        if fills_workflow:
-            items.append("Models in the TeleComfy workflow")
-        return SetupPlan(tuple(items), updates)
+        items += changes
+        return SetupPlan(tuple(items), updates, failures)
 
     confirm(selected, confirmed)
-    for asset, target in todo:
+    saved_workflow = original_workflow
+
+    def save_workflow(value):
+        nonlocal saved_workflow
+        if saved_workflow is None:
+            json_new(workflow_file, value)
+        elif value == json.loads(saved_workflow):
+            return
+        elif saved_workflow == original_workflow:
+            replace_workflow(workflow_file, value, saved_workflow)
+        else:  # This run wrote the file, and already kept an older one.
+            json_replace(workflow_file, value, saved_workflow)
+        saved_workflow = workflow_file.read_bytes()
+
+    def install(asset, target):
         if progress is not None:
             progress("setup_progress", item=asset_label(asset))
         install_asset(asset, target)
-    if tagger is not None:
+
+    for asset, target in todo:
+        install(asset, target)
+    save_workflow(with_models(upscaler))
+    if progress is not None:
+        progress("setup_configuring")
+    # The base is complete here. Whatever happens to an option, it stays.
+    write_env(config, original, updates)
+    marker.unlink(missing_ok=True)
+
+    def install_upscaler():
+        install(UPSCALER, upscaler_file)
+        save_workflow(with_models(UPSCALER.name))
+
+    def prepare_tagger():
         if progress is not None:
             progress("setup_progress", item="WDTagger")
-        install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
+        if bundled:
+            install_tagger(root, tagger_files, tagger, python, cwd, process_env, flags)
         if not tag_workflow.exists():
             example = root / "examples" / "image-to-text.json"
             json_new(tag_workflow, json.loads(example.read_text(encoding="utf-8")))
-    if original_workflow is None:
-        json_new(workflow_file, workflow)
-    elif fills_workflow:
-        replace_workflow(workflow_file, workflow, original_workflow)
-    if progress is not None:
-        progress("setup_configuring")
-    write_env(config, original, updates)
-    marker.unlink(missing_ok=True)
+
+    for name, wanted, prepare in (
+        ("Upscaler", upscaler_file, install_upscaler),
+        ("WDTagger", tagger, prepare_tagger),
+    ):
+        if wanted is not None and name not in failures:
+            try:
+                prepare()
+            except Exception as error:
+                failures[name] = error
     print(
         "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleComfy."
     )
-    if tagger is not None:
+    if tagger is not None and "WDTagger" not in failures:
         print(
             "Restart ComfyUI when convenient if it was running before WDTagger was installed."
         )
-    return updates
+    return SetupPlan((), updates, failures)
 
 
 def main():
@@ -978,7 +1266,7 @@ def main():
         with file_lock(HOST_LOCK, timeout=0):
             for message in upgrade_settings(ROOT, read_settings(ROOT / ".env")):
                 print(message)
-            setup(args)
+            failures = setup(args).failures
     except (
         SetupError,
         OSError,
@@ -988,11 +1276,17 @@ def main():
         StopIteration,
         subprocess.SubprocessError,
     ) as error:
-        # Subprocess exception arguments can contain host-specific environment details.
-        message = str(error) if isinstance(error, SetupError) else type(error).__name__
-        raise SystemExit(f"Setup failed: {message}") from None
+        raise SystemExit(f"Setup failed: {failure_text(error)}") from None
     except (KeyboardInterrupt, EOFError):
         raise SystemExit("Setup interrupted.") from None
+    if failures:
+        # Scripts must notice that something they asked for is missing.
+        raise SystemExit(
+            "\n".join(
+                f"Not installed: {name}. {failure_text(error)}"
+                for name, error in failures.items()
+            )
+        )
 
 
 if __name__ == "__main__":
