@@ -3,7 +3,8 @@
 !.env.example
 .venv/
 __pycache__/
+.telechant-*
 .telecomfy-*
 /data
 /ComfyUI/
-/.ComfyUI.telecomfy-install.json
+/.ComfyUI.*-install.json

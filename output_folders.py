@@ -1,6 +1,6 @@
 """Keep each topic's images in its own folder below ComfyUI's output folder.
 
-    TeleComfy/<group name> (<group number>)/<topic name> (<topic number>)/
+    TeleChant/<group name> (<group number>)/<topic name> (<topic number>)/
 
 Only the numbers identify a folder, so the host can change the names. Linked folders
 are not supported, because they can lead to another topic or out of the output folder.
@@ -15,7 +15,8 @@ import time
 import unicodedata
 from pathlib import PurePath, PurePosixPath
 
-ROOT = "TeleComfy"
+ROOT = "TeleChant"
+EARLIER = "TeleComfy"  # Images can record a path from before the folder was renamed.
 GENERAL = 1
 NAME_LIMIT = 40
 NUMBERED = re.compile(r".*\(([0-9]+)\)\s*", re.DOTALL)
@@ -134,10 +135,16 @@ def find_folders(parent, number):
     return sorted(path for path in paths if path.is_dir())
 
 
+def current_path(name):
+    """Return where an image is now that was saved before the folder was renamed."""
+    first, slash, rest = name.partition("/")
+    return f"{ROOT}/{rest}" if slash and first == EARLIER else name
+
+
 def split_output(name):
     """Return (group number, topic number, rest) of an image's path, or None."""
     parts = PurePosixPath(name).parts
-    if len(parts) < 4 or parts[0] != ROOT:
+    if len(parts) < 4 or parts[0] not in (ROOT, EARLIER):
         return None
     group, topic = map(folder_number, parts[1:3])
     if group is None or topic is None:
@@ -180,6 +187,8 @@ def place_prefix(prefix, folder):
     prefix = prefix.replace("\\", "/")
     if earlier := split_output(prefix):
         prefix = earlier[2]
+    if prefix == EARLIER:
+        prefix = ROOT  # The default of an earlier version, not a name someone chose.
     prefix = posixpath.normpath(prefix)
     if prefix.startswith(("/", "../")) or re.match(r"[A-Za-z]:", prefix):
         prefix = posixpath.basename(prefix)  # Never leave the folder.

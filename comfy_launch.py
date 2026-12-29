@@ -190,7 +190,7 @@ def write_json(path, value):
         with NamedTemporaryFile(
             mode="w",
             dir=path.parent,
-            prefix=".telecomfy-",
+            prefix=".telechant-",
             encoding="utf-8",
             delete=False,
         ) as file:

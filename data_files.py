@@ -1,4 +1,4 @@
-"""The place of every file that TeleComfy writes. The settings in .env stay outside."""
+"""The place of every file that TeleChant writes. The settings in .env stay outside."""
 
 import os
 import tempfile
@@ -32,6 +32,6 @@ def prepare_data(folder=DATA):
     else:
         return folder
     raise DataFolderError(
-        f"TeleComfy keeps its files in {folder.name}/ beside bot.py, but cannot use "
+        f"TeleChant keeps its files in {folder.name}/ beside bot.py, but cannot use "
         f"that place ({problem}). Correct it, then start again."
     )

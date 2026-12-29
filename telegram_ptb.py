@@ -1,4 +1,4 @@
-"""Run PTB's HTTP transport behind TeleComfy's synchronous Telegram API."""
+"""Run PTB's HTTP transport behind TeleChant's synchronous Telegram API."""
 
 import asyncio
 import io

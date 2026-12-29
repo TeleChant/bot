@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import time
@@ -15,6 +16,7 @@ from PIL import Image, PngImagePlugin
 
 import bot
 import output_folders
+import workflow_defaults
 import telegram_api
 from tests.fake_telegram import FakeTransport
 from tests.workflows import filled_example
@@ -73,9 +75,9 @@ class NameTest(unittest.TestCase):
                 self.assertIsNone(output_folders.folder_number(name))
 
     def test_prefix_always_stays_in_the_folder(self):
-        folder = "TeleComfy/A (1)/B (2)"
+        folder = "TeleChant/A (1)/B (2)"
         for prefix, rest in (
-            ("TeleComfy", "TeleComfy"),
+            ("TeleChant", "TeleChant"),
             ("mine/%year%/cat", "mine/%year%/cat"),
             ("mine\\cat", "mine/cat"),
             ("../../cat", "cat"),
@@ -86,9 +88,21 @@ class NameTest(unittest.TestCase):
             ("", "ComfyUI"),
             ("..", "ComfyUI"),
             ("a/..", "ComfyUI"),
+            ("TeleChant/Old (9)/Name (8)/cat", "cat"),
+            # Only the exact default of the earlier version gets the new name.
+            ("TeleComfy", "TeleChant"),
+            ("TeleComfy/Old (9)/Name (8)/TeleComfy", "TeleChant"),
             ("TeleComfy/Old (9)/Name (8)/cat", "cat"),
-            ("TeleComfy/Old (9)/Name (8)/x/../../../cat", "cat"),
-            ("TeleComfy/mine/deep/cat", "TeleComfy/mine/deep/cat"),
+            ("TeleComfy/Old (9)/Name (8)/cats/TeleComfy", "cats/TeleComfy"),
+            ("TeleComfy_cats", "TeleComfy_cats"),
+            ("cats/TeleComfy", "cats/TeleComfy"),
+            ("TeleComfy/cats", "TeleComfy/cats"),
+            ("TeleComfy-%year%", "TeleComfy-%year%"),
+            ("%date:yyyy%/TeleComfy", "%date:yyyy%/TeleComfy"),
+            ("telecomfy", "telecomfy"),
+            ("TELECOMFY", "TELECOMFY"),
+            ("TeleChant/Old (9)/Name (8)/x/../../../cat", "cat"),
+            ("TeleChant/mine/deep/cat", "TeleChant/mine/deep/cat"),
         ):
             with self.subTest(prefix=prefix):
                 placed = output_folders.place_prefix(prefix, folder)
@@ -170,7 +184,7 @@ class OutputFolderTest(unittest.TestCase):
         self.save(path, prefix)
         return [(path, ("12", 0, 1))]
 
-    def save(self, path, prefix="TeleComfy"):
+    def save(self, path, prefix="TeleChant"):
         path.parent.mkdir(parents=True, exist_ok=True)
         graph = json.loads(json.dumps(GRAPH))
         graph["12"]["inputs"]["filename_prefix"] = prefix
@@ -265,11 +279,11 @@ class OutputFolderTest(unittest.TestCase):
             self.tree(),
             sorted(
                 [
-                    "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00001_.png",
-                    "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00002_.png",
-                    "TeleComfy/畫圖群 (1234567890)/貓咪 (34)/TeleComfy_00001_.png",
-                    "TeleComfy/畫圖群 (1234567890)/General (1)/TeleComfy_00001_.png",
-                    "TeleComfy/畫圖群 (1234567891)/貓咪 (33)/TeleComfy_00001_.png",
+                    "TeleChant/畫圖群 (1234567890)/貓咪 (33)/TeleChant_00001_.png",
+                    "TeleChant/畫圖群 (1234567890)/貓咪 (33)/TeleChant_00002_.png",
+                    "TeleChant/畫圖群 (1234567890)/貓咪 (34)/TeleChant_00001_.png",
+                    "TeleChant/畫圖群 (1234567890)/General (1)/TeleChant_00001_.png",
+                    "TeleChant/畫圖群 (1234567891)/貓咪 (33)/TeleChant_00001_.png",
                 ]
             ),
         )
@@ -280,7 +294,7 @@ class OutputFolderTest(unittest.TestCase):
         # The host's workflow file is only read.
         saved = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
         node = next(n for n in saved["nodes"] if n["type"] == "SaveImage")
-        self.assertEqual(node["widgets_values"], ["TeleComfy"])
+        self.assertEqual(node["widgets_values"], ["TeleChant"])
 
     def test_buttons_use_the_image_of_their_own_topic(self):
         """All four images have the same file name."""
@@ -302,12 +316,172 @@ class OutputFolderTest(unittest.TestCase):
                     self.assertEqual(len(new), count)
                     for name in new:
                         self.assertIn(f"({group})/", name)
-                        self.assertIn(f"({topic})/TeleComfy_", name)
+                        self.assertIn(f"({topic})/TeleChant_", name)
                         self.assertEqual(name.count("/"), 3)
                 self.files.clear()
                 self.assertEqual(self.press(photo, "original"), [])
-                self.assertEqual(self.files[0][0], f"TeleComfy_00001_ ({topic}).png")
+                self.assertEqual(self.files[0][0], f"TeleChant_00001_ ({topic}).png")
         self.assertEqual({p.rpartition("/")[0] for p in self.tree()}, set(folders))
+
+    def earlier_version(self):
+        """Work like the version before the new name, with its own workflow file."""
+        workflow = json.loads(bot.WORKFLOW.read_text("utf-8"))
+        path = self.output.parent / "workflow.json"
+        path.write_text(json.dumps(workflow_defaults.earlier_example(workflow)))
+        patcher = patch.object(bot, "WORKFLOW", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return patch.object(output_folders, "ROOT", "TeleComfy")
+
+    def test_every_button_works_after_the_folder_got_its_new_name(self):
+        with self.earlier_version():
+            old = [self.prompt(), self.prompt(thread=34), self.prompt(chat=OTHER)]
+            self.press(old[0], "again4")
+            old.append(self.photos[-1])
+            # Hires starts from a saved image, and records its path.
+            chosen = self.tree()[0]
+            source = f"{chosen} [output]"
+            with patch.dict(GRAPH, {"20": node("LoadImage", image=source)}):
+                self.press(old[0], "hires")
+                hires = self.photos[-1]
+            kept = {p: (self.output / p).read_bytes() for p in self.tree()}
+            names = [self.name_of(photo) for photo in (*old, hires)]
+            contents = [
+                self.groups[photo["chat"]["id"]].image_file(photo, name).read_bytes()
+                for photo, name in zip((*old, hires), names)
+            ]
+        (self.output / "TeleComfy").rename(self.output / "TeleChant")
+        for photo, name, content in zip((*old, hires), names, contents):
+            group = self.groups[photo["chat"]["id"]]
+            self.assertEqual(group.image_file(photo, name).read_bytes(), content)
+            for action in ("again", "again4", "original", "cover"):
+                self.assertEqual(self.press(photo, action), [])
+            end = time.monotonic() + 5  # Another thread changes the spoiler.
+            while time.monotonic() < end and not any(
+                method == "editMessageMedia" for method, _ in self.sent
+            ):
+                time.sleep(0.01)
+            self.assertIn("editMessageMedia", [method for method, _ in self.sent])
+        self.assertFalse((self.output / "TeleComfy").exists())
+        for path, content in kept.items():
+            path = path.replace("TeleComfy/", "TeleChant/", 1)
+            self.assertEqual((self.output / path).read_bytes(), content)
+        # The recorded path leads to the same image.
+        graph = {"20": node("LoadImage", image=source)}
+        bot.place_images(graph, "TeleChant/A (1)/B (2)")
+        moved = chosen.replace("TeleComfy/", "TeleChant/", 1)
+        self.assertEqual(graph["20"]["inputs"]["image"], f"{moved} [output]")
+
+    def test_the_host_s_own_prefix_counts_on_in_the_renamed_folder(self):
+        workflow = json.loads(bot.WORKFLOW.read_text("utf-8"))
+        bot.set_widget(bot.find_node(workflow, "SaveImage"), "filename_prefix", "cat")
+        path = self.output.parent / "own.json"
+        path.write_text(json.dumps(workflow))
+        with patch.object(bot, "WORKFLOW", path):
+            with patch.object(output_folders, "ROOT", "TeleComfy"):
+                old = [self.prompt(), self.prompt()]
+            (self.output / "TeleComfy").rename(self.output / "TeleChant")
+            new = self.prompt()
+        self.assertEqual(self.name_of(new), "@cat_00003_.png")
+        for photo in (*old, new):
+            self.assertEqual(self.press(photo, "original"), [])
+
+    def test_a_recorded_path_only_leads_to_the_new_place(self):
+        """An image recorded this path before the folder got its new name."""
+        recorded = "TeleComfy/g (1)/t (2)/a.png"
+        image, copy = "TeleChant/g (1)/t (2)/a.png", "TeleChant/copy (1)/t (2)/a.png"
+        old = self.output / "TeleComfy"
+        for name, files, prepare, expected in (
+            ("usual", {image: "mine"}, None, "mine"),
+            ("other image there", {image: "mine", recorded: "other"}, None, "mine"),
+            (
+                "empty folder there",
+                {image: "mine"},
+                lambda: (old / "g (1)/t (2)").mkdir(parents=True),
+                "mine",
+            ),
+            (
+                "link there",
+                {image: "mine"},
+                lambda: old.symlink_to(self.output / "TeleChant"),
+                "mine",
+            ),
+            ("copy of the group", {image: "mine", copy: "other"}, None, "mine"),
+            (
+                "deleted, but in a copy",
+                {copy: "other"},
+                lambda: (self.output / image).parent.mkdir(parents=True),
+                None,
+            ),
+            ("new topic name", {"TeleChant/g (1)/new (2)/a.png": "mine"}, None, "mine"),
+            ("only there", {recorded: "mine"}, None, None),
+        ):
+            with self.subTest(name=name):
+                if old.is_symlink():
+                    old.unlink()
+                shutil.rmtree(self.output)
+                self.output.mkdir()
+                for path, text in files.items():
+                    (self.output / path).parent.mkdir(parents=True, exist_ok=True)
+                    (self.output / path).write_text(text)
+                if prepare:
+                    prepare()
+                found = bot.output_file(recorded)
+                self.assertEqual(found and found.read_text(), expected)
+                graph = {"20": node("LoadImage", image=f"{recorded} [output]")}
+                exists = bot.TunePanels.selected_exists(f"{recorded} [output]")
+                self.assertEqual(exists, expected is not None)
+                if expected is None:
+                    with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
+                        bot.place_images(graph, "TeleChant/A (1)/B (2)")
+                    continue
+                bot.place_images(graph, "TeleChant/A (1)/B (2)")
+                source = graph["20"]["inputs"]["image"]
+                self.assertTrue(source.startswith("TeleChant/"))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such names")
+    def test_a_folder_name_with_a_backslash_keeps_its_images(self):
+        for group, topic in (("a\\b", "t"), ("g", "c\\d"), ("a\\b", "c\\d")):
+            rest = f"{group} (1)/{topic} (2)/x.png"
+            path = self.output / "TeleChant" / rest
+            path.parent.mkdir(parents=True)
+            path.write_text(rest)
+            # Another folder has these numbers, and the same file name.
+            other = self.output / "TeleChant/copy (1)/copy (2)/x.png"
+            other.parent.mkdir(parents=True)
+            other.write_text("other")
+            for root in ("TeleComfy", "TeleChant"):
+                with self.subTest(group=group, topic=topic, root=root):
+                    recorded = f"{root}/{rest}"
+                    self.assertEqual(bot.output_file(recorded), path)
+                    graph = {"20": node("LoadImage", image=f"{recorded} [output]")}
+                    bot.place_images(graph, "TeleChant/A (1)/B (2)")
+                    source = graph["20"]["inputs"]["image"]
+                    self.assertEqual(source, f"TeleChant/{rest} [output]")
+            shutil.rmtree(self.output / "TeleChant")
+
+    def test_new_images_only_use_the_new_name(self):
+        with self.earlier_version():
+            photo = self.prompt()
+        self.prompt()
+        folders = {p.rpartition("/")[0] for p in self.tree()}
+        self.assertEqual(
+            folders,
+            {
+                f"{root}/畫圖群 (1234567890)/貓咪 (33)"
+                for root in ("TeleComfy", "TeleChant")
+            },
+        )
+        self.assertIsNone(self.groups[GROUP].image_file(photo, self.name_of(photo)))
+
+    @staticmethod
+    def name_of(photo):
+        return next(
+            entry["callback_data"].partition(":")[2]
+            for row in photo["reply_markup"]["inline_keyboard"]
+            for entry in row
+            if entry["callback_data"].startswith("original:")
+        )
 
     def old_photo(self, name, thread=33):
         """Return a photo that was sent before images had folders."""
@@ -321,7 +495,7 @@ class OutputFolderTest(unittest.TestCase):
         return photo
 
     def test_old_and_new_buttons_work_side_by_side(self):
-        old = self.old_photo("TeleComfy_00001_.png")
+        old = self.old_photo("TeleChant_00001_.png")
         new = self.photos[-1]
         used = []
         real = bot.load_graph_with_base
@@ -332,18 +506,18 @@ class OutputFolderTest(unittest.TestCase):
 
         with patch.object(bot, "load_graph_with_base", load):
             for photo, name in (
-                (old, "TeleComfy_00001_.png"),
-                (new, "TeleComfy/畫圖群 (1234567890)/貓咪 (33)/TeleComfy_00001_.png"),
+                (old, "TeleChant_00001_.png"),
+                (new, "TeleChant/畫圖群 (1234567890)/貓咪 (33)/TeleChant_00001_.png"),
             ):
                 for action in ("again", "hires"):
                     used.clear()
                     self.assertEqual(self.press(photo, action), [])
                     self.assertEqual(used[0], name)
         self.press(old, "original")
-        self.assertEqual(self.files[-1][0], "TeleComfy_00001_.png")
+        self.assertEqual(self.files[-1][0], "TeleChant_00001_.png")
         # Images made from an old one go to the topic's folder.
         self.assertEqual(
-            [p for p in self.tree() if "/" not in p], ["TeleComfy_00001_.png"]
+            [p for p in self.tree() if "/" not in p], ["TeleChant_00001_.png"]
         )
 
     def test_forwarded_photos_never_open_another_image(self):
@@ -368,7 +542,7 @@ class OutputFolderTest(unittest.TestCase):
 
     def test_folders_follow_their_number_when_names_change(self):
         photo = self.prompt()
-        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        group = self.output / "TeleChant" / "畫圖群 (1234567890)"
         with patch.dict(TITLES, {GROUP: "New title"}):
             edited = {"forum_topic_edited": {"name": "狗狗"}}
             self.dispatch({"message": {**photo, "photo": None, **edited}})
@@ -384,7 +558,7 @@ class OutputFolderTest(unittest.TestCase):
         self.assertEqual(
             self.tree(),
             [
-                f"TeleComfy/Art (1234567890)/My cats (33)/TeleComfy_0000{n}_.png"
+                f"TeleChant/Art (1234567890)/My cats (33)/TeleChant_0000{n}_.png"
                 for n in range(1, 5)
             ],
         )
@@ -392,7 +566,7 @@ class OutputFolderTest(unittest.TestCase):
     def test_missing_or_ambiguous_images_show_a_notice(self):
         missing = self.groups[GROUP].tr("image_missing")
         photo = self.prompt()
-        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        group = self.output / "TeleChant" / "畫圖群 (1234567890)"
         topic = group / "貓咪 (33)"
         # Another number, no number, and a deleted folder.
         topic.rename(group / "Cats(33)")
@@ -409,7 +583,7 @@ class OutputFolderTest(unittest.TestCase):
         # A copy of the folder is harmless, but a different image is not.
         copy = group / "Copy (33)"
         copy.mkdir()
-        image = topic / "TeleComfy_00001_.png"
+        image = topic / "TeleChant_00001_.png"
         (copy / image.name).write_bytes(image.read_bytes())
         self.assertEqual(self.press(photo, "original"), [])
         self.save(copy / image.name)
@@ -426,7 +600,7 @@ class OutputFolderTest(unittest.TestCase):
         self.save(outside)
         group = self.groups[GROUP]
         for name in (
-            "@../貓咪 (34)/TeleComfy_00001_.png",
+            "@../貓咪 (34)/TeleChant_00001_.png",
             "@../../../secret.png",
             f"@{self.output / 'secret.png'}",
             f"@{outside}",
@@ -437,32 +611,32 @@ class OutputFolderTest(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertIsNone(group.image_file(photo, name))
-        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        self.assertIsNotNone(group.image_file(photo, "@TeleChant_00001_.png"))
 
     def test_links_are_never_read_or_written(self):
         group = self.groups[GROUP]
         photo = self.prompt()
-        folder = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        folder = self.output / "TeleChant" / "畫圖群 (1234567890)"
         outside = self.output.parent / "outside"
         (outside / "貓咪 (36)").mkdir(parents=True)
-        self.save(outside / "TeleComfy_00001_.png")
-        self.save(outside / "貓咪 (36)" / "TeleComfy_00001_.png")
+        self.save(outside / "TeleChant_00001_.png")
+        self.save(outside / "貓咪 (36)" / "TeleChant_00001_.png")
         cats = folder / "貓咪 (33)"
         (folder / "貓咪 (34)").symlink_to(cats, target_is_directory=True)
         (folder / "貓咪 (35)").symlink_to(outside, target_is_directory=True)
-        (cats / "link.png").symlink_to(outside / "TeleComfy_00001_.png")
+        (cats / "link.png").symlink_to(outside / "TeleChant_00001_.png")
         (cats / "sub").symlink_to(outside, target_is_directory=True)
         for thread, name in (
-            (34, "TeleComfy_00001_.png"),
-            (35, "TeleComfy_00001_.png"),
+            (34, "TeleChant_00001_.png"),
+            (35, "TeleChant_00001_.png"),
             (33, "link.png"),
-            (33, "sub/TeleComfy_00001_.png"),
+            (33, "sub/TeleChant_00001_.png"),
         ):
             with self.subTest(thread=thread, name=name):
                 photo["message_thread_id"] = thread
                 self.assertIsNone(group.image_file(photo, f"@{name}"))
 
-        def refused(prefix="TeleComfy", thread=33):
+        def refused(prefix="TeleChant", thread=33):
             workflow = json.loads(self.example_text())
             node = next(n for n in workflow["nodes"] if n["type"] == "SaveImage")
             bot.set_widget(node, "filename_prefix", prefix)
@@ -474,8 +648,8 @@ class OutputFolderTest(unittest.TestCase):
         year = str(time.localtime().tm_year)
         (cats / year).symlink_to(outside, target_is_directory=True)
         for prefix, thread in (
-            ("TeleComfy", 34),
-            ("TeleComfy", 35),
+            ("TeleChant", 34),
+            ("TeleChant", 35),
             ("sub/cat", 33),
             ("%year%/cat", 33),
         ):
@@ -484,16 +658,16 @@ class OutputFolderTest(unittest.TestCase):
 
         # A linked group folder or top folder is refused as well.
         moved = self.output.parent / "moved"
-        for path in (folder, self.output / "TeleComfy"):
+        for path in (folder, self.output / "TeleChant"):
             with self.subTest(path=path.name):
                 path.rename(moved)
                 path.symlink_to(moved, target_is_directory=True)
                 photo["message_thread_id"] = 33
-                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+                self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
                 refused()
                 path.unlink()
                 moved.rename(path)
-        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        self.assertIsNotNone(group.image_file(photo, "@TeleChant_00001_.png"))
 
     def test_old_paths_and_sources_never_follow_links_to_another_topic(self):
         self.prompt()
@@ -508,7 +682,7 @@ class OutputFolderTest(unittest.TestCase):
         for path, found in (
             (name, name),
             (name.replace("(33)", "(34)"), None),
-            ("cats/TeleComfy_00001_.png", None),
+            ("cats/TeleChant_00001_.png", None),
             ("root.png", "root.png"),
             ("plain/old.png", "plain/old.png"),
             ("link/old.png", None),
@@ -528,15 +702,15 @@ class OutputFolderTest(unittest.TestCase):
             with self.subTest(source=source):
                 graph["20"] = node("LoadImage", image=f"{source} [output]")
                 with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
-                    bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+                    bot.place_images(graph, "TeleChant/A (1)/B (2)")
         graph["20"] = node("LoadImage", image="plain/old.png [output]")
         graph["21"] = node("LoadImage", image="upload.png")  # Not an output image.
-        bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        bot.place_images(graph, "TeleChant/A (1)/B (2)")
         self.assertEqual(graph["20"]["inputs"]["image"], "plain/old.png [output]")
         self.assertEqual(graph["21"]["inputs"]["image"], "upload.png")
 
         # A full path still works if two folders have the same number.
-        copy = cats.with_name("Copy (33)") / "TeleComfy_00001_.png"
+        copy = cats.with_name("Copy (33)") / "TeleChant_00001_.png"
         self.save(copy)
         for path in (self.output / name, copy):
             found = bot.output_file(path.relative_to(self.output).as_posix())
@@ -552,7 +726,7 @@ class OutputFolderTest(unittest.TestCase):
         away = self.output.parent / "away"
         group = self.groups[GROUP]
         for linked in (
-            self.output / "TeleComfy",
+            self.output / "TeleChant",
             image.parent.parent,
             image.parent,
             image,
@@ -584,7 +758,7 @@ class OutputFolderTest(unittest.TestCase):
                     with self.assertRaisesRegex(bot.ComfyError, "output_link"):
                         group.output_folder({"message_thread_id": 33})
                 self.assertIsNone(bot.output_file(name))
-                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+                self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
                 if linked != image:
                     folder = str(Path(name).parent)
                     self.assertTrue(
@@ -593,7 +767,7 @@ class OutputFolderTest(unittest.TestCase):
             self.assertEqual(queried, [])
             linked.unlink()
             away.rename(linked)
-        self.assertIsNotNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        self.assertIsNotNone(group.image_file(photo, "@TeleChant_00001_.png"))
 
     def test_windows_paths_and_junctions_are_refused(self):
         for name in (
@@ -620,7 +794,7 @@ class OutputFolderTest(unittest.TestCase):
     def test_paths_that_cannot_be_checked_are_refused(self):
         photo = self.prompt()
         (name,) = self.tree()
-        group = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        group = self.output / "TeleChant" / "畫圖群 (1234567890)"
         real = os.lstat
         for error in (PermissionError(13, "no"), OSError(5, "io"), ValueError("null")):
             looked = []
@@ -642,7 +816,7 @@ class OutputFolderTest(unittest.TestCase):
                     self.groups[GROUP].output_folder({"message_thread_id": 33})
                 self.assertEqual(looked, [])
         self.assertFalse(
-            output_folders.has_links(self.output, "TeleComfy/New (1)/New (2)/x")
+            output_folders.has_links(self.output, "TeleChant/New (1)/New (2)/x")
         )
         # The host does not allow the bot to list the folder.
         missing = self.groups[GROUP].tr("image_missing")
@@ -676,20 +850,20 @@ class OutputFolderTest(unittest.TestCase):
         # The renamed topic must not start a new folder.
         with unreadable(cats):
             refused()
-            self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+            self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
 
         # Another folder with this number has a different image with the same name.
         other = cats.with_name("Other (33)")
         self.save(other / image.name)
         for blocked in (cats, image, other, other / image.name):
             with self.subTest(blocked=blocked), unreadable(blocked):
-                self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+                self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
 
         # The same applies if one of the images is a link.
         moved = self.output.parent / "moved.png"
         image.rename(moved)
         image.symlink_to(moved)
-        self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
         image.unlink()
         moved.rename(image)
 
@@ -701,13 +875,13 @@ class OutputFolderTest(unittest.TestCase):
         cats.symlink_to(away, target_is_directory=True)
         refused()
         self.save(other / image.name)
-        self.assertIsNone(group.image_file(photo, "@TeleComfy_00001_.png"))
+        self.assertIsNone(group.image_file(photo, "@TeleChant_00001_.png"))
         refused()
         (other / image.name).unlink()
         other.rmdir()
         cats.unlink()
         away.rename(cats)
-        self.assertEqual(group.image_file(photo, "@TeleComfy_00001_.png"), image)
+        self.assertEqual(group.image_file(photo, "@TeleChant_00001_.png"), image)
         self.assertEqual(group.output_folder(reply), Path(name).parent.as_posix())
 
     def test_an_output_folder_that_became_a_link_is_refused(self):
@@ -721,7 +895,7 @@ class OutputFolderTest(unittest.TestCase):
             with self.subTest(linked=linked.name):
                 linked.rename(away)
                 linked.symlink_to(away, target_is_directory=True)
-                button = "@TeleComfy_00001_.png"
+                button = "@TeleChant_00001_.png"
                 self.assertIsNone(group.image_file(photo, button))
                 self.assertIsNone(bot.output_file("old.png"))
                 self.assertIsNone(bot.output_file(name))
@@ -750,7 +924,7 @@ class OutputFolderTest(unittest.TestCase):
         self.assertTrue(output_folders.has_links(self.output, f"{folder}/sub/deep/x"))
         self.assertIsNone(bot.output_file(f"{folder}/sub/deep/x.png"))
         self.assertFalse(output_folders.has_links(self.output, f"{folder}/new/deep/x"))
-        top = self.output / "TeleComfy"
+        top = self.output / "TeleChant"
         top.rename(self.output.parent / "moved")
         top.write_text("a file")
         with self.assertRaisesRegex(bot.ComfyError, "output_link"):
@@ -759,7 +933,7 @@ class OutputFolderTest(unittest.TestCase):
 
     def test_a_refused_folder_ends_the_job_with_a_notice(self):
         group = self.groups[GROUP]
-        folder = self.output / "TeleComfy" / "畫圖群 (1234567890)"
+        folder = self.output / "TeleChant" / "畫圖群 (1234567890)"
         folder.mkdir(parents=True)
         outside = self.output.parent / "outside"
         outside.mkdir()
@@ -846,7 +1020,7 @@ class OutputFolderTest(unittest.TestCase):
         self.prompt(thread=34, topic=None)
         self.prompt(thread=34, topic="Birds")  # The first name never replaces it.
         self.assertIn(
-            "TeleComfy/畫圖群 (1234567890)/Big birds (34)/TeleComfy_00002_.png",
+            "TeleChant/畫圖群 (1234567890)/Big birds (34)/TeleChant_00002_.png",
             self.tree(),
         )
 
@@ -858,7 +1032,7 @@ class OutputFolderTest(unittest.TestCase):
         ):
             self.prompt()
         self.assertNotIn("貓咪", "".join(logs.output))
-        self.assertRegex(self.tree()[0], r"TeleComfy/\S+ \(1234567890\)/貓咪 \(33\)/")
+        self.assertRegex(self.tree()[0], r"TeleChant/\S+ \(1234567890\)/貓咪 \(33\)/")
 
     def test_custom_prefixes_and_long_names(self):
         workflow = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
@@ -900,7 +1074,7 @@ class OutputFolderTest(unittest.TestCase):
             "inputs": {"image": f"{name} [output]"},
         }
         self.assertIsNotNone(bot.output_file(name))
-        bot.place_images(graph, "TeleComfy/A (1)/B (2)")
+        bot.place_images(graph, "TeleChant/A (1)/B (2)")
         renamed = name.replace("貓咪 (33)", "Renamed (33)")
         self.assertEqual(graph["20"]["inputs"]["image"], f"{renamed} [output]")
 
@@ -929,7 +1103,7 @@ GRAPH = {
     "8": node("VAEDecode", samples=["6", 0], vae=["4", 2]),
     "10": node("EmptyLatentImage", width=64, height=64, batch_size=1),
     "11": node("ImageScale", image=["8", 0], width=64, height=64),
-    "12": node("SaveImage", images=["11", 0], filename_prefix="TeleComfy"),
+    "12": node("SaveImage", images=["11", 0], filename_prefix="TeleChant"),
 }
 
 

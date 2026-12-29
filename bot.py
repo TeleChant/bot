@@ -77,6 +77,7 @@ from covers import (
     cover_owner,
 )
 from output_folders import (
+    current_path,
     find_image,
     group_number,
     has_links,
@@ -1179,7 +1180,7 @@ def startup_issues():
     installed = (COMFY_DIR / "main.py").is_file()
     if not COMFY_CLI:
         required.append(
-            "comfy-cli executable missing. Run uv sync --locked in TeleComfy and start from that environment."
+            "comfy-cli executable missing. Run uv sync --locked in TeleChant and start from that environment."
         )
     if not installed:
         required.append(
@@ -1955,11 +1956,12 @@ def send_photo(
             **({"has_spoiler": True} if covered else {}),
         }
 
-    sent = upload(api, "sendPhoto", fields, "photo", "telecomfy.jpg", jpeg)
+    sent = upload(api, "sendPhoto", fields, "photo", "telechant.jpg", jpeg)
     return sent["result"], covered
 
 
 def output_file(name):
+    name = current_path(name)
     place = split_output(name)
     try:
         path = safe_path(OUTPUT, name)
@@ -3412,7 +3414,7 @@ class SharedPrompts:
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 dir=self.path.parent,
-                prefix=".telecomfy-",
+                prefix=".telechant-",
                 encoding="utf-8",
                 delete=False,
             ) as file:

@@ -1,4 +1,4 @@
-"""Everything that TeleComfy writes is in data/."""
+"""Everything that TeleChant writes is in data/."""
 
 import json
 import os
@@ -36,7 +36,7 @@ class DataFilesTest(unittest.TestCase):
         self.root = Path(directory.name).resolve()
 
     def test_a_whole_use_writes_only_in_the_folder(self):
-        root = program(self.root / "TeleComfy")
+        root = program(self.root / "TeleChant")
         script = Path(__file__).with_name("data_flow.py")
         with without_environment():
             result = subprocess.run(
@@ -99,7 +99,7 @@ class DataFilesTest(unittest.TestCase):
 
     def test_the_installer_can_be_first(self):
         """It creates the folder, and the Bot then finds the result."""
-        root = self.root / "TeleComfy"
+        root = self.root / "TeleChant"
         root.mkdir()
         with (
             patch.object(setup_host, "ROOT", root),
@@ -117,7 +117,7 @@ class DataFilesTest(unittest.TestCase):
         """Someone copies .env.example and only adds the token."""
         example = (ROOT / ".env.example").read_text(encoding="utf-8")
         filled = example.replace("TELEGRAM_BOT_TOKEN=", "TELEGRAM_BOT_TOKEN=made-up")
-        root = program(self.root / "TeleComfy")
+        root = program(self.root / "TeleChant")
         code = (
             "import sys; sys.path.insert(0, sys.argv[1]); import bot, setup_host, os;"
             "values = setup_host.read_settings(bot.DIRECTORY / '.env');"
@@ -157,7 +157,7 @@ class DataFilesTest(unittest.TestCase):
         return line.split("=")[1]
 
     def test_old_files_beside_the_program_are_not_used(self):
-        root = program(self.root / "TeleComfy")
+        root = program(self.root / "TeleChant")
         for name in ("rooms.-100.json", "owner.local.json", "workflow.local.json"):
             (root / name).write_text("{}")
         code = (
@@ -255,7 +255,7 @@ class DataFilesTest(unittest.TestCase):
         ignored = [
             *("data", "data/rooms.-1.json", "data/bot.log", ".env", ".venv/x"),
             *("__pycache__/x.pyc", "tests/__pycache__/x.pyc", "ComfyUI/main.py"),
-            *(".ComfyUI.telecomfy-install.json", ".telecomfy-abc"),
+            *(".ComfyUI.telechant-install.json", ".telechant-abc"),
         ]
         shown = [".env.example", "bot.py", "examples/image-to-text.json", "tests/data"]
         result = subprocess.run(

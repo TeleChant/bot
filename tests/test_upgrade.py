@@ -39,7 +39,7 @@ class UpgradeTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve() / "TeleComfy"
+        self.root = Path(directory.name).resolve() / "TeleChant"
         self.root.mkdir()
         self.workflow = self.root / "workflow.local.json"
         self.tagger = self.root / "tagger.local.json"
@@ -806,7 +806,7 @@ class ComfyFolderTest(unittest.TestCase):
         self.assertEqual(used, [right])
 
     def test_the_old_folders_are_used_until_comfyui_reports(self):
-        root = self.root / "TeleComfy"
+        root = self.root / "TeleChant"
         root.mkdir()
         old = {"COMFYUI_DIR": str(self.workspace), "COMFY_OUTPUT_DIR": str(self.root)}
         upgrade_settings(root, old, root)

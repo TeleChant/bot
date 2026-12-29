@@ -63,7 +63,7 @@ class LaunchTest(unittest.TestCase):
                         system,
                         machine,
                         backend,
-                        VIRTUAL_ENV=str(self.root / "TeleComfy" / ".venv"),
+                        VIRTUAL_ENV=str(self.root / "TeleChant" / ".venv"),
                         TELEGRAM_BOT_TOKEN="test-placeholder",
                     )
                     self.assertEqual(plan.python, expected)
