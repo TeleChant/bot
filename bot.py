@@ -90,6 +90,8 @@ from output_folders import (
 )
 from host_screen import say
 from owner import OwnerRegistration
+from owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
+from owner_language import language_row, picker
 from private_menu import PrivateMenu, update_menu
 from data_files import DATA, DataFolderError, prepare_data
 from setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
@@ -3431,7 +3433,6 @@ class SharedPrompts:
 
     def __init__(self, path):
         self.path = path
-        self.language = DEFAULT_LANGUAGE
         self.forced_prompts = {}
         try:
             if path.is_symlink():
@@ -3461,22 +3462,19 @@ class SharedPrompts:
             raise ValueError("Repeated key")
         return dict(pairs)
 
-    def tr(self, key, **values):
-        return translate(self.language, key, **values)
-
     def prompt(self, side):
         return self.forced_prompts.get(side, self.DEFAULTS[side])
 
-    def forced_title(self):
-        lines = [self.tr("forced_all")]
+    def forced_title(self, tr):
+        lines = [tr("forced_all")]
         for side, default in self.DEFAULTS.items():
             saved = self.forced_prompts.get(side)
             if saved is None:
-                state = self.tr("forced_state_default") + " "
-                state += default or self.tr("none")
+                state = tr("forced_state_default") + " "
+                state += default or tr("none")
             else:
-                state = self.tr(f"forced_state_{'custom' if saved else 'cleared'}")
-            lines.append(f"{self.tr(f'forced_{side}')}: {state}")
+                state = tr(f"forced_state_{'custom' if saved else 'cleared'}")
+            lines.append(f"{tr(f'forced_{side}')}: {state}")
         return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
@@ -3654,8 +3652,8 @@ class Bot:
         )
         temporary.replace(self.rooms_file)
 
-    def forced_title(self):
-        return self.tr("forced_group", chat_id=self.chat_id)
+    def forced_title(self, tr=None):
+        return (tr or self.tr)("forced_group", chat_id=self.chat_id)
 
     def save_forced_prompts(self, prompts):
         self.save_rooms(forced_prompts=prompts)
@@ -6031,11 +6029,13 @@ class Bot:
 
 
 class PrivatePromptSettings:
-    def __init__(self, api, groups, shared, is_owner):
+    def __init__(self, api, groups, shared, is_owner, *, registration=None):
         self.api = api
         self.groups = groups
         self.shared = shared
         self.is_owner = is_owner
+        self.registration = registration
+        self.languages = registration.languages if registration is not None else None
         self.pending = {}
         self.menu = PrivateMenu(api, telegram_request)
 
@@ -6060,16 +6060,48 @@ class PrivatePromptSettings:
         self.pending.pop(user_id, None)
         self.menu.clean_input(user_id)
 
-    def show_groups(self, user_id, *, message_id=None):
+    def show_menu(self, user_id, tr, text, reply_markup=None, **options):
+        if self.languages and self.languages.unsaved_for(user_id):
+            text = f"{tr('owner_language_unsaved')}\n\n{text}"
+        self.menu.show(user_id, text, reply_markup, **options)
+
+    def show_picker(self, user_id, language, *, first=False, message_id=None):
+        self.cancel_input(user_id)
+        title, rows = picker(language, first=first)
+        self.show_menu(
+            user_id,
+            partial(translate, language),
+            title,
+            {"inline_keyboard": rows},
+            message_id=message_id,
+            replace_old=True,
+        )
+
+    def registered(self, user_id, language, chosen):
+        if chosen:
+            self.show_groups(user_id, language)
+        else:
+            self.show_picker(user_id, language)
+
+    def show_groups(self, user_id, language, *, message_id=None, first=False):
         self.cancel_input(user_id)
         keyboard = []
-        language = DEFAULT_LANGUAGE
-        if self.is_owner(user_id):
-            language = self.shared.language
-            keyboard.append([button(self.shared.tr("forced_all"), "force:group:all")])
+        owner = self.is_owner(user_id)
+        linking = self.registration is not None and self.registration.owner is None
+        if (
+            first
+            and self.languages
+            and (owner or linking)
+            and self.languages.selected(user_id) is None
+        ):
+            self.show_picker(user_id, language, first=True, message_id=message_id)
+            return
+        if owner:
+            keyboard.append(
+                [button(translate(language, "forced_all"), "force:group:all")]
+            )
         for chat_id in self.groups:
-            group = self.authorized_group(chat_id, user_id)
-            if group is None:
+            if self.authorized_group(chat_id, user_id) is None:
                 continue
             try:
                 chat = telegram_request(
@@ -6080,48 +6112,61 @@ class PrivatePromptSettings:
                 title = str(chat_id)
             label = f"{title} ({chat_id})" if title != str(chat_id) else title
             keyboard.append([button(label, f"force:group:{chat_id}")])
-        if keyboard:
-            self.menu.show(
-                user_id,
-                translate(language, "forced_groups"),
-                {
-                    "inline_keyboard": keyboard,
-                },
-                message_id=message_id,
+        key = "forced_groups" if keyboard else "forced_no_groups"
+        text = translate(language, key)
+        if linking:
+            key = (
+                "owner_language_link"
+                if self.registration.available
+                else "owner_language_host"
             )
-        else:
-            self.menu.show(
-                user_id,
-                translate(DEFAULT_LANGUAGE, "forced_no_groups"),
-                message_id=message_id,
-            )
+            instructions = translate(language, key)
+            text = f"{instructions}\n\n{text}" if keyboard else instructions
+        if self.languages and (owner or linking):
+            keyboard.append(language_row(language))
+        self.show_menu(
+            user_id,
+            partial(translate, language),
+            text,
+            {"inline_keyboard": keyboard},
+            message_id=message_id,
+            replace_old=bool(self.languages and (owner or linking)),
+        )
 
     def show_group(
-        self, user_id, chat_id, group, notice=None, *, message_id=None, saved_side=None
+        self,
+        user_id,
+        chat_id,
+        group,
+        tr,
+        notice=None,
+        *,
+        message_id=None,
+        saved_side=None,
     ):
-        text = group.forced_title()
+        text = group.forced_title(tr)
         if group is not self.shared and any(
             map(self.shared.prompt, self.shared.DEFAULTS)
         ):
-            text += f"\n{group.tr('forced_shared_note')}"
+            text += f"\n{tr('forced_shared_note')}"
         if notice:
-            text = f"{group.tr(notice)}\n\n{text}"
+            text = f"{tr(notice)}\n\n{text}"
         if saved_side:
-            prompt = group.prompt(saved_side) or group.tr("none")
-            text += f"\n\n{group.tr(f'forced_{saved_side}')}: "
+            prompt = group.prompt(saved_side) or tr("none")
+            text += f"\n\n{tr(f'forced_{saved_side}')}: "
             text += prompt if len(prompt) <= 1000 else prompt[:999] + "…"
         keyboard = [
-            [button(group.tr(f"forced_{side}"), f"force:{side}:{chat_id}")]
+            [button(tr(f"forced_{side}"), f"force:{side}:{chat_id}")]
             for side in ("positive", "negative")
         ]
-        keyboard.append([button(group.tr("back"), "force:groups")])
-        self.menu.show(
-            user_id, text, {"inline_keyboard": keyboard}, message_id=message_id
+        keyboard.append([button(tr("back"), "force:groups")])
+        self.show_menu(
+            user_id, tr, text, {"inline_keyboard": keyboard}, message_id=message_id
         )
 
-    def handle_callback(self, user_id, query):
+    def handle_callback(self, user_id, query, language, tr):
         data = query.get("data", "")
-        if not data.startswith("force:"):
+        if not data.startswith(("force:", OWNER_LANGUAGE_CALLBACK)):
             return
         message_id = query["message"]["message_id"]
         try:
@@ -6131,8 +6176,18 @@ class PrivatePromptSettings:
         except OSError as error:
             if isinstance(error, HTTPError):
                 error.close()
+        if data.startswith(OWNER_LANGUAGE_CALLBACK):
+            if self.languages is None or not self.languages.can_choose(user_id):
+                return
+            choice = data.removeprefix(OWNER_LANGUAGE_CALLBACK)
+            message_id = self.menu.current.get(user_id, message_id)
+            if choice == "choose":
+                self.show_picker(user_id, language, message_id=message_id)
+            elif self.languages.choose(user_id, choice):
+                self.show_groups(user_id, choice, message_id=message_id)
+            return
         if data == "force:groups":
-            self.show_groups(user_id, message_id=message_id)
+            self.show_groups(user_id, language, message_id=message_id)
             return
         action, _, chat = data.removeprefix("force:").partition(":")
         if action not in ("group", "positive", "negative"):
@@ -6146,23 +6201,24 @@ class PrivatePromptSettings:
         self.cancel_input(user_id)
         group = self.authorized_group(chat_id, user_id)
         if group is None:
-            self.menu.show(
+            self.show_menu(
                 user_id,
-                translate(DEFAULT_LANGUAGE, "forced_denied"),
+                tr,
+                tr("forced_denied"),
                 message_id=message_id,
             )
             return
-        self.show_group(user_id, chat_id, group, message_id=message_id)
+        self.show_group(user_id, chat_id, group, tr, message_id=message_id)
         if action == "group":
             return
-        text = group.prompt(action) or group.tr("none")
-        instructions = group.tr(f"forced_{action}_edit")
+        text = group.prompt(action) or tr("none")
+        instructions = tr(f"forced_{action}_edit")
         try:
             for start in range(0, len(text), 2000):
                 self.menu.send(user_id, text[start : start + 2000], temporary=True)
             prompt = self.menu.send(
                 user_id,
-                f"{group.forced_title()}\n\n{instructions}",
+                f"{group.forced_title(tr)}\n\n{instructions}",
                 force_reply(),
                 temporary=True,
             )
@@ -6171,10 +6227,14 @@ class PrivatePromptSettings:
             raise
         self.pending[user_id] = chat_id, action, prompt["message_id"]
 
-    def handle_message(self, user_id, message):
+    def handle_message(self, user_id, message, language, tr):
         text = message.get("text", "").strip()
-        if text in ("/start", "/settings"):
-            self.show_groups(user_id)
+        command, _, addressed = text.partition("@")
+        username = self.registration.username if self.registration else None
+        if command in ("/start", "/settings") and (
+            not addressed or username and username.casefold() == addressed.casefold()
+        ):
+            self.show_groups(user_id, language, first=True)
             return
         pending = self.pending.get(user_id)
         if not text or pending is None:
@@ -6185,9 +6245,10 @@ class PrivatePromptSettings:
         group = self.authorized_group(chat_id, user_id)
         if group is None:
             self.cancel_input(user_id)
-            self.menu.show(
+            self.show_menu(
                 user_id,
-                translate(DEFAULT_LANGUAGE, "forced_denied"),
+                tr,
+                tr("forced_denied"),
                 message_id=self.menu.current.get(user_id),
             )
             return
@@ -6211,7 +6272,7 @@ class PrivatePromptSettings:
             )
             self.menu.send(
                 user_id,
-                f"{group.tr('forced_save_failed')}\n{group.tr(reason)}",
+                f"{tr('forced_save_failed')}\n{tr(reason)}",
                 temporary=True,
             )
             return
@@ -6220,6 +6281,7 @@ class PrivatePromptSettings:
             user_id,
             chat_id,
             group,
+            tr,
             "forced_saved",
             message_id=self.menu.current.get(user_id),
             saved_side=side,
@@ -6236,13 +6298,21 @@ class PrivatePromptSettings:
         sender = query if query else message
         user = sender.get("from", {})
         user_id = user.get("id")
-        if user_id is not None and user_id == message["chat"]["id"]:
-            if self.is_owner(user_id):
-                self.shared.language = user_language(user.get("language_code"))
+        if (
+            positive_id(user_id)
+            and user_id == message["chat"]["id"]
+            and not (user.get("is_bot") or message.get("sender_chat"))
+        ):
+            language = (
+                self.languages.for_user(user)
+                if self.languages
+                else user_language(user.get("language_code"))
+            )
+            tr = partial(translate, language)
             if query:
-                self.handle_callback(user_id, query)
+                self.handle_callback(user_id, query, language, tr)
             else:
-                self.handle_message(user_id, message)
+                self.handle_message(user_id, message, language, tr)
         return True
 
 
@@ -6263,20 +6333,25 @@ def handle_update(
             return
         if command == "/chat":
             return
+        chat_id = chat["id"]
+        group = groups.get(chat_id)
         if not chat.get("is_forum"):
             if command == "/start":
+                language = DEFAULT_LANGUAGE
+                if group is not None and group.initialized:
+                    language = group.language
+                elif host_setup is not None:
+                    language = host_setup.initial_language(submitter_id(message))
                 telegram_request(
                     api,
                     "sendMessage",
                     {
                         **target(message),
                         "reply_parameters": {"message_id": message["message_id"]},
-                        "text": translate(DEFAULT_LANGUAGE, "enable_topics"),
+                        "text": translate(language, "enable_topics"),
                     },
                 )
             return
-        chat_id = chat["id"]
-        group = groups.get(chat_id)
         if group is None:
             if command != "/start":
                 return
@@ -6460,12 +6535,15 @@ def poll_bot(api, idle, workers):
 
     def activate(group, message, *, retry=False, progress_id=None):
         group = groups.get(group.chat_id, group)
+        initialized = group.initialized
         try:
             if retry:
                 group.send_start_panel(message)
             else:
                 group.handle_message(message, "/start", start_progress_id=progress_id)
         finally:
+            if group.initialized and not initialized:
+                group.refresh_commands()
             if group.rooms:
                 groups[group.chat_id] = group
         return group.initialized
@@ -6496,10 +6574,11 @@ def poll_bot(api, idle, workers):
         restart=restart,
         restart_blocker=restart_blocker,
         files=DATA,
+        initial_language=registration.languages.for_group,
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(
-        api, groups, shared_prompts, registration.is_owner
+        api, groups, shared_prompts, registration.is_owner, registration=registration
     )
     offset = 0
     online = False
@@ -6614,7 +6693,9 @@ def poll_bot(api, idle, workers):
                 break
             try:
                 if (
-                    not registration.handle_update(update)
+                    not registration.handle_update(
+                        update, on_registered=private_prompts.registered
+                    )
                     and not private_prompts.handle_update(update)
                     and handle_update(
                         update,

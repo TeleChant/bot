@@ -67,7 +67,9 @@ class PrivateMenu:
             self.temporary.setdefault(user_id, []).append(message["message_id"])
         return message
 
-    def show(self, user_id, text, reply_markup=None, *, message_id=None):
+    def show(
+        self, user_id, text, reply_markup=None, *, message_id=None, replace_old=False
+    ):
         markup = {"inline_keyboard": []} if reply_markup is None else reply_markup
         if message_id is None:
             current = self.send(user_id, text, reply_markup)["message_id"]
@@ -78,6 +80,8 @@ class PrivateMenu:
                 {"chat_id": user_id, "text": text, "reply_markup": markup},
                 message_id,
             )
+        if replace_old and message_id is not None and current != message_id:
+            discard_message(self.api, self.request, user_id, message_id, menu=True)
         previous = self.current.get(user_id)
         self.current[user_id] = current
         if previous is not None and previous not in (current, message_id):
