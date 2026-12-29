@@ -1,5 +1,6 @@
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -22,6 +23,8 @@ import setup_host
 from tests.workflows import filled_example
 from upgrade import REMOVED, upgrade_settings
 from workflow_defaults import CHECKPOINT_PLACEHOLDER, fill_models
+
+ASSETS = (setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS)
 
 
 class HostSetupTest(unittest.TestCase):
@@ -308,7 +311,7 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(
                 plan.items,
                 (
-                    "workflow.local.json checkpoint: old.safetensors → shared.safetensors",
+                    "workflow.local.json checkpoint: old.safetensors -> shared.safetensors",
                 ),
             )
             self.apply()
@@ -887,10 +890,6 @@ class HostSetupTest(unittest.TestCase):
             target = models / "checkpoints" / setup_host.CHECKPOINT.name
             target.parent.mkdir(parents=True)
             target.write_bytes(b"done")
-            stopped = target.with_name(f".telecomfy-{target.name}-abc")
-            stopped.write_bytes(b"half")
-            kept = target.with_name(".telecomfy-other")
-            kept.write_bytes(b"not ours")
             (self.workspace / "main.py").write_bytes(bytes(500))
             size = setup_host.UPSCALER.size
             self.free = size + size // 10
@@ -898,8 +897,295 @@ class HostSetupTest(unittest.TestCase):
                 items = self.apply(preview=True).items
         self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
         self.assertIn(setup_host.asset_label(setup_host.UPSCALER), items)
-        self.assertFalse(stopped.exists())
-        self.assertTrue(kept.exists() and target.exists())
+
+    def leftovers(self, folder, size=1):
+        """Add a stopped download and a file of someone else for every model."""
+        files = []
+        for asset in ASSETS:
+            (folder / asset.kind).mkdir(parents=True, exist_ok=True)
+            for ending in ("ab_d1234", "backup", "ab_d1234.txt"):
+                file = folder / asset.kind / f".telecomfy-{asset.name}-{ending}"
+                file.write_bytes(bytes(size))
+                files.append(file)
+        return files
+
+    def files(self):
+        return {
+            path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()
+        }
+
+    def test_only_a_confirmed_installation_removes_its_own_leftovers(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.args.upscale = self.args.tagger = True
+        files = self.leftovers(Path(self.catalog["models"]), 1000)
+        before = self.files()
+        with (
+            self.inspected(),
+            patch.object(setup_host, "SPARE_SPACE", 0),
+            patch.object(setup_host, "install_asset"),
+            patch.object(setup_host, "install_tagger"),
+            patch("builtins.input", return_value="n"),
+        ):
+            # The leftovers take the space that the retry needs.
+            self.free = sum(asset.size for asset in ASSETS) - 4000
+            self.assertEqual(self.apply(preview=True).failures, {})
+            self.args.yes = False
+            with self.assertRaisesRegex(setup_host.SetupError, "unchanged"):
+                self.apply()
+            self.assertEqual(self.files(), before)
+            self.free -= 1
+            self.assertEqual(set(self.apply(preview=True).failures), {"WDTagger"})
+            self.free = 10**12
+            self.args.yes = True
+            self.apply()
+        self.assertEqual(
+            [file for file in files if file.exists()],
+            [file for file in files if not file.name.endswith("ab_d1234")],
+        )
+
+    def test_locked_leftovers_are_no_free_space_and_stop_nothing_else(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        self.args.upscale = self.args.tagger = True
+        self.leftovers(Path(self.catalog["models"]), 1000)
+        real = Path.unlink
+
+        def unlink(path, **options):
+            if path.name.endswith("ab_d1234"):
+                raise PermissionError("locked")
+            real(path, **options)
+
+        with (
+            self.inspected(),
+            patch.object(setup_host, "SPARE_SPACE", 0),
+            patch.object(setup_host, "install_asset") as download,
+            patch.object(setup_host, "install_tagger"),
+            patch.object(Path, "unlink", unlink),
+        ):
+            self.assertEqual(self.apply().failures, {})
+            self.workflow.unlink()
+            download.reset_mock()
+            self.free = sum(asset.size for asset in ASSETS) - 4000
+            self.assertEqual(set(self.apply().failures), {"WDTagger"})
+            self.assertEqual(download.call_count, 2)
+            self.workflow.unlink()
+            download.reset_mock()
+            self.free = setup_host.CHECKPOINT.size - 4000
+            with self.assertRaises(setup_host.SpaceError):
+                self.apply()
+            download.assert_not_called()
+
+    def test_an_installation_downloads_only_what_was_confirmed(self):
+        gib = setup_host.GIB
+        engine = setup_host.ENGINE_SPACE["cpu"]
+        tagger = sum(asset.size for asset in setup_host.TAGGER_ASSETS)
+        marker = self.root / ".ComfyUI.telecomfy-install.json"
+        for used, up, tag, room in itertools.product(
+            (engine // 2, engine, engine + gib // 2),
+            (False, True),
+            (False, True),
+            (0, setup_host.UPSCALER.size, tagger, 3 * gib),
+        ):
+            with self.subTest(used=used, up=up, tag=tag, room=room):
+                shutil.rmtree(self.workspace, ignore_errors=True)
+                for path in (self.config, self.workflow, marker):
+                    path.unlink(missing_ok=True)
+                self.args.upscale, self.args.tagger = up, tag
+                start = engine + setup_host.CHECKPOINT.size + room + gib
+                self.free = start
+                loaded = []
+
+                def install(*args, **options):
+                    self.workspace.mkdir()
+                    (self.workspace / "main.py").touch()
+                    self.free = start - used
+
+                with (
+                    self.inspected(),
+                    patch.object(setup_host, "install_comfy", side_effect=install),
+                    patch.object(
+                        setup_host,
+                        "install_asset",
+                        side_effect=lambda asset, _: loaded.append(asset),
+                    ),
+                    patch.object(
+                        setup_host,
+                        "install_tagger",
+                        side_effect=lambda _, files, *__: loaded.extend(
+                            asset for asset, _ in files
+                        ),
+                    ),
+                ):
+                    plan = self.apply(preview=True)
+                    if used > engine and room < used - engine:
+                        with self.assertRaises(setup_host.SpaceError):
+                            self.apply()
+                        self.assertEqual(loaded, [])
+                        continue
+                    result = self.apply()
+                items = {setup_host.asset_label(asset) for asset in loaded}
+                self.assertIn(setup_host.CHECKPOINT, loaded)
+                self.assertLessEqual(items, set(plan.items))
+                self.assertLessEqual(set(plan.failures), set(result.failures))
+                if used <= engine:
+                    self.assertEqual(set(plan.failures), set(result.failures))
+
+    def test_a_new_installation_checks_the_disk_that_gets_the_models(self):
+        other = self.root / "other"
+        other.mkdir()
+        self.config.write_text(f"COMFY_LAUNCH_ARGS=--base-directory {other}\n")
+        engine = setup_host.ENGINE_SPACE["cpu"] + setup_host.GIB
+        checkpoint = setup_host.CHECKPOINT.size + setup_host.CHECKPOINT.size // 10
+        every = sum(asset.size for asset in ASSETS) + setup_host.GIB
+        self.args.upscale = self.args.tagger = True
+        real = Path.stat
+
+        def stat(path, **options):
+            result = real(path, **options)
+            if path == other or other in path.parents:
+                return Mock(st_dev=-1, st_mode=result.st_mode)
+            return result
+
+        for here, there, failed in (
+            (engine, every, set()),
+            (engine, checkpoint, {"Upscaler", "WDTagger"}),
+            (engine, checkpoint // 2, None),
+            (engine // 2, every, None),
+        ):
+            with (
+                self.subTest(here=here, there=there),
+                patch.object(Path, "stat", stat),
+                patch.object(
+                    setup_host.shutil,
+                    "disk_usage",
+                    side_effect=lambda path: Mock(
+                        free=there if path == other else here
+                    ),
+                ),
+            ):
+                if failed is None:
+                    with self.assertRaises(setup_host.SpaceError):
+                        self.apply(preview=True)
+                else:
+                    self.assertEqual(set(self.apply(preview=True).failures), failed)
+
+    def test_an_unreadable_folder_or_disk_of_an_option_stops_nothing_else(self):
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        models = Path(self.catalog["models"])
+        for asset in ASSETS:
+            (models / asset.kind).mkdir(parents=True, exist_ok=True)
+        (self.workspace / "custom_nodes" / "locked").mkdir(parents=True)
+        real = {name: getattr(Path, name) for name in ("iterdir", "exists", "is_file")}
+
+        for method, kind, up, tag in itertools.product(
+            (*real, "disk"),
+            ("upscale_models", "wd_tagger", "custom_nodes/locked"),
+            (False, True),
+            (False, True),
+        ):
+
+            def broken(path):
+                folder = f"/{kind}"
+                return folder in str(path) or str(path).endswith(folder)
+
+            def call(path, *args):
+                if broken(path):
+                    raise PermissionError("/secret")
+                return real[method](path, *args)
+
+            def usage(path):
+                if broken(path):
+                    raise OSError("/secret")
+                return Mock(free=10**12)
+
+            broken_call = (
+                patch.object(setup_host.shutil, "disk_usage", side_effect=usage)
+                if method == "disk"
+                else patch.object(Path, method, call)
+            )
+            for path in (self.config, self.workflow):
+                path.unlink(missing_ok=True)
+            self.args.upscale, self.args.tagger = up, tag
+            with (
+                self.subTest(method=method, kind=kind, up=up, tag=tag),
+                self.inspected(),
+                patch.object(setup_host, "install_asset"),
+                patch.object(setup_host, "install_tagger"),
+                broken_call,
+            ):
+                failures = set(self.apply().failures)
+                own = {"upscale_models": "Upscaler", "wd_tagger": "WDTagger"}
+                self.assertLessEqual(failures, {own.get(kind)})
+                self.assertTrue(self.config.is_file() and self.workflow.is_file())
+
+    def test_a_workflow_that_cannot_be_written_only_stops_the_upscaler(self):
+        chosen = self.existing_workspace()
+        example = self.project / "examples/text-to-image-hires.json"
+        workflow = json.loads(example.read_bytes())
+        fill_models(workflow, checkpoint=chosen)
+        self.args.upscale = self.args.tagger = True
+        real = Path.replace
+
+        def replace_file(path, target):
+            if Path(target).name == setup_host.WORKFLOW:
+                raise PermissionError("in use")
+            return real(path, target)
+
+        for installed, error in itertools.product(
+            (True, False), ("read-only", "in use")
+        ):
+            self.catalog["loaders"]["upscale_models"] = {}
+            if installed:
+                self.add_upscaler("own.pth")
+            self.workflow.unlink(missing_ok=True)
+            self.workflow.write_text(json.dumps(workflow))
+            blocked = (
+                patch.object(Path, "replace", replace_file)
+                if error == "in use"
+                else patch.object(
+                    setup_host.os,
+                    "access",
+                    side_effect=lambda path, _: path.name != setup_host.WORKFLOW,
+                )
+            )
+            with (
+                self.subTest(installed=installed, error=error),
+                self.inspected(),
+                patch.object(setup_host, "install_asset"),
+                patch.object(setup_host, "install_tagger") as tagger,
+                blocked,
+            ):
+                failures = self.apply().failures
+                self.assertEqual(set(failures), {"Upscaler"})
+                self.assertIn(error, str(failures["Upscaler"]))
+                tagger.assert_called_once()
+                self.assertEqual(json.loads(self.workflow.read_bytes()), workflow)
+
+    def test_every_console_encoding_can_show_what_setup_does(self):
+        self.existing_workspace()
+        example = self.project / "examples/text-to-image-hires.json"
+        workflow = json.loads(example.read_bytes())
+        fill_models(workflow, checkpoint="\u6a21\u578b\U0001f600.safetensors")
+        models = self.catalog["loaders"]["checkpoints"]
+        for encoding, installed in itertools.product(
+            ("ascii", "cp437", "cp932", "cp950", "cp1252", "utf-8"), (True, False)
+        ):
+            self.workflow.write_text(json.dumps(workflow))
+            self.catalog["loaders"]["checkpoints"] = models if installed else {}
+            output = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+            with (
+                self.subTest(encoding=encoding, installed=installed),
+                patch.object(
+                    setup_host, "inspect_workspace", return_value=self.inspection()
+                ),
+                patch.object(setup_host, "install_asset"),
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(self.apply().failures, {})
+                output.flush()
+                self.assertIn(b" -> ", output.buffer.getvalue())
 
     def test_each_disk_is_checked_for_its_own_files(self):
         first, second = self.root / "one", self.root / "two"
@@ -910,8 +1196,13 @@ class HostSetupTest(unittest.TestCase):
 
         def stat(path, **options):
             if path in devices:
-                return Mock(st_dev=devices[path])
+                return Mock(st_dev=readable(devices[path]))
             return real(path, **options)
+
+        def readable(value):
+            if value is None:
+                raise PermissionError
+            return value
 
         sizes = [(first / "a", 6), (first / "b", 6), (second / "c", 50)]
         with (
@@ -921,13 +1212,23 @@ class HostSetupTest(unittest.TestCase):
             patch.object(
                 setup_host.shutil,
                 "disk_usage",
-                side_effect=lambda path: Mock(free=free[path]),
+                side_effect=lambda path: Mock(free=readable(free[path])),
             ),
         ):
             with self.assertRaisesRegex(setup_host.SpaceError, str(first)):
                 setup_host.check_space(sizes)
             free[first] = 12
             setup_host.check_space(sizes)
+            # A disk that cannot be read stops nothing, and the others are still checked.
+            for broken in (devices, free):
+                with self.subTest(broken="stat" if broken is devices else "usage"):
+                    value, broken[second] = broken[second], None
+                    setup_host.check_space(sizes)
+                    free[first] = 11
+                    with self.assertRaises(setup_host.SpaceError):
+                        setup_host.check_space(sizes)
+                    free[first] = 12
+                    broken[second] = value
 
     def test_broken_model_files_are_not_used_or_replaced(self):
         chosen = self.existing_workspace()

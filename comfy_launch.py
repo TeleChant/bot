@@ -77,8 +77,8 @@ def workspace_path(path):
     return path
 
 
-def comfy_folders(workspace, args):
-    """Return the input and output folders that ComfyUI uses with these arguments."""
+def launch_folders(workspace, args):
+    """Return ComfyUI's start folder, base folder and folder arguments."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     for name in ("base", "input", "output"):
         parser.add_argument(f"--{name}-directory")
@@ -89,6 +89,12 @@ def comfy_folders(workspace, args):
     bundle = workspace.parent
     start = bundle if (bundle / "python_embeded").is_dir() else workspace
     base = start / chosen.base_directory if chosen.base_directory else workspace
+    return start, base, chosen
+
+
+def comfy_folders(workspace, args):
+    """Return the input and output folders that ComfyUI uses with these arguments."""
+    start, base, chosen = launch_folders(workspace, args)
     return tuple(
         (start / folder if folder else base / name).resolve()
         for folder, name in (
@@ -96,6 +102,10 @@ def comfy_folders(workspace, args):
             (chosen.output_directory, "output"),
         )
     )
+
+
+def models_folder(workspace, args):
+    return (launch_folders(workspace, args)[1] / "models").resolve()
 
 
 def known_folders(path, workspace, args):
