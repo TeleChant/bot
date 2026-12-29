@@ -612,6 +612,7 @@ class FilterReadinessTest(unittest.TestCase):
                     if call.args[0].endswith("/sendMessage")
                 ][-1],
             )
+            self.admins.add((-103, self.admin))
             dispatch({**message, "chat": {**message["chat"], "id": -103}})
         host_setup.begin.assert_called_once()
 

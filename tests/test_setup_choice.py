@@ -395,6 +395,7 @@ class SetupChoiceTest(ChoiceCase):
 
     def test_someone_else_starting_a_ready_host_sees_no_options(self):
         self.ready_plan, self.ready = plan(), True
+        self.admins.add((-101, 10))
         for user in (8, 10):
             self.calls.clear()
             self.groups.clear()
@@ -405,6 +406,7 @@ class SetupChoiceTest(ChoiceCase):
             self.assertEqual(self.shown(), {})
 
     def test_a_check_makes_no_other_group_wait_for_a_new_start(self):
+        self.admins.add((-102, 10))
         for optional in (True, False):
             self.calls.clear()
             self.groups.clear()
@@ -468,6 +470,7 @@ class SetupChoiceTest(ChoiceCase):
 
     def test_every_group_gets_its_turn(self):
         """The first group keeps the host busy when the second one sends /start."""
+        self.admins.update({(-102, 8), (-102, 10)})
         people = ((7, {}), (8, {}), (10, {}), (7, {"sender_chat": {"id": -102}}))
         for first, second, installing, (user, extra) in itertools.product(
             ("new", "active"), ("new", "active"), (True, False), people
@@ -526,6 +529,7 @@ class SetupChoiceTest(ChoiceCase):
 
     def follow(self, active, events):
         self.reset(*active)
+        self.admins.add((-102, 8))
         self.plan = plan(**({} if active else BASE))
         self.ready_plan = plan()  # Something is always left to choose.
         self.ready, self.pending = False, threading.Event()
@@ -599,6 +603,7 @@ class SetupChoiceTest(ChoiceCase):
                     self.assertIsNone(answer)
 
     def test_the_owner_gets_the_result_of_a_check_that_already_runs(self):
+        self.admins.add((-101, 10))
         for others in ((8,), (10, 8)):
             for needs in (BASE, {}):
                 with self.subTest(others=others, base=bool(needs)):
@@ -872,6 +877,7 @@ class SetupChoiceTest(ChoiceCase):
     def test_without_an_owner_the_group_learns_how_to_register(self):
         self.route.has_owner = lambda: False
         self.route.is_owner = lambda _: False
+        self.admins.add((-101, 10))
         for user in (7, 10):
             self.calls.clear()
             self.route.panels.clear()

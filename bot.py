@@ -6481,8 +6481,33 @@ def handle_update(
             if command != "/start":
                 return
             group = create_group(chat_id)
-        if not group.initialized and command != "/start":
-            return
+        if not group.initialized:
+            if command != "/start":
+                return
+            sender = message.get("from") or {}
+            sender_chat = message.get("sender_chat")
+            admin = (
+                sender_chat.get("id") == chat_id
+                if sender_chat is not None
+                else group.admin_status(sender.get("id"))
+            )
+            if admin is not True:
+                language = (
+                    group.language
+                    if group.rooms_file.exists()
+                    else user_language(sender.get("language_code"))
+                )
+                key = (
+                    "group_activation_try_again"
+                    if admin is None
+                    else "group_activation_denied"
+                )
+                telegram_request(
+                    api,
+                    "sendMessage",
+                    {**reply_target(message), "text": translate(language, key)},
+                )
+                return
         group.bot_id = bot_id
         thread_id = message.get("message_thread_id")
         if group.is_unresolved_topic(thread_id):

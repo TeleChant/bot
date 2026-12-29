@@ -1219,7 +1219,10 @@ class RepairTest(RepairCase):
         self.workflow.write_bytes(b"")
         self.assertEqual(self.begin(user=9), {})
         self.begin(-102, active=False, user=9)
-        self.assertIn("Only the Bot owner", self.text(-102))
+        self.assertEqual(
+            self.methods("sendMessage")[-1]["text"],
+            bot.translate("en", "group_activation_denied"),
+        )
 
     def test_nobody_else_can_repair(self):
         self.model("good.ckpt")
