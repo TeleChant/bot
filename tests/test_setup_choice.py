@@ -3,22 +3,64 @@
 import itertools
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import Future
+from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
 import bot
 import telegram_setup
-from setup_host import EnvironmentsError, MissingUpscalerError, OptionPlan, SetupError
+from setup_host import (
+    EnvironmentsError,
+    MissingUpscalerError,
+    OptionPlan,
+    SetupError,
+    SetupPlan,
+    SpaceError,
+)
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
 from workflow_defaults import fill_models, omit_example_hires
 
 READY = OptionPlan()
+host_setup = telegram_setup.host_setup  # The tests of the messages replace it.
 BLOCKED = OptionPlan(error=SetupError("/secret"))
 BASE = {"base": ("SDXL (6,938,078,334 bytes)",), "size": 6938078334}
 OPTIONS = (-101, "options")
+LACKS = SpaceError("/secret", 1.5 * 2**30)
+
+
+EVENTS = [
+    (name, chat) for name in ("owner", "other", "press") for chat in (-101, -102)
+] + [("finish", -101)]
+
+
+class Later:
+    """An executor whose jobs end only when the test says so."""
+
+    def __init__(self):
+        self.jobs = []
+        self.started = None
+
+    def submit(self, work, *args):
+        self.started = future = Future()
+        self.jobs.append((future, work, args))
+        return future
+
+    def finish(self):
+        for future, work, args in self.jobs:
+            try:
+                future.set_result(work(*args))
+            except Exception as error:
+                future.set_exception(error)
+        self.jobs = []
+
+    def shutdown(self):
+        pass
 
 
 class SetupChoiceTest(SetupCase):
@@ -94,7 +136,7 @@ class SetupChoiceTest(SetupCase):
             lacks = {frozenset(): None}
             for names in ({"Upscaler"}, {"WDTagger"}, {"Upscaler", "WDTagger"}):
                 full = space == "none" or (space == "one" and len(names) == 2)
-                lacks[frozenset(names)] = "1.5 GiB" if full else None
+                lacks[frozenset(names)] = LACKS if full else None
             found = plan(
                 upscaler=upscaler,
                 tagger=tagger,
@@ -399,21 +441,335 @@ class SetupChoiceTest(SetupCase):
                 self.assertIsNone(self.route.job)
                 self.assertNotIn("in progress", str(self.calls))
 
-    def test_an_active_group_does_not_ask_a_busy_host(self):
-        self.activate_group()
-        self.ready_plan, self.ready = plan(), True
-        request = self.route.request_of(self.create_group(-102), {}, {})
-        busy = (request, False, self.route.executor.submit(int))
+    def reset(self, *active):
+        self.calls.clear()
+        self.groups.clear()
+        self.install_calls.clear()
+        for state in (self.route.panels, self.route.offers, self.route.waiting):
+            state.clear()
+        for chat in (-101, -102, -103):
+            bot.group_rooms_file(chat).unlink(missing_ok=True)
+            self.admins.add((chat, 7))
+        for chat in active:
+            self.activate_group(chat)
+
+    def run_jobs(self):
+        for _ in range(6):
+            if self.route.job is None:
+                break
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.route.waiting)
+
+    def test_every_group_gets_its_turn(self):
+        """The first group keeps the host busy when the second one sends /start."""
+        people = ((7, {}), (8, {}), (10, {}), (7, {"sender_chat": {"id": -102}}))
+        for first, second, installing, (user, extra) in itertools.product(
+            ("new", "active"), ("new", "active"), (True, False), people
+        ):
+            with (
+                self.subTest(
+                    first=first,
+                    second=second,
+                    installing=installing,
+                    user=user,
+                    **extra,
+                ),
+                patch.object(bot, "comfy_configured", return_value=True),
+            ):
+                self.reset(
+                    *([-101] if first == "active" else []),
+                    *([-102] if second == "active" else []),
+                )
+                self.pending.clear()
+                needs = BASE if "new" in (first, second) else {}
+                self.plan, self.ready = plan(**needs), False
+                self.start()
+                if installing:
+                    self.route.job[2].result(timeout=3)
+                    self.route.tick()
+                    number, shown = self.only(self.shown())
+                    self.press(number, self.button(shown, "s1"))
+                    self.press(number, self.button(self.shown()[number], "i"))
+                self.start(chat=-102, user=user, **extra)
+                replies = str(self.methods("sendMessage"))
+                self.ready_plan = plan(upscaler=INSTALLED)
+                self.pending.set()
+                self.run_jobs()
+                self.assertEqual(len(self.install_calls), installing)
+                owner = user == 7 and not extra
+                messages = self.shown(-102)
+                if second == "active":
+                    self.assertIn("already set up", replies)
+                    self.assertNotIn("in progress", replies)
+                    self.assertEqual(len(messages), owner)
+                elif installing:
+                    self.assertIn("in progress", replies)
+                    self.assertEqual(messages, {})
+                else:
+                    _, shown = self.only(messages)
+                    self.assertEqual("Choose what" in shown["text"], owner)
+                    self.assertEqual("can install" in shown["text"], not owner)
+                for shown in messages.values() if owner else ():
+                    self.assertIn("Choose what to install", shown["text"])
+
+    def test_any_order_of_two_groups_and_two_people(self):
+        """Every start gets its result, and only the owner changes the owner's buttons."""
+        for active in ((), (-101,), (-101, -102)):
+            for events in itertools.product(EVENTS, repeat=4):
+                self.follow(active, events)
+
+    def follow(self, active, events):
+        self.reset(*active)
+        self.plan = plan(**({} if active else BASE))
+        self.ready_plan = plan()  # Something is always left to choose.
+        self.ready, self.pending = False, threading.Event()
+        self.pending.set()
+        jobs = self.route.executor = Later()
+        self.route.job = None
+        self.route.progress.clear()
+        self.route.activations.clear()
+        self.options = {}
+        installs, asked = 0, set()
+
+        with (
+            self.subTest(active=active, events=events),
+            patch.object(bot, "comfy_configured", return_value=True),
+        ):
+            for name, chat in events:
+                other = -203 - chat
+                before = self.shown(chat)
+                key = (chat, "options") if chat in self.groups else chat
+                offered = [
+                    offer
+                    for offer in self.route.offers.values()
+                    if offer.start.panel == key
+                ]
+                beside = self.shown(other)
+                if name == "owner":
+                    self.start(chat=chat)
+                    busy = self.route.job is not None and self.route.job[1]
+                    if chat in self.groups or not busy:
+                        asked.add(chat)
+                elif name == "other":
+                    self.start(chat=chat, user=8)
+                    if offered:  # The owner's buttons stay on the screen.
+                        self.assertEqual(self.shown(chat), before)
+                elif name == "finish":
+                    jobs.finish()
+                    self.route.tick()
+                    continue
+                elif before:
+                    number, screen = max(before.items())
+                    button = self.button(screen, "i") or self.button(screen, "s1")
+                    if button is None:
+                        continue
+                    self.press(number, button, chat=chat)
+                    if self.route.job is not None and self.route.job[1]:
+                        installs += self.route.job[2] is jobs.started
+                        jobs.started = None
+                self.assertEqual(self.shown(other), beside)
+            for _ in range(12):
+                jobs.finish()
+                self.route.tick()
+            self.assertIsNone(self.route.job)
+            self.assertFalse(self.route.waiting)
+            self.assertEqual(len(self.install_calls), installs)
+            for chat in (-101, -102):
+                messages = self.shown(chat)
+                self.assertLessEqual(len(messages), 2 if chat not in active else 1)
+                for screen in messages.values():
+                    self.assertNotIn("Checking the host", screen["text"])
+                    self.assertNotIn("Installing the", screen["text"])
+                if chat not in asked:
+                    continue
+                if chat in self.groups and chat not in active and not messages:
+                    # Only the base was chosen, so there is nothing more to say.
+                    self.assertIn(0, [choice for _, choice in self.install_calls])
+                    continue
+                self.assertTrue(messages)
+                number, screen = max(messages.items())
+                if self.buttons(screen):  # They work, and nothing is left over.
+                    answer = self.press(number, self.buttons(screen)[0], chat=chat)
+                    self.assertIsNone(answer)
+
+    def test_the_owner_gets_the_result_of_a_check_that_already_runs(self):
+        for others in ((8,), (10, 8)):
+            for needs in (BASE, {}):
+                with self.subTest(others=others, base=bool(needs)):
+                    self.reset()
+                    self.plan = plan(**needs)
+                    self.route.executor = jobs = Later()
+                    for user in (*others, 7, *others):
+                        self.start(user=user)
+                    self.assertEqual(len(jobs.jobs), 1)
+                    jobs.finish()
+                    self.route.tick()
+                    _, shown = self.only(self.shown())
+                    self.assertIn("Choose what to install", shown["text"])
+
+    def test_only_the_latest_request_of_a_group_waits(self):
+        self.reset(-101, -102)
         with patch.object(bot, "comfy_configured", return_value=True):
-            for job, waiting in ((busy, {}), (None, {-102: request})):
-                with self.subTest(job=job is not None):
-                    self.route.job, self.route.waiting = job, waiting
-                    self.start()
-                    self.assertIs(self.route.job, job)
-                    self.assertIn("already set up", self.calls[-1][1]["text"])
-            self.route.waiting = {}
+            self.plan = plan()
             self.start()
-            self.assertIsNotNone(self.route.job)
+            for _ in range(3):
+                self.start(chat=-102)
+                self.start()  # Its own check is already running.
+            self.assertEqual(list(self.route.waiting), [(-102, "options")])
+            self.assertEqual(self.shown(-102), {})  # Nobody asked for this check.
+            self.run_jobs()
+        self.only(self.shown())
+        self.only(self.shown(-102))
+
+    def test_nobody_can_take_the_buttons_of_the_owner(self):
+        people = ((8, {}), (9, {}), (10, {}), (7, {"sender_chat": {"id": -101}}))
+        for kind, busy, (user, extra) in itertools.product(
+            ("base", "options", "retry"), ("idle", "check", "install"), people
+        ):
+            with (
+                self.subTest(kind=kind, busy=busy, user=user, **extra),
+                patch.object(bot, "comfy_configured", return_value=True),
+            ):
+                self.reset(*([] if kind == "base" else [-101]), -102)
+                found = plan(**(BASE if kind == "base" else {}))
+                number, shown = self.only(self.check(found, active=kind != "base"))
+                self.press(number, self.button(shown, "s1"))
+                if kind == "retry":
+                    self.pending.clear()
+                    self.press(number, self.button(self.shown()[number], "i"))
+                    self.finish_with(TimeoutError())
+                    self.failure = None
+                shown = self.shown()[number]
+                self.pending.clear()
+                if busy != "idle":
+                    self.start(chat=-102)
+                    if busy == "install":
+                        self.route.job[2].result(timeout=3)
+                        self.route.tick()
+                        other, choice = self.only(self.shown(-102))
+                        for action in ("s2", "i"):
+                            self.press(other, self.button(choice, action), chat=-102)
+                            choice = self.shown(-102)[other]
+                self.start(user=user, **extra)
+                self.assertEqual(self.only(self.shown()), (number, shown))
+                self.pending.set()
+                self.run_jobs()
+                self.assertEqual(self.only(self.shown()), (number, shown))
+                # The owner can go on as if nothing had happened.
+                self.pending.clear()
+                before = len(self.install_calls)
+                self.press(number, self.button(shown, "r" if kind == "retry" else "i"))
+                self.pending.set()
+                self.run_jobs()
+                self.assertEqual(
+                    len(self.install_calls) - before, 0 if kind == "retry" else 1
+                )
+
+    def test_a_new_owner_can_replace_the_buttons_of_the_old_one(self):
+        number, _ = self.only(self.check(plan(**BASE), active=False))
+        self.route.is_owner = lambda user: user == 8
+        _, shown = self.only(self.check(plan(**BASE), active=False, user=8))
+        self.assertIsNone(self.press(number, self.button(shown, "s1"), user=8))
+        self.assertIn("Only the Bot", self.press(number, self.button(shown, "s1")))
+
+    def test_the_owners_buttons_work_until_the_next_message(self):
+        with patch.object(bot, "comfy_configured", return_value=True):
+            number, shown = self.only(self.check(plan()))
+            self.start()
+            self.press(number, self.button(shown, "s1"))  # The new check still runs.
+            shown = self.shown()[number]
+            self.assertEqual(self.chosen(shown), 1)
+            self.assertIn("in progress", self.press(number, self.button(shown, "i")))
+            self.plan = plan()
+            self.run_jobs()
+            new, _ = self.only(self.shown())
+            self.assertGreater(new, number)
+            # A check that fails leaves the buttons alone.
+            with patch.object(telegram_setup, "host_setup", side_effect=OSError):
+                self.start()
+                self.run_jobs()
+            self.assertEqual(self.only(self.shown())[0], new)
+            self.assertIsNone(self.press(new, self.button(self.shown()[new], "s1")))
+            # Someone installed everything on the host.
+            self.plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
+            self.start()
+            self.run_jobs()
+            self.assertEqual(self.shown(), {})
+
+    def test_the_space_is_checked_again_before_the_installation(self):
+        def space(level):
+            return {
+                frozenset(): None,
+                frozenset({"Upscaler"}): None if level in ("one", "all") else LACKS,
+                frozenset({"WDTagger"}): None if level in ("one", "all") else LACKS,
+                frozenset({"Upscaler", "WDTagger"}): None if level == "all" else LACKS,
+            }
+
+        with (
+            patch.object(telegram_setup, "file_lock", return_value=nullcontext()),
+            patch.object(bot, "COMFY_CLI", True),
+        ):
+            for choice, offered, now in itertools.product(
+                (0, 1, 2, 3), ("all", "one"), ("base", "one", "all", "nothing")
+            ):
+                names = frozenset(telegram_setup.chosen_names(choice))
+                if space(offered)[names]:
+                    continue  # That screen has no button to start.
+                first = plan(space=space(offered), **BASE)
+                current = plan(space=space(now), **BASE)
+                result = SetupPlan((), {})
+
+                def setup(args, root, *, preview=False, progress=None):
+                    if preview and now == "nothing":
+                        raise LACKS
+                    return current if preview else result
+
+                with (
+                    self.subTest(choice=choice, offered=offered, now=now),
+                    patch.object(telegram_setup, "setup", side_effect=setup) as calls,
+                ):
+                    request = (self.root, first, choice, lambda: True)
+                    if now == "nothing" or space(now)[names]:
+                        with self.assertRaises(SpaceError):
+                            host_setup(*request)
+                        calls.assert_called_once()
+                    else:
+                        self.assertIs(host_setup(*request), result)
+                        self.assertEqual(calls.call_count, 2)
+
+    def test_a_disk_that_fills_up_is_explained_and_can_be_tried_again(self):
+        number, shown = self.only(self.check(plan()))
+        self.press(number, self.button(shown, "s1"))
+        self.press(number, self.button(self.shown()[number], "i"))
+        self.finish_with(LACKS)
+        shown = self.shown()[number]
+        self.assertIn("at least 1.5 GiB more", shown["text"])
+        self.failure = None
+        full = {frozenset({"Upscaler"}): LACKS}
+        for space, chosen in ((full, None), ({}, 1)):
+            self.plan = plan(space=space)
+            self.press(number, self.button(shown, "r"))
+            self.run_jobs()
+            now = self.shown()[number]
+            self.assertEqual(self.chosen(now), chosen)
+            self.assertEqual("needs 1.5 GiB more" in now["text"], chosen is None)
+            if chosen is None:
+                self.check(plan(space=space))  # The first button is gone by now.
+                number, shown = self.only(self.shown())
+                self.press(number, self.button(shown, "s1"))
+                break
+
+    def test_the_log_has_the_reason_that_the_message_leaves_out(self):
+        for active in (True, False):
+            self.reset()
+            blocked = plan(tagger=BLOCKED, **({} if active else BASE))
+            blocked = replace(blocked, failures={"WDTagger": BLOCKED.error})
+            with self.subTest(active=active), self.assertLogs(level="WARNING") as logs:
+                _, shown = self.only(self.check(blocked, active=active))
+            self.assertIn("Bot's log on the host has the reason", shown["text"])
+            self.assertIn("WDTagger is not installed (/secret)", str(logs.output))
 
     def test_a_failed_request_does_not_deny_the_rights(self):
         group = self.activate_group()

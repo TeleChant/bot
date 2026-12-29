@@ -241,7 +241,7 @@
   "owner_save_failed": "無法儲存主人紀錄，請檢查主機。新的驗證碼已印在主機畫面。",
   "setup_checking": "正在檢查主機的 ComfyUI 與首圖所需項目。",
   "setup_busy": "主機正在檢查或安裝中，請稍後再送出 /start。",
-  "setup_denied": "只有 Bot 主人可以安裝，且必須是此群組的管理員。",
+  "setup_denied": "只有 Bot 主人可以安裝，且必須是此群組的管理員。請聯絡 Bot 主人。",
   "setup_confirm": "在主機安裝",
   "setup_needs_owner": "還沒有登記 Bot 主人。請到主機查看 Bot 的畫面，照上面的說明私訊 Bot 完成登記，再送出 /start。",
   "setup_select": "選擇要在主機安裝的項目。只有 Bot 主人能操作。",

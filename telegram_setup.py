@@ -122,6 +122,8 @@ def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
             current.options.get(name) != plan.options.get(name) for name in names
         ):
             raise SetupError("Host setup changed after confirmation.")
+        if error := current.space.get(frozenset(names)):
+            raise error  # Without this, setup would leave out what does not fit.
         if not authorize():
             raise SetupDenied
         return setup(args, root, progress=progress)
@@ -339,45 +341,63 @@ class TelegramSetup:
             else:
                 self.finish_activation(start, retry=True)
             return
-        if self.job is not None:
-            running, installs, _ = self.job
-            if running.panel == start.panel:
-                return
-            if installs:
-                self.request(
-                    self.api,
-                    "sendMessage",
-                    {**start.reply, "text": group.tr("setup_busy")},
-                    timeout=5,
-                )
-                return
-            # A check ends soon, so this group is next.
-            if chat_id not in self.waiting:
-                self.show(start, "setup_checking")
-            elif not self.owns(start):
-                return
-            self.waiting[chat_id] = start
-            return
-        if any(
-            offer.start.panel == start.panel
-            and time.monotonic() < offer.deadline
-            and offer.start.owner != start.owner
-            for offer in self.offers.values()
-        ) and not self.allowed(start):
-            return
-        self.check(start)
-
-    def check(self, start):
-        self.discard_offer(start)
-        if not start.quiet:
-            self.show(start, "setup_checking")
-        self.job = (start, False, self.executor.submit(host_setup, self.root))
+        self.ask(start)
 
     def offer_options(self, group, message, reply):
         """Look for missing options after an active group already got its reply."""
         start = self.request_of(group, message, reply, optional=True, quiet=True)
-        if self.owns(start) and self.job is None and not self.waiting:
+        if self.owns(start):
+            self.ask(start)
+
+    # Whose turn it is. The host does one thing at a time, and every panel waits once.
+
+    def ask(self, start):
+        """Check the host now, or as soon as it is free."""
+        if self.taken(start):
+            return
+        if self.job is None:
             self.check(start)
+            return
+        running, installs, future = self.job
+        if running.panel == start.panel:
+            if not installs and self.owns(start) and not self.owns(running):
+                self.job = (start, installs, future)  # The owner can use the result.
+            return
+        if installs and not start.optional:  # An installation can take long.
+            self.request(
+                self.api,
+                "sendMessage",
+                {**start.reply, "text": start.group.tr("setup_busy")},
+                timeout=5,
+            )
+            return
+        if start.panel in self.waiting:
+            if not self.owns(start):
+                return
+        elif not start.quiet:
+            self.show(start, "setup_checking")
+        self.waiting[start.panel] = start
+
+    def check_next(self):
+        while self.job is None and self.waiting:
+            start = self.waiting.pop(next(iter(self.waiting)))
+            if not self.taken(start):
+                self.check(start)
+
+    def taken(self, start):
+        """Return whether someone else has buttons there that this person cannot use."""
+        return any(
+            offer.start.panel == start.panel
+            and time.monotonic() < offer.deadline
+            and offer.start.owner != start.owner
+            for offer in self.offers.values()
+        ) and not self.allowed(start)
+
+    def check(self, start):
+        if not start.quiet:  # Otherwise, the current buttons work until then.
+            self.discard_offer(start)
+            self.show(start, "setup_checking")
+        self.job = (start, False, self.executor.submit(host_setup, self.root))
 
     def discard_offer(self, start):
         self.offers = {
@@ -432,8 +452,12 @@ class TelegramSetup:
                 )
         lines += ["", tr("setup_select_total", size=size_text(size))]
         last = []
-        if missing := plan.space.get(frozenset(chosen_names(choice))):
-            lines.append(tr("setup_select_space", missing=clip(missing)))
+        if error := plan.space.get(frozenset(chosen_names(choice))):
+            lines.append(
+                tr("setup_select_space", missing=error.missing)
+                if isinstance(error, SpaceError)
+                else tr("setup_state_blocked")
+            )
         elif plan.base or choice:
             last.append(button(tr("setup_confirm"), f"host-setup:{token}:i{choice}"))
         last.append(button(tr("setup_cancel"), f"host-setup:{token}:x"))
@@ -541,6 +565,9 @@ class TelegramSetup:
         """Offer what is missing in a group that is active, if there is anything."""
         missing = [option for option in plan.options.values() if not option.installed]
         if start.quiet and all(option.error is not None for option in missing):
+            if any(offer.start.panel == start.panel for offer in self.offers.values()):
+                self.discard_offer(start)  # Someone installed them on the host.
+                self.drop_panel(start)
             return
         if not self.allowed(start):
             if not start.quiet:
@@ -664,8 +691,7 @@ class TelegramSetup:
         }
         if self.job is not None and self.job[2].done():
             self.finish_job(*self.job)
-        if self.job is None and self.waiting:
-            self.check(self.waiting.pop(next(iter(self.waiting))))
+        self.check_next()
 
     def finish_job(self, start, installed, future):
         # Reading the error does not raise it, so waiting adds no tracebacks.
@@ -674,8 +700,9 @@ class TelegramSetup:
             self.finish_failure(start, installed, error)
             return
         plan = future.result()
-        ready = installed or start.optional or not plan.base
-        if not ready:
+        for name, error in plan.failures.items():
+            logging.warning("%s is not installed (%s)", name, failure_text(error))
+        if not installed and not start.optional and plan.base:
             self.job = None
             if self.allowed(start):
                 self.show_choice(self.offer(start, plan), 0)
@@ -693,8 +720,6 @@ class TelegramSetup:
                 self.show_failure(start, installed, "setup_failed")
                 return
         self.job = None
-        for name, error in plan.failures.items():
-            logging.warning("%s is not installed (%s)", name, failure_text(error))
         if not installed:
             if start.optional:
                 self.show_offer(start, plan)

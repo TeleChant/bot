@@ -241,7 +241,7 @@
   "owner_save_failed": "Could not save the owner record. Check the host. A new code was printed there.",
   "setup_checking": "Checking the host for ComfyUI and first-image assets.",
   "setup_busy": "A host setup check or installation is already in progress. Try /start again later.",
-  "setup_denied": "Only the Bot owner can install host components, and needs administrator access in this group.",
+  "setup_denied": "Only the Bot owner can install host components, and needs administrator access in this group. Ask the Bot owner for help.",
   "setup_confirm": "Install on host",
   "setup_needs_owner": "This Bot has no owner yet. Look at the Bot's window on the host, follow its instructions to register in a private chat with the Bot, then send /start again.",
   "setup_select": "Choose what to install on the host. Only the Bot owner can use these buttons.",

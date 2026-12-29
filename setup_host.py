@@ -312,20 +312,18 @@ def options_without_space(base, options):
 
 
 def missing_space(base, options):
-    """Return what lacks for each choice of options, or None if there is enough."""
+    """Return the error for each choice of options that does not fit, or None."""
     result = {}
     for count in range(len(options) + 1):
         for names in combinations(options, count):
+            error = None
             try:
                 check_space(
                     [*base, *(size for name in names for size in options[name])]
                 )
-            except SpaceError as error:
-                result[frozenset(names)] = error.missing
-            except SetupError as error:
-                result[frozenset(names)] = str(error)
-            else:
-                result[frozenset(names)] = None
+            except SetupError as problem:
+                error = problem
+            result[frozenset(names)] = error
     return result
 
 
@@ -960,7 +958,7 @@ class SetupPlan:
     updates: dict
     # Optional parts that are not installed, and why.
     failures: dict = field(default_factory=dict, compare=False)
-    # The same plan in parts. The space is what lacks for each choice of options.
+    # The same plan in parts. The space has an error for each choice that does not fit.
     base: tuple = ()
     size: int = 0
     options: dict = field(default_factory=dict, compare=False)
