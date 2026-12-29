@@ -134,6 +134,8 @@
   "forced_negative_edit": "回复新的强制负向提示词，例如 NSFW。回复 - 可以清空。",
   "forced_saved": "已保存强制提示词。",
   "forced_save_failed": "无法保存强制提示词。请回复原输入消息重试。",
+  "forced_save_write_error": "机器人无法写入配置文件。",
+  "forced_save_text_error": "机器人无法将输入保存为文本。",
   "negative": "群组默认负向提示词",
   "negative_edit": "在此话题发送新的默认负向提示词，或发送 - 清空。",
   "negative_show": "显示群组默认负向提示词",
