@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 import httpx
 
 import bot
+from tests.bot_files import bot_files
 import telegram_api
 from tests.fake_telegram import FakeTransport, response, transport
 import telegram_setup
@@ -109,7 +110,14 @@ class SetupCase(unittest.TestCase):
         return {"result": {"message_id": 1000 + len(self.calls)}}
 
     def setup_host(
-        self, root, plan=None, choice=0, authorize=None, progress=None, repairs=None
+        self,
+        root,
+        plan=None,
+        choice=0,
+        authorize=None,
+        progress=None,
+        repairs=None,
+        files=None,
     ):
         if plan is None:
             return self.ready_plan if self.ready else self.plan
@@ -726,7 +734,7 @@ class TelegramPollingRecoveryTest(unittest.TestCase):
 
                 with (
                     patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "isolated-test"}),
-                    patch.object(bot, "DIRECTORY", Path(tmp)),
+                    bot_files(Path(tmp)),
                     patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
                     patch.object(bot, "comfy_configured", return_value=False),
                     patch.object(bot.signal, "signal", register_signal),

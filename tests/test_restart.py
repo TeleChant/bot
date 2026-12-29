@@ -20,6 +20,7 @@ import psutil
 from comfy_cli import constants
 
 import bot
+from tests.bot_files import bot_files
 import telegram_setup
 import comfy_launch
 from comfy_launch import LaunchError, launch_fingerprint
@@ -27,6 +28,7 @@ from setup_host import SetupError, SetupPlan
 from tests.test_setup_choice import ChoiceCase, Later, host_setup
 from tests.test_telegram_setup import INSTALLED, UPSCALER, plan
 from tests.bot_env import without_environment
+from tests.guard import allow_port
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
 TAGGER_ONLY = plan(upscaler=INSTALLED)
@@ -970,7 +972,7 @@ class MainLoopTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         with (
-            patch.object(bot, "DIRECTORY", Path(directory.name)),
+            bot_files(Path(directory.name)),
             patch.object(bot, "ROOMS_FILE", Path(directory.name) / "rooms.json"),
             patch.object(bot, "TelegramSetup", setup),
             patch.object(bot, "comfy_configured", return_value=False),
@@ -1191,6 +1193,9 @@ class EngineTest(unittest.TestCase):
 
         self.addCleanup(stop)
         ours, port = serve("127.0.0.1", wrapper=True)
+        reachable = allow_port(port)
+        reachable.__enter__()
+        self.addCleanup(reachable.__exit__, None, None, None)
         others = [os.getpid() + 10**7]
         if socket.has_ipv6:
             other, answer = serve("::1", port)
@@ -1210,6 +1215,13 @@ class EngineTest(unittest.TestCase):
                 other.wait()
                 started.remove(other)
                 other.stdout.close()
+            real = socket.create_connection
+
+            def connect(address, *more, **options):
+                if address[0] == "192.0.2.77":  # No computer has this address.
+                    raise TimeoutError
+                return real(address, *more, **options)
+
             for args, free in (
                 ((), True),
                 (("--listen",), True),
@@ -1218,9 +1230,13 @@ class EngineTest(unittest.TestCase):
                 (("--listen", "127.0.0.1,192.0.2.77"), False),
                 (("--listen", "no.such.host.invalid"), False),
             ):
-                with self.subTest(args=args), patch.object(bot, "COMFY_ARGS", args):
+                with (
+                    self.subTest(args=args),
+                    patch.object(bot, "COMFY_ARGS", args),
+                    patch.object(bot.socket, "create_connection", connect),
+                ):
                     self.assertEqual(bot.can_listen_again(ours.pid), free)
-        with patch.object(bot, "COMFY_PORT", "1"):
+        with patch.object(bot, "COMFY_PORT", "1"), allow_port(1):
             self.assertFalse(bot.answers_from(ours.pid))
 
 

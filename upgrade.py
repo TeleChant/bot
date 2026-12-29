@@ -52,16 +52,18 @@ PARTS = {
 DONE = "upgrade.local.json"
 
 
-def upgrade_settings(root, values):
+def upgrade_settings(root, values, files):
     """Write what the old version used into this version's files, once.
+
+    The program is in the root folder, and its files are in another one.
 
     Everything is read and saved in one step before the first change. A failure or a
     stop then needs no undo: the next start continues with what was saved.
     Return messages for the host. They contain no paths and no models.
     """
     try:
-        keep_other_files(root)
-        state = read_state(root / DONE)
+        keep_other_files(files)
+        state = read_state(files / DONE)
     except OSError as error:
         return [
             f"Could not check the upgrade from an older version ({type(error).__name__}). "
@@ -80,11 +82,11 @@ def upgrade_settings(root, values):
         found, errors = {}, {}
         for part in new:
             try:
-                found[part] = read_old(root, values, part)
+                found[part] = read_old(root, values, part, files)
             except Exception as error:
                 errors[part] = error
         for part, error in errors.items():
-            if any(found.get(p) and reads(root, values, part, p) for p in found):
+            if any(found.get(p) and reads(files, values, part, p) for p in found):
                 # The other part replaces this unusable file, so it cannot wait.
                 found[part] = None
                 failed(part, error, "")
@@ -92,7 +94,7 @@ def upgrade_settings(root, values):
             else:
                 failed(part, error, " Then restart to try again.")
         try:
-            write_json(root / DONE, {**state, **found})
+            write_json(files / DONE, {**state, **found})
         except Exception as error:
             for part, content in found.items():
                 if content is not None:
@@ -104,11 +106,11 @@ def upgrade_settings(root, values):
             continue
         try:
             if part == FOLDERS:
-                if not has_folders(root):  # ComfyUI can have reported since.
-                    write_json(root / FOLDERS, content)
+                if not has_folders(files):  # ComfyUI can have reported since.
+                    write_json(files / FOLDERS, content)
             else:
-                messages += replace(root / part, content)
-            write_json(root / DONE, {**state, part: None})
+                messages += replace(files / part, content)
+            write_json(files / DONE, {**state, part: None})
             state[part] = None
         except Exception as error:
             failed(part, error, " Then restart to try again.")
@@ -121,14 +123,14 @@ def upgrade_settings(root, values):
     return messages
 
 
-def keep_other_files(root):
+def keep_other_files(files):
     """Keep copies of files of the user that have the names of these two files."""
-    path = root / FOLDERS
-    if path.exists() and not has_folders(root):
+    path = files / FOLDERS
+    if path.exists() and not has_folders(files):
         original = path.read_bytes()
         if original.strip() not in (b"", b"{}"):
             keep_copy(path, original)
-    path = root / DONE
+    path = files / DONE
     if path.exists():
         original = path.read_bytes()
         try:
@@ -139,10 +141,10 @@ def keep_other_files(root):
             keep_copy(path, original)
 
 
-def has_folders(root):
+def has_folders(files):
     """Return whether the file of the folders is there and has this format."""
     try:
-        content = json.loads((root / FOLDERS).read_bytes())
+        content = json.loads((files / FOLDERS).read_bytes())
     except (FileNotFoundError, ValueError):
         return False
     return valid(FOLDERS, content) is not None
@@ -173,17 +175,17 @@ def valid(part, content):
     return content if isinstance(content.get("nodes"), list) else None
 
 
-def unfinished_upgrade(root, values, parts):
+def unfinished_upgrade(files, values, parts):
     """Return whether a later start still writes one of these files."""
     try:
-        state = read_state(root / DONE)
+        state = read_state(files / DONE)
     except OSError:
         return True
     # A part that waits for one of these files would take the new one for its own.
     parts = {
         part
         for part in PARTS
-        if any(p == part or reads(root, values, part, p) for p in parts)
+        if any(p == part or reads(files, values, part, p) for p in parts)
     }
     return any(
         (
@@ -195,27 +197,27 @@ def unfinished_upgrade(root, values, parts):
     )
 
 
-def old_path(root, values, part):
-    return Path(values.get(PARTS[part][0]) or root / part).expanduser()
+def old_path(files, values, part):
+    return Path(values.get(PARTS[part][0]) or files / part).expanduser()
 
 
-def reads(root, values, part, other):
+def reads(files, values, part, other):
     """Return whether a part's old file is the new file of another part."""
     if part == other or FOLDERS in (part, other):
         return False
     try:
-        return old_path(root, values, part).resolve() == (root / other).resolve()
+        return old_path(files, values, part).resolve() == (files / other).resolve()
     except (OSError, RuntimeError):
         return False
 
 
-def read_old(root, values, part):
+def read_old(root, values, part, files):
     """Return what to write for a part, or None if there is nothing to take over."""
     if not any(values.get(name) for name in PARTS[part]):
         return None
     if part == FOLDERS:
-        return None if has_folders(root) else old_folders(root, values)
-    source, target = old_path(root, values, part), root / part
+        return None if has_folders(files) else old_folders(root, values)
+    source, target = old_path(files, values, part), files / part
     if source.resolve() == target.resolve() and (
         part == TAGGER_WORKFLOW or not target.exists()
     ):

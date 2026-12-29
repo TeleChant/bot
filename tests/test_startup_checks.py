@@ -28,6 +28,7 @@ class StartupCheckTest(unittest.TestCase):
             patch.multiple(
                 bot,
                 DIRECTORY=self.root,
+                DATA=self.root,
                 COMFY_DIR=self.workspace,
                 COMFY_CLI=self.root / "comfy",
                 ROOMS_FILE=self.root / "rooms.json",

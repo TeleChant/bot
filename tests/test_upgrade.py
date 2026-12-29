@@ -10,6 +10,7 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 import bot
+from tests.bot_files import bot_files
 import comfy_launch
 import setup_host
 import upgrade
@@ -61,7 +62,7 @@ class UpgradeTest(unittest.TestCase):
     def upgrade(self, **values):
         """Return the messages of a first upgrade."""
         (self.root / DONE).unlink(missing_ok=True)
-        return " ".join(upgrade_settings(self.root, values))
+        return " ".join(upgrade_settings(self.root, values, self.root))
 
     def local_files(self):
         return {path.name: path.read_bytes() for path in self.root.iterdir()}
@@ -91,7 +92,7 @@ class UpgradeTest(unittest.TestCase):
         self.workflow.write_text("{}")
         self.tagger.unlink()
         done = self.local_files()
-        self.assertEqual(len(upgrade_settings(self.root, names)), 1)
+        self.assertEqual(len(upgrade_settings(self.root, names, self.root)), 1)
         self.assertEqual(self.local_files(), done)
 
     def test_other_files_with_the_same_name_are_kept(self):
@@ -131,7 +132,7 @@ class UpgradeTest(unittest.TestCase):
                 old_tagger.unlink(missing_ok=True)
                 if text is not None:
                     old_tagger.write_text(text)
-                messages = upgrade_settings(self.root, names)
+                messages = upgrade_settings(self.root, names, self.root)
                 failed = [line for line in messages if "Could not take over" in line]
                 self.assertEqual(len(failed), 1)
                 self.assertIn("into tagger.local.json", failed[0])
@@ -144,7 +145,7 @@ class UpgradeTest(unittest.TestCase):
                 # After a repair, only the missing part is taken over.
                 self.workflow.write_text("edited since")
                 old_tagger.write_bytes(good)
-                upgrade_settings(self.root, names)
+                upgrade_settings(self.root, names, self.root)
                 self.assertEqual(self.workflow.read_text(), "edited since")
                 self.assertEqual(bot.load_workflow(self.tagger), json.loads(good))
 
@@ -155,7 +156,7 @@ class UpgradeTest(unittest.TestCase):
         names = {"COMFY_WORKFLOW": str(old)}
         for _ in range(3):
             with patch.object(setup_host, "json_replace", side_effect=OSError("full")):
-                messages = upgrade_settings(self.root, names)
+                messages = upgrade_settings(self.root, names, self.root)
             self.assertIn("Could not take over", messages[0])
             files = self.local_files()
             files.pop(DONE)
@@ -163,7 +164,7 @@ class UpgradeTest(unittest.TestCase):
                 files,
                 {"workflow.local.json": mine, "workflow.old-1.local.json": mine},
             )
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
         kept = self.root / "workflow.old-1.local.json"
         self.assertEqual(kept.read_bytes(), mine)
@@ -182,12 +183,12 @@ class UpgradeTest(unittest.TestCase):
                     "COMFY_WORKFLOW": str(old),
                     "COMFY_TAG_WORKFLOW": str(self.workflow),
                 }
-                messages = upgrade_settings(self.root, names)
+                messages = upgrade_settings(self.root, names, self.root)
                 self.assertIn("into tagger.local.json", messages[0])
                 for _ in range(2):  # The next start must not mistake one for the other.
                     self.assertEqual(bot.load_workflow(self.workflow), self.example)
                     self.assertFalse(self.tagger.exists())
-                    upgrade_settings(self.root, names)
+                    upgrade_settings(self.root, names, self.root)
 
     def test_old_files_can_have_the_new_names(self):
         """Writing one part must not change what the other one still reads."""
@@ -219,8 +220,8 @@ class UpgradeTest(unittest.TestCase):
                         for module, name in WRITERS:
                             call = partial(once, getattr(module, name))
                             stack.enter_context(patch.object(module, name, call))
-                        upgrade_settings(self.root, names)
-                    upgrade_settings(self.root, names)
+                        upgrade_settings(self.root, names, self.root)
+                    upgrade_settings(self.root, names, self.root)
                     self.assertEqual(
                         json.loads(self.workflow.read_bytes()), json.loads(images)
                     )
@@ -255,6 +256,7 @@ class UpgradeTest(unittest.TestCase):
                         "COMFY_TAG_WORKFLOW": str(old_tagger),
                         "COMFY_OUTPUT_DIR": str(self.root),
                     },
+                    self.root,
                 )
                 self.assertEqual(self.local_files(), before)
 
@@ -292,7 +294,7 @@ class UpgradeTest(unittest.TestCase):
                     for module, name in WRITERS:
                         call = partial(full, getattr(module, name))
                         stack.enter_context(patch.object(module, name, call))
-                    messages = upgrade_settings(self.root, names)
+                    messages = upgrade_settings(self.root, names, self.root)
                 self.assertGreater(next(count), stop)
                 self.assertIn("Could not take over", " ".join(messages))
                 for name, data in mine.items():
@@ -302,7 +304,7 @@ class UpgradeTest(unittest.TestCase):
                 # The old files are not needed any more, unless nothing was saved.
                 if (self.root / DONE).exists():
                     names = dict.fromkeys(names, str(self.root / "gone"))
-                upgrade_settings(self.root, names)
+                upgrade_settings(self.root, names, self.root)
                 for name, value in new.items():
                     self.assertEqual(bot.load_workflow(self.root / name), value)
                     self.assertIn(mine[name], self.local_files().values())
@@ -341,10 +343,10 @@ class UpgradeTest(unittest.TestCase):
         self.workflow.write_text(json.dumps(tags))
         old.write_text("{")
         names = {"COMFY_WORKFLOW": str(old), "COMFY_TAG_WORKFLOW": str(self.workflow)}
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertEqual(bot.load_workflow(self.tagger), tags)
         old.write_text(json.dumps(self.example))
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
         self.assertEqual(bot.load_workflow(self.tagger), tags)
 
@@ -383,14 +385,14 @@ class UpgradeTest(unittest.TestCase):
                     "COMFY_OUTPUT_DIR": str(self.root),
                 }
                 for _ in range(2):
-                    upgrade_settings(self.root, names)
+                    upgrade_settings(self.root, names, self.root)
                     self.assertEqual(bot.load_workflow(self.workflow), self.example)
                     kept = [data for data in self.local_files().values()]
                     self.assertEqual(kept.count(content), 1)
         # Any other content that is not a record of the folders is kept as well.
         source.write_bytes(b"[1]")
         (self.root / DONE).unlink()
-        upgrade_settings(self.root, {"COMFY_OUTPUT_DIR": str(self.root)})
+        upgrade_settings(self.root, {"COMFY_OUTPUT_DIR": str(self.root)}, self.root)
         self.assertIn(b"[1]", self.local_files().values())
         self.assertNotEqual(source.read_bytes(), b"[1]")
 
@@ -408,11 +410,11 @@ class UpgradeTest(unittest.TestCase):
 
         names = {"COMFY_WORKFLOW": str(old)}
         with patch.object(Path, "read_bytes", denied):
-            [message] = upgrade_settings(self.root, names)
+            [message] = upgrade_settings(self.root, names, self.root)
         self.assertIn("Could not check the upgrade", message)
         self.assertNotIn("delete", message)
         self.assertEqual(self.workflow.read_text(), "mine")
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertEqual(bot.load_workflow(self.workflow), self.example)
 
     def test_the_same_workflow_in_another_encoding_is_replaced(self):
@@ -432,14 +434,14 @@ class UpgradeTest(unittest.TestCase):
         self.workflow.write_text("mine")
         names = {"COMFY_WORKFLOW": "~nobody_here/x.json"}
         for _ in range(2):
-            self.assertIn("Could not", upgrade_settings(self.root, names)[0])
+            self.assertIn("Could not", upgrade_settings(self.root, names, self.root)[0])
             self.assertEqual(self.workflow.read_text(), "mine")
         (self.root / DONE).write_text(json.dumps(dict.fromkeys(upgrade.PARTS)))
-        self.assertEqual(len(upgrade_settings(self.root, names)), 1)
+        self.assertEqual(len(upgrade_settings(self.root, names, self.root)), 1)
 
     def test_only_known_parts_are_written(self):
         (self.root / DONE).write_text('{"other.json": {"nodes": []}}')
-        upgrade_settings(self.root, {})
+        upgrade_settings(self.root, {}, self.root)
         self.assertFalse((self.root / "other.json").exists())
 
     def test_folders_that_comfyui_reported_since_are_kept(self):
@@ -453,10 +455,10 @@ class UpgradeTest(unittest.TestCase):
             real(path, value)
 
         with patch.object(upgrade, "write_json", fail):
-            upgrade_settings(self.root, names)
+            upgrade_settings(self.root, names, self.root)
         reported = json.dumps({"for": [], "input": "/new", "output": "/new"})
         folders.write_text(reported)
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertEqual(folders.read_text(), reported)
         self.assertIsNone(json.loads((self.root / DONE).read_text())[folders.name])
 
@@ -481,15 +483,15 @@ class UpgradeTest(unittest.TestCase):
                     for module, name in WRITERS:
                         call = partial(fail, getattr(module, name))
                         stack.enter_context(patch.object(module, name, call))
-                    messages = " ".join(upgrade_settings(self.root, names))
+                    messages = " ".join(upgrade_settings(self.root, names, self.root))
                 self.assertNotIn("secret", messages)
                 self.assertNotIn(str(self.root.parent), messages)
-        upgrade_settings(self.root, names)
+        upgrade_settings(self.root, names, self.root)
         self.assertNotIn("secret", (self.root / DONE).read_text())
 
     def test_a_full_disk_says_nothing_without_old_settings(self):
         with patch.object(upgrade, "write_json", side_effect=OSError("disk full")):
-            self.assertEqual(upgrade_settings(self.root, {}), [])
+            self.assertEqual(upgrade_settings(self.root, {}, self.root), [])
 
     def test_an_interrupted_upgrade_loses_nothing(self):
         """The process ends at any write, before or after it, without cleaning up."""
@@ -519,10 +521,10 @@ class UpgradeTest(unittest.TestCase):
                     for module, name in WRITERS:
                         call = partial(interrupted, getattr(module, name))
                         stack.enter_context(patch.object(module, name, call))
-                    upgrade_settings(self.root, names)
+                    upgrade_settings(self.root, names, self.root)
                 for data in mine.values():
                     self.assertIn(data, self.local_files().values())
-                upgrade_settings(self.root, names)
+                upgrade_settings(self.root, names, self.root)
                 self.assertEqual(
                     json.loads((self.root / DONE).read_text()),
                     dict.fromkeys(upgrade.PARTS),
@@ -574,7 +576,7 @@ class UpgradeTest(unittest.TestCase):
     def test_a_workflow_without_hires_keeps_the_upscaler_for_the_button(self):
         omit_example_hires(self.example)
         self.workflow.write_text(json.dumps(self.example))
-        upgrade_settings(self.root, {"COMFY_SETUP_UPSCALER": "setup.pth"})
+        upgrade_settings(self.root, {"COMFY_SETUP_UPSCALER": "setup.pth"}, self.root)
         workflow = bot.load_workflow(self.workflow)
         self.assertEqual(workflow["extra"][HIRES_UPSCALER], "setup.pth")
         with (
@@ -622,7 +624,7 @@ class UpgradeTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.workflow.write_text(text)
                 messages = upgrade_settings(
-                    self.root, {"COMFY_SETUP_CHECKPOINT": "a.safetensors"}
+                    self.root, {"COMFY_SETUP_CHECKPOINT": "a.safetensors"}, self.root
                 )
                 self.assertIn("Could not take over", messages[-1])
                 self.assertEqual(self.workflow.read_text(), text)
@@ -634,7 +636,7 @@ class UpgradeTest(unittest.TestCase):
         env |= dict.fromkeys(REMOVED, "")
         with (
             patch.dict(os.environ, env, clear=True),
-            patch.object(bot, "DIRECTORY", self.root),
+            bot_files(self.root),
             patch.object(bot, "startup_issues", return_value=[]),
             patch.object(bot, "comfy_configured", return_value=False),
             self.assertLogs(level="WARNING") as logs,
@@ -807,7 +809,7 @@ class ComfyFolderTest(unittest.TestCase):
         root = self.root / "TeleComfy"
         root.mkdir()
         old = {"COMFYUI_DIR": str(self.workspace), "COMFY_OUTPUT_DIR": str(self.root)}
-        upgrade_settings(root, old)
+        upgrade_settings(root, old, root)
         saved = comfy_launch.known_folders(
             root / comfy_launch.FOLDERS,
             self.workspace,

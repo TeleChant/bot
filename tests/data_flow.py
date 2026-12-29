@@ -1,0 +1,287 @@
+"""Use a copy of the program from the first start on, with a made-up Telegram and host.
+
+Run by test_data_files.py in another process, because the places are fixed on import.
+"""
+
+import json
+import os
+import shutil
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tests import guard  # noqa: E402  It stops every request that is not replaced.
+
+del sys.path[0]
+ROOT = Path(sys.argv[1])
+sys.path.insert(0, str(ROOT))
+for name in [name for name in os.environ if name.startswith(("COMFY", "TELE"))]:
+    del os.environ[name]
+
+
+def listing():
+    return sorted(entry.name for entry in os.scandir(ROOT) if entry.name[0] != "_")
+
+
+before = listing()
+import bot  # noqa: E402
+import setup_host  # noqa: E402
+import telegram_setup  # noqa: E402
+
+assert listing() == before, "Importing the program wrote something"
+
+OWNER, GROUP = 7, -100123
+WORKSPACE = ROOT / "ComfyUI"
+sent, clicks, queue = [], 0, []
+registration = None
+
+
+def catalog(workspace, flags):
+    def models(kind):
+        folder = WORKSPACE / "models" / kind
+        return {path.name: str(path) for path in folder.glob("*")}
+
+    return (
+        WORKSPACE / ".venv/bin/python",
+        WORKSPACE,
+        {},
+        {
+            "models": str(WORKSPACE / "models"),
+            "input": str(WORKSPACE / "input"),
+            "output": str(WORKSPACE / "output"),
+            "custom_nodes": [str(WORKSPACE / "custom_nodes")],
+            "disabled_nodes": False,
+            "whitelist": [],
+            "loaders": {k: models(k) for k in ("checkpoints", "upscale_models")},
+        },
+    )
+
+
+def install_comfy(workspace, backend, environment, restore=False):
+    for folder in ("models/checkpoints", "models/upscale_models", "models/wd_tagger"):
+        (workspace / folder).mkdir(parents=True)
+    node = workspace / "custom_nodes/own/__init__.py"
+    node.parent.mkdir(parents=True)
+    node.write_text("class WDTagger: pass")
+    (workspace / "main.py").touch()
+
+
+def install_asset(asset, target):
+    header = b'{"a": {"shape": [1], "dtype": "U8", "data_offsets": [0, 1]}}'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(len(header).to_bytes(8, "little") + header + b"\0")
+
+
+def message(text, chat=GROUP, **extra):
+    kind = {"id": chat, "type": "supergroup", "is_forum": True}
+    if chat > 0:
+        kind = {"id": chat, "type": "private"}
+    return {
+        "message": {
+            "message_id": 5,
+            "date": 1,
+            "chat": kind,
+            "from": {"id": OWNER, "language_code": "en"},
+            "text": text,
+            **extra,
+        }
+    }
+
+
+def press(action):
+    """Press the newest button that starts with an action."""
+    for number, fields in reversed(list(shown.items())):
+        for row in (fields.get("reply_markup") or {}).get("inline_keyboard", []):
+            for button in row:
+                data = button.get("callback_data", "")
+                if data == action or (
+                    data.startswith("host-setup:")
+                    and data.split(":")[2].startswith(action)
+                ):
+                    chat = message("", fields["chat_id"])["message"]["chat"]
+                    place = {"message_id": number, "date": 1, "chat": chat}
+                    if thread := fields.get("message_thread_id"):
+                        place["message_thread_id"] = thread
+                    return {
+                        "callback_query": {
+                            "id": "1",
+                            "from": {"id": OWNER, "language_code": "en"},
+                            "data": data,
+                            "message": place,
+                        }
+                    }
+    raise AssertionError(f"No button {action}: {list(shown.values())[-3:]}")
+
+
+shown = {}
+
+
+def telegram(api, method, fields, **kwargs):
+    if method == "getMe":
+        return {"result": {"id": 42, "username": "test_bot"}}
+    if method == "getWebhookInfo":
+        return {"result": {"url": ""}}
+    if method == "getChatMember":
+        return {"result": {"status": "creator"}}
+    if method == "createForumTopic":
+        return {"result": {"message_thread_id": 100 + len(sent)}}
+    if method == "getUpdates":
+        return {"result": next_updates(fields["offset"])}
+    sent.append((method, fields))
+    number = fields.get("message_id") or 1000 + len(sent)
+    if method in ("sendMessage", "editMessageText"):
+        shown[number] = {**shown.get(number, {}), **fields}
+    elif method == "deleteMessage":
+        shown.pop(number, None)
+    return {"result": {"message_id": number}}
+
+
+def steps():
+    """What the owner does. Each step returns an update, or nothing."""
+    yield message(registration.code, OWNER)
+    yield message("/start")
+    yield from wait_for_host()
+    yield press("s2")
+    yield press("i2")
+    yield from wait_for_host()
+    assert bot.WORKFLOW.exists() and bot.TAG_WORKFLOW.exists()
+    yield message("/settings")
+    group = groups[GROUP]
+    assert group.initialized
+    assert group.save_generation_settings(steps=33)
+    group.save_topic_settings(55, {"cfg": 3.5})
+    group.save_forced_prompts({"positive": "made up", "negative": ""})
+    group.topic_sessions.save()
+    shared[0].save_forced_prompts({"negative": "nsfw"})
+    bot.save_profile(bot.COMFY_PROFILE, "auto")
+    bot.remember_process(os.getpid(), "settings")
+    with patch.object(
+        bot,
+        "request_json",
+        return_value={"system": {"argv": ["main.py", "--output-directory", "/x"]}},
+    ):
+        bot.use_comfy_folders()
+    # ComfyUI of a Windows bundle starts without comfy-cli.
+    plan = types.SimpleNamespace(
+        environment=None, args=(), direct_command=lambda: (ROOT, ["x"])
+    )
+    with (
+        patch.object(bot, "select_launch", return_value=plan),
+        patch.object(bot, "comfy_queue", side_effect=[None, False]),
+        patch.object(bot.subprocess, "Popen"),
+        patch.object(bot.subprocess, "DETACHED_PROCESS", 0, create=True),
+        patch.object(bot.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True),
+        patch.object(bot, "COMFY_DIRECT_PROCESS", None),
+    ):
+        bot.ensure_comfy()
+    bot.WORKFLOW.write_bytes(b"broken")
+    yield message("/start")
+    yield from wait_for_host()
+    yield press("w")
+    yield from wait_for_host()
+    assert bot.workflow_works(bot.load_workflow())
+
+
+groups, shared = {}, []
+
+
+def wait_for_host():
+    for _ in range(200):
+        yield None
+        if route.job is None and not route.progress:
+            return
+        if route.job is not None:
+            try:
+                route.job[2].exception(timeout=10)
+            except TimeoutError:
+                pass
+    raise AssertionError("The host is still busy")
+
+
+script, number, stop = None, 0, []
+
+
+def next_updates(offset):
+    global script, number
+    if script is None:
+        script = steps()
+    try:
+        update = next(script)
+    except StopIteration:
+        stop[0]()
+        return []
+    if update is None:
+        return []
+    number = max(number, offset) + 1
+    return [{"update_id": number, **update}]
+
+
+def keep(kind, found):
+    def create(*args, **kwargs):
+        made = kind(*args, **kwargs)
+        found(made)
+        return made
+
+    return create
+
+
+def note_registration(made):
+    global registration
+    registration = made
+
+
+def note_route(made):
+    global route
+    route = made
+
+
+def note_group(made):
+    groups[made.chat_id] = made
+    shared[:] = [made.shared_prompts]
+
+
+with (
+    patch.object(bot, "telegram_request", telegram),
+    patch.object(
+        bot, "telegram_transport", lambda: __import__("contextlib").nullcontext()
+    ),
+    patch.object(
+        bot, "OwnerRegistration", keep(bot.OwnerRegistration, note_registration)
+    ),
+    patch.object(bot, "TelegramSetup", keep(bot.TelegramSetup, note_route)),
+    patch.object(bot, "Bot", keep(bot.Bot, note_group)),
+    patch.object(bot, "comfy_queue", return_value=None),
+    patch.object(bot, "request_json", side_effect=ConnectionRefusedError),
+    patch.object(bot, "COMFY_CLI", "comfy"),
+    patch.object(bot.signal, "signal", lambda _, handler: stop.append(handler)),
+    patch.object(setup_host, "HOST_LOCK", ROOT.parent / "host.lock"),
+    patch.object(telegram_setup, "HOST_LOCK", ROOT.parent / "host.lock"),
+    patch.object(setup_host, "install_comfy", install_comfy),
+    patch.object(setup_host, "install_asset", install_asset),
+    patch.object(setup_host, "inspect_workspace", catalog),
+    patch.object(setup_host, "compatible_checkpoint", return_value=True),
+    patch.object(setup_host, "host_backend", return_value="cpu"),
+    patch.object(setup_host, "choose_environment", return_value=WORKSPACE / ".venv"),
+    patch.object(
+        setup_host.shutil,
+        "disk_usage",
+        lambda folder: types.SimpleNamespace(free=10**12),
+    ),
+    patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "made-up"}),
+):
+    bot.main()
+
+assert not guard.found, guard.found
+print(
+    json.dumps(
+        {
+            "root": sorted(set(listing()) - set(before)),
+            "data": sorted(os.listdir(ROOT / "data")),
+            "owner": oct((ROOT / "data/owner.local.json").stat().st_mode & 0o777),
+            "folder": oct((ROOT / "data").stat().st_mode & 0o777),
+            "texts": [f.get("text", "")[:80] for f in shown.values()],
+        }
+    )
+)

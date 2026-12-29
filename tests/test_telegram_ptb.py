@@ -22,6 +22,7 @@ import httpx
 from PIL import Image
 
 import bot
+from tests.bot_files import bot_files
 import telegram_api
 from tests.fake_telegram import form, response, transport
 from telegram_ptb import PtbTransport, ResponseError, TransportError
@@ -996,7 +997,7 @@ class PtbTransportTest(unittest.TestCase):
                 {"TELEGRAM_BOT_TOKEN": "TEST"},
             ),
             patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
-            patch.object(bot, "DIRECTORY", Path(tmp)),
+            bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
@@ -1167,7 +1168,7 @@ class PtbTransportTest(unittest.TestCase):
                     {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
-                patch.object(bot, "DIRECTORY", root),
+                bot_files(root),
                 patch.object(bot, "OUTPUT", root),
                 patch.object(bot, "ThreadPoolExecutor", Executor),
                 patch.object(bot.Bot, handler_name, prepare),
@@ -1216,7 +1217,7 @@ class PtbTransportTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
             patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
-            patch.object(bot, "DIRECTORY", Path(tmp)),
+            bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
@@ -1288,7 +1289,7 @@ class PtbTransportTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
-            patch.object(bot, "DIRECTORY", Path(tmp)),
+            bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
@@ -1436,7 +1437,7 @@ class PtbTransportTest(unittest.TestCase):
                     {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
                 patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
-                patch.object(bot, "DIRECTORY", root),
+                bot_files(root),
                 patch.object(
                     bot,
                     "WORKFLOW",

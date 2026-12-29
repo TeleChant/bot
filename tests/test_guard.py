@@ -1,0 +1,79 @@
+"""The guard itself, and that every test is behind it."""
+
+import socket
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+import bot
+from tests import guard
+
+
+class GuardTest(unittest.TestCase):
+    def blocked(self, action):
+        """Check that something is stopped, then forget it, so that this test passes."""
+        with self.assertRaises(guard.Blocked):
+            action()
+        self.assertTrue(guard.found)
+        guard.found.clear()
+
+    def test_nothing_reaches_comfyui_or_the_internet(self):
+        for action in (
+            lambda: bot.request_json("http://127.0.0.1:8188/queue"),
+            lambda: bot.request_json("http://localhost:8188/system_stats"),
+            bot.comfy_queue,
+            bot.tagger_loaded,
+            lambda: urllib.request.urlopen("https://api.telegram.org/"),
+            lambda: socket.create_connection(("192.0.2.1", 80)),
+            lambda: socket.socket().connect_ex(("127.0.0.1", 8188)),
+        ):
+            self.blocked(action)
+
+    def test_a_server_of_the_test_can_be_reached(self):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+        socket.create_connection(server.getsockname()).close()
+
+    def test_nothing_changes_the_files_of_this_checkout(self):
+        data = Path(bot.__file__).parent / "data"
+        self.assertEqual(guard.DATA, data.resolve())
+        there = data.exists()
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / "file"
+            other.touch()
+            for action in (
+                data.mkdir,
+                lambda: (data / "rooms.json").write_text("{}"),
+                lambda: (data / "rooms.json").unlink(),
+                lambda: other.replace(data / "rooms.json"),
+                lambda: (data / "link").symlink_to(other),
+                lambda: tempfile.NamedTemporaryFile(dir=data),
+                lambda: bot.save_profile(bot.COMFY_PROFILE, "auto"),
+            ):
+                self.blocked(action)
+        self.assertEqual(data.exists(), there)
+
+    def test_a_block_that_the_program_swallows_still_fails(self):
+        class Careless(unittest.TestCase):
+            def runTest(self):
+                try:
+                    bot.comfy_queue()
+                except BaseException:
+                    pass
+
+        result = unittest.TestResult()
+        Careless().run(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("8188", result.failures[0][1])
+        guard.found.clear()
+
+    def test_every_test_is_behind_the_guard(self):
+        """A module that runs on its own must install it too."""
+        for path in Path(__file__).parent.glob("test_*.py"):
+            text = path.read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^(from|import) tests\b", path.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

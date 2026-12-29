@@ -12,6 +12,7 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 import bot
+from tests.bot_files import bot_files
 import owner
 from telegram_setup import StartRequest, TelegramSetup
 from translations import LANGUAGES, translate
@@ -372,7 +373,7 @@ class OwnerRegistrationTest(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
-            patch.object(bot, "DIRECTORY", root),
+            bot_files(root),
             patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "startup_issues", return_value=[]),

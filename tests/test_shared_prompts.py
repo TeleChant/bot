@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import bot
+from tests.bot_files import bot_files
 from comfy_cli.workflow_to_api import process_dynamic_prompt
 from translations import translate
 
@@ -402,7 +403,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
             raise Stop
 
         with (
-            patch.object(bot, "DIRECTORY", self.root),
+            bot_files(self.root),
             patch.object(bot, "Bot", create),
             bot.ExitStack() as workers,
             self.assertRaises(Stop),

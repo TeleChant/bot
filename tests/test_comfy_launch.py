@@ -8,6 +8,7 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 import bot
+from tests.bot_files import bot_files
 import telegram_api
 from tests.fake_telegram import FakeTransport
 import comfy_launch
@@ -182,10 +183,12 @@ class LaunchTest(unittest.TestCase):
             patch.object(bot, "select_launch", return_value=plan) as select,
             patch.object(bot, "comfy", return_value={"ok": True}) as cli,
             patch.object(bot, "comfy_queue", side_effect=[False, None, None, False]),
+            patch.object(bot, "use_comfy_folders") as folders,
             patch.object(bot.time, "sleep") as sleep,
         ):
             bot.ensure_comfy()
             select.assert_not_called()
+            folders.assert_called_once_with()
             bot.ensure_comfy()
             select.assert_called_once()
             sleep.assert_called_once_with(1)
@@ -208,7 +211,7 @@ class LaunchTest(unittest.TestCase):
         process = Mock()
         process.poll.return_value = None
         with (
-            patch.object(bot, "DIRECTORY", self.root),
+            bot_files(self.root),
             patch.object(bot, "COMFY_DIRECT_PROCESS", None),
             patch.object(bot, "COMFY_PROFILE", self.profile),
             patch.object(bot, "select_launch", return_value=plan),

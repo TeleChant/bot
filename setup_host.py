@@ -24,6 +24,7 @@ from zipfile import is_zipfile
 from dotenv import set_key
 from dotenv.main import DotEnv
 
+from data_files import DataFolderError, data_folder, prepare_data
 from comfy_launch import (
     child_environment,
     comfy_folders,
@@ -762,9 +763,10 @@ def linked_files(path):
         for name in [name for name in entries if name.lower() == path.name.lower()]:
             del entries[name]
     entries.pop(path.name, None)
+    # The token is in the folder of the program, above the one with the files.
     return [
         other
-        for other in entries.values()
+        for other in (*entries.values(), path.parent.parent / ".env")
         if (other.is_symlink() or path.is_symlink()) and leads_to(other, path)
     ]
 
@@ -1274,6 +1276,7 @@ def asset_label(asset):
 def setup(args, root=ROOT, *, preview=False, progress=None):
     from upgrade import unfinished_upgrade
 
+    place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else b""
     values = read_settings(config)
@@ -1282,7 +1285,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         "The upgrade is not finished. Correct or remove the old workflow settings "
         "that TeleComfy named at its start, then restart it."
     )
-    if unfinished_upgrade(root, values, (WORKFLOW,)):
+    if unfinished_upgrade(place, values, (WORKFLOW,)):
         raise unfinished
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
@@ -1302,7 +1305,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     if config.is_symlink():
         raise SetupError("Use a regular .env file in this TeleComfy installation.")
     template = root / "examples" / "text-to-image-hires.json"
-    workflow_file = root / WORKFLOW
+    workflow_file = place / WORKFLOW
     marker = workspace.parent / f".{workspace.name}.telecomfy-install.json"
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
@@ -1562,7 +1565,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     upscaler = None
     tagger = None
     bundled = False
-    tag_workflow = root / TAGGER_WORKFLOW
+    tag_workflow = place / TAGGER_WORKFLOW
 
     def plan_upscaler():
         nonlocal upscaler
@@ -1576,7 +1579,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
 
     def plan_wd_tagger():
         nonlocal tagger, bundled
-        if unfinished_upgrade(root, values, (TAGGER_WORKFLOW,)):
+        if unfinished_upgrade(place, values, (TAGGER_WORKFLOW,)):
             raise unfinished
         tagger, bundled = plan_tagger(catalog)
         if not bundled:
@@ -1678,7 +1681,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     selected += [
         f"Skip {name}: {failure_text(error)}" for name, error in failures.items()
     ]
-    selected.append(f"Save first-image setup in {root}.")
+    selected.append(f"Save first-image setup in {place}.")
     updates = {
         "COMFYUI_DIR": (
             requested if configured and configured != "/path/to/ComfyUI" else workspace
@@ -1770,6 +1773,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         )
 
     confirm(selected, confirmed)
+    prepare_data(place)
     saved_workflow = original_workflow
 
     def save_workflow(value):
@@ -1854,9 +1858,12 @@ def main():
 
     try:
         with file_lock(HOST_LOCK, timeout=0):
-            for message in upgrade_settings(ROOT, read_settings(ROOT / ".env")):
+            files = prepare_data(data_folder(ROOT))
+            for message in upgrade_settings(ROOT, read_settings(ROOT / ".env"), files):
                 say(message)
             failures = setup(args).failures
+    except DataFolderError as error:
+        raise SystemExit(f"Setup failed: {error}") from None
     except (
         SetupError,
         OSError,

@@ -56,6 +56,7 @@ class HostSetupTest(unittest.TestCase):
             checkpoint=None,
             tagger=False,
             upscale=False,
+            files=self.project,
         )
         # Tests must not depend on the disk of the computer that runs them.
         self.free = 10**12
@@ -415,7 +416,7 @@ class HostSetupTest(unittest.TestCase):
                 patch.object(setup_host, "install_tagger"),
                 patch("builtins.print"),
             ):
-                upgrade_settings(self.project, dict(os.environ))
+                upgrade_settings(self.project, dict(os.environ), self.project)
                 return setup_host.setup(self.args, root=self.project).failures
 
         with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
