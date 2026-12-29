@@ -603,6 +603,8 @@ class UpgradeTest(unittest.TestCase):
             "COMFY_SETUP_CHECKPOINT",
             "COMFY_SETUP_MISSING_CHECKPOINT",
             "COMFY_SETUP_UPSCALER",
+            "COMFY_SETUP_WITH_UPSCALE",
+            "COMFY_SETUP_WITH_TAGGER",
             "COMFY_INPUT_DIR",
             "COMFY_OUTPUT_DIR",
         }
