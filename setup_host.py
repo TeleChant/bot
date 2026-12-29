@@ -14,6 +14,7 @@ import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from importlib.metadata import version
+from itertools import combinations
 from math import prod
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile, TemporaryDirectory, gettempdir
@@ -310,6 +311,24 @@ def options_without_space(base, options):
     return failures
 
 
+def missing_space(base, options):
+    """Return what lacks for each choice of options, or None if there is enough."""
+    result = {}
+    for count in range(len(options) + 1):
+        for names in combinations(options, count):
+            try:
+                check_space(
+                    [*base, *(size for name in names for size in options[name])]
+                )
+            except SpaceError as error:
+                result[frozenset(names)] = error.missing
+            except SetupError as error:
+                result[frozenset(names)] = str(error)
+            else:
+                result[frozenset(names)] = None
+    return result
+
+
 def folder_size(folder, *skip):
     total = 0
     for path, folders, files in os.walk(folder):
@@ -362,6 +381,10 @@ def has_models(*folders):
 
 def missing_files(files):
     return [(asset, target) for asset, target in files if missing_file(target)]
+
+
+def total_size(files):
+    return sum(asset.size for asset, _ in files)
 
 
 def file_sizes(files):
@@ -922,11 +945,26 @@ def confirm(lines, yes):
 
 
 @dataclass(frozen=True)
+class OptionPlan:
+    """What an optional part still needs, or the error that keeps it from working."""
+
+    items: tuple = ()
+    size: int = 0
+    installed: bool = False
+    error: Exception | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True)
 class SetupPlan:
     items: tuple
     updates: dict
     # Optional parts that are not installed, and why.
     failures: dict = field(default_factory=dict, compare=False)
+    # The same plan in parts. The space is what lacks for each choice of options.
+    base: tuple = ()
+    size: int = 0
+    options: dict = field(default_factory=dict, compare=False)
+    space: dict = field(default_factory=dict, compare=False)
 
 
 def failure_text(error):
@@ -1060,24 +1098,40 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             }
             present = folder_size(workspace, workspace / "models", new_models)
             engine_space = max(0, ENGINE_SPACE[backend] - present)
-            failures.update(
-                options_without_space(
-                    [(workspace, engine_space), *sizes.pop(None)], sizes
+            base_sizes = [(workspace, engine_space), *sizes.pop(None)]
+
+            def labels(name):
+                note = "" if certain[name] else ", if missing"
+                return tuple(asset_label(asset) + note for asset, _ in downloads[name])
+
+            option_plans = {
+                name: (
+                    OptionPlan(error=failures[name])
+                    if name in failures
+                    else OptionPlan(labels(name), total_size(downloads[name]))
                 )
-            )
+                for name in downloads.keys() | failures.keys()
+                if name is not None
+            }
+            failures.update(options_without_space(base_sizes, sizes))
             offered = set()
             planned_items = []
             for name, files in downloads.items():
                 if name in failures:
                     continue
-                for asset, _ in files:
-                    offered.add(asset)
-                    planned_items.append(
-                        asset_label(asset) + ("" if certain[name] else ", if missing")
-                    )
+                offered.update(asset for asset, _ in files)
+                planned_items += labels(name)
             engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
             if preview:
-                return SetupPlan((engine, *planned_items), {}, failures)
+                return SetupPlan(
+                    (engine, *planned_items),
+                    {},
+                    failures,
+                    (engine, *labels(None)),
+                    total_size(downloads[None]),
+                    option_plans,
+                    missing_space(base_sizes, sizes),
+                )
             confirm(
                 [
                     *lines,
@@ -1220,9 +1274,9 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 options[name] = to_download(plan_option())
             except (SetupError, OSError) as error:
                 failures[name] = error
-    full = options_without_space(
-        file_sizes(todo), {name: file_sizes(files) for name, files in options.items()}
-    )
+    wanted_files = dict(options)  # Also those that do not fit on the disk.
+    option_sizes = {name: file_sizes(files) for name, files in options.items()}
+    full = options_without_space(file_sizes(todo), option_sizes)
     failures.update(full)
     for name in full:
         del options[name]
@@ -1250,14 +1304,18 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
 
     changes = []
     if original_workflow is not None:
-        filled = with_models(planned_upscaler)
+        filled = with_models(None)
         new = get_widget(find_node(filled, "CheckpointLoaderSimple"), "ckpt_name")
         if new != current:
             changes.append(
                 f"{WORKFLOW} checkpoint: {file_name(current)} -> {file_name(new)}"
             )
-        if filled != with_models(None):
-            changes.append(f"{WORKFLOW} upscaler: {file_name(planned_upscaler)}")
+
+    def upscaler_changes(name):
+        if original_workflow is None or with_models(name) == with_models(None):
+            return []
+        return [f"{WORKFLOW} upscaler: {file_name(name)}"]
+
     described_upscalers = sorted(
         selected_upscalers - {UPSCALER_PLACEHOLDER}
         | ({planned_upscaler} if planned_upscaler else set())
@@ -1276,7 +1334,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             if bundled
             else f"Use the installed WDTagger: {tagger}"
         )
-    selected += [f"Change {change} (the old file is kept)" for change in changes]
+    selected += [
+        f"Change {change} (the old file is kept)"
+        for change in (*changes, *upscaler_changes(planned_upscaler))
+    ]
     selected += [
         f"Skip {name}: {failure_text(error)}" for name, error in failures.items()
     ]
@@ -1294,33 +1355,80 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             or "--listen 127.0.0.1 --preview-method auto"
         ) + " --cpu"
     if preview:
-        items = [
-            asset_label(asset)
-            for files in (todo, *options.values())
-            for asset, _ in files
-        ]
-        if "WDTagger" in options:
+        base = [asset_label(asset) for asset, _ in todo]
+        if marker.is_file():
+            base.append("TeleComfy installation configuration")
+        if not workflow_file.exists():
+            base.append("TeleComfy default workflow")
+        base += changes
+
+        def tagger_items():
+            files = wanted_files["WDTagger"]
+            items = [asset_label(asset) for asset, _ in files]
             if bundled:
                 if not tagger.is_file() or not has_tagger_packages(
                     python, cwd, process_env
                 ):
                     items.append("WDTagger node / dependencies (sizes vary)")
-                elif not options["WDTagger"]:
+                elif not files:
                     reference = root / "custom_nodes" / NODE_NAME / "__init__.py"
-                    try:
-                        verify_tagger_installation(
-                            tagger, reference, python, cwd, process_env, flags
-                        )
-                    except (SetupError, OSError, subprocess.SubprocessError) as error:
-                        failures["WDTagger"] = error
-            if "WDTagger" not in failures and not tag_workflow.exists():
+                    verify_tagger_installation(
+                        tagger, reference, python, cwd, process_env, flags
+                    )
+            if not tag_workflow.exists():
                 items.append("WDTagger workflow")
-        if marker.is_file():
-            items.append("TeleComfy installation configuration")
-        if not workflow_file.exists():
-            items.append("TeleComfy default workflow")
-        items += changes
-        return SetupPlan(tuple(items), updates, failures)
+            return items
+
+        def upscaler_items():
+            files = wanted_files["Upscaler"]
+            return [
+                *(asset_label(asset) for asset, _ in files),
+                *upscaler_changes(upscaler),
+            ]
+
+        option_plans = {}
+        for name, wanted, describe in (
+            ("Upscaler", args.upscale, upscaler_items),
+            ("WDTagger", args.tagger, tagger_items),
+        ):
+            if not wanted:
+                continue
+            if name in wanted_files:
+                try:
+                    items = tuple(describe())
+                except (SetupError, OSError, subprocess.SubprocessError) as error:
+                    failures[name] = error
+                    del wanted_files[name]
+                else:
+                    option_plans[name] = OptionPlan(
+                        items,
+                        total_size(wanted_files[name]),
+                        installed=name == "WDTagger" and not items,
+                    )
+                    continue
+            # Without a plan or an error, the workflow already has its upscaler.
+            error = failures.get(name)
+            option_plans[name] = OptionPlan(installed=error is None, error=error)
+        return SetupPlan(
+            (
+                *base,
+                *(
+                    item
+                    for name, option in option_plans.items()
+                    if name not in failures
+                    for item in option.items
+                ),
+            ),
+            updates,
+            failures,
+            tuple(base),
+            total_size(todo),
+            option_plans,
+            missing_space(
+                file_sizes(todo),
+                {name: option_sizes[name] for name in wanted_files},
+            ),
+        )
 
     confirm(selected, confirmed)
     saved_workflow = original_workflow

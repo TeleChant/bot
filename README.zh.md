@@ -34,9 +34,9 @@ uv run --locked --no-dev bot.py
 
 重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 
-在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，由獲授權的管理員在 Telegram 核對套件與下載大小後在 General 確認。安裝在背景執行，Bot 在 General 更新同一則進度，啟用後刪除。有選配沒裝好時會保留這則訊息，並列出缺少的項目。失敗時可再送出 `/start`，已下載完成的項目不會重新下載。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
+在群組啟用話題，並授予 Bot 管理話題權限。在 General 送出 `/start@YourBotUsername`。環境已就緒時直接啟用群組。缺少元件時，Bot 主人在 General 的選裝畫面核對要安裝的套件、模型與需要的空間，勾選**高清放大**或**圖片轉標籤**後按「在主機安裝」。不勾選也能只安裝基礎生圖。安裝在背景執行，Bot 會更新進度，完成後列出結果，沒裝好的項目可以按「重試」。失敗時可再送出 `/start`，已下載完成的項目不會重新下載。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 
-內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。若要選配放大或 WDTagger，請在啟動 Bot 前於主機分別設定 `COMFY_SETUP_WITH_UPSCALE=1` 或 `COMFY_SETUP_WITH_TAGGER=1`。下載前會先檢查磁碟空間，不足時會列出還缺多少。選配沒有裝好時，仍可正常生圖，補裝方式是在主機執行 `setup_host.py --upscale` 或 `--tagger`。TeleComfy 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `setup_host.py`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `setup_host.py --upscale` 或 `--tagger` 補裝。TeleComfy 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `setup_host.py`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
 
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
@@ -100,15 +100,15 @@ Bot 只依括號裡的編號找資料夾。前面的名稱可以自行修改，�
 
 ### 圖片轉文字
 
-新裝時，在啟動 TeleComfy 前於主機設定 `COMFY_SETUP_WITH_TAGGER=1`，再到論壇群組送出 `/start`，依畫面確認選配的圖轉標籤安裝。
+Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標籤**後安裝。新裝與補裝的做法相同。安裝時如果 ComfyUI 正在執行，請等生圖工作做完，在 General 的狀態訊息按「停止」，再按「啟動」，ComfyUI 才會載入新的節點。
 
-既有部署要補裝時，在 TeleComfy 專案目錄執行：
+也可以在 TeleComfy 專案目錄執行：
 
 ```sh
 uv run --locked --no-dev setup_host.py --tagger
 ```
 
-安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。安裝後重啟 TeleComfy 載入新設定。若 ComfyUI 原本在運行，也要重啟它以註冊安裝的節點。已啟用且主機已就緒的群組重新執行 `/start` 不會補裝。設定就緒後，可輸入 `/settings` 建立 `wd tagger` 話題。
+安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。若 ComfyUI 原本在運行，也要重啟它以註冊安裝的節點。安裝後輸入 `/settings` 建立 `wd tagger` 話題。
 
 若要使用自備的工作流，請用它取代 `tagger.local.json`，再重啟 TeleComfy。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
 

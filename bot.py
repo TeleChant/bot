@@ -1184,18 +1184,32 @@ def describe(data, threshold, progress):
             path.unlink(missing_ok=True)
 
 
+def tagger_loaded():
+    """Return whether the running ComfyUI has the WDTagger, or None if it cannot tell."""
+    try:
+        info = request_json(
+            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/WDTagger", timeout=5
+        )
+    except (HTTPException, OSError, ValueError):
+        return None
+    return "WDTagger" in info if isinstance(info, dict) else None
+
+
 def tag_image(name, threshold, progress):
-    result = run_workflow(
-        {
-            "1": {"class_type": "LoadImage", "inputs": {"image": name}},
-            "2": {
-                "class_type": "WDTagger",
-                "inputs": {"image": ["1", 0], "threshold": threshold},
-            },
-            "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
+    workflow = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": name}},
+        "2": {
+            "class_type": "WDTagger",
+            "inputs": {"image": ["1", 0], "threshold": threshold},
         },
-        progress,
-    )
+        "3": {"class_type": "PreviewAny", "inputs": {"source": ["2", 0]}},
+    }
+    try:
+        result = run_workflow(workflow, progress)
+    except (RuntimeError, ValueError):
+        if tagger_loaded() is False:  # It was installed while ComfyUI was running.
+            raise ComfyError("tagger_not_loaded") from None
+        raise
     prompt_id = result["prompt_id"]
     history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
     try:
@@ -3257,6 +3271,10 @@ class Bot:
         queue_commands(self.command_updates, self.language, self.chat_id)
 
     def is_admin(self, user_id):
+        return self.admin_status(user_id) is True
+
+    def admin_status(self, user_id):
+        """Return whether a member is an administrator, or None if Telegram fails."""
         if user_id is None:
             return False
         try:
@@ -3272,7 +3290,7 @@ class Bot:
                 "Could not check Telegram administrator status (%s)",
                 type(error).__name__,
             )
-            return False
+            return None
 
     def is_message_admin(self, message):
         return message.get("sender_chat", {}).get(
@@ -5992,6 +6010,8 @@ def handle_update(
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
+        if command == "/start" and host_setup is not None:
+            host_setup.offer_options(group, message, reply_target(message))
         return True
     elif "callback_query" in update:
         query = update["callback_query"]
@@ -6121,6 +6141,8 @@ def poll_bot(api, idle, workers):
         DIRECTORY,
         idle,
         registration.is_owner,
+        has_owner=lambda: registration.owner is not None,
+        tagger_waits=lambda: tagger_loaded() is False,
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(
@@ -6206,6 +6228,7 @@ def poll_bot(api, idle, workers):
                             if host_setup.job
                             or host_setup.progress
                             or host_setup.activations
+                            or host_setup.waiting
                             else 25
                         ),
                         poll_timeout,

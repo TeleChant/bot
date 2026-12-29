@@ -22,14 +22,24 @@ from setup_host import (
     AssetVerificationError,
     EnvironmentsError,
     MissingUpscalerError,
+    OptionPlan,
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
     SpaceError,
 )
 
+INSTALLED = OptionPlan(installed=True)
+UPSCALER = OptionPlan(("RealESRGAN (66,857,836 bytes)",), 66857836)
+TAGGER = OptionPlan(("wd-eva02 (1,260,796,004 bytes)", "WDTagger node"), 1261104472)
 
-class TelegramSetupTest(unittest.TestCase):
+
+def plan(base=(), size=0, upscaler=UPSCALER, tagger=TAGGER, space=()):
+    options = {"Upscaler": upscaler, "WDTagger": tagger}
+    return SetupPlan(base, {}, base=base, size=size, options=options, space=dict(space))
+
+
+class SetupCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -53,11 +63,12 @@ class TelegramSetupTest(unittest.TestCase):
         )
         self.addCleanup(self.route.executor.shutdown)
         self.addCleanup(self.pending.set)
-        self.plan = SetupPlan(("SDXL (6,938,078,334 bytes)",), {})
+        self.plan = plan(base=("SDXL (6,938,078,334 bytes)",), size=6938078334)
         self.install_calls = []
         self.failure = None
         self.options = {}
         self.ready = False
+        self.ready_plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
 
         for patcher in (
             patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "8"}),
@@ -95,10 +106,10 @@ class TelegramSetupTest(unittest.TestCase):
             )
         return {"result": {"message_id": 1000 + len(self.calls)}}
 
-    def setup_host(self, root, plan=None, authorize=None, progress=None):
+    def setup_host(self, root, plan=None, choice=0, authorize=None, progress=None):
         if plan is None:
-            return SetupPlan((), {}, self.options) if self.ready else self.plan
-        self.install_calls.append(plan)
+            return self.ready_plan if self.ready else self.plan
+        self.install_calls.append((plan, choice))
         progress("setup_progress", item="SDXL")
         self.install_begun.set()
         if not self.pending.wait(3):
@@ -155,13 +166,13 @@ class TelegramSetupTest(unittest.TestCase):
         token = next(iter(self.route.offers))
         return "host-setup:" + token
 
-    def confirm(self, data, chat=-101, user=7, panel=None, **extra):
+    def confirm(self, data, chat=-101, user=7, panel=None, action="i0", **extra):
         self.dispatch(
             {
                 "callback_query": {
                     "id": "click",
                     "from": {"id": user},
-                    "data": data,
+                    "data": f"{data}:{action}",
                     "message": {
                         "chat": {"id": chat, "is_forum": True, "type": "supergroup"},
                         "date": 1,
@@ -175,6 +186,26 @@ class TelegramSetupTest(unittest.TestCase):
     def methods(self, method):
         return [fields for name, fields in self.calls if name == method]
 
+    @staticmethod
+    def buttons(shown):
+        return [
+            button for row in shown["reply_markup"]["inline_keyboard"] for button in row
+        ]
+
+    def data(self, shown):
+        return self.buttons(shown)[0]["callback_data"].rsplit(":", 1)[0]
+
+    def chosen(self, shown):
+        """Return the choice that a message shows, or None if it cannot be installed."""
+        found = [
+            int(button["callback_data"][-1])
+            for button in self.buttons(shown)
+            if button["callback_data"].split(":")[2].startswith("i")
+        ]
+        return found[0] if found else None
+
+
+class TelegramSetupTest(SetupCase):
     def test_non_general_install_edits_one_panel_and_only_deletes_that_panel(self):
         data = self.offer(thread=83)
         panel = self.route.panels[-101]
@@ -300,28 +331,44 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertFalse(self.route.offers)
         self.assertFalse(self.install_calls)
 
-    def test_a_failed_option_still_enables_the_group_and_is_named(self):
+    def test_a_failed_option_still_enables_the_group_and_can_be_retried(self):
         self.options = {
             "Upscaler": SpaceError("/secret", 3 * 2**30),
             "WDTagger": OSError("/secret"),
         }
         self.pending.set()
-        self.confirm(self.offer())
+        self.confirm(self.offer(), action="i3")
+        panel = self.route.panels[-101]
         self.tick_after_job()
-        self.start(chat=-102)  # The host is ready now, and only options lack.
+        self.assertTrue(self.groups[-101].initialized)
+        # The activation removes its own message. The result has another one.
+        self.assertEqual(
+            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
+        )
+        result = self.methods("sendMessage")[-1]
+        self.assertNotIn("/secret", str(self.calls))
+        self.assertIn(
+            "❌ Hires upscaling\nThe host needs at least 3.0 GiB", result["text"]
+        )
+        self.assertIn("❌ Image to tags\nHost setup could not finish", result["text"])
+        [[retry]] = result["reply_markup"]["inline_keyboard"]
+        self.ready_plan = plan()
+        data, action = retry["callback_data"].rsplit(":", 1)
+        self.confirm(data, panel=self.route.panels[-101, "options"], action=action)
         self.tick_after_job()
-        for chat in (-101, -102):
-            self.assertTrue(self.groups[chat].initialized)
-            [*_, text] = [
-                fields["text"]
-                for fields in self.methods("editMessageText")
-                if fields["chat_id"] == chat
-            ]
-            self.assertIn("ready to use", text)
-            self.assertIn("Upscaler (needs 3.0 GiB more disk space)\nWDTagger\n", text)
-            self.assertNotIn("/secret", text)
-        self.assertFalse(self.methods("deleteMessage"))
+        # What failed is chosen again, and nothing is installed without a press.
+        shown = self.methods("editMessageText")[-1]
         self.assertEqual(len(self.install_calls), 1)
+        self.assertEqual(self.chosen(shown), 3)
+        self.options = {}
+        self.confirm(
+            self.data(shown), panel=self.route.panels[-101, "options"], action="i3"
+        )
+        self.tick_after_job()
+        shown = self.methods("editMessageText")[-1]
+        self.assertIn("✅ Hires upscaling", shown["text"])
+        self.assertIn("✅ Image to tags", shown["text"])
+        self.assertFalse(shown["reply_markup"]["inline_keyboard"])
 
     def test_only_someone_who_may_install_learns_about_the_host(self):
         from urllib.error import URLError
@@ -345,36 +392,43 @@ class TelegramSetupTest(unittest.TestCase):
             ((7, {}, True), (8, {}, False), (9, {}, False), (10, {}, False))
             + ((7, anonymous, False),),
         ):
-            # While checking the host, and when only an option is missing.
-            for optional in (False, True):
+            # Before a group is active, and after that, when nobody asked for a check.
+            for active in (False, True):
                 self.calls.clear()
-                self.groups.clear()
                 self.route.panels.clear()
                 bot.group_rooms_file(-101).unlink(missing_ok=True)
+                self.groups.clear()
+                if active:
+                    group = self.groups[-101] = self.create_group(-101)
+                    group.initialized = True
 
                 def check(*args, **kwargs):
-                    if optional:
-                        return SetupPlan((), {}, {"Upscaler": error})
                     raise error
 
                 with (
-                    self.subTest(detail=detail, user=user, optional=optional, **extra),
+                    self.subTest(detail=detail, user=user, active=active, **extra),
                     patch.object(telegram_setup, "host_setup", check),
-                    self.assertLogs(level="WARNING"),
+                    patch.object(bot, "comfy_configured", return_value=True),
                 ):
                     self.start(user=user, **extra)
-                    self.route.job[2].exception(timeout=3)
-                    self.route.tick()
+                    owner = user in (7, 9) and not extra
+                    self.assertEqual(self.route.job is None, active and not owner)
+                    if self.route.job is not None:
+                        self.route.job[2].exception(timeout=3)
+                        with self.assertLogs(level="WARNING"):
+                            self.route.tick()
                     texts = [
-                        fields["text"] for fields in self.methods("editMessageText")
+                        fields["text"]
+                        for method, fields in self.calls
+                        if method in ("sendMessage", "editMessageText")
                     ]
                     self.assertNotIn("/secret", str(self.calls))
-                    self.assertEqual(-101 in self.groups, optional)
-                    if optional:
-                        self.assertEqual(len(texts), allowed)
-                        self.assertEqual(
-                            "3.0 GiB" in str(texts), allowed and detail == "3.0 GiB"
-                        )
+                    if active:
+                        # The usual reply, and only a problem that stops images.
+                        self.assertIn("already set up", texts[0])
+                        shown = allowed and detail == "gone.pth"
+                        self.assertEqual(len(texts), 1 + shown)
+                        self.assertEqual(detail in texts[-1], shown)
                     elif allowed:
                         self.assertIn(detail, texts[-1])
                     else:
@@ -602,7 +656,7 @@ class HostSetupLockTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             installed = SetupPlan((), {})
-            offered = SetupPlan(("SDXL",), {})
+            offered = plan(base=("SDXL",))
             with (
                 patch.object(telegram_setup, "HOST_LOCK", root / "lock"),
                 patch.object(telegram_setup, "setup", return_value=installed) as setup,
@@ -620,9 +674,19 @@ class HostSetupLockTest(unittest.TestCase):
                 setup.assert_not_called()
 
                 with self.assertRaises(telegram_setup.SetupError):
-                    telegram_setup.host_setup(root, offered, lambda: True)
+                    telegram_setup.host_setup(root, offered, 0, lambda: True)
                 self.assertEqual(setup.call_count, 1)
                 self.assertTrue(setup.call_args.kwargs["preview"])
+                # A change of an option matters only if it was chosen.
+                offered = plan()
+                setup.return_value = plan(tagger=INSTALLED)
+                for choice in (2, 3):
+                    with self.assertRaisesRegex(SetupError, "changed"):
+                        telegram_setup.host_setup(root, offered, choice, lambda: True)
+                self.assertTrue(setup.call_args.kwargs["preview"])
+                for choice in (0, 1):
+                    telegram_setup.host_setup(root, offered, choice, lambda: True)
+                    self.assertNotIn("preview", setup.call_args.kwargs)
 
 
 class TelegramPollingRecoveryTest(unittest.TestCase):

@@ -6,7 +6,7 @@ import time
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from http.client import HTTPException
 from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
@@ -25,8 +25,27 @@ from setup_host import (
     file_lock,
     setup,
 )
-from telegram_api import telegram_error
+from telegram_api import button, telegram_error
 from topic_sessions import positive_id
+from translations import translate, user_language
+
+# The bits of a choice in the buttons, with the keys of the texts.
+OPTIONS = ((1, "Upscaler", "upscaler"), (2, "WDTagger", "tagger"))
+OFFER_SECONDS = 300
+RETRY_SECONDS = 24 * 60 * 60
+
+
+def chosen_names(choice):
+    return [name for bit, name, _ in OPTIONS if choice & bit]
+
+
+def clip(text, limit=200):
+    """Keep a message within Telegram's limit, whatever a model is called."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def size_text(size):
+    return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
 
 
 @dataclass
@@ -35,14 +54,23 @@ class StartRequest:
     message: dict
     reply: dict
     owner: int | None
-    failures: dict = field(default_factory=dict)  # Optional parts, and why.
+    # The options have a message of their own, which activating a group leaves alone.
+    optional: bool = False
+    quiet: bool = False  # Nobody asked, so only what can be installed is shown.
+    choice: int = 0
+    after: object = None  # What to show once the group is active.
+
+    @property
+    def panel(self):
+        chat_id = self.group.chat_id
+        return (chat_id, "options") if self.optional else chat_id
 
 
 @dataclass
 class InstallOffer:
     start: StartRequest
     deadline: float
-    plan: SetupPlan
+    plan: SetupPlan | None  # Without a plan, the offer is to check the host again.
 
 
 class SetupDenied(RuntimeError):
@@ -56,16 +84,19 @@ class HostSetupBusy(TimeoutError):
 @dataclass
 class ProgressUpdate:
     group: object
+    panel: object
     fields: dict | None
     due: float = 0
     attempts: int = 0
 
 
-def host_setup(root, plan=None, authorize=None, progress=None):
+def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
+    """Check what the host can get, or install the chosen parts of a plan."""
     from bot import COMFY_CLI
 
     if not COMFY_CLI:
         raise SetupCliUnavailable
+    names = chosen_names(choice)
     workspace = os.environ.get("COMFYUI_DIR")
     args = Namespace(
         workspace=(
@@ -75,8 +106,8 @@ def host_setup(root, plan=None, authorize=None, progress=None):
         ),
         backend=None,
         checkpoint=None,
-        upscale=os.environ.get("COMFY_SETUP_WITH_UPSCALE") == "1",
-        tagger=os.environ.get("COMFY_SETUP_WITH_TAGGER") == "1",
+        upscale=plan is None or "Upscaler" in names,
+        tagger=plan is None or "WDTagger" in names,
         yes=True,
     )
     with ExitStack() as locks:
@@ -87,15 +118,52 @@ def host_setup(root, plan=None, authorize=None, progress=None):
         current = setup(args, root, preview=True)
         if plan is None:
             return current
-        if current != plan:
+        if current.base != plan.base or any(
+            current.options.get(name) != plan.options.get(name) for name in names
+        ):
             raise SetupError("Host setup changed after confirmation.")
         if not authorize():
             raise SetupDenied
         return setup(args, root, progress=progress)
 
 
+def failure_reason(error):
+    """Return the text for an error, without details that only the host may know."""
+    if isinstance(error, SetupDenied):
+        return "setup_denied", {}
+    if isinstance(error, SetupCliUnavailable):
+        return "setup_needs_cli", {}
+    if isinstance(error, HostSetupBusy):
+        return "setup_failed_busy", {}
+    if isinstance(error, MissingUpscalerError):
+        return "setup_failed_upscaler", {"models": error.models}
+    if isinstance(error, EnvironmentsError):
+        return "setup_failed_python", {
+            "environments": error.names,
+            "needed": error.needed,
+        }
+    if isinstance(error, SpaceError):
+        return "setup_failed_space", {"missing": error.missing}
+    if isinstance(error, AssetVerificationError):
+        return "setup_failed_asset", {}
+    if isinstance(error, (URLError, HTTPException, ConnectionError, TimeoutError)):
+        return "setup_failed_download", {}
+    return "setup_failed", {}
+
+
 class TelegramSetup:
-    def __init__(self, api, request, activate, apply_config, root, idle, is_owner):
+    def __init__(
+        self,
+        api,
+        request,
+        activate,
+        apply_config,
+        root,
+        idle,
+        is_owner,
+        has_owner=lambda: True,
+        tagger_waits=lambda: False,
+    ):
         self.api = api
         self.request = request
         self.activate = activate
@@ -103,6 +171,8 @@ class TelegramSetup:
         self.root = root
         self.idle = idle
         self.is_owner = is_owner
+        self.has_owner = has_owner
+        self.tagger_waits = tagger_waits
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="host-setup")
         self.offers = {}
         self.panels = {}
@@ -110,7 +180,10 @@ class TelegramSetup:
         self.cooldown = {}
         self.events = SimpleQueue()
         self.activations = {}
-        self.job = None
+        self.waiting = {}
+        self.job = None  # The request, whether it installs, and its future.
+
+    # The messages
 
     def restore_completed_progress(self, group):
         if (
@@ -119,34 +192,39 @@ class TelegramSetup:
             and group.start_progress_id
         ):
             self.panels[group.chat_id] = group.start_progress_id
-            self.show(group)
+            self.show(StartRequest(group, {}, {}, None))
 
-    def show(self, group, key=None, *, keyboard=None, **values):
-        chat_id = group.chat_id
+    def show(self, start, key=None, *, text=None, keyboard=(), **values):
+        """Write the message of a request, or delete it without a text."""
+        if key is not None:
+            text = start.group.tr(key, **values)
         fields = (
             None
-            if key is None
-            else {
-                "text": group.tr(key, **values),
-                "reply_markup": {"inline_keyboard": [keyboard] if keyboard else []},
-            }
+            if text is None
+            else {"text": text, "reply_markup": {"inline_keyboard": list(keyboard)}}
         )
-        queued = self.progress.get(chat_id)
-        due = max(queued.due if queued else 0, self.cooldown.get(chat_id, 0))
-        self.progress[chat_id] = ProgressUpdate(group, fields, due)
-        self.pump_progress(chat_id)
+        queued = self.progress.get(start.panel)
+        due = max(
+            queued.due if queued else 0, self.cooldown.get(start.group.chat_id, 0)
+        )
+        self.progress[start.panel] = ProgressUpdate(
+            start.group, start.panel, fields, due
+        )
+        self.pump_progress(start.panel)
 
-    def pump_progress(self, chat_id):
-        update = self.progress[chat_id]
+    def pump_progress(self, key):
+        update = self.progress[key]
         if time.monotonic() < update.due:
             return
-        panel = self.panels.get(chat_id)
+        chat_id = update.group.chat_id
+        remembered = key == chat_id  # The group remembers this one for a restart.
+        panel = self.panels.get(key)
         payload = {"chat_id": chat_id}
         if panel is not None:
             payload["message_id"] = panel
         if update.fields is None:
             if panel is None:
-                del self.progress[chat_id]
+                del self.progress[key]
                 return
             method = "deleteMessage"
         else:
@@ -164,7 +242,7 @@ class TelegramSetup:
                 if update.attempts <= 3:
                     return
             if error.code == 400 and "message to edit not found" in reason:
-                self.panels.pop(chat_id, None)
+                self.panels.pop(key, None)
                 update.due = time.monotonic() + 1
                 return
             if (
@@ -172,8 +250,8 @@ class TelegramSetup:
                 and error.code == 400
                 and "not found" in reason
             ):
-                self.panels.pop(chat_id, None)
-                if update.group.start_progress_id == panel:
+                self.panels.pop(key, None)
+                if remembered and update.group.start_progress_id == panel:
                     update.group.save_start_progress(None)
             if "message is not modified" not in reason:
                 logging.warning(
@@ -186,144 +264,341 @@ class TelegramSetup:
         else:
             if method == "sendMessage":
                 sent_id = response["result"]["message_id"]
-                self.panels[chat_id] = sent_id
-                if update.group.start_progress_id is not None:
+                self.panels[key] = sent_id
+                if remembered and update.group.start_progress_id is not None:
                     update.group.save_start_progress(sent_id)
             elif method == "deleteMessage":
-                self.panels.pop(chat_id, None)
-                if update.group.start_progress_id == panel:
+                self.panels.pop(key, None)
+                if remembered and update.group.start_progress_id == panel:
                     update.group.save_start_progress(None)
-        del self.progress[chat_id]
+        del self.progress[key]
+
+    def drop_panel(self, start):
+        """Remove an old message, so that the next one appears at the end."""
+        self.progress.pop(start.panel, None)
+        panel = self.panels.pop(start.panel, None)
+        if panel is None:
+            return
+        try:
+            self.request(
+                self.api,
+                "deleteMessage",
+                {"chat_id": start.group.chat_id, "message_id": panel},
+                timeout=5,
+            )
+        except (OSError, HTTPException, ValueError) as error:
+            logging.warning(
+                "Could not delete the old host setup message (%s)",
+                type(error).__name__,
+            )
+
+    # Permission
+
+    def owns(self, start):
+        return start.owner is not None and self.is_owner(start.owner)
 
     def allowed(self, start):
-        return (
-            start.owner is not None
-            and self.is_owner(start.owner)
-            and start.group.is_admin(start.owner)
-        )
+        return self.owns(start) and start.group.is_admin(start.owner)
 
-    def show_failure(self, start, installed, reason, **values):
+    def show_denied(self, start):
+        self.show(start, "setup_denied" if self.has_owner() else "setup_needs_owner")
+
+    def show_failure(self, start, installed, key, *, keyboard=(), **values):
         """Tell what went wrong. Only someone who may install learns about the host."""
         # A lost connection also ends the check for administrators. An installation
         # already passed that check, so the owner still learns why it stopped.
-        if not self.allowed(start) and not (
-            installed and start.owner is not None and self.is_owner(start.owner)
-        ):
-            reason, values = "setup_denied", {}
-        self.show(start.group, reason, **values)
+        if (installed and self.owns(start)) or self.allowed(start):
+            self.show(start, key, keyboard=keyboard, **values)
+        else:
+            self.show_denied(start)
 
-    def begin(self, group, message, reply, *, resume=False):
+    # Requests
+
+    @staticmethod
+    def request_of(group, message, reply, **options):
         sender = message.get("from") or {}
         owner = sender.get("id")
-        start = StartRequest(
-            group,
-            message,
-            reply,
-            (
-                owner
-                if (
-                    positive_id(owner)
-                    and not sender.get("is_bot")
-                    and not message.get("sender_chat")
-                )
-                else None
-            ),
+        known = (
+            positive_id(owner)
+            and not sender.get("is_bot")
+            and not message.get("sender_chat")
         )
-        if group.chat_id in self.activations:
+        return StartRequest(group, message, reply, owner if known else None, **options)
+
+    def begin(self, group, message, reply, *, resume=False):
+        start = self.request_of(group, message, reply)
+        chat_id = group.chat_id
+        if chat_id in self.activations:
             return
         if resume:
             if group.start_progress_id:
-                self.panels[group.chat_id] = group.start_progress_id
-            due = self.cooldown.get(group.chat_id, 0)
+                self.panels[chat_id] = group.start_progress_id
+            due = self.cooldown.get(chat_id, 0)
             if time.monotonic() < due:
-                self.activations[group.chat_id] = (start, due, 0)
+                self.activations[chat_id] = (start, due, 0)
             else:
                 self.finish_activation(start, retry=True)
             return
         if self.job is not None:
-            if self.job[0].group.chat_id != group.chat_id:
+            running, installs, _ = self.job
+            if running.panel == start.panel:
+                return
+            if installs:
                 self.request(
                     self.api,
                     "sendMessage",
                     {**start.reply, "text": group.tr("setup_busy")},
                     timeout=5,
                 )
+                return
+            # A check ends soon, so this group is next.
+            if chat_id not in self.waiting:
+                self.show(start, "setup_checking")
+            elif not self.owns(start):
+                return
+            self.waiting[chat_id] = start
             return
         if any(
-            offer.start.group.chat_id == group.chat_id
+            offer.start.panel == start.panel
             and time.monotonic() < offer.deadline
             and offer.start.owner != start.owner
             for offer in self.offers.values()
         ) and not self.allowed(start):
             return
+        self.check(start)
+
+    def check(self, start):
         self.discard_offer(start)
-        self.show(start.group, "setup_checking")
+        if not start.quiet:
+            self.show(start, "setup_checking")
         self.job = (start, False, self.executor.submit(host_setup, self.root))
 
-    def confirm(self, query):
-        token = query["data"].removeprefix("host-setup:")
-        offer = self.offers.get(token)
-        message = query.get("message") or {}
-        chat = message.get("chat") or {}
-        user = query.get("from") or {}
-        text = "This installation confirmation has expired. Send /start again."
-        started = None
-        active = (
-            offer is not None
-            and self.job is not None
-            and self.job[:2] == (offer.start, True)
-        )
-        if offer and (active or time.monotonic() < offer.deadline):
-            start = offer.start
-            text = start.group.tr("setup_denied")
-            if (
-                message.get("date", 0)
-                and chat.get("is_forum")
-                and chat.get("id") == start.group.chat_id
-                and message.get("message_thread_id") in (None, 1)
-                and positive_id(message.get("message_id"))
-                and message["message_id"] == self.panels.get(start.group.chat_id)
-                and user.get("id") == start.owner
-                and not user.get("is_bot")
-                and self.allowed(start)
-            ):
-                if self.job is not None:
-                    text = start.group.tr(
-                        "setup_installing"
-                        if self.job[:2] == (start, True)
-                        else "setup_busy"
-                    )
-                else:
-                    self.job = (
-                        start,
-                        True,
-                        self.executor.submit(
-                            host_setup,
-                            self.root,
-                            offer.plan,
-                            lambda: self.allowed(start),
-                            lambda key, **values: self.events.put((start, key, values)),
-                        ),
-                    )
-                    started = start
-                    text = start.group.tr("setup_installing")
-        try:
-            self.request(
-                self.api,
-                "answerCallbackQuery",
-                {"callback_query_id": query["id"], "text": text},
-                timeout=5,
-            )
-        finally:
-            if started is not None:
-                self.show(started.group, "setup_installing")
+    def offer_options(self, group, message, reply):
+        """Look for missing options after an active group already got its reply."""
+        start = self.request_of(group, message, reply, optional=True, quiet=True)
+        if self.owns(start) and self.job is None and not self.waiting:
+            self.check(start)
 
     def discard_offer(self, start):
         self.offers = {
             token: offer
             for token, offer in self.offers.items()
-            if offer.start.group.chat_id != start.group.chat_id
+            if offer.start.panel != start.panel
         }
+
+    # The choice
+
+    def offer(self, start, plan, seconds=OFFER_SECONDS):
+        self.discard_offer(start)
+        token = uuid4().hex
+        self.offers[token] = InstallOffer(start, time.monotonic() + seconds, plan)
+        return token
+
+    def show_choice(self, token, choice):
+        """Every button says which choice it stands for, so an old message stays true."""
+        offer = self.offers[token]
+        plan, tr = offer.plan, offer.start.group.tr
+        lines = [tr("setup_select")]
+        if plan.base:
+            lines += ["", tr("setup_select_base")]
+            lines += [f"• {clip(item)}" for item in plan.base]
+        size, keyboard = plan.size, []
+        for bit, name, key in OPTIONS:
+            option = plan.options.get(name)
+            if option is None:
+                continue
+            lines += ["", f"{tr(f'setup_{key}')}: {tr(f'setup_{key}_use')}"]
+            if option.installed:
+                lines.append(tr("setup_state_installed"))
+            elif option.error is not None:
+                lines.append(tr("setup_state_blocked"))
+            else:
+                lines.append(
+                    tr("setup_state_size", size=size_text(option.size))
+                    if option.size
+                    else tr("setup_state_ready")
+                )
+                lines += [f"• {clip(item)}" for item in option.items]
+                if choice & bit:
+                    size += option.size
+                keyboard.append(
+                    [
+                        button(
+                            tr(f"setup_{key}"),
+                            f"host-setup:{token}:s{choice ^ bit}",
+                            bool(choice & bit),
+                        )
+                    ]
+                )
+        lines += ["", tr("setup_select_total", size=size_text(size))]
+        last = []
+        if missing := plan.space.get(frozenset(chosen_names(choice))):
+            lines.append(tr("setup_select_space", missing=clip(missing)))
+        elif plan.base or choice:
+            last.append(button(tr("setup_confirm"), f"host-setup:{token}:i{choice}"))
+        last.append(button(tr("setup_cancel"), f"host-setup:{token}:x"))
+        self.show(offer.start, text="\n".join(lines), keyboard=[*keyboard, last])
+
+    @staticmethod
+    def available(plan, choice):
+        """Return whether every chosen option is still missing and can be installed."""
+        return all(
+            (option := plan.options.get(name)) is not None
+            and not option.installed
+            and option.error is None
+            for name in chosen_names(choice)
+        )
+
+    def confirm(self, query):
+        _, token, action = (*query["data"].split(":"), "", "")[:3]
+        offer = self.offers.get(token)
+        started = None
+        text = translate(
+            user_language((query.get("from") or {}).get("language_code")),
+            "setup_expired",
+        )
+        if offer is not None:
+            text, started = self.press(query, token, offer, action)
+        try:
+            self.request(
+                self.api,
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": query["id"],
+                    **({"text": clip(text)} if text else {}),
+                },
+                timeout=5,
+            )
+        finally:
+            if started is not None:
+                started()
+
+    def press(self, query, token, offer, action):
+        """Return the answer to a button, and what to show after it."""
+        start, tr = offer.start, offer.start.group.tr
+        message = query.get("message") or {}
+        chat = message.get("chat") or {}
+        user = query.get("from") or {}
+        if (
+            not message.get("date")
+            or not chat.get("is_forum")
+            or chat.get("id") != start.group.chat_id
+            or message.get("message_thread_id") not in (None, 1)
+            or not positive_id(message.get("message_id"))
+            or message["message_id"] != self.panels.get(start.panel)
+            or user.get("id") != start.owner
+            or user.get("is_bot")
+            or not self.owns(start)
+        ):
+            return tr("setup_denied"), None
+        if self.job is not None and self.job[0] is start and self.job[1]:
+            return tr("setup_installing"), None
+        if time.monotonic() >= offer.deadline:
+            return tr("setup_expired"), None
+        kind, choice = action[:1], action[1:]
+        choice = int(choice) if choice in ("0", "1", "2", "3") else 0
+        if kind == "x":
+            self.discard_offer(start)
+            return None, lambda: self.show(start)
+        if kind == "s" and offer.plan is not None:
+            offer.deadline = time.monotonic() + OFFER_SECONDS
+            return None, lambda: self.show_choice(token, choice)
+        if kind not in ("i", "r") or (kind == "i") != (offer.plan is not None):
+            return tr("setup_expired"), None
+        status = start.group.admin_status(start.owner)
+        if status is None:
+            return tr("setup_try_again"), None
+        if not status:
+            return tr("setup_denied"), None
+        if self.job is not None:
+            return tr("setup_busy"), None
+        if kind == "r":
+            return None, lambda: self.check(start)
+        if (
+            not (offer.plan.base or choice)
+            or not self.available(offer.plan, choice)
+            or offer.plan.space.get(frozenset(chosen_names(choice)))
+        ):
+            return tr("setup_expired"), None  # No message has such a button.
+        start.choice = choice
+        self.job = (
+            start,
+            True,
+            self.executor.submit(
+                host_setup,
+                self.root,
+                offer.plan,
+                choice,
+                lambda: self.allowed(start),
+                lambda key, **values: self.events.put((start, key, values)),
+            ),
+        )
+        return tr("setup_installing"), lambda: self.show(start, "setup_installing")
+
+    # Results
+
+    def show_offer(self, start, plan):
+        """Offer what is missing in a group that is active, if there is anything."""
+        missing = [option for option in plan.options.values() if not option.installed]
+        if start.quiet and all(option.error is not None for option in missing):
+            return
+        if not self.allowed(start):
+            if not start.quiet:
+                self.show_denied(start)
+            return
+        if not missing:
+            self.show(start, "setup_all_installed")
+            return
+        if start.quiet:
+            self.drop_panel(start)
+            start.quiet = False
+        token = self.offer(start, plan)
+        choice = start.choice if self.available(plan, start.choice) else 0
+        self.show_choice(token, choice)
+
+    def show_result(self, start, failures):
+        """List what was installed and what was not, with a button to try again."""
+        if not start.choice or not self.owns(start):
+            if start.optional:
+                self.show(start)
+            return
+        tr, failed = start.group.tr, 0
+        lines = [tr("setup_result")]
+        for bit, name, key in OPTIONS:
+            if not start.choice & bit:
+                continue
+            if (error := failures.get(name)) is None:
+                lines += ["", f"✅ {tr(f'setup_{key}')}", tr(f"setup_{key}_done")]
+                if name == "WDTagger" and self.tagger_waits():
+                    lines.append(tr("setup_restart"))
+            else:
+                failed |= bit
+                reason, values = failure_reason(error)
+                lines += ["", f"❌ {tr(f'setup_{key}')}", tr(reason, **values)]
+        self.show(
+            start,
+            text="\n".join(lines),
+            keyboard=self.retry_button(start, failed) if failed else (),
+        )
+
+    def retry_button(self, start, choice):
+        start.choice = choice
+        token = self.offer(start, None, RETRY_SECONDS)
+        return [[button(start.group.tr("setup_retry"), f"host-setup:{token}:r")]]
+
+    def show_after(self, start):
+        """Continue with the options in a message of their own."""
+        if start.after is None or not start.group.initialized:
+            return
+        kind, value = start.after
+        start.after = None
+        options = replace(start, optional=True)
+        self.drop_panel(options)
+        if kind == "offer":
+            options.quiet = True
+            self.show_offer(options, value)
+        elif options.choice:
+            self.show_result(options, value)
 
     def finish_activation(self, start, *, retry=False, attempts=0):
         chat_id = start.group.chat_id
@@ -336,7 +611,7 @@ class TelegramSetup:
             )
         except HTTPError as error:
             if not start.group.initialized:
-                self.show(start.group, "setup_failed")
+                self.show(start, "setup_failed")
                 return
             if error.code == 429:
                 _, delay = telegram_error(error)
@@ -344,15 +619,15 @@ class TelegramSetup:
                 self.cooldown[chat_id] = max(self.cooldown.get(chat_id, 0), due)
                 if attempts < 3:
                     self.activations[chat_id] = (start, due, attempts + 1)
-                    self.show(start.group, "setup_activation_wait")
+                    self.show(start, "setup_activation_wait")
                     return
-            self.show(start.group, "setup_activation_reply_failed")
+            self.show(start, "setup_activation_reply_failed")
         except (OSError, HTTPException, KeyError, ValueError) as error:
             logging.warning(
                 "Could not finish group activation (%s)", type(error).__name__
             )
             self.show(
-                start.group,
+                start,
                 (
                     "setup_activation_reply_failed"
                     if start.group.initialized
@@ -360,23 +635,8 @@ class TelegramSetup:
                 ),
             )
         else:
-            if activated and start.failures:
-                self.show(
-                    start.group,
-                    "setup_options_failed",
-                    items=self.failed_options(start),
-                )
-            else:
-                self.show(start.group, None if activated else "setup_failed")
-
-    @staticmethod
-    def failed_options(start):
-        lines = []
-        for name, error in start.failures.items():
-            if isinstance(error, SpaceError):
-                name += start.group.tr("setup_option_space", missing=error.missing)
-            lines.append(name)
-        return "\n".join(lines)
+            self.show(start, None if activated else "setup_failed")
+        self.show_after(start)
 
     def tick(self):
         now = time.monotonic()
@@ -393,92 +653,81 @@ class TelegramSetup:
                 break
         if latest is not None and self.job is not None and not self.job[2].done():
             start, key, values = latest
-            self.show(start.group, key, **values)
-        for chat_id in list(self.progress):
-            self.pump_progress(chat_id)
+            self.show(start, key, **values)
+        for key in list(self.progress):
+            self.pump_progress(key)
         self.offers = {
             token: offer
             for token, offer in self.offers.items()
             if now < offer.deadline
-            or (self.job is not None and self.job[:2] == (offer.start, True))
+            or (self.job is not None and self.job[0] is offer.start and self.job[1])
         }
-        if self.job is None:
-            return
-        start, installed, future = self.job
-        if not future.done():
-            return
-        try:
-            result = future.result()
-        except Exception as error:
+        if self.job is not None and self.job[2].done():
+            self.finish_job(*self.job)
+        if self.job is None and self.waiting:
+            self.check(self.waiting.pop(next(iter(self.waiting))))
+
+    def finish_job(self, start, installed, future):
+        # Reading the error does not raise it, so waiting adds no tracebacks.
+        if (error := future.exception()) is not None:
             self.job = None
-            if installed:
-                self.discard_offer(start)
-            detail = type(error).__name__
-            if isinstance(error, SetupError):
-                detail = str(error)
-            elif isinstance(error, HTTPError):
-                detail = f"HTTP {error.code} from installer"
-            logging.warning("Host setup failed (%s)", detail)
-            values = {}
-            if isinstance(error, SetupDenied):
-                reason = "setup_denied"
-            elif isinstance(error, SetupCliUnavailable):
-                reason = "setup_needs_cli"
-            elif isinstance(error, HostSetupBusy):
-                reason = "setup_failed_busy"
-            elif isinstance(error, MissingUpscalerError):
-                reason, values = "setup_failed_upscaler", {"models": error.models}
-            elif isinstance(error, EnvironmentsError):
-                reason = "setup_failed_python"
-                values = {"environments": error.names, "needed": error.needed}
-            elif isinstance(error, SpaceError):
-                reason, values = "setup_failed_space", {"missing": error.missing}
-            elif isinstance(error, AssetVerificationError):
-                reason = "setup_failed_asset"
-            elif isinstance(
-                error, (URLError, HTTPException, ConnectionError, TimeoutError)
-            ):
-                reason = "setup_failed_download"
+            self.finish_failure(start, installed, error)
+            return
+        plan = future.result()
+        ready = installed or start.optional or not plan.base
+        if not ready:
+            self.job = None
+            if self.allowed(start):
+                self.show_choice(self.offer(start, plan), 0)
             else:
-                reason = "setup_failed"
-            self.show_failure(start, installed, reason, **values)
+                self.show_denied(start)
             return
-        if not installed and result.items:
-            self.job = None
-            if not self.allowed(start):
-                self.show(start.group, "setup_denied")
+        if installed or not start.optional:
+            try:
+                if not self.apply_config(plan.updates, self.idle):
+                    return  # Try again when the current images are done.
+            except Exception as error:  # Do not try again on every tick.
+                logging.error("Could not apply host setup (%s)", type(error).__name__)
+                self.job = None
+                self.discard_offer(start)
+                self.show_failure(start, installed, "setup_failed")
                 return
-            token = uuid4().hex
-            self.offers[token] = InstallOffer(start, now + 300, result)
-            self.show(
-                start.group,
-                "setup_offer",
-                items="\n".join(result.items),
-                keyboard=[
-                    {
-                        "text": start.group.tr("setup_confirm"),
-                        "callback_data": f"host-setup:{token}",
-                    }
-                ],
-            )
-            return
-        try:
-            if not self.apply_config(result.updates, self.idle):
-                return
-        except Exception as error:  # Do not try again on every tick.
-            logging.error("Could not apply host setup (%s)", type(error).__name__)
-            self.job = None
-            self.discard_offer(start)
-            self.show_failure(start, installed, "setup_failed")
-            return
         self.job = None
-        for name, error in result.failures.items():
+        for name, error in plan.failures.items():
             logging.warning("%s is not installed (%s)", name, failure_text(error))
+        if not installed:
+            if start.optional:
+                self.show_offer(start, plan)
+            else:
+                start.after = ("offer", plan)
+                self.finish_activation(start)
+            return
+        self.discard_offer(start)
+        if start.optional:
+            self.show_result(start, plan.failures)
+        elif self.allowed(start):
+            start.after = ("result", plan.failures)
+            self.finish_activation(start)
+        else:
+            self.show_denied(start)
+
+    def finish_failure(self, start, installed, error):
         if installed:
             self.discard_offer(start)
-            if not self.allowed(start):
-                self.show(start.group, "setup_denied")
+        detail = type(error).__name__
+        if isinstance(error, SetupError):
+            detail = str(error)
+        elif isinstance(error, HTTPError):
+            detail = f"HTTP {error.code} from installer"
+        logging.warning("Host setup failed (%s)", detail)
+        reason, values = failure_reason(error)
+        if start.quiet:
+            # Nobody asked for this check. Only a problem that stops images matters.
+            if not isinstance(error, MissingUpscalerError) or not self.allowed(start):
                 return
-        if result.failures and self.allowed(start):
-            start.failures = result.failures
-        self.finish_activation(start)
+            self.drop_panel(start)
+            start.quiet = False
+        keyboard = ()
+        if start.optional and reason not in ("setup_denied", "setup_failed_upscaler"):
+            keyboard = self.retry_button(start, start.choice)
+        self.show_failure(start, installed, reason, keyboard=keyboard, **values)

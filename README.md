@@ -34,9 +34,9 @@ Other settings from older versions, such as `COMFY_WORKFLOW`, `COMFY_TAG_WORKFLO
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
-Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, an authorized administrator can review the packages and download sizes and confirm background installation in General. The bot updates that progress message in place and removes it after activation. If an optional component could not be installed, the message stays and names it. On failure, send `/start` again. Finished downloads are kept. Pick a language after activation, then create a topic and send a prompt.
+Enable Topics and give the bot permission to manage topics. In General, send `/start@YourBotUsername`. A ready installation goes straight to group activation. If components are missing, the Bot owner gets a list in General with the packages, the models, and the disk space they need. Select **Hires upscaling** or **Image to tags** if you want them, then press **Install on host**. Without a selection, only image generation is installed. The installation runs in the background, the bot updates its progress, and lists the result at the end. Anything that could not be installed has a **Try again** button. On failure, send `/start` again. Finished downloads are kept. Pick a language after activation, then create a topic and send a prompt.
 
-The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. Set `COMFY_SETUP_WITH_UPSCALE=1` or `COMFY_SETUP_WITH_TAGGER=1` on the host before starting the bot to include those optional components. Setup checks the free disk space before it downloads anything, and says how much is missing. If an optional component could not be installed, images still work, and `setup_host.py --upscale` or `--tagger` on the host adds it later. TeleComfy needs Python 3.10 or later, which `uv` provides. Setup gives a fresh ComfyUI its own Python 3.13. If an unfinished installation already has an environment, Python 3.10 to 3.14 works. With another version, setup stops and names the folder to remove. For an existing ComfyUI, its authors recommend Python 3.12 to 3.14. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `setup_host.py` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
+The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. In an active group, the Bot owner can send `/start` again at any time to add hires upscaling (about 67 MB) or image to tags (about 1.26 GB). Nothing is shown if both are installed. If the disk is too full, the bot says how much space is missing and does not start a download. If an optional component could not be installed, images still work. On the host, `setup_host.py --upscale` or `--tagger` installs the same components. TeleComfy needs Python 3.10 or later, which `uv` provides. Setup gives a fresh ComfyUI its own Python 3.13. If an unfinished installation already has an environment, Python 3.10 to 3.14 works. With another version, setup stops and names the folder to remove. For an existing ComfyUI, its authors recommend Python 3.12 to 3.14. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `setup_host.py` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
@@ -100,15 +100,15 @@ Images from earlier versions and images that you create in ComfyUI stay where th
 
 ### Image to text
 
-On a fresh installation, set `COMFY_SETUP_WITH_TAGGER=1` on the host before starting TeleComfy. Then run `/start` in the forum group and confirm the optional Image-to-Tag installation if prompted.
+The Bot owner sends `/start` in the forum group, selects **Image to tags**, and installs it. This is the same for new and existing installations. If ComfyUI is running during the installation, wait until the images are done, press **Stop** in the status message in General, then press **Start**, so that ComfyUI loads the new node.
 
-For an existing installation, run this from the TeleComfy checkout:
+You can also run this from the TeleComfy checkout:
 
 ```sh
 uv run --locked --no-dev setup_host.py --tagger
 ```
 
-This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. Restart TeleComfy after installation to load the updated configuration. Restart ComfyUI if it was already running so it can register the installed node. Running `/start` in an already initialized group with a ready host does not install the add-on. The group can open `/settings` to create its `wd tagger` topic after setup.
+This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. Restart ComfyUI if it was already running so it can register the installed node. Then send `/settings` in the group to create its `wd tagger` topic.
 
 For a custom Image-to-Tag workflow, replace `tagger.local.json` with it and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
 

@@ -615,16 +615,36 @@ class FilterReadinessTest(unittest.TestCase):
             dispatch({**message, "chat": {**message["chat"], "id": -103}})
         host_setup.begin.assert_called_once()
 
-    def test_new_onboarding_passes_host_optional_tagger_setting_to_installer(self):
+    def test_the_choice_decides_what_the_installer_gets(self):
+        """The old settings for options have no effect any more."""
         import telegram_setup
+        from setup_host import SetupPlan
 
-        with (
-            patch.dict(os.environ, {"COMFY_SETUP_WITH_TAGGER": "1"}),
-            patch.object(telegram_setup, "file_lock", return_value=nullcontext()),
-            patch.object(telegram_setup, "setup") as installer,
-        ):
-            telegram_setup.host_setup(self.root)
-        args, root = installer.call_args.args
-        self.assertTrue(args.tagger)
-        self.assertEqual(root, self.root)
-        self.assertTrue(installer.call_args.kwargs["preview"])
+        offered = SetupPlan((), {}, base=("SDXL",))
+        old = {"COMFY_SETUP_WITH_TAGGER": "1", "COMFY_SETUP_WITH_UPSCALE": "1"}
+        for env in ({}, old):
+            for choice, expected in (
+                (0, (False, False)),
+                (1, (True, False)),
+                (2, (False, True)),
+                (3, (True, True)),
+            ):
+                with (
+                    self.subTest(env=env, choice=choice),
+                    patch.dict(os.environ, env),
+                    patch.object(
+                        telegram_setup, "file_lock", return_value=nullcontext()
+                    ),
+                    patch.object(
+                        telegram_setup, "setup", return_value=offered
+                    ) as installer,
+                ):
+                    telegram_setup.host_setup(self.root)
+                    args, _ = installer.call_args.args  # A check looks at everything.
+                    self.assertEqual((args.upscale, args.tagger), (True, True))
+                    self.assertTrue(installer.call_args.kwargs["preview"])
+                    telegram_setup.host_setup(self.root, offered, choice, lambda: True)
+                    for call in installer.call_args_list[1:]:
+                        args, root = call.args
+                        self.assertEqual((args.upscale, args.tagger), expected)
+                        self.assertEqual(root, self.root)
