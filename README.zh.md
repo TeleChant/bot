@@ -38,6 +38,8 @@ uv run --locked --no-dev bot.py
 
 內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `setup_host.py --upscale` 或 `--tagger` 補裝。TeleComfy 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `setup_host.py`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
 
+預設工作流 `workflow.local.json` 不見、讀不出來，或缺少 Bot 需要的節點時，Bot 主人送出 `/start` 就能重建。工作流的模型不見或損壞時，可在同一則訊息改選已安裝的模型，或下載預設模型。原本的檔案會依編號保留，例如 `workflow.old-1.local.json`。群組與話題的設定不變，正常的工作流不會被改動。
+
 `/start` 每個群組只需執行一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
 只有群組擁有者和管理員可以修改所屬群組的生圖設定、負向提示詞、圖片標籤門檻，或使用 ComfyUI 的手動開關按鈕。其他成員的修改會被直接略過。可使用 Bot 的群組成員都能查看設定和生圖，生圖工作會在需要時自動啟動 ComfyUI。只有提交者與群組管理員能取消工作。用圖片按鈕產生的工作，以按下按鈕的人為提交者。

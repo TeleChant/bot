@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from http.client import HTTPException
+from pathlib import PureWindowsPath
 from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
 from uuid import uuid4
@@ -17,11 +18,15 @@ from setup_host import (
     HOST_LOCK,
     AssetVerificationError,
     EnvironmentsError,
-    MissingUpscalerError,
+    RepairChangedError,
+    RepairNeeded,
+    RestoreError,
     SetupCliUnavailable,
     SetupError,
     SetupPlan,
     SpaceError,
+    TaggerWorkflowError,
+    WorkflowAccessError,
     failure_text,
     file_lock,
     setup,
@@ -34,6 +39,7 @@ from translations import translate, user_language
 OPTIONS = ((1, "Upscaler", "upscaler"), (2, "WDTagger", "tagger"))
 OFFER_SECONDS = 300
 RETRY_SECONDS = 24 * 60 * 60
+MODELS_PER_PAGE = 8
 RESTART_SECONDS = 5  # Between two looks at a ComfyUI that is in use.
 # ComfyUI must not start while an installation changes its files.
 HOST_BUSY = threading.Lock()
@@ -54,6 +60,18 @@ def clip(text, limit=200):
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def short(name, limit=60):
+    """Shorten a model name in the middle, where names differ the least.
+
+    A workflow can name a model by its path on the host, which nobody may see.
+    """
+    path = PureWindowsPath(name)  # It knows both kinds of separators.
+    if path.anchor or ".." in path.parts or name.startswith("~"):
+        name = path.name or "?"
+    half = (limit - 1) // 2
+    return name if len(name) <= limit else f"{name[:half]}…{name[-half:]}"
+
+
 def size_text(size):
     return f"{size / 1e9:.2f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
 
@@ -71,6 +89,7 @@ class StartRequest:
     after: object = None  # What to show once the group is active.
     # Whether ComfyUI must restart: "own" if the Bot can do it, or a key of STEPS.
     restart: str | None = None
+    note: str = ""  # What was repaired. The next messages in this place repeat it.
 
     @property
     def panel(self):
@@ -84,6 +103,9 @@ class InstallOffer:
     deadline: float
     plan: SetupPlan | None  # Without a plan, the offer is to check the host again.
     restart: object = None  # The restart that this message offers or waits for.
+    repair: object = None  # The repair that this message offers.
+    model: str | None = None  # The chosen one. None stands for the default model.
+    picked: bool = False  # Whether the message asks to confirm this one.
 
 
 @dataclass
@@ -114,8 +136,8 @@ class ProgressUpdate:
     attempts: int = 0
 
 
-def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
-    """Check what the host can get, or install the chosen parts of a plan."""
+def host_setup(root, plan=None, choice=0, authorize=None, progress=None, repairs=None):
+    """Check what the host can get, install the chosen parts of a plan, or repair."""
     from bot import COMFY_CLI
 
     if not COMFY_CLI:
@@ -133,6 +155,7 @@ def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
         upscale=plan is None or "Upscaler" in names,
         tagger=plan is None or "WDTagger" in names,
         yes=True,
+        repairs=repairs,
     )
     with ExitStack() as locks:
         locks.enter_context(HOST_BUSY)  # A restart ends soon.
@@ -140,6 +163,8 @@ def host_setup(root, plan=None, choice=0, authorize=None, progress=None):
             locks.enter_context(file_lock(HOST_LOCK, timeout=0))
         except TimeoutError:
             raise HostSetupBusy from None
+        if repairs is not None and repairs.chosen is not None:
+            return setup(args, root, progress=progress)
         current = setup(args, root, preview=True)
         if plan is None:
             return current
@@ -162,8 +187,14 @@ def failure_reason(error):
         return "setup_needs_cli", {}
     if isinstance(error, HostSetupBusy):
         return "setup_failed_busy", {}
-    if isinstance(error, MissingUpscalerError):
-        return "setup_failed_upscaler", {"models": error.models}
+    if isinstance(error, RepairChangedError):
+        return "repair_changed", {}
+    if isinstance(error, RestoreError):
+        return "repair_restore_failed", {"kept": error.kept}
+    if isinstance(error, WorkflowAccessError):
+        return "repair_unavailable", {}
+    if isinstance(error, TaggerWorkflowError):
+        return "setup_tagger_workflow", {}
     if isinstance(error, EnvironmentsError):
         return "setup_failed_python", {
             "environments": error.names,
@@ -236,6 +267,8 @@ class TelegramSetup:
         """Write the message of a request, or delete it without a text."""
         if key is not None:
             text = start.group.tr(key, **values)
+        if start.note:
+            text = f"{start.note}\n\n{text}" if text else start.note
         fields = (
             None
             if text is None
@@ -435,9 +468,33 @@ class TelegramSetup:
             self.show(start, "setup_checking")
         self.job = (start, False, self.executor.submit(self.run_setup, start, None))
 
+    @staticmethod
+    def repairs(start, chosen=None, model=None, authorize=None):
+        """Tell setup how to look for a broken workflow, and what was chosen."""
+        from bot import tag_workflow_configured, workflow_works
+
+        return Namespace(
+            works=workflow_works,
+            tagger_works=tag_workflow_configured,
+            expected=start.group.initialized,
+            chosen=chosen,
+            model=model,
+            authorize=authorize,
+        )
+
+    def run_repair(self, start, repair, model, progress):
+        def authorize():
+            if not self.allowed(start):
+                raise SetupDenied
+
+        chosen = self.repairs(start, repair, model, authorize)
+        kept = host_setup(self.root, progress=progress, repairs=chosen).items
+        return None, (repair, kept)
+
     def run_setup(self, start, plan, choice=0, authorize=None, progress=None):
         """Run the setup, then look at ComfyUI, which can be slow to answer."""
-        result = host_setup(self.root, plan, choice, authorize, progress)
+        repairs = self.repairs(start)
+        result = host_setup(self.root, plan, choice, authorize, progress, repairs)
         if plan is None:
             tagger = result.options.get("WDTagger")
             installed = tagger is not None and tagger.installed
@@ -495,6 +552,8 @@ class TelegramSetup:
                     keyboard.append([self.restart_button(offer.start, token)])
             elif option.installed:
                 lines.append(tr("setup_state_installed"))
+            elif isinstance(option.error, TaggerWorkflowError):
+                lines.append(tr("setup_tagger_workflow"))
             elif option.error is not None:
                 lines.append(tr("setup_state_blocked"))
             else:
@@ -527,6 +586,148 @@ class TelegramSetup:
             last.append(button(tr("setup_confirm"), f"host-setup:{token}:i{choice}"))
         last.append(button(tr("setup_cancel"), f"host-setup:{token}:x"))
         self.show(offer.start, text="\n".join(lines), keyboard=[*keyboard, last])
+
+    # Repairing the generation workflow
+
+    @staticmethod
+    def rebuilds_at_once(repair):
+        """Return whether a rebuilt workflow has a model that is known to work."""
+        return repair.kind == "rebuild" and any(known for _, known in repair.models)
+
+    def show_repair(self, token, page=0):
+        """Say what is wrong and what can be done. The buttons belong to this list."""
+        offer = self.offers[token]
+        repair, tr = offer.repair, offer.start.group.tr
+        prefix = f"host-setup:{token}:"
+        keyboard = []
+        if repair.kind == "rebuild":
+            lines = [tr("repair_rebuild"), tr(f"repair_{repair.cause}")]
+        else:
+            lines = [tr(f"repair_{repair.kind}", model=short(repair.old, 200))]
+        if repair.others:
+            others = ", ".join(short(name) for name in repair.others[:3])
+            lines.append(tr("repair_others", models=others))
+        if self.rebuilds_at_once(repair):
+            lines += ["", tr("repair_uses", model=short(repair.models[0][0], 200))]
+            lines += ["", tr("repair_keeps")]
+            keyboard.append([button(tr("repair_rebuild_button"), f"{prefix}w")])
+        else:
+            keyboard += self.model_buttons(repair, tr, prefix, page, lines)
+        keyboard.append([button(tr("setup_cancel"), f"{prefix}x")])
+        self.show(offer.start, text="\n".join(lines), keyboard=keyboard)
+
+    @staticmethod
+    def model_buttons(repair, tr, prefix, page, lines):
+        """Return the buttons to choose a model, and explain them in the lines."""
+        keyboard = []
+        pages = max(1, -(-len(repair.models) // MODELS_PER_PAGE))
+        page = min(page, pages - 1)
+        first = page * MODELS_PER_PAGE
+        shown = repair.models[first : first + MODELS_PER_PAGE]
+        if shown:
+            lines += ["", tr("repair_choose")]
+        if not all(known for _, known in repair.models):
+            lines.append(tr("repair_unknown"))
+        for index, (name, known) in enumerate(shown, first):
+            mark = "" if known else "❔ "
+            keyboard.append([button(mark + short(name), f"{prefix}m{index}")])
+        turn = []
+        if page:
+            turn.append(button(tr("previous"), f"{prefix}p{page - 1}"))
+        if page + 1 < pages:
+            turn.append(button(tr("next"), f"{prefix}p{page + 1}"))
+        if turn:
+            keyboard.append(turn)
+        if (asset := repair.asset) is not None:
+            size = size_text(asset.size)
+            lines += ["", tr("repair_default", model=asset.name, size=size)]
+            keyboard.append([button(tr("repair_download"), f"{prefix}d")])
+        elif isinstance(repair.error, AssetVerificationError):
+            lines += ["", tr("repair_default_broken")]
+        elif repair.error is not None:
+            reason, values = failure_reason(repair.error)
+            lines += ["", tr("repair_no_default"), tr(reason, **values)]
+        return keyboard
+
+    def show_replacement(self, token):
+        """Show what is going to change before anything does."""
+        offer = self.offers[token]
+        repair, tr = offer.repair, offer.start.group.tr
+        name = offer.model or repair.asset.name
+        new, keeps = short(name, 200), True
+        if repair.kind == "rebuild":
+            lines = [tr("repair_confirm_rebuild", model=new)]
+        elif name == repair.old:
+            lines, keeps = [tr("repair_confirm_again", model=new)], False
+        else:
+            lines = [tr("repair_confirm", old=short(repair.old, 200), new=new)]
+        if offer.model is None:
+            size = size_text(repair.asset.size)
+            lines.append(tr("repair_default", model=new, size=size))
+        elif not dict(repair.models)[offer.model]:
+            lines.append(tr("repair_unknown"))
+        if keeps:
+            lines += ["", tr("repair_keeps")]
+        self.show(
+            offer.start,
+            text="\n".join(lines),
+            keyboard=[
+                [button(tr("repair_replace"), f"host-setup:{token}:w")],
+                [button(tr("back"), f"host-setup:{token}:p0")],
+            ],
+        )
+
+    def press_repair(self, token, offer, kind, index):
+        """Return the answer to a button of a repair, and what to show after it."""
+        start, repair = offer.start, offer.repair
+        tr = start.group.tr
+        models = [name for name, _ in repair.models]
+        at_once = self.rebuilds_at_once(repair)
+        if (
+            kind not in ("p", "m", "d", "w")
+            or (kind == "m" and index >= len(models))
+            or (kind == "d" and repair.asset is None)
+            or (at_once if kind != "w" else not (at_once or offer.picked))
+        ):
+            return tr("setup_expired"), None
+        if kind != "w":
+            offer.deadline = time.monotonic() + OFFER_SECONDS
+            if kind != "p":
+                # A new token, so that an older message cannot confirm another model.
+                token = self.replace_token(token)
+            offer.picked = kind != "p"
+            offer.model = models[index] if kind == "m" else None
+            if kind == "p":
+                return None, lambda: self.show_repair(token, index)
+            return None, lambda: self.show_replacement(token)
+        if refused := self.refuses(start):
+            return refused, None
+        self.job = (
+            start,
+            True,
+            self.executor.submit(
+                self.run_repair,
+                start,
+                repair,
+                models[0] if at_once else offer.model,
+                lambda key, **values: self.events.put((start, key, values)),
+            ),
+        )
+        return tr("repair_running"), lambda: self.show(start, "repair_running")
+
+    def replace_token(self, token):
+        new = uuid4().hex
+        self.offers[new] = self.offers.pop(token)
+        return new
+
+    def refuses(self, start, busy=True):
+        """Return why this person cannot change the host now, or None."""
+        status = start.group.admin_status(start.owner)
+        if status is None:
+            return start.group.tr("setup_try_again")
+        if not status:
+            return start.group.tr("setup_denied")
+        return start.group.tr("setup_busy") if busy and self.job is not None else None
 
     @staticmethod
     def available(plan, choice):
@@ -585,10 +786,13 @@ class TelegramSetup:
         if time.monotonic() >= offer.deadline:
             return tr("setup_expired"), None
         kind, choice = action[:1], action[1:]
-        choice = int(choice) if choice in ("0", "1", "2", "3") else 0
+        index = int(choice) if choice.isdecimal() and choice.isascii() else 0
+        choice = index if index < 4 else 0
         if kind == "x":
             self.discard_offer(start)
             return None, lambda: self.show(start)
+        if offer.repair is not None:
+            return self.press_repair(token, offer, kind, index)
         if kind == "s" and offer.plan is not None:
             offer.deadline = time.monotonic() + OFFER_SECONDS
             return None, lambda: self.show_choice(token, choice)
@@ -604,15 +808,10 @@ class TelegramSetup:
             or (kind != "b" and (kind == "i") != (offer.plan is not None))
         ):
             return tr("setup_expired"), None
-        status = start.group.admin_status(start.owner)
-        if status is None:
-            return tr("setup_try_again"), None
-        if not status:
-            return tr("setup_denied"), None
+        if refused := self.refuses(start, busy=kind != "b"):
+            return refused, None
         if kind == "b":
             return None, lambda: self.wait_for_restart(offer.restart)
-        if self.job is not None:
-            return tr("setup_busy"), None
         if kind == "r":
             return None, lambda: self.check(start)
         if (
@@ -621,7 +820,7 @@ class TelegramSetup:
             or offer.plan.space.get(frozenset(chosen_names(choice)))
         ):
             return tr("setup_expired"), None  # No message has such a button.
-        start.choice = choice
+        start.choice, start.note = choice, ""
         self.job = (
             start,
             True,
@@ -643,7 +842,11 @@ class TelegramSetup:
         if self.follows_restart(start):  # The owner pressed during this check.
             return
         missing = [option for option in plan.options.values() if not option.installed]
-        hidden = start.quiet and all(option.error is not None for option in missing)
+        hidden = start.quiet and all(
+            option.error is not None
+            and not isinstance(option.error, TaggerWorkflowError)
+            for option in missing
+        )
         restart = None
         if start.restart:
             restart = Restart(start, start.group.tr("setup_tagger_present"))
@@ -849,7 +1052,7 @@ class TelegramSetup:
             return
         kind, value = start.after
         start.after = None
-        options = replace(start, optional=True)
+        options = replace(start, optional=True, note="")
         self.drop_panel(options)
         if kind == "offer":
             options.quiet = True
@@ -933,7 +1136,10 @@ class TelegramSetup:
             self.job = None
             self.finish_failure(start, installed, error)
             return
-        plan, start.restart = future.result()
+        if (result := future.result())[0] is None:
+            self.finish_repair(start, *result[1])
+            return
+        plan, start.restart = result
         for name, error in plan.failures.items():
             logging.warning("%s is not installed (%s)", name, failure_text(error))
         if not installed and not start.optional and plan.base:
@@ -970,9 +1176,34 @@ class TelegramSetup:
         else:
             self.show_denied(start)
 
+    def finish_repair(self, start, repair, kept):
+        """Say what was repaired, then look for what else is wrong or missing."""
+        self.job = None
+        tr = start.group.tr
+        lines = [tr("repair_done")]
+        lines += [tr("repair_kept", name=name) for name in kept]
+        if repair.kind == "checkpoint":
+            lines.append(tr("repair_groups"))
+        start.note = "\n".join(lines)
+        self.check(start)
+
     def finish_failure(self, start, installed, error):
         if installed:
             self.discard_offer(start)
+        if isinstance(error, RepairNeeded):
+            if self.follows_restart(start):  # The owner pressed during this check.
+                return
+            if not self.allowed(start):
+                if not start.quiet:
+                    self.show_denied(start)
+                return
+            if start.quiet:
+                self.drop_panel(start)
+                start.quiet = False
+            token = self.offer(start, None)
+            self.offers[token].repair = error.repair
+            self.show_repair(token)
+            return
         detail = type(error).__name__
         if isinstance(error, SetupError):
             detail = str(error)
@@ -982,11 +1213,11 @@ class TelegramSetup:
         reason, values = failure_reason(error)
         if start.quiet:
             # Nobody asked for this check. Only a problem that stops images matters.
-            if not isinstance(error, MissingUpscalerError) or not self.allowed(start):
+            if not isinstance(error, WorkflowAccessError) or not self.allowed(start):
                 return
             self.drop_panel(start)
             start.quiet = False
         keyboard = ()
-        if start.optional and reason not in ("setup_denied", "setup_failed_upscaler"):
+        if start.optional and reason != "setup_denied":
             keyboard = self.retry_button(start, start.choice)
         self.show_failure(start, installed, reason, keyboard=keyboard, **values)

@@ -26,6 +26,10 @@ WIDGETS = {
     "ComfySwitchNode": ["switch"],
     "SaveImage": ["filename_prefix"],
 }
+SHIPPED_NODES = {
+    *(WIDGETS.keys() - {"WDTagger"}),
+    *("VAEDecode", "VAEEncode", "ImageUpscaleWithModel"),
+}
 
 
 def find_node(workflow, name):
@@ -79,6 +83,46 @@ def set_widget(node, name, value):
             named[name] = value
         else:
             node.pop("widgets_values_named", None)
+
+
+def saves_image(workflow):
+    """Return whether the main sampler leads to a saved image.
+
+    Nodes that do not come with TeleComfy can save images too, so they decide nothing.
+    """
+    nodes = {node["id"]: node["type"] for node in workflow["nodes"]}
+    if set(nodes.values()) - SHIPPED_NODES:
+        return True
+    pending = [find_node(workflow, "KSampler")["id"]]
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if nodes.get(key) == "SaveImage":
+            return True
+        if key in nodes and key not in seen:
+            seen.add(key)
+            pending += [link[3] for link in workflow["links"] if link[1] == key]
+    return False
+
+
+def rename_model(node, name, old, new):
+    """Replace a model where a node names it, and leave everything else alone."""
+    values = node["widgets_values"]
+    index = WIDGETS[node["type"]].index(name)
+    key = name if isinstance(values, dict) else index
+    if (isinstance(values, dict) or index < len(values)) and values[key] == old:
+        values[key] = new
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict) and named.get(name) == old:
+        named[name] = new
+
+
+def rename_upscaler(workflow, old, new):
+    for node in upscale_loaders(workflow, include_custom_outputs=True):
+        rename_model(node, "model_name", old, new)
+    extra = workflow.get("extra")
+    if isinstance(extra, dict) and extra.get(HIRES_UPSCALER) == old:
+        extra[HIRES_UPSCALER] = new
 
 
 def fill_models(workflow, *, checkpoint=None, missing=(), upscaler=None):

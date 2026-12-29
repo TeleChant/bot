@@ -42,6 +42,8 @@ from workflow_defaults import (
     find_node,
     get_widget,
     omit_example_hires,
+    rename_model,
+    rename_upscaler,
     upscale_loaders,
 )
 
@@ -232,6 +234,34 @@ class EnvironmentsError(SetupError):
             f"ComfyUI needs Python {oldest} to {newest}, but this workspace has "
             f"{describe(str)}. Remove that if nothing else needs it, then retry."
         )
+
+
+class WorkflowAccessError(SetupError):
+    """The workflow is there, but setup cannot read it or write it."""
+
+
+class TaggerWorkflowError(SetupError):
+    pass
+
+
+class RepairNeeded(SetupError):
+    """The generation workflow does not work, and the owner can repair it."""
+
+    def __init__(self, repair):
+        self.repair = repair
+        super().__init__(f"The generation workflow needs a repair ({repair.kind}).")
+
+
+class RepairChangedError(SetupError):
+    pass
+
+
+class RestoreError(SetupError):
+    """The new workflow does not work, and the old one is only in the kept file."""
+
+    def __init__(self, kept):
+        self.kept = kept.name
+        super().__init__(f"Restore {WORKFLOW} from {self.kept} by hand.")
 
 
 class SetupCliUnavailable(SetupError):
@@ -704,32 +734,72 @@ def write_env(path, original, updates):
             temp.unlink(missing_ok=True)
 
 
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def json_new(path, value):
-    atomic_new(
-        path,
-        lambda file: file.write(
-            (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        ),
-    )
+    atomic_new(path, lambda file: file.write(json_bytes(value)))
 
 
 def json_replace(path, value, original):
+    replace_bytes(path, json_bytes(value), original)
+
+
+def linked_files(path):
+    """Return the other settings beside a path that are the same file by a link.
+
+    The file system compares them, because it may ignore the case of a name. Raise
+    OSError if the folder cannot be listed.
+    """
+    with os.scandir(path.parent) as entries:
+        entries = {
+            entry.name: Path(entry.path)
+            for entry in entries
+            if entry.name.lower().endswith(".json") or entry.name.lower() == ".env"
+        }
+    if path.name not in entries:  # The folder may list it in another case.
+        for name in [name for name in entries if name.lower() == path.name.lower()]:
+            del entries[name]
+    entries.pop(path.name, None)
+    return [
+        other
+        for other in entries.values()
+        if (other.is_symlink() or path.is_symlink()) and leads_to(other, path)
+    ]
+
+
+def leads_to(other, path):
+    """Return whether another file is this one, also if this one does not exist yet."""
+    try:
+        if path.exists():
+            return os.path.samefile(other, path)
+        target = other.resolve()
+        return target.name.lower() == path.name.lower() and os.path.samefile(
+            target.parent, path.parent
+        )
+    except (OSError, RuntimeError):  # Its target is missing, or it goes in a circle.
+        return False
+
+
+def replace_bytes(path, data, original):
     """Replace a file at once if nobody changed it since it was read."""
-    others = {
-        other.resolve()
-        for other in path.parent.glob("*.local.json")
-        if other.name != path.name
-    }
-    if path.resolve() not in others:
+    try:
+        shared = bool(linked_files(path))
+    except OSError:  # Then no link may lead to anything else in this folder.
+        shared = path.is_symlink() and os.path.samefile(
+            path.resolve().parent, path.parent
+        )
+    if not shared:
         path = path.resolve()  # A link stays a link, unless it leads to a file in use.
     if not os.access(path, os.W_OK):
         raise SetupError(f"{path.name} is read-only.")
     with NamedTemporaryFile(
-        "w", dir=path.parent, prefix=".telecomfy-", delete=False, encoding="utf-8"
+        dir=path.parent, prefix=".telecomfy-", delete=False
     ) as file:
         temp = Path(file.name)
         try:
-            file.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            file.write(data)
             file.close()
             if path.read_bytes() != original:
                 raise SetupError(f"{path.name} changed during setup. Retry.")
@@ -743,9 +813,10 @@ def json_replace(path, value, original):
 def keep_copy(path, original):
     """Keep a file under another name. Nothing here ever deletes it."""
     stem, number = path.name.removesuffix(".local.json"), 1
-    while (kept := path.with_name(f"{stem}.old-{number}.local.json")).exists():
-        if kept.read_bytes() == original:
-            break  # An earlier attempt kept it already.
+    while os.path.lexists(kept := path.with_name(f"{stem}.old-{number}.local.json")):
+        # An earlier attempt may have kept it already. A link is not a copy.
+        if not kept.is_symlink() and kept.is_file() and kept.read_bytes() == original:
+            break
         number += 1
     else:
         atomic_new(kept, lambda file: file.write(original))
@@ -970,6 +1041,227 @@ class SetupPlan:
     space: dict = field(default_factory=dict, compare=False)
 
 
+@dataclass(frozen=True)
+class Repair:
+    """What is wrong with the generation workflow, and what can take its place."""
+
+    kind: str  # rebuild, checkpoint or upscaler
+    cause: str = ""  # Why it must be rebuilt: missing, encoding, format, nodes or names
+    old: str = ""  # The model that is not there.
+    # The installed models, each with whether it is known to work with the Bot.
+    models: tuple = ()
+    upscaler: str | None = None  # What a rebuilt workflow uses.
+    # The default model, if it can be downloaded.
+    asset: object = field(default=None, compare=False)
+    error: Exception | None = field(default=None, compare=False)  # Or why it cannot.
+    others: tuple = ()  # Other models that are missing as well.
+    digest: str | None = None  # The file that this is about.
+
+
+def digest(data):
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
+def read_workflow(path):
+    """Return the bytes of the workflow, or None without one."""
+    try:
+        return None if missing_file(path) else path.read_bytes()
+    except OSError as error:
+        raise WorkflowAccessError(
+            f"{path.name} could not be read ({type(error).__name__})."
+        ) from None
+
+
+def parse_workflow(data, works):
+    """Return a workflow that the Bot can use, or why there is none."""
+    try:
+        workflow = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        for encoding in ("utf-8-sig", "utf-16"):
+            try:
+                if works(json.loads(data.decode(encoding))):
+                    return None, "encoding"
+            except (ValueError, RecursionError):
+                pass
+        return None, "format"
+    if works(workflow):
+        try:
+            workflow_models(workflow)
+        except ValueError:
+            return None, "names"
+        return workflow, ""
+    canvas = isinstance(workflow, dict) and isinstance(workflow.get("nodes"), list)
+    return None, "nodes" if canvas else "format"
+
+
+def workflow_models(workflow):
+    """Return the names of the models by their kind, or raise ValueError."""
+    checkpoint = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
+    upscalers = [
+        get_widget(node, "model_name")
+        for node in upscale_loaders(workflow, include_custom_outputs=True)
+    ]
+    extra = workflow.get("extra") or {}
+    if not isinstance(extra, dict):
+        raise ValueError("Unexpected extra data")
+    if not upscalers and extra.get(HIRES_UPSCALER) is not None:
+        upscalers = [extra[HIRES_UPSCALER]]
+    for name in (checkpoint, *upscalers):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("A model has no name")
+    return {
+        "checkpoint": {checkpoint},
+        "upscaler": set(upscalers) - {UPSCALER_PLACEHOLDER},
+    }
+
+
+def refuse_shared(path):
+    """Stop if another file of the Bot would change together with the workflow."""
+    kept = re.escape(path.name.removesuffix(".local.json")) + r"\.old-\d+\.local\.json"
+    try:
+        others = linked_files(path)
+    except OSError as error:
+        raise WorkflowAccessError(
+            f"The folder of {path.name} cannot be listed ({type(error).__name__})."
+        ) from None
+    for other in others:
+        # The next copy gets a new number if this one is only a link.
+        if not (other.is_symlink() and re.fullmatch(kept, other.name)):
+            raise WorkflowAccessError(f"{other.name} and {path.name} are one file.")
+
+
+def find_repair(path, loaders, models, works, missing):
+    """Return the first repair that the workflow needs, or None if it works.
+
+    A missing file counts only if it was there before, which the caller knows.
+    """
+    data = read_workflow(path)
+    if data is None and not missing:
+        return None
+    usable = {
+        kind: [
+            name for name, file in sorted(files.items()) if file and usable_model(file)
+        ]
+        for kind, files in loaders.items()
+    }
+    known = {
+        name
+        for name in usable["checkpoints"]
+        if compatible_checkpoint(Path(loaders["checkpoints"][name]))
+    }
+
+    def default(asset):
+        """Return the model to download, or the error that prevents it."""
+        target = models / asset.kind / asset.name
+        try:
+            if not missing_file(target):  # Nothing replaces a file that is there.
+                raise AssetVerificationError(f"Move the existing {asset.name} away.")
+            check_space([(target.parent, asset.size)])
+        except SetupError as error:
+            return {"error": error}
+        return {"asset": asset}
+
+    def choices(kind):
+        """Return the installed models of a kind. Those known to work come first."""
+        folder, asset = {
+            "checkpoint": ("checkpoints", CHECKPOINT),
+            "upscaler": ("upscale_models", UPSCALER),
+        }[kind]
+        names = sorted(
+            (kind == "upscaler" or name in known, name) for name in usable[folder]
+        )
+        names.sort(key=lambda item: not item[0])
+        found = {"models": tuple((name, sure) for sure, name in names)}
+        return found if asset.name in usable[folder] else {**found, **default(asset)}
+
+    workflow, cause = (None, "missing") if data is None else parse_workflow(data, works)
+    if workflow is None:
+        found = Repair(
+            "rebuild",
+            cause,
+            upscaler=next(iter(usable["upscale_models"]), None),
+            digest=digest(data),
+            **choices("checkpoint"),
+        )
+    else:
+        names = workflow_models(workflow)
+        gone = [
+            (kind, name)
+            for kind, folder in (
+                ("checkpoint", "checkpoints"),
+                ("upscaler", "upscale_models"),
+            )
+            for name in sorted(names[kind])
+            if name not in usable[folder]
+        ]
+        if not gone:
+            return None
+        kind, old = gone[0]
+        found = Repair(
+            kind,
+            old=old,
+            others=tuple(name for _, name in gone[1:]),
+            digest=digest(data),
+            **choices(kind),
+        )
+    refuse_shared(path)
+    if data is not None and not os.access(path, os.W_OK):
+        raise WorkflowAccessError(f"{path.name} is read-only.")
+    return found
+
+
+def repaired_workflow(repair, model, data, template, works):
+    """Return the new workflow. Nothing is written before it is known to work."""
+    if repair.kind == "rebuild":
+        workflow = json.loads(template.read_text(encoding="utf-8"))
+        fill_models(workflow, checkpoint=model, upscaler=repair.upscaler)
+        if repair.upscaler is None:
+            omit_example_hires(workflow)
+    else:
+        workflow = json.loads(data.decode("utf-8"))
+        if repair.kind == "checkpoint":
+            node = find_node(workflow, "CheckpointLoaderSimple")
+            rename_model(node, "ckpt_name", repair.old, model)
+        else:
+            rename_upscaler(workflow, repair.old, model)
+    if (
+        repair.kind != "rebuild"
+        and repair.old in workflow_models(workflow)[repair.kind]
+    ):
+        raise SetupError("The old model is still in the workflow.")
+    if not works(workflow):
+        raise SetupError("The repaired workflow would not work.")
+    return workflow
+
+
+def write_repair(path, workflow, original, works):
+    """Write a workflow and read it again. If it does not work, put the old one back."""
+    kept = None if original is None else keep_copy(path, original)
+    if original is None:
+        json_new(path, workflow)
+    else:
+        json_replace(path, workflow, original)
+    written = json_bytes(workflow)
+    try:
+        now = path.read_bytes()
+        if works(json.loads(now.decode("utf-8"))):
+            return kept
+    except (OSError, ValueError):
+        now = None
+    try:
+        if (now or path.read_bytes()) != written:  # Someone else saved it meanwhile.
+            raise RepairChangedError(f"{path.name} changed during the repair.")
+        if original is None:
+            path.unlink()
+        else:
+            replace_bytes(path, original, written)
+    except OSError:
+        if kept is None:
+            raise
+        raise RestoreError(kept) from None
+    raise SetupError("The repaired workflow did not work. The old one is back.")
+
+
 def failure_text(error):
     # Subprocess exception arguments can contain host-specific environment details.
     return str(error) if isinstance(error, SetupError) else type(error).__name__
@@ -1054,6 +1346,8 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if inspected is None:
+            if getattr(getattr(args, "repairs", None), "chosen", None) is not None:
+                raise RepairChangedError("ComfyUI is not installed any more.")
             environment = choose_environment(workspace)
             # ComfyUI reports its folders only after it is installed. Until then, a
             # model is counted only if nothing else can turn up to be used instead.
@@ -1159,6 +1453,45 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     python, cwd, process_env, catalog = inspected or inspect_workspace(workspace, flags)
     models = Path(catalog["models"])
     loaders = catalog["loaders"]
+
+    def install(asset, target):
+        if progress is not None:
+            progress("setup_progress", item=asset_label(asset))
+        install_asset(asset, target)
+
+    if repairs := getattr(args, "repairs", None):
+        # A new installation has no workflow yet, so that is nothing to repair.
+        expected = repairs.expected and not marker.exists()
+        found = find_repair(workflow_file, loaders, models, repairs.works, expected)
+        if repairs.chosen is not None:
+            if found is None:
+                return SetupPlan((), {})  # Someone else repaired it.
+            if found != repairs.chosen:
+                raise RepairChangedError("The workflow or the models changed.")
+            repairs.authorize()
+            model = repairs.model
+            if model is None:
+                if found.error is not None:
+                    raise found.error
+                asset = found.asset
+                for file, target in missing_files(
+                    [(asset, models / asset.kind / asset.name)]
+                ):
+                    install(file, target)
+                model = asset.name
+                if not usable_model(models / asset.kind / asset.name):
+                    raise AssetVerificationError("The new model cannot be used.")
+                if model == found.old:
+                    return SetupPlan((), {})  # The workflow names it already.
+            data = read_workflow(workflow_file)
+            if digest(data) != found.digest:
+                raise RepairChangedError("The workflow changed.")
+            refuse_shared(workflow_file)  # The download can take long.
+            workflow = repaired_workflow(found, model, data, template, repairs.works)
+            kept = write_repair(workflow_file, workflow, data, repairs.works)
+            return SetupPlan((kept.name,) if kept else (), {})
+        if found is not None:
+            raise RepairNeeded(found)
     available = {
         name: path
         for name, path in loaders["checkpoints"].items()
@@ -1381,6 +1714,8 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                     )
             if not tag_workflow.exists():
                 items.append("WDTagger workflow")
+            elif repairs and not repairs.tagger_works():
+                raise TaggerWorkflowError(f"{tag_workflow.name} does not work.")
             return items
 
         def upscaler_items():
@@ -1448,11 +1783,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         else:  # This run wrote the file, and already kept an older one.
             json_replace(workflow_file, value, saved_workflow)
         saved_workflow = workflow_file.read_bytes()
-
-    def install(asset, target):
-        if progress is not None:
-            progress("setup_progress", item=asset_label(asset))
-        install_asset(asset, target)
 
     for asset, target in todo:
         install(asset, target)

@@ -11,10 +11,14 @@ import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport
 import comfy_launch
+from tests.bot_env import without_environment
 
 
 class LaunchTest(unittest.TestCase):
     def setUp(self):
+        environment = without_environment()
+        environment.start()
+        self.addCleanup(environment.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
