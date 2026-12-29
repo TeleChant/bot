@@ -38,7 +38,7 @@ sent, clicks, queue = [], 0, []
 registration = None
 
 
-def catalog(workspace, flags):
+def catalog(workspace, flags, port):
     def models(kind):
         folder = WORKSPACE / "models" / kind
         return {path.name: str(path) for path in folder.glob("*")}
@@ -156,7 +156,6 @@ def steps():
     group.topic_sessions.save()
     shared[0].save_forced_prompts({"negative": "nsfw"})
     bot.save_profile(bot.COMFY_PROFILE, "auto")
-    bot.remember_process(os.getpid(), "settings")
     with patch.object(
         bot,
         "request_json",
@@ -176,6 +175,7 @@ def steps():
         patch.object(bot, "COMFY_DIRECT_PROCESS", None),
     ):
         bot.ensure_comfy()
+    bot.remember_process(os.getpid(), "settings")
     bot.WORKFLOW.write_bytes(b"broken")
     yield message("/start")
     yield from wait_for_host()

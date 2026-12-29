@@ -75,8 +75,15 @@ def audit(event, args):
 
 
 def install():
+    import comfy_launch
+
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
     bind, find, run = socket.socket.bind, socket.getaddrinfo, unittest.TestCase.run
+    listener = comfy_launch.listener_process
+
+    def guarded_listener(port):
+        # A mocked API reply can use the default port. Only inspect test listeners.
+        return listener(port) if port in ports else None
 
     def guarded_connect(self, address):
         check(address)
@@ -117,5 +124,6 @@ def install():
     socket.socket.connect_ex = guarded_connect_ex
     socket.socket.bind = guarded_bind
     socket.getaddrinfo = guarded_find
+    comfy_launch.listener_process = guarded_listener
     unittest.TestCase.run = guarded_run
     sys.addaudithook(audit)

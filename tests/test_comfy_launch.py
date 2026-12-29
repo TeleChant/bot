@@ -208,18 +208,26 @@ class LaunchTest(unittest.TestCase):
         plan = comfy_launch.LaunchPlan(
             self.workspace, embedded, None, True, ("--windows-standalone-build",)
         )
-        process = Mock()
+        process = Mock(pid=11)
         process.poll.return_value = None
+        process.create_time.return_value = 5.0
+        process.children.return_value = []
         with (
             bot_files(self.root),
+            patch.object(bot, "COMFY_STARTED", self.root / "comfy-process.local.json"),
             patch.object(bot, "COMFY_DIRECT_PROCESS", None),
             patch.object(bot, "COMFY_PROFILE", self.profile),
             patch.object(bot, "select_launch", return_value=plan),
-            patch.object(bot, "comfy_queue", side_effect=[None, None, False, None]),
+            patch.object(bot, "comfy_queue", side_effect=[None, None, False, False]),
             patch.object(bot.time, "sleep") as sleep,
             patch.object(subprocess, "DETACHED_PROCESS", 8, create=True),
             patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
             patch.object(subprocess, "Popen", return_value=process) as popen,
+            patch.object(bot.psutil, "Process", return_value=process),
+            patch.object(bot.psutil, "wait_procs", return_value=([process], [])),
+            patch.object(bot, "forget_background"),
+            patch.object(bot, "answers_from", return_value=True),
+            patch.object(bot, "answering_processes", side_effect=[[process], []]),
             patch.object(bot, "comfy") as cli,
         ):
             bot.ensure_comfy()

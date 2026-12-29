@@ -87,9 +87,9 @@ TeleChant が作成するファイルは、グループとトピックの設定�
 
 別のワークフローを使う場合は、編集可能な ComfyUI ワークフロー JSON で `data/workflow.local.json` を置き換えます。サンプルと同じように、主となる KSampler を 1 つ、ポジティブ用とネガティブ用の CLIP Text Encode ノードをそれぞれ 1 つ配置してください。ワークフローの値が各グループの初期設定になり、Telegram での変更はグループごとに保存されます。再生成と高画質化では元画像の生成パラメーターを使用し、リクエスト元グループの現在のネガティブプロンプトと強制プロンプトを適用します。
 
-TeleChant は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) で `127.0.0.1:8188` の ComfyUI に処理を依頼します。グループのオーナーと管理者は `/start` の **ComfyUI 起動プロファイル**で、自動、Apple Silicon の Mac、または Linux／Windows の AMD か NVIDIA を選び、起動ボタンを押せます。プロファイルはホスト全体に適用され、手動起動と自動起動で共通です。すでに稼働している ComfyUI はそのまま利用します。返信画像は Telegram に送信されます。
+TeleChant は [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) でローカルの ComfyUI に処理を依頼します。既定の接続先は `127.0.0.1:8188` です。ポートを変えるには `.env` の `COMFYUI_PORT` を設定します。ComfyUI Desktop の既定値は `8000` で、手動インストールと Portable は通常 `8188` を使います。グループのオーナーと管理者は `/start` の **ComfyUI 起動プロファイル**で、自動、Apple Silicon の Mac、または Linux／Windows の AMD か NVIDIA を選び、起動ボタンを押せます。プロファイルはホスト全体に適用され、手動起動と自動起動で共通です。すでに稼働している ComfyUI はそのまま利用します。返信画像は Telegram に送信されます。
 
-通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleChant は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。入力と出力のフォルダーは、起動中の ComfyUI が報告したものを使い、停止中もそのまま使います。初めて報告を受けるまでは、このオプションから判断します。ComfyUI を手動で起動する場合は、入力と出力のフォルダーを絶対パスで指定してください。アイドル時の自動停止は、CLI の管理下にあるサーバーと、現在の TeleChant プロセスが起動した Portable サーバーに適用されます。
+通常のインストールでは、まず ComfyUI 作業ディレクトリ内の `.venv` または `venv` を探し、次に有効な ComfyUI 環境を探します。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) では、`COMFYUI_DIR` にパッケージのルートか内側の `ComfyUI` フォルダーを指定できます。TeleChant は組み込み Python の GPU バックエンドを確認し、その Python で起動します。ホストの起動オプションは `.env` の `COMFY_LAUNCH_ARGS` で指定できます。入力と出力のフォルダーは、起動中の ComfyUI が報告したものを使い、停止中もそのまま使います。初めて報告を受けるまでは、このオプションから判断します。ComfyUI を手動で起動する場合は、入力と出力のフォルダーを絶対パスで指定してください。停止ボタンとアイドル時の自動停止は、TeleChant が起動して記録した ComfyUI にだけ適用されます。
 
 グループ設定または `/topic_settings` の「拡大モデル」から、起動中の ComfyUI が認識するモデルを選べます。トピックはグループ設定を継承できます。両方が継承の場合はワークフローのモデルが適用されます。拡大倍率は別項目です。
 
