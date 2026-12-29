@@ -1,4 +1,5 @@
 import io
+import itertools
 import json
 import os
 import tempfile
@@ -17,7 +18,15 @@ import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport, response, transport
 import telegram_setup
-from setup_host import EnvironmentsError, SetupError, SetupPlan, SpaceError
+from setup_host import (
+    AssetVerificationError,
+    EnvironmentsError,
+    MissingUpscalerError,
+    SetupCliUnavailable,
+    SetupError,
+    SetupPlan,
+    SpaceError,
+)
 
 
 class TelegramSetupTest(unittest.TestCase):
@@ -299,7 +308,7 @@ class TelegramSetupTest(unittest.TestCase):
         self.pending.set()
         self.confirm(self.offer())
         self.tick_after_job()
-        self.start(chat=-102, user=10)  # The host is ready now, and only options lack.
+        self.start(chat=-102)  # The host is ready now, and only options lack.
         self.tick_after_job()
         for chat in (-101, -102):
             self.assertTrue(self.groups[chat].initialized)
@@ -313,6 +322,107 @@ class TelegramSetupTest(unittest.TestCase):
             self.assertNotIn("/secret", text)
         self.assertFalse(self.methods("deleteMessage"))
         self.assertEqual(len(self.install_calls), 1)
+
+    def test_only_someone_who_may_install_learns_about_the_host(self):
+        from urllib.error import URLError
+
+        self.pending.set()
+        environment = [(Path("/secret/.venv"), "3.15.1")]
+        errors = {
+            "gone.pth": MissingUpscalerError({"/secret/gone.pth"}),
+            "3.15.1": EnvironmentsError(environment),
+            "3.0 GiB": SpaceError("/secret", 3 * 2**30),
+            "verification": AssetVerificationError("/secret"),
+            "interrupted": URLError("/secret"),
+            "Another process": telegram_setup.HostSetupBusy("/secret"),
+            "uv sync": SetupCliUnavailable(),
+            "could not finish": SetupError("/secret"),
+            "setup log": OSError("/secret"),
+        }
+        anonymous = {"sender_chat": {"id": -101}}
+        for (detail, error), (user, extra, allowed) in itertools.product(
+            errors.items(),
+            ((7, {}, True), (8, {}, False), (9, {}, False), (10, {}, False))
+            + ((7, anonymous, False),),
+        ):
+            # While checking the host, and when only an option is missing.
+            for optional in (False, True):
+                self.calls.clear()
+                self.groups.clear()
+                self.route.panels.clear()
+                bot.group_rooms_file(-101).unlink(missing_ok=True)
+
+                def check(*args, **kwargs):
+                    if optional:
+                        return SetupPlan((), {}, {"Upscaler": error})
+                    raise error
+
+                with (
+                    self.subTest(detail=detail, user=user, optional=optional, **extra),
+                    patch.object(telegram_setup, "host_setup", check),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    self.start(user=user, **extra)
+                    self.route.job[2].exception(timeout=3)
+                    self.route.tick()
+                    texts = [
+                        fields["text"] for fields in self.methods("editMessageText")
+                    ]
+                    self.assertNotIn("/secret", str(self.calls))
+                    self.assertEqual(-101 in self.groups, optional)
+                    if optional:
+                        self.assertEqual(len(texts), allowed)
+                        self.assertEqual(
+                            "3.0 GiB" in str(texts), allowed and detail == "3.0 GiB"
+                        )
+                    elif allowed:
+                        self.assertIn(detail, texts[-1])
+                    else:
+                        self.assertIn("Only the Bot owner", texts[-1])
+                        self.assertNotIn(detail, texts[-1])
+
+    def test_a_private_chat_never_checks_the_host(self):
+        """So none of its errors can be shown there, to the owner or anyone else."""
+        with patch.object(telegram_setup, "host_setup") as check:
+            for user, text in itertools.product((7, 8, 9, 10), ("/start", "hello")):
+                self.dispatch(
+                    {
+                        "message": {
+                            "chat": {"id": user, "type": "private"},
+                            "from": {"id": user},
+                            "message_id": 31,
+                            "text": text,
+                        }
+                    }
+                )
+                self.confirm("host-setup:token", chat=user, user=user, panel=31)
+            check.assert_not_called()
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.methods("editMessageText"))
+
+    def test_a_lost_connection_still_tells_the_owner_why_it_stopped(self):
+        """The check for administrators needs the same connection as the download."""
+        for lose_ownership in (False, True):
+            self.pending.clear()
+            self.install_begun.clear()
+            self.confirm(self.offer())
+            self.assertTrue(self.install_begun.wait(1))
+            real, self.route.is_owner = self.route.is_owner, self.route.is_owner
+            self.failure = ConnectionResetError("/secret")
+            job = self.route.job[2]
+            self.pending.set()
+            job.exception(timeout=3)
+            if lose_ownership:
+                self.route.is_owner = lambda _: False
+            with (
+                self.subTest(lose_ownership=lose_ownership),
+                patch.object(bot.Bot, "is_admin", return_value=False),
+            ):
+                self.route.tick()
+                text = self.methods("editMessageText")[-1]["text"]
+                self.assertEqual("interrupted" in text, not lose_ownership)
+                self.assertEqual("Only the Bot owner" in text, lose_ownership)
+            self.route.is_owner = real
 
     def test_settings_that_cannot_be_applied_are_tried_once(self):
         self.ready = True
@@ -442,12 +552,7 @@ class TelegramSetupTest(unittest.TestCase):
         self.assertIsNone(self.create_group(-101).start_progress_id)
 
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from setup_host import (
-            CHECKPOINT,
-            AssetVerificationError,
-            MissingUpscalerError,
-            install_asset,
-        )
+        from setup_host import CHECKPOINT, install_asset
         from urllib.error import URLError
 
         self.pending.set()

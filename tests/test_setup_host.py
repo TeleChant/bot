@@ -1496,7 +1496,7 @@ class HostSetupTest(unittest.TestCase):
                 for name, version in ((".venv", main), ("venv", other))
                 if version in good | bad
             ]
-            used = works and (pythons or head == setup_host.COMFY_COMMIT)
+            used = works and head == setup_host.COMFY_COMMIT
             blocked = []
             for name, version in pythons:
                 if version in good:
@@ -1572,6 +1572,41 @@ class HostSetupTest(unittest.TestCase):
         )
         for python in (self.root / "gone", self.root):
             self.assertIsNone(setup_host.python_version(python))
+
+    def test_only_a_clear_version_is_used(self):
+        for output, expected in (
+            ("3.13.2\n", "3.13.2"),
+            ("3.14.0rc1\n", "3.14.0rc1"),
+            ("3.15.0b2+\n", "3.15.0b2+"),
+            ("", None),
+            ("\n", None),
+            ("loading /secret/file\n3.13.2\n", None),
+            ("3.12.0 from /secret\n3.15.1\n", None),
+            ("3.13.2\nbye\n", None),
+            ("3.13\n", None),
+        ):
+            result = CompletedProcess([], 0, output)
+            with (
+                self.subTest(output=output),
+                patch.object(setup_host.subprocess, "run", return_value=result),
+            ):
+                self.assertEqual(setup_host.python_version("python"), expected)
+
+    @unittest.skipIf(os.name == "nt", "Uses the paths of other systems")
+    def test_packages_cannot_change_the_version(self):
+        """A .pth file of a package runs whenever its Python starts."""
+        folder = self.root / "environment"
+        setup_host.subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(folder)], check=True
+        )
+        [packages] = folder.glob("lib/python*/site-packages")
+        (packages / "noise.pth").write_text("import sys; print('3.12.0 from /secret')")
+        python = folder / "bin" / "python"
+        noisy = setup_host.subprocess.run(
+            [str(python), "-c", ""], capture_output=True, text=True
+        )
+        self.assertIn("/secret", noisy.stdout)
+        self.assertEqual(setup_host.python_version(python), platform.python_version())
 
     def test_comfyui_is_installed_into_the_chosen_environment(self):
         """This runs comfy-cli itself, and only the programs it starts are fake."""

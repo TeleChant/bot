@@ -228,7 +228,7 @@ class EnvironmentsError(SetupError):
         self.needed = f"{oldest}–{newest}"
         super().__init__(
             f"ComfyUI needs Python {oldest} to {newest}, but this workspace has "
-            f"{describe(str)}. Remove or rename that if nothing else needs it, then retry."
+            f"{describe(str)}. Remove that if nothing else needs it, then retry."
         )
 
 
@@ -543,13 +543,12 @@ def host_backend(system, machine, requested):
 
 
 def python_version(python):
-    """Return the version of a Python, or None if it does not run."""
+    """Return the version of a Python, or None if it does not tell a clear one."""
     try:
-        return subprocess.run(
+        # With -S, files of installed packages cannot add their own output.
+        output = subprocess.run(
             [
-                str(python),
-                "-I",
-                "-c",
+                *(str(python), "-I", "-S", "-c"),
                 "import platform; print(platform.python_version())",
             ],
             env=launch_environment(os.environ),
@@ -560,6 +559,9 @@ def python_version(python):
         ).stdout.strip()
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    # Groups see this, so it is a version and nothing else.
+    clear = re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?\+?", output, re.ASCII)
+    return output if clear else None
 
 
 def choose_environment(workspace):
@@ -570,8 +572,8 @@ def choose_environment(workspace):
     found = environments(workspace, platform.system())
     for folder, python in found:
         version = python_version(python)
-        numbers = re.match(r"(\d+)\.(\d+)\.", version or "")
-        if numbers and oldest <= tuple(map(int, numbers.groups())) <= newest:
+        numbers = tuple(map(int, version.split(".")[:2])) if version else (0, 0)
+        if oldest <= numbers <= newest:
             if not unsuitable:
                 return folder
             break  # It is used as soon as the others are gone.
@@ -621,13 +623,6 @@ def install_comfy(workspace, backend, environment, restore=False):
         raise SetupError(
             "The installed ComfyUI checkout does not match the approved revision."
         )
-
-
-def checked_out(workspace):
-    try:
-        return git_value(workspace, "rev-parse", "HEAD")
-    except (OSError, subprocess.SubprocessError):
-        return None  # Setup stopped before there was a checkout.
 
 
 def git_value(workspace, *args):
@@ -1008,14 +1003,10 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         cpu_flag = backend == "cpu"
         if cpu_flag and "--cpu" not in flags:
             flags.append("--cpu")
-        # Someone can have finished or updated this ComfyUI. Then it is used as it is.
         if (
             restore
             and (workspace / "main.py").is_file()
-            and (
-                environments(workspace, platform.system())
-                or checked_out(workspace) == COMFY_COMMIT
-            )
+            and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
         ):
             try:
                 inspected = inspect_workspace(workspace, flags)

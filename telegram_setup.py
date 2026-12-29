@@ -202,6 +202,16 @@ class TelegramSetup:
             and start.group.is_admin(start.owner)
         )
 
+    def show_failure(self, start, installed, reason, **values):
+        """Tell what went wrong. Only someone who may install learns about the host."""
+        # A lost connection also ends the check for administrators. An installation
+        # already passed that check, so the owner still learns why it stopped.
+        if not self.allowed(start) and not (
+            installed and start.owner is not None and self.is_owner(start.owner)
+        ):
+            reason, values = "setup_denied", {}
+        self.show(start.group, reason, **values)
+
     def begin(self, group, message, reply, *, resume=False):
         sender = message.get("from") or {}
         owner = sender.get("id")
@@ -431,7 +441,7 @@ class TelegramSetup:
                 reason = "setup_failed_download"
             else:
                 reason = "setup_failed"
-            self.show(start.group, reason, **values)
+            self.show_failure(start, installed, reason, **values)
             return
         if not installed and result.items:
             self.job = None
@@ -459,10 +469,9 @@ class TelegramSetup:
             logging.error("Could not apply host setup (%s)", type(error).__name__)
             self.job = None
             self.discard_offer(start)
-            self.show(start.group, "setup_failed")
+            self.show_failure(start, installed, "setup_failed")
             return
         self.job = None
-        start.failures = result.failures
         for name, error in result.failures.items():
             logging.warning("%s is not installed (%s)", name, failure_text(error))
         if installed:
@@ -470,4 +479,6 @@ class TelegramSetup:
             if not self.allowed(start):
                 self.show(start.group, "setup_denied")
                 return
+        if result.failures and self.allowed(start):
+            start.failures = result.failures
         self.finish_activation(start)
