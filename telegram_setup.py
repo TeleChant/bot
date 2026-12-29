@@ -136,7 +136,9 @@ class ProgressUpdate:
     attempts: int = 0
 
 
-def host_setup(root, plan=None, choice=0, authorize=None, progress=None, repairs=None):
+def host_setup(
+    root, plan=None, choice=0, authorize=None, progress=None, repairs=None, files=None
+):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
     from bot import COMFY_CLI
 
@@ -156,6 +158,7 @@ def host_setup(root, plan=None, choice=0, authorize=None, progress=None, repairs
         tagger=plan is None or "WDTagger" in names,
         yes=True,
         repairs=repairs,
+        files=files,
     )
     with ExitStack() as locks:
         locks.enter_context(HOST_BUSY)  # A restart ends soon.
@@ -223,12 +226,14 @@ class TelegramSetup:
         tagger_waits=lambda: False,
         restart=None,
         restart_blocker=lambda: "external",
+        files=None,
     ):
         self.api = api
         self.request = request
         self.activate = activate
         self.apply_config = apply_config
         self.root = root
+        self.files = files
         self.idle = idle
         self.is_owner = is_owner
         self.has_owner = has_owner
@@ -488,13 +493,17 @@ class TelegramSetup:
                 raise SetupDenied
 
         chosen = self.repairs(start, repair, model, authorize)
-        kept = host_setup(self.root, progress=progress, repairs=chosen).items
+        kept = host_setup(
+            self.root, progress=progress, repairs=chosen, files=self.files
+        ).items
         return None, (repair, kept)
 
     def run_setup(self, start, plan, choice=0, authorize=None, progress=None):
         """Run the setup, then look at ComfyUI, which can be slow to answer."""
         repairs = self.repairs(start)
-        result = host_setup(self.root, plan, choice, authorize, progress, repairs)
+        result = host_setup(
+            self.root, plan, choice, authorize, progress, repairs, self.files
+        )
         if plan is None:
             tagger = result.options.get("WDTagger")
             installed = tagger is not None and tagger.installed

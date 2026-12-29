@@ -12,6 +12,7 @@ from unittest.mock import patch
 import bot
 import comfy_launch
 import setup_host
+from tests import guard  # noqa: F401  It is installed on import.
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = [*ROOT.glob("*.py"), *ROOT.glob("custom_nodes/**/*.py")]

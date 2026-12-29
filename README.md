@@ -25,12 +25,15 @@ Follow applicable laws when deploying the bot and when generating or sharing ima
 ```sh
 git clone https://github.com/e2ne0/TeleComfy.git
 cd TeleComfy
+```
+
+Copy `.env.example` to `.env`, and enter your token as `TELEGRAM_BOT_TOKEN`. Then start the bot:
+
+```sh
 uv run --locked --no-dev bot.py
 ```
 
-Before starting the bot, set `TELEGRAM_BOT_TOKEN` in `.env`. Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
-
-Other settings from older versions, such as `COMFY_WORKFLOW`, `COMFY_TAG_WORKFLOW`, `COMFY_UPSCALE_MODEL`, and `TELECOMFY_SETUP_ADMINS`, have no effect any more. At its first start, this version writes the workflows and models that you used into `workflow.local.json` and `tagger.local.json`. Different files with these names are kept as `workflow.old-1.local.json` and `tagger.old-1.local.json`. From then on, change these files directly. The log lists the settings that you can delete. TeleComfy does not change `.env`.
+Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleComfy. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
@@ -38,13 +41,15 @@ Enable Topics and give the bot permission to manage topics. In General, send `/s
 
 The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. In an active group, the Bot owner can send `/start` again at any time to add hires upscaling (about 67 MB) or image to tags (about 1.26 GB). Nothing is shown if both are installed. If the disk is too full, the bot says how much space is missing and does not start a download. If an optional component could not be installed, images still work. On the host, `setup_host.py --upscale` or `--tagger` installs the same components. TeleComfy needs Python 3.10 or later, which `uv` provides. Setup gives a fresh ComfyUI its own Python 3.13. If an unfinished installation already has an environment, Python 3.10 to 3.14 works. With another version, setup stops and names the folder to remove. For an existing ComfyUI, its authors recommend Python 3.12 to 3.14. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `setup_host.py` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
 
-If the default workflow `workflow.local.json` is missing, cannot be read, or lacks nodes that the bot needs, the Bot owner sends `/start` and can rebuild it. If a model of the workflow is missing or damaged, the same message offers the installed models and the default model. The old file is kept as `workflow.old-1.local.json`, with the next free number. The settings of groups and topics stay the same. A workflow that works is never changed.
+If the default workflow `data/workflow.local.json` is missing, cannot be read, or lacks nodes that the bot needs, the Bot owner sends `/start` and can rebuild it. If a model of the workflow is missing or damaged, the same message offers the installed models and the default model. The old file is kept as `data/workflow.old-1.local.json`, with the next free number. The settings of groups and topics stay the same. A workflow that works is never changed.
+
+TeleComfy keeps everything that it writes in `data/`, such as the settings of groups and topics, the workflows, and the Bot owner. To back it up or move it to another computer, stop the bot and copy `data/` and `.env`. Only your own user account can read the folder on macOS and Linux. If you write the output of the bot to a file, use `data/bot.log`, and create the folder before the first start.
 
 `/start` sets up each group once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
 Only group owners and administrators can change their group's generation settings, edit the negative prompt, adjust the tagging threshold, or use the manual ComfyUI start and stop controls. Changes from other members are silently ignored. Group members who can use the bot can view settings and generate images. A generation job starts ComfyUI automatically when needed. Only the person who submitted a job or a group administrator can cancel it. Jobs started from an image button belong to whoever pressed it.
 
-Group owners and administrators can toggle **Chat-only mode** in the temporary settings panel opened by `/topic_settings` in a topic they created. A chat-only topic still accepts `/topic_settings` from those administrators. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot is upgraded or restarted.
+Group owners and administrators can toggle **Chat-only mode** in the temporary settings panel opened by `/topic_settings` in a topic they created. A chat-only topic still accepts `/topic_settings` from those administrators. Turning the mode off restores image generation and tagging. Saved topic modes carry over when the bot restarts.
 
 Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
 
@@ -54,9 +59,9 @@ Open `/topic_settings` in a topic used for generation to see its defaults. Group
 
 If no owner is registered when the bot starts, it prints an eight-character code and a link on the host. Send the code to the bot in a private chat, or open the link and press **Start**. The first person to submit the correct code becomes the owner and can install host components from Telegram. Image generation and group settings work without an owner.
 
-The code is valid for 10 minutes and works once. Restarting the bot or entering five wrong codes invalidates it. If it has expired, send it to the bot and select **Request a new code**. New codes appear only on the host. If other people keep entering wrong codes before you register, limit access with **Allowed users** in BotFather and restart the bot. When the bot runs in the background, look for the code wherever its output goes, such as `bot.log`. Keep that file private.
+The code is valid for 10 minutes and works once. Restarting the bot or entering five wrong codes invalidates it. If it has expired, send it to the bot and select **Request a new code**. New codes appear only on the host. If other people keep entering wrong codes before you register, limit access with **Allowed users** in BotFather and restart the bot. When the bot runs in the background, look for the code wherever its output goes, such as `data/bot.log`. Keep that file private.
 
-The owner's numeric Telegram user ID is stored in `owner.local.json`. On macOS and Linux, only the system user running the bot can read or change it. On Windows, access follows the permissions of the TeleComfy folder. To register again, stop the bot, delete this file, and restart the bot. If the file is damaged, owner access is disabled and registration stays closed until you restore or delete the file and restart.
+The owner's numeric Telegram user ID is stored in `data/owner.local.json`. On macOS and Linux, only the system user running the bot can read or change it. On Windows, access follows the permissions of the TeleComfy folder. To register again, stop the bot, delete this file, and restart the bot. If the file is damaged, owner access is disabled and registration stays closed until you restore or delete the file and restart.
 
 ### Spoilers
 
@@ -70,15 +75,15 @@ Rerolls, hires, and tuned images stay hidden if the source image is hidden or th
 
 Group owners and administrators can send `/start` in a private chat with the bot and choose a group to manage its forced positive and negative prompts. Reply to the editor with the new text or with `-` to clear it. These prompts come first in their respective positive or negative inputs for new generations, rerolls, hires, and tuned images in that group. Both photos and original images sent to the group omit prompt metadata.
 
-The [bot owner](#bot-owner) also sees **All groups** in this private menu. Forced prompts set there apply to every group and come before the group's own forced prompts. The forced negative prompt for all groups is `NSFW` by default, even before an owner is registered. The owner can reply with `-` to turn it off. It then stays off after a restart. Group administrators see that such prompts exist, but cannot view or change them. They are stored in `forced-prompts.local.json`, which must be a regular file, not a symbolic link. If this file is damaged, the bot stops at startup until you restore it, or delete it to return to the defaults.
+The [bot owner](#bot-owner) also sees **All groups** in this private menu. Forced prompts set there apply to every group and come before the group's own forced prompts. The forced negative prompt for all groups is `NSFW` by default, even before an owner is registered. The owner can reply with `-` to turn it off. It then stays off after a restart. Group administrators see that such prompts exist, but cannot view or change them. They are stored in `data/forced-prompts.local.json`, which must be a regular file, not a symbolic link. If this file is damaged, the bot stops at startup until you restore it, or delete it to return to the defaults.
 
 If the same term appears in more than one layer, it is sent once, in its earliest position. Matching ignores letter case and spaces around the term. Terms with brackets, braces, or backslash escapes, such as `(nsfw:1.2)`, are always kept. Terms are also kept in any layer with unmatched brackets, and in your own prompt if it contains comments. Comments (`/* */` and `//`) are removed when you save a forced prompt, so a URL is cut at `//`. If a forced prompt has an unclosed `{`, the missing `}` is added when it is sent. Saved settings and the original prompt recorded in local images are not changed.
 
 Each group's `negative` topic controls its default negative prompt for new images, rerolls, and hires. The group starts with the currently configured workflow's default. Send `-` in the topic to use an empty default. The forced negative prompt configured in the private chat comes before the effective negative prompt.
 
-Host setup prepares `workflow.local.json` with the selected checkpoint. The first image can be generated with the base workflow. Selecting an upscaler during initial setup also includes the example's optional high-resolution pass. For a manual setup, start with the [example workflow](examples/text-to-image-hires.json) and configure the model names.
+Host setup prepares `data/workflow.local.json` with the selected checkpoint. The first image can be generated with the base workflow. Selecting an upscaler during initial setup also includes the example's optional high-resolution pass. For a manual setup, start with the [example workflow](examples/text-to-image-hires.json) and configure the model names.
 
-To use a different workflow, replace `workflow.local.json` with its editable JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
+To use a different workflow, replace `data/workflow.local.json` with its editable JSON. Follow the example's structure, with a single primary KSampler and separate CLIP Text Encode nodes for the positive and negative prompts. The workflow provides the initial group defaults. Telegram edits are stored per group. Rerolls and hires retain the source image's generation parameters and use the requesting group's current negative and forced prompts.
 
 TeleComfy submits workflows to ComfyUI at `127.0.0.1:8188` with [Comfy CLI](https://docs.comfy.org/comfy-cli/reference). Group owners and administrators can use **ComfyUI launch profile** under `/start` to choose Auto, Mac on Apple Silicon, or AMD/NVIDIA on Linux and Windows, and then select **Up**. The profile applies to the host across groups. Both **Up** and automatic wake-up use it. A running ComfyUI server is used as-is. Telegram receives the images the bot sends.
 
@@ -98,7 +103,7 @@ TeleComfy/Group name (1234567890)/Topic name (33)/
 
 The bot finds a folder by the number in parentheses. You can change the name in front of it, but keep the number, or the buttons on its images stop working. A folder keeps its first name when the group or topic is renamed. If the bot has not seen a topic's name yet, the folder is called `Topic (33)`. Tuned images are saved with their source topic. A custom filename prefix in the workflow is used inside the topic's folder. If you change the prefix, these cases are not guaranteed to work: a very long prefix, a prefix that starts with `@`, or one that looks like the folders above. Do not use links as folders.
 
-Images from earlier versions and images that you create in ComfyUI stay where they are.
+Images that you create in ComfyUI itself stay where they are.
 
 ### Image to text
 
@@ -112,7 +117,7 @@ uv run --locked --no-dev setup_host.py --tagger
 
 This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. If ComfyUI was already running, the Bot owner sends `/start` and follows the message to restart it, so that it loads the installed node. Then send `/settings` in the group to create its `wd tagger` topic.
 
-For a custom Image-to-Tag workflow, replace `tagger.local.json` with it and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
+For a custom Image-to-Tag workflow, replace `data/tagger.local.json` with it and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
 
 Give the bot the **Delete Messages** administrator permission if you want it to remove photos and image files posted in the `settings` topic. The bot handles these images without a reply.
 

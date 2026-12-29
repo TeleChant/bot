@@ -87,7 +87,8 @@ from output_folders import (
     topic_number,
 )
 from owner import OwnerRegistration
-from setup_host import TAGGER_WORKFLOW
+from data_files import DATA, DataFolderError, prepare_data
+from setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 from telegram_setup import TelegramSetup
 from upgrade import upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
@@ -125,9 +126,9 @@ load_dotenv(DIRECTORY / ".env")
 
 
 COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
-WORKFLOW = DIRECTORY / "workflow.local.json"
-TAG_WORKFLOW = DIRECTORY / TAGGER_WORKFLOW
-ROOMS_FILE = DIRECTORY / "rooms.json"
+WORKFLOW = DATA / WORKFLOW_NAME
+TAG_WORKFLOW = DATA / TAGGER_WORKFLOW
+ROOMS_FILE = DATA / "rooms.json"
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
 COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
@@ -137,12 +138,12 @@ COMFY_HOST = "127.0.0.1"
 COMFY_PORT = "8188"
 TIMEOUT = 1800
 COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS))
-COMFY_FOLDERS = DIRECTORY / FOLDERS
+COMFY_FOLDERS = DATA / FOLDERS
 INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
 COMFY_RUNNING = False
-COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
+COMFY_PROFILE = DATA / "launch-profile.local.json"
 COMFY_DIRECT_PROCESS = None
-COMFY_STARTED = DIRECTORY / "comfy-process.local.json"
+COMFY_STARTED = DATA / "comfy-process.local.json"
 
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
@@ -599,7 +600,7 @@ def ensure_comfy():
     else:
         cwd, command = plan.direct_command()
         try:
-            with (DIRECTORY / "comfyui-launch.log").open("ab") as log:
+            with (DATA / "comfyui-launch.log").open("ab") as log:
                 process = subprocess.Popen(
                     command,
                     cwd=cwd,
@@ -6251,7 +6252,11 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
-    for message in upgrade_settings(DIRECTORY, os.environ):
+    try:
+        prepare_data(DATA)
+    except DataFolderError as error:
+        raise SystemExit(str(error)) from None
+    for message in upgrade_settings(DIRECTORY, os.environ, DATA):
         logging.warning("%s", message)
     if comfy_configured():
         use_comfy_folders()
@@ -6293,7 +6298,7 @@ def poll_bot(api, idle, workers):
         ThreadPoolExecutor(4, thread_name_prefix="telegram-file")
     )
     command_updates = SimpleQueue()
-    shared_prompts = SharedPrompts(DIRECTORY / "forced-prompts.local.json")
+    shared_prompts = SharedPrompts(DATA / "forced-prompts.local.json")
 
     def create_group(chat_id):
         return Bot(
@@ -6346,9 +6351,7 @@ def poll_bot(api, idle, workers):
         idle.jobs.append(future)
         return future
 
-    registration = OwnerRegistration(
-        api, telegram_request, DIRECTORY / "owner.local.json"
-    )
+    registration = OwnerRegistration(api, telegram_request, DATA / "owner.local.json")
     host_setup = TelegramSetup(
         api,
         telegram_request,
@@ -6361,6 +6364,7 @@ def poll_bot(api, idle, workers):
         tagger_waits=lambda: tagger_loaded() is False,
         restart=restart,
         restart_blocker=restart_blocker,
+        files=DATA,
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(

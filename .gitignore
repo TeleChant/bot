@@ -2,16 +2,8 @@
 .env.*
 !.env.example
 .venv/
-/.local-backup/
 __pycache__/
-*.py[cod]
-*.log
-*.pid
-rooms.json
-rooms.*.json
-rooms.*.tmp
-*.local.json
 .telecomfy-*
-.DS_Store
+/data
 /ComfyUI/
 /.ComfyUI.telecomfy-install.json

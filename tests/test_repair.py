@@ -125,7 +125,7 @@ class RepairCase(ChoiceCase):
         self.project = self.root / "TeleComfy"
         self.project.mkdir()
         shutil.copytree(EXAMPLES, self.project / "examples")
-        self.route.root = self.project
+        self.route.root = self.route.files = self.project
         self.workspace = self.root / "ComfyUI"
         self.models = self.workspace / "models"
         for folder in ("checkpoints", "upscale_models"):
