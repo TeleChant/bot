@@ -25,6 +25,7 @@ from dotenv import set_key
 from dotenv.main import DotEnv
 
 from comfy_launch import (
+    child_environment,
     comfy_folders,
     environments,
     interpreter,
@@ -541,6 +542,7 @@ def host_backend(system, machine, requested):
                         "-Command",
                         "(Get-CimInstance Win32_VideoController).PNPDeviceID",
                     ],
+                    env=child_environment(os.environ),
                     text=True,
                     timeout=10,
                     stderr=subprocess.DEVNULL,
@@ -648,7 +650,10 @@ def install_comfy(workspace, backend, environment, restore=False):
 
 def git_value(workspace, *args):
     return subprocess.check_output(
-        ["git", "-C", str(workspace), *args], text=True, stderr=subprocess.DEVNULL
+        ["git", "-C", str(workspace), *args],
+        env=child_environment(os.environ),
+        text=True,
+        stderr=subprocess.DEVNULL,
     ).strip()
 
 
@@ -666,7 +671,7 @@ def inspect_workspace(workspace, args):
     result = subprocess.run(
         [str(python), "-s", "-c", CATALOG, str(workspace), *args],
         cwd=cwd,
-        env=env,
+        env=child_environment(env),
         check=True,
         capture_output=True,
         timeout=60,
@@ -844,7 +849,7 @@ def has_tagger_packages(python, cwd, env):
         result = subprocess.run(
             [str(python), "-s", "-c", "import timm"],
             cwd=cwd,
-            env=env,
+            env=child_environment(env),
             capture_output=True,
             timeout=90,
         )
@@ -872,7 +877,7 @@ def install_tagger(root, assets, entry, python, cwd, env, flags):
                 str(source / "requirements.txt"),
             ],
             cwd=cwd,
-            env=env,
+            env=child_environment(env),
             check=True,
         )
     if not entry.exists():
@@ -919,7 +924,7 @@ if actual != expected:
             *flags,
         ],
         cwd=cwd,
-        env=env,
+        env=child_environment(env),
         capture_output=True,
         timeout=90,
     )
@@ -1119,7 +1124,8 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                     continue
                 offered.update(asset for asset, _ in files)
                 planned_items += labels(name)
-            engine = f"ComfyUI v{COMFY_VERSION} ({backend}; dependency sizes vary)"
+            space = f"about {engine_space / GIB:.1f} GiB of disk space"
+            engine = f"ComfyUI v{COMFY_VERSION} ({backend}; {space})"
             if preview:
                 return SetupPlan(
                     (engine, *planned_items),
@@ -1133,7 +1139,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             confirm(
                 [
                     *lines,
-                    f"Install official ComfyUI v{COMFY_VERSION} ({backend}). Python dependencies vary by platform.",
+                    f"Install official {engine}",
                     *[f"Download: {item}" for item in planned_items],
                     *[
                         f"Skip {name}: {failure_text(error)}"

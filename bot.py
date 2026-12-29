@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,17 +38,21 @@ from comfy_launch import (
     FOLDERS,
     PROFILE_LABELS,
     LaunchError,
+    child_environment,
     comfy_folders,
     configured_workspace,
     host_profiles,
     interpreter,
     known_folders,
     launch_environment,
+    launch_fingerprint,
+    listen_addresses,
     load_profile,
     parse_launch_args,
     remember_folders,
     save_profile,
     select_launch,
+    write_json,
 )
 from telegram_api import (
     button,
@@ -136,6 +141,7 @@ INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS)
 COMFY_RUNNING = False
 COMFY_PROFILE = DIRECTORY / "launch-profile.local.json"
 COMFY_DIRECT_PROCESS = None
+COMFY_STARTED = DIRECTORY / "comfy-process.local.json"
 
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
@@ -449,11 +455,7 @@ def comfy(*args, timeout=120, progress=None, environment=None):
     env = (
         launch_environment(os.environ, environment)
         if environment is not None
-        else {
-            key: value
-            for key, value in os.environ.items()
-            if key != "TELEGRAM_BOT_TOKEN"
-        }
+        else child_environment(os.environ)
     )
     env["PATH"] = os.pathsep.join(
         (str(Path(COMFY_CLI).parent), env.get("PATH", os.defpath))
@@ -464,7 +466,7 @@ def comfy(*args, timeout=120, progress=None, environment=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
-        env=env,
+        env=child_environment(env),
     ) as process:
         timer = threading.Timer(timeout, process.kill)
         timer.start()
@@ -527,6 +529,7 @@ def ensure_comfy():
     except LaunchError as error:
         raise ComfyError(str(error)) from None
     logging.info("Starting ComfyUI")
+    settings, pid = comfy_settings(), None
     if plan.environment is not None:
         envelope = comfy(
             "--json",
@@ -542,6 +545,8 @@ def ensure_comfy():
             if error not in ("server_already_running", "port_in_use"):
                 logging.error("ComfyUI failed to start (%s)", error)
                 raise ComfyError("boot_failed")
+        else:
+            pid = (envelope.get("data") or {}).get("pid")
         process = None
     else:
         cwd, command = plan.direct_command()
@@ -560,9 +565,12 @@ def ensure_comfy():
         except OSError:
             raise ComfyError("boot_failed") from None
         COMFY_DIRECT_PROCESS = process
+        pid = process.pid
     deadline = time.monotonic() + (300 if process is not None else 20)
     while True:
         if comfy_queue() is not None:
+            if pid is not None:
+                remember_process(pid, settings)
             return
         if process is not None and process.poll() is not None:
             raise ComfyError("boot_failed")
@@ -596,6 +604,177 @@ def stop_comfy():
         logging.error("ComfyUI failed to stop: %s", envelope)
         raise ComfyError("stop_failed")
     logging.info("Stopped ComfyUI")
+
+
+def process_started(pid):
+    """Return when a process started, because the system can use its ID again."""
+    try:
+        import psutil  # Part of comfy-cli.
+
+        return psutil.Process(pid).create_time()
+    except (ImportError, TypeError, ValueError):
+        return None
+    except psutil.Error:
+        return None
+
+
+def comfy_settings():
+    return launch_fingerprint(COMFY_DIR, COMFY_PROFILE, COMFY_ARGS, COMFY_PORT)
+
+
+def remember_process(pid, settings):
+    """Keep which ComfyUI the Bot started, and how. A new Bot must still know it."""
+    if (started := process_started(pid)) is None:
+        return
+    try:
+        write_json(
+            COMFY_STARTED, {"pid": pid, "started": started, "settings": settings}
+        )
+    except OSError as error:
+        logging.warning("Could not save the ComfyUI process (%s)", type(error).__name__)
+
+
+def answers_from(pid, address=COMFY_HOST):
+    """Return whether a process or its children answer at an address.
+
+    Another ComfyUI can use the same port at another address of this computer.
+    """
+    try:
+        import psutil
+
+        with socket.create_connection((address, int(COMFY_PORT)), timeout=5) as link:
+            client = link.getsockname()[:2]
+            for _ in range(20):
+                parent = psutil.Process(pid)
+                for process in (parent, *parent.children(recursive=True)):
+                    for end in process.net_connections(kind="tcp"):
+                        if (
+                            end.raddr
+                            and end.raddr.port == client[1]
+                            and end.raddr.ip.endswith(client[0])
+                            and end.laddr.port == int(COMFY_PORT)
+                        ):
+                            return True
+                time.sleep(0.1)
+    except (ImportError, OSError):
+        return False
+    except psutil.Error:
+        return False
+    return False
+
+
+def own_comfy():
+    """Return the record of the ComfyUI in use if the Bot itself started it.
+
+    Someone can also start one with comfy-cli, so its own record is not enough.
+    """
+    try:
+        saved = json.loads(COMFY_STARTED.read_text(encoding="utf-8"))
+        pid, started = saved["pid"], saved["started"]
+        if started is None or process_started(pid) != started:
+            return None
+        if COMFY_DIRECT_PROCESS is None or COMFY_DIRECT_PROCESS.poll() is not None:
+            envelope = comfy("--json", "stop", "--dry-run", timeout=10)
+            found = envelope["data"] if envelope["ok"] else {}
+            if found.get("pid") != pid or str(found.get("port")) != COMFY_PORT:
+                return None
+    except (ComfyError, OSError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return saved if answers_from(pid) else None
+
+
+def can_listen_again(pid):
+    """Return whether nothing keeps a new ComfyUI from the addresses of this one."""
+    port, named = int(COMFY_PORT), listen_addresses(COMFY_ARGS)
+    for name in ("localhost", *named):
+        try:
+            found = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        for *_, place in found:
+            try:
+                socket.create_connection(place[:2], timeout=5).close()
+            except OSError:
+                if name in named:  # This computer may no longer have it.
+                    return False
+            else:
+                if not answers_from(pid, place[0]):  # Another program has it.
+                    return False
+    return True
+
+
+def restart_blocker():
+    """Return why the Bot leaves the running ComfyUI alone, or None."""
+    if (saved := own_comfy()) is None:
+        return "external"
+    # Settings that worked for the last start also work for the next one.
+    settings = saved.get("settings")
+    if settings is None or settings != comfy_settings():
+        return "changed"
+    return None if can_listen_again(saved["pid"]) else "address"
+
+
+def engine_state():
+    """Return idle, busy, off or unknown. A slow answer does not mean off."""
+    try:
+        queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
+        return "busy" if queue["queue_running"] or queue["queue_pending"] else "idle"
+    except OSError as error:
+        reason = getattr(error, "reason", error)
+        return "off" if isinstance(reason, ConnectionRefusedError) else "unknown"
+    except (HTTPException, KeyError, TypeError, ValueError):
+        return "unknown"
+
+
+def restart_comfy(allowed, commit):
+    """Restart the Bot's own idle ComfyUI, so that it loads the image tagger.
+
+    Runs between the jobs of the Bot. Returns busy or unknown (try again later),
+    what restart_blocker says, denied, or ready. Everyone can give up until
+    commit, which returns whether somebody with the rights still waits.
+    """
+    if (state := engine_state()) != "idle":
+        return "ready" if state == "off" else state
+    if loaded := tagger_loaded():
+        return "ready"
+    if loaded is None:
+        return "unknown"
+    if blocker := restart_blocker():
+        return blocker
+    try:  # The installation may have broken a package.
+        select_launch(COMFY_DIR, load_profile(COMFY_PROFILE), COMFY_ARGS, COMFY_PORT)
+    except LaunchError as error:
+        raise ComfyError(str(error)) from None
+    if not (right := allowed()):
+        return "unknown" if right is None else "denied"
+    if blocker := restart_blocker():
+        return blocker
+    # Nothing slow may come between this and the stop.
+    if (state := engine_state()) != "idle":
+        return "ready" if state == "off" else state
+    if not commit():
+        return "unknown"
+    logging.info("Restarting ComfyUI")
+    if not stop_direct_comfy():
+        envelope = comfy("--json", "stop")
+        if not envelope["ok"]:
+            logging.error("ComfyUI failed to stop: %s", envelope["error"].get("code"))
+            raise ComfyError("stop_failed")
+    deadline = time.monotonic() + 30
+    while engine_state() != "off":  # Another one cannot use its port before that.
+        if time.monotonic() >= deadline:
+            logging.error("ComfyUI still answers after it was stopped")
+            raise ComfyError("stop_failed")
+        time.sleep(0.5)
+    ensure_comfy()
+    for _ in range(5):
+        if (loaded := tagger_loaded()) is not None:
+            break
+        time.sleep(1)
+    if not loaded:
+        raise ComfyError("setup_restart_unloaded")
+    logging.info("Restarted ComfyUI")
+    return "ready"
 
 
 class IdleTimer:
@@ -6130,6 +6309,18 @@ def poll_bot(api, idle, workers):
                 groups[group.chat_id] = group
         return group.initialized
 
+    def restart(work):
+        """Restart ComfyUI after the jobs that wait now, but not during shutdown."""
+
+        def engine(allowed, commit):
+            if stopping.is_set():
+                return "unknown"
+            return restart_comfy(allowed, lambda: not stopping.is_set() and commit())
+
+        future = renderer.submit(work, engine)
+        idle.jobs.append(future)
+        return future
+
     registration = OwnerRegistration(
         api, telegram_request, DIRECTORY / "owner.local.json"
     )
@@ -6143,6 +6334,8 @@ def poll_bot(api, idle, workers):
         registration.is_owner,
         has_owner=lambda: registration.owner is not None,
         tagger_waits=lambda: tagger_loaded() is False,
+        restart=restart,
+        restart_blocker=restart_blocker,
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(
@@ -6229,6 +6422,7 @@ def poll_bot(api, idle, workers):
                             or host_setup.progress
                             or host_setup.activations
                             or host_setup.waiting
+                            or host_setup.restarting
                             else 25
                         ),
                         poll_timeout,

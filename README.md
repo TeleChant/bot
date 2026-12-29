@@ -100,7 +100,7 @@ Images from earlier versions and images that you create in ComfyUI stay where th
 
 ### Image to text
 
-The Bot owner sends `/start` in the forum group, selects **Image to tags**, and installs it. This is the same for new and existing installations. If ComfyUI is running during the installation, wait until the images are done, press **Stop** in the status message in General, then press **Start**, so that ComfyUI loads the new node.
+The Bot owner sends `/start` in the forum group, selects **Image to tags**, and installs it. This is the same for new and existing installations. A running ComfyUI must restart to load the new node. If the bot started it, it restarts by itself when all images are done. If you started it yourself, restart it yourself when the images are done.
 
 You can also run this from the TeleComfy checkout:
 
@@ -108,7 +108,7 @@ You can also run this from the TeleComfy checkout:
 uv run --locked --no-dev setup_host.py --tagger
 ```
 
-This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. Restart ComfyUI if it was already running so it can register the installed node. Then send `/settings` in the group to create its `wd tagger` topic.
+This uses `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /path/to/ComfyUI`. If ComfyUI was already running, the Bot owner sends `/start` and follows the message to restart it, so that it loads the installed node. Then send `/settings` in the group to create its `wd tagger` topic.
 
 For a custom Image-to-Tag workflow, replace `tagger.local.json` with it and restart TeleComfy. The [example workflow](examples/image-to-text.json) shows the WDTagger threshold. Both WDTagger and PreviewAny must be available in the running ComfyUI.
 

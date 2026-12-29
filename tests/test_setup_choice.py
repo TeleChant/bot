@@ -53,6 +53,8 @@ class Later:
 
     def finish(self):
         for future, work, args in self.jobs:
+            if not future.running() and not future.set_running_or_notify_cancel():
+                continue
             try:
                 future.set_result(work(*args))
             except Exception as error:
@@ -63,7 +65,7 @@ class Later:
         pass
 
 
-class SetupChoiceTest(SetupCase):
+class ChoiceCase(SetupCase):
     def activate_group(self, chat=-101):
         group = self.groups[chat] = self.create_group(chat)
         group.initialized = True
@@ -116,6 +118,8 @@ class SetupChoiceTest(SetupCase):
         self.pending.set()
         self.tick_after_job()
 
+
+class SetupChoiceTest(ChoiceCase):
     def test_every_message_installs_exactly_what_it_lists(self):
         states = {
             "installed": INSTALLED,
@@ -822,7 +826,7 @@ class SetupChoiceTest(SetupCase):
                     self.assertEqual(f"❌ {name}" in text, bool(failed & bit))
                 tagged = bool(choice & ~failed & 2)
                 self.assertEqual("/settings" in text, tagged)
-                self.assertEqual("Press Stop" in text, tagged and waits)
+                self.assertEqual("press Start" in text, tagged and waits)
                 self.assertEqual(bool(self.button(shown, "r")), bool(failed))
                 self.assertNotIn("/secret", str(self.calls))
                 self.assertTrue(self.groups[-101].initialized)

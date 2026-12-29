@@ -100,7 +100,7 @@ Bot 只依括號裡的編號找資料夾。前面的名稱可以自行修改，�
 
 ### 圖片轉文字
 
-Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標籤**後安裝。新裝與補裝的做法相同。安裝時如果 ComfyUI 正在執行，請等生圖工作做完，在 General 的狀態訊息按「停止」，再按「啟動」，ComfyUI 才會載入新的節點。
+Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標籤**後安裝。新裝與補裝的做法相同。執行中的 ComfyUI 重啟後才會載入新的節點。由 Bot 啟動的，會在所有生圖工作做完後自動重啟。你自己開的，請等生圖工作做完後自行重啟。
 
 也可以在 TeleComfy 專案目錄執行：
 
@@ -108,7 +108,7 @@ Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標�
 uv run --locked --no-dev setup_host.py --tagger
 ```
 
-安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。若 ComfyUI 原本在運行，也要重啟它以註冊安裝的節點。安裝後輸入 `/settings` 建立 `wd tagger` 話題。
+安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。若 ComfyUI 原本在執行，Bot 主人送出 `/start`，照畫面重啟後才會載入新的節點。安裝後輸入 `/settings` 建立 `wd tagger` 話題。
 
 若要使用自備的工作流，請用它取代 `tagger.local.json`，再重啟 TeleComfy。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
 

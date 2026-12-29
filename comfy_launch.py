@@ -1,11 +1,13 @@
 """Select a ComfyUI launch plan for the local installation."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import shlex
 import subprocess
+from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -240,12 +242,16 @@ def interpreter(workspace, system, env):
     raise LaunchError("launch_python")
 
 
+def child_environment(env):
+    """Return the variables for a child process. Only the Bot needs its token."""
+    return {key: value for key, value in env.items() if key != "TELEGRAM_BOT_TOKEN"}
+
+
 def launch_environment(env, environment=None):
-    prepared = {
-        key: value
-        for key, value in env.items()
-        if key not in {"TELEGRAM_BOT_TOKEN", "VIRTUAL_ENV", "CONDA_PREFIX"}
-    }
+    """Return the variables for a process that runs in a Python environment."""
+    prepared = child_environment(env)
+    for key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        prepared.pop(key, None)
     if environment is not None:
         prepared["VIRTUAL_ENV"] = str(environment)
     return prepared
@@ -261,7 +267,7 @@ def probe_backend(python, workspace, args, env):
         result = subprocess.run(
             [str(python), "-s", "-c", PROBE, *flags],
             cwd=workspace,
-            env=env,
+            env=child_environment(env),
             capture_output=True,
             timeout=30,
             check=True,
@@ -269,6 +275,71 @@ def probe_backend(python, workspace, args, env):
         return json.loads(result.stdout.splitlines()[-1])
     except (OSError, subprocess.SubprocessError, IndexError, ValueError):
         raise LaunchError("launch_dependencies") from None
+
+
+def plan_launch(workspace, args, port, *, system=None, env=None):
+    """Return how ComfyUI starts with these settings, without trying them."""
+    system = system or platform.system()
+    env = os.environ if env is None else env
+    python, environment, portable = interpreter(workspace, system, env)
+    if portable and "--windows-standalone-build" not in args:
+        args = (*args, "--windows-standalone-build")
+    if portable and not {"--auto-launch", "--disable-auto-launch"}.intersection(args):
+        args = (*args, "--disable-auto-launch")
+    return LaunchPlan(workspace, python, environment, portable, (*args, "--port", port))
+
+
+def manager_settings(plan):
+    """Return what decides which ComfyUI-Manager arguments comfy-cli adds."""
+    from comfy_cli import constants, utils
+
+    config = ConfigParser()
+    config.read(
+        Path(constants.DEFAULT_CONFIG[utils.get_os()]) / "config.ini", encoding="utf-8"
+    )
+    manager = subprocess.run(
+        [str(plan.python), "-c", "import cm_cli"],
+        cwd=plan.workspace,
+        env=launch_environment(os.environ, plan.environment),
+        capture_output=True,
+        timeout=10,
+    )
+    return [
+        config["DEFAULT"].get(constants.CONFIG_KEY_MANAGER_GUI_MODE),
+        config["DEFAULT"].get(constants.CONFIG_KEY_MANAGER_GUI_ENABLED),
+        manager.returncode == 0,
+    ]
+
+
+def launch_fingerprint(workspace, profile, args, port):
+    """Identify the settings of a start without keeping paths or arguments.
+
+    It leaves out what an installation changes, such as packages and custom nodes.
+    """
+    try:
+        plan = plan_launch(workspace, args, port)
+        settings = [
+            str(plan.workspace),
+            str(plan.python),
+            str(plan.environment),
+            plan.portable,
+            plan.args,
+            load_profile(profile),
+            None if plan.environment is None else manager_settings(plan),
+        ]
+    except (LaunchError, ImportError, ConfigParserError, OSError):
+        return None
+    except (subprocess.SubprocessError, KeyError, ValueError):
+        return None
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
+
+def listen_addresses(args):
+    """Return the addresses that the arguments name. Any address is not one of them."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser.add_argument("--listen", nargs="?")
+    names = (parser.parse_known_args(args)[0].listen or "").split(",")
+    return [name for name in names if name not in ("", "0.0.0.0", "::")]
 
 
 def select_launch(
@@ -287,9 +358,9 @@ def select_launch(
     profiles = host_profiles(system, machine)
     if profile not in profiles:
         raise LaunchError("launch_profile_mismatch")
-    python, environment, portable = interpreter(workspace, system, env)
+    plan = plan_launch(workspace, args, port, system=system, env=env)
     backend = probe_backend(
-        python, workspace, args, launch_environment(env, environment)
+        plan.python, workspace, args, launch_environment(env, plan.environment)
     )
     if "--cpu" in args or (system == "Windows" and backend == "directml"):
         if profile != "auto":
@@ -298,8 +369,4 @@ def select_launch(
         raise LaunchError("launch_backend")
     elif profile != "auto" and profile != backend:
         raise LaunchError("launch_profile_mismatch")
-    if portable and "--windows-standalone-build" not in args:
-        args = (*args, "--windows-standalone-build")
-    if portable and not {"--auto-launch", "--disable-auto-launch"}.intersection(args):
-        args = (*args, "--disable-auto-launch")
-    return LaunchPlan(workspace, python, environment, portable, (*args, "--port", port))
+    return plan
