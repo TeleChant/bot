@@ -1,5 +1,7 @@
 """Defaults and optional branch from the shipped generation workflow."""
 
+from copy import deepcopy
+
 CHECKPOINT_PLACEHOLDER = "choose-a-checkpoint.safetensors"
 UPSCALER_PLACEHOLDER = "choose-an-upscaler.pth"
 # IDs used by workflows with a direct high-resolution pass.
@@ -88,7 +90,7 @@ def set_widget(node, name, value):
 def saves_image(workflow):
     """Return whether the main sampler leads to a saved image.
 
-    Nodes that do not come with TeleComfy can save images too, so they decide nothing.
+    Nodes that do not come with TeleChant can save images too, so they decide nothing.
     """
     nodes = {node["id"]: node["type"] for node in workflow["nodes"]}
     if set(nodes.values()) - SHIPPED_NODES:
@@ -197,6 +199,15 @@ def upscale_loaders(workflow, *, include_custom_outputs=False):
         else:
             pending.extend(upstream(node).values())
     return loaders
+
+
+def earlier_example(example):
+    """Return the example as versions before the project's new name had it."""
+    workflow = deepcopy(example)
+    for node in workflow["nodes"]:
+        if node["type"] == "SaveImage":
+            rename_model(node, "filename_prefix", "TeleChant", "TeleComfy")
+    return workflow
 
 
 def omit_example_hires(workflow):

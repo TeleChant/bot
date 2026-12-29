@@ -114,7 +114,7 @@ class TopicSettingsTest(unittest.TestCase):
                 }
             }
         return bot.handle_update(
-            event, self.groups, self.open_group, self.api, "TeleComfyBot"
+            event, self.groups, self.open_group, self.api, "TeleChantBot"
         )
 
     def click(self, action, *, chat=first_chat, thread=topic, user=admin):
@@ -169,7 +169,7 @@ class TopicSettingsTest(unittest.TestCase):
                 ["start", "topic_settings", "help"],
             )
 
-        self.update(self.first_chat, self.topic, text="/settings@TeleComfyBot")
+        self.update(self.first_chat, self.topic, text="/settings@TeleChantBot")
         url, fields = self.requests.call_args.args
         self.assertEqual(url, self.api + "/sendMessage")
         self.assertEqual(fields["message_thread_id"], self.topic)

@@ -17,6 +17,7 @@ import telegram_setup
 from tests.test_setup_choice import ChoiceCase, host_setup
 from workflow_defaults import (
     HIRES_UPSCALER,
+    earlier_example,
     fill_models,
     find_node,
     get_widget,
@@ -122,7 +123,7 @@ def custom():
 class RepairCase(ChoiceCase):
     def setUp(self):
         super().setUp()
-        self.project = self.root / "TeleComfy"
+        self.project = self.root / "TeleChant"
         self.project.mkdir()
         shutil.copytree(EXAMPLES, self.project / "examples")
         self.route.root = self.route.files = self.project
@@ -297,7 +298,7 @@ class RepairTest(RepairCase):
     def test_a_first_installation_is_no_repair(self):
         self.model("good.ckpt")
         self.begin(active=False)
-        self.assertIn("TeleComfy default workflow", self.text())
+        self.assertIn("TeleChant default workflow", self.text())
         self.assertNotIn("rebuilt", self.text())
 
     def test_a_new_group_goes_on_after_the_repair(self):
@@ -444,7 +445,7 @@ class RepairTest(RepairCase):
             (self.workspace / "main.py").unlink()
 
         def reinstall():
-            (self.root / ".ComfyUI.telecomfy-install.json").write_text(
+            (self.root / ".ComfyUI.telechant-install.json").write_text(
                 json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
             )
 
@@ -485,7 +486,7 @@ class RepairTest(RepairCase):
                     environment.assert_not_called()
                     self.assertEqual(self.downloads, [])
                     self.assertEqual(self.workflow.read_bytes(), data)
-                    marker = self.root / ".ComfyUI.telecomfy-install.json"
+                    marker = self.root / ".ComfyUI.telechant-install.json"
                     marker.unlink(missing_ok=True)
 
     def test_a_model_without_a_name_needs_a_rebuild(self):
@@ -1430,6 +1431,43 @@ class RepairTest(RepairCase):
         self.workflow.write_bytes(b"")
         with patch.object(setup_host, "inspect_workspace", side_effect=OSError("/x")):
             self.assertEqual(self.begin(), {})
+
+    def test_upscaling_joins_an_unedited_workflow_of_either_version(self):
+        def edited(workflow):
+            set_widget(find_node(workflow, "KSampler"), "steps", 7)
+            return workflow
+
+        def renamed(workflow):
+            for node in workflow["nodes"]:
+                if node["type"] == "SaveImage":
+                    set_widget(node, "filename_prefix", "TeleComfy_mine")
+            return workflow
+
+        plain = example(upscaler=None)
+        earlier = earlier_example(plain)
+        self.assertNotEqual(plain, earlier)
+        self.assertIn('"TeleComfy"', json.dumps(earlier))
+        for name, workflow, joined in (
+            ("this version", plain, True),
+            ("earlier version", earlier, True),
+            ("edited", edited(deepcopy(earlier)), False),
+            ("own prefix", renamed(deepcopy(earlier)), False),
+        ):
+            with self.subTest(name=name):
+                case = RepairTest("test_a_first_installation_is_no_repair")
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.model("mine.ckpt")
+                case.workflow.write_bytes(encoded(workflow))
+                case.begin()
+                case.tap("s1")
+                notice, screen = case.only(case.shown())
+                case.press(notice, case.button(screen, "i1"))
+                case.settle()
+                now = case.now()
+                hires = any(node["id"] == 108 for node in now["nodes"])
+                self.assertEqual(hires, joined)
+                self.assertEqual(HIRES_UPSCALER in now.get("extra", {}), not joined)
 
 
 if __name__ == "__main__":

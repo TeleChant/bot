@@ -636,7 +636,7 @@ class TelegramSetupTest(SetupCase):
             with self.assertRaises(ConnectionResetError) as interrupted:
                 install_asset(CHECKPOINT, target)
         self.assertFalse(target.exists())
-        self.assertFalse(list(self.root.glob(".telecomfy-*")))
+        self.assertFalse(list(self.root.glob(".telechant-*")))
         for error, expected in (
             (interrupted.exception, "download was interrupted"),
             (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
@@ -679,7 +679,7 @@ class HostSetupLockTest(unittest.TestCase):
 
                 def check_under_lock():
                     with self.assertRaises(TimeoutError):
-                        telegram_setup.host_setup(root / "other-telecomfy")
+                        telegram_setup.host_setup(root / "other-telechant")
 
                 with (
                     telegram_setup.file_lock(root / "lock"),

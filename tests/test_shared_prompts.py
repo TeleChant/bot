@@ -112,7 +112,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.assertEqual(
             [group.rooms_file.read_bytes() for group in self.groups.values()], before
         )
-        self.assertEqual([item.name for item in self.root.glob(".telecomfy-*")], [])
+        self.assertEqual([item.name for item in self.root.glob(".telechant-*")], [])
         self.assertEqual(
             self.shared.forced_prompts, {"positive": "", "negative": "nsfw"}
         )
@@ -262,7 +262,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.assertEqual(
             bot.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
         )
-        self.assertEqual(list(self.root.glob(".telecomfy-*")), [])
+        self.assertEqual(list(self.root.glob(".telechant-*")), [])
 
     def test_damaged_file_stops_startup_instead_of_dropping_prompts(self):
         for content in (
@@ -309,7 +309,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 self.assertTrue(self.path.is_symlink())
                 after = target.read_bytes() if target.exists() else None
                 self.assertEqual(after, before)
-                self.assertEqual(list(self.root.glob(".telecomfy-*")), [])
+                self.assertEqual(list(self.root.glob(".telechant-*")), [])
 
     def test_unclosed_choices_in_saved_prompts_keep_the_later_layers(self):
         for saved, sent in (

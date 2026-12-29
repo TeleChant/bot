@@ -1292,7 +1292,7 @@ class TuningTest(unittest.TestCase):
         """Another topic has a different image with the same file name."""
         group = self.groups[self.chat]
         for topic, prompt in ((self.topic, "cat"), (self.other_topic, "dog")):
-            folder = f"TeleComfy/G (101)/T ({topic})"
+            folder = f"TeleChant/G (101)/T ({topic})"
             (self.root / folder).mkdir(parents=True)
             workflow = graph()
             workflow["5"]["inputs"]["text"] = prompt
@@ -1303,6 +1303,10 @@ class TuningTest(unittest.TestCase):
                 self.button(source, "tune:12:0:1")
                 panel = self.panels[-1]["message_id"]
                 self.assertIn(prompt, self.messages[panel]["text"])
+                # The path can also be from before the folder got its new name.
+                draft = list(group.tuning.drafts.values())[-1]
+                self.assertTrue(draft.image_name.startswith("TeleChant/"))
+                draft.image_name = draft.image_name.replace("TeleChant/", "TeleComfy/")
                 self.jobs.reset_mock()
                 self.press(panel, "submit")
                 self.jobs.assert_called_once()

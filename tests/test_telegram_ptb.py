@@ -795,7 +795,7 @@ class PtbTransportTest(unittest.TestCase):
             mode[0] = "closes"  # The login is logged as the handshake starts.
             address = os.environ["ALL_PROXY"].replace("//", "//user:secret@")
             os.environ["ALL_PROXY"] = address
-            logging.getLogger("telecomfy-test").debug("ready")
+            logging.getLogger("telechant-test").debug("ready")
             with (
                 PtbTransport() as client,
                 self.assertRaises(telegram_api.RequestNotSent),

@@ -34,7 +34,7 @@ class HostSetupTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.project = self.root / "TeleComfy"
+        self.project = self.root / "TeleChant"
         self.project.mkdir()
         shutil.copytree(setup_host.ROOT / "examples", self.project / "examples")
         self.workspace = self.root / "ComfyUI"
@@ -350,7 +350,7 @@ class HostSetupTest(unittest.TestCase):
             failures = self.apply().failures
         self.assertIn("changed during setup", str(failures["Upscaler"]))
         self.assertEqual(self.workflow.read_text(), "{}")
-        self.assertFalse(list(self.project.glob(".telecomfy-*")))
+        self.assertFalse(list(self.project.glob(".telechant-*")))
         self.assertEqual(len(list(self.project.glob("workflow.old-*"))), 1)
 
     @unittest.skipIf(os.name == "nt", "Needs links and permissions")
@@ -886,7 +886,7 @@ class HostSetupTest(unittest.TestCase):
                 self.apply()
             install.assert_not_called()
             self.assertFalse(self.workspace.exists())
-            marker = self.root / ".ComfyUI.telecomfy-install.json"
+            marker = self.root / ".ComfyUI.telechant-install.json"
             marker.write_text(
                 json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
             )
@@ -906,6 +906,119 @@ class HostSetupTest(unittest.TestCase):
         self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
         self.assertIn(setup_host.asset_label(setup_host.UPSCALER), items)
 
+    def test_an_installation_from_before_the_new_name_continues(self):
+        earlier = self.root / ".ComfyUI.telecomfy-install.json"
+        self.workspace.mkdir()
+        with patch.object(
+            setup_host, "git_value", return_value=setup_host.COMFY_SOURCE
+        ):
+            with self.assertRaises(setup_host.SetupError):
+                self.apply(preview=True)
+            earlier.write_text(
+                json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
+            )
+            self.assertTrue(self.apply(preview=True).items)
+        self.assertTrue(earlier.exists())
+
+    def test_an_installed_tagger_with_the_earlier_name_stays_the_only_one(self):
+        nodes = self.workspace / "custom_nodes"
+        catalog = {
+            "custom_nodes": [nodes],
+            "whitelist": None,
+            "disabled_nodes": False,
+        }
+        name = "telecomfy_wd_tagger"
+        source = setup_host.ROOT / "custom_nodes" / setup_host.NODE_NAME / "__init__.py"
+        entry = self.add_node(f"{name}/__init__.py", source.read_text("utf-8"))
+        self.add_node("a_copy/__init__.py", "class WDTagger: pass\n")
+        self.assertEqual(setup_host.plan_tagger(catalog), (entry, True))
+        shutil.rmtree(nodes / "a_copy")
+        only = {**catalog, "disabled_nodes": True}
+        self.assertEqual(
+            setup_host.plan_tagger({**only, "whitelist": [name]}), (entry, True)
+        )
+
+    def test_a_disabled_node_of_someone_else_does_not_block_ours(self):
+        first, extra = self.workspace / "custom_nodes", self.root / "extra"
+        for folder, name, allowed in itertools.product(
+            (first, extra),
+            ("theirs/__init__.py", "theirs.py"),
+            ([n] for n in setup_host.NODE_NAMES),
+        ):
+            with self.subTest(folder=folder.name, name=name, allowed=allowed):
+                for place in (first, extra):
+                    shutil.rmtree(place, ignore_errors=True)
+                    place.mkdir(parents=True)
+                node = folder / name
+                node.parent.mkdir(exist_ok=True)
+                node.write_text("class WDTagger: pass\n")
+                catalog = {
+                    "custom_nodes": [first, extra],
+                    "whitelist": allowed,
+                    "disabled_nodes": True,
+                }
+                self.assertEqual(
+                    setup_host.plan_tagger(catalog),
+                    (first / allowed[0] / "__init__.py", True),
+                )
+
+    def test_a_second_tagger_is_never_installed(self):
+        """Every copy on the disk, in both places, with every list of allowed nodes."""
+        new, old = names = setup_host.NODE_NAMES
+        self.assertEqual(old, "telecomfy_wd_tagger")
+        first, extra = self.workspace / "custom_nodes", self.root / "extra"
+        source = setup_host.ROOT / "custom_nodes" / new / "__init__.py"
+        source = source.read_text("utf-8")
+        damaged = "def (  # WDTagger"
+        for state, folder, name, allowed in itertools.product(
+            ("none", "works", "damaged", "no start file", "cache"),
+            (first, extra),
+            names,
+            (None, [], [new], [old], [new, old], ["other"]),
+        ):
+            for place in (first, extra):
+                shutil.rmtree(place, ignore_errors=True)
+                place.mkdir(parents=True)
+            path = folder / name
+            if state != "none":
+                path.mkdir()
+            if state in ("works", "damaged"):
+                text = source if state == "works" else damaged
+                (path / "__init__.py").write_text(text)
+            if state == "no start file":
+                (path / "nodes.py").write_text(source)
+            if state == "cache":
+                (path / "__pycache__").mkdir()
+            catalog = {
+                "custom_nodes": [first, extra],
+                "whitelist": allowed,
+                "disabled_nodes": allowed is not None,
+            }
+            with self.subTest(
+                state=state, folder=folder.name, name=name, allowed=allowed
+            ):
+                loads = allowed is None or name in allowed
+                blocked = state in ("works", "damaged") or (
+                    state == "no start file" and name == old
+                )
+                if state == "works" and loads:
+                    entry = path / "__init__.py"
+                    self.assertEqual(setup_host.plan_tagger(catalog), (entry, True))
+                elif blocked:
+                    possible = allowed is None or {new, old} & set(allowed)
+                    text = name if state == "works" or possible else "disable"
+                    with self.assertRaisesRegex(setup_host.SetupError, text):
+                        setup_host.plan_tagger(catalog)
+                elif allowed is None or new in allowed:
+                    entry = first / new / "__init__.py"
+                    self.assertEqual(setup_host.plan_tagger(catalog), (entry, True))
+                elif old in allowed:
+                    entry = first / old / "__init__.py"
+                    self.assertEqual(setup_host.plan_tagger(catalog), (entry, True))
+                else:
+                    with self.assertRaisesRegex(setup_host.SetupError, "disable"):
+                        setup_host.plan_tagger(catalog)
+
     def files(self):
         return {
             path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()
@@ -919,7 +1032,7 @@ class HostSetupTest(unittest.TestCase):
             folder = Path(self.catalog["models"]) / asset.kind
             folder.mkdir(parents=True, exist_ok=True)
             for ending in ("20261229", "original", "ab_d1234", "backup"):
-                (folder / f".telecomfy-{asset.name}-{ending}").write_bytes(b"mine")
+                (folder / f".telechant-{asset.name}-{ending}").write_bytes(b"mine")
         before = self.files()
         with (
             self.inspected(),
@@ -943,7 +1056,7 @@ class HostSetupTest(unittest.TestCase):
         engine = setup_host.ENGINE_SPACE["cpu"] + setup_host.GIB
         other = self.root / "other"
         yaml = self.workspace / "extra_model_paths.yaml"
-        marker = self.root / ".ComfyUI.telecomfy-install.json"
+        marker = self.root / ".ComfyUI.telechant-install.json"
         self.existing_checkpoint()
         checkpoint = (self.root / "shared.safetensors").read_bytes()
         everything = {"Upscaler", "WDTagger"}
@@ -1009,7 +1122,7 @@ class HostSetupTest(unittest.TestCase):
         ):
             shutil.rmtree(guess, ignore_errors=True)
             shutil.rmtree(self.workspace, ignore_errors=True)
-            for path in (self.workflow, self.root / ".ComfyUI.telecomfy-install.json"):
+            for path in (self.workflow, self.root / ".ComfyUI.telechant-install.json"):
                 path.unlink(missing_ok=True)
             for asset in present:
                 path = guess / "models" / asset.kind / asset.name
@@ -1057,7 +1170,7 @@ class HostSetupTest(unittest.TestCase):
         gib = setup_host.GIB
         engine = setup_host.ENGINE_SPACE["cpu"]
         tagger = sum(asset.size for asset in setup_host.TAGGER_ASSETS)
-        marker = self.root / ".ComfyUI.telecomfy-install.json"
+        marker = self.root / ".ComfyUI.telechant-install.json"
         for used, up, tag, room in itertools.product(
             (engine // 2, engine, engine + gib // 2),
             (False, True),
@@ -1479,7 +1592,7 @@ class HostSetupTest(unittest.TestCase):
     def test_an_unfinished_installation_never_changes_an_environment(self):
         """Every pair of environments, ready or not, in a preview and for real."""
         self.existing_checkpoint()
-        marker = self.root / ".ComfyUI.telecomfy-install.json"
+        marker = self.root / ".ComfyUI.telechant-install.json"
         good = {"3.10.1", "3.13.2", "3.14.0rc1"}
         bad = {"3.15.1", "3.9.6", "broken"}
         versions = (None, "no python", *sorted(good), *sorted(bad))

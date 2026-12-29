@@ -1,4 +1,4 @@
-"""Prepare TeleComfy on the host. This entry point never contacts Telegram."""
+"""Prepare TeleChant on the host. This entry point never contacts Telegram."""
 
 import argparse
 import ast
@@ -42,6 +42,7 @@ from workflow_defaults import (
     fill_models,
     find_node,
     get_widget,
+    earlier_example,
     omit_example_hires,
     rename_model,
     rename_upscaler,
@@ -54,14 +55,15 @@ COMFY_VERSION = "0.50.0"
 COMFY_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
 CLI_VERSION = "1.33.0"
 # ComfyUI recommends Python 3.12 to 3.14, and some of its packages have no build for
-# later versions. The Python that runs TeleComfy does not matter for ComfyUI.
+# later versions. The Python that runs TeleChant does not matter for ComfyUI.
 ENGINE_PYTHON = "3.13"
 ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have these.
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
-NODE_NAME = "telecomfy_wd_tagger"
+NODE_NAME = "telechant_wd_tagger"
+NODE_NAMES = (NODE_NAME, "telecomfy_wd_tagger")  # The earlier name stays in use.
 WORKFLOW = "workflow.local.json"
 TAGGER_WORKFLOW = "tagger.local.json"
-HOST_LOCK = Path(gettempdir()) / "telecomfy-host-setup.lock"
+HOST_LOCK = Path(gettempdir()) / "telechant-host-setup.lock"
 
 REMOTE = "https://huggingface.co"
 
@@ -286,7 +288,7 @@ def atomic_new(target, write):
     temp = None
     try:
         with NamedTemporaryFile(
-            dir=target.parent, prefix=".telecomfy-", delete=False
+            dir=target.parent, prefix=".telechant-", delete=False
         ) as file:
             temp = Path(file.name)
             write(file)
@@ -644,9 +646,9 @@ def choose_environment(workspace):
 def install_comfy(workspace, backend, environment, restore=False):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
-            "Run setup in the separate TeleComfy virtual environment with the locked dependencies."
+            "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
-    with TemporaryDirectory(prefix="telecomfy-cli-") as config:
+    with TemporaryDirectory(prefix="telechant-cli-") as config:
         subprocess.run(
             [
                 sys.executable,
@@ -797,7 +799,7 @@ def replace_bytes(path, data, original):
     if not os.access(path, os.W_OK):
         raise SetupError(f"{path.name} is read-only.")
     with NamedTemporaryFile(
-        dir=path.parent, prefix=".telecomfy-", delete=False
+        dir=path.parent, prefix=".telechant-", delete=False
     ) as file:
         temp = Path(file.name)
         try:
@@ -892,7 +894,7 @@ def find_tagger(folders, allowed=None):
                     found.append(entry)
             except OSError:
                 continue  # ComfyUI cannot read it either.
-    return min(found, key=lambda path: path.parent.name != NODE_NAME, default=None)
+    return min(found, key=lambda path: path.parent.name not in NODE_NAMES, default=None)
 
 
 def bundled_tagger(entry):
@@ -907,14 +909,28 @@ def plan_tagger(catalog):
     allowed = (catalog["whitelist"] or []) if catalog["disabled_nodes"] else None
     if (entry := find_tagger(folders, allowed)) is not None:
         return entry, bundled_tagger(entry)
-    if allowed is not None and NODE_NAME not in allowed:
-        raise SetupError("The current launch flags disable the bundled WDTagger node.")
-    entry = Path(folders[0]) / NODE_NAME / "__init__.py"
-    if entry.exists():
-        raise AssetVerificationError(
-            f"The existing {NODE_NAME} folder has no WDTagger. Review it first."
+    # Our own node counts also if ComfyUI does not load it now. With a second copy,
+    # both would register as soon as it does.
+    if (unused := find_tagger(folders, NODE_NAMES)) is not None:
+        name = unused.parent.name
+        raise SetupError(
+            f"The launch flags disable the installed WDTagger node. Add {name} to "
+            "--whitelist-custom-nodes, then restart ComfyUI."
         )
-    return entry, True
+    # A host can allow only the earlier name.
+    name = next((n for n in NODE_NAMES if allowed is None or n in allowed), None)
+    if name is None:
+        raise SetupError("The current launch flags disable the bundled WDTagger node.")
+    for path in (Path(folder) / known for folder in folders for known in NODE_NAMES):
+        if (path / "__init__.py").exists() or (
+            path.name != NODE_NAME
+            and path.is_dir()
+            and any(item.name[0] not in "._" for item in path.iterdir())
+        ):
+            raise AssetVerificationError(
+                f"The existing {path.name} folder has no WDTagger. Review it first."
+            )
+    return Path(folders[0]) / name / "__init__.py", True
 
 
 def has_tagger_packages(python, cwd, env):
@@ -1283,7 +1299,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     # The next start would replace what is chosen here.
     unfinished = SetupError(
         "The upgrade is not finished. Correct or remove the old workflow settings "
-        "that TeleComfy named at its start, then restart it."
+        "that TeleChant named at its start, then restart it."
     )
     if unfinished_upgrade(place, values, (WORKFLOW,)):
         raise unfinished
@@ -1303,10 +1319,13 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             "The configured ComfyUI workspace differs from --workspace. Review .env first."
         )
     if config.is_symlink():
-        raise SetupError("Use a regular .env file in this TeleComfy installation.")
+        raise SetupError("Use a regular .env file in this TeleChant installation.")
     template = root / "examples" / "text-to-image-hires.json"
     workflow_file = place / WORKFLOW
-    marker = workspace.parent / f".{workspace.name}.telecomfy-install.json"
+    marker = workspace.parent / f".{workspace.name}.telechant-install.json"
+    earlier = marker.with_name(f".{workspace.name}.telecomfy-install.json")
+    if earlier.exists() and missing_file(marker):
+        marker = earlier  # The installation started before the project was renamed.
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
     inspected = None
@@ -1517,7 +1536,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         fill_models(example, checkpoint=current)
         plain = deepcopy(example)
         omit_example_hires(plain)
-        if workflow == plain:
+        if workflow in (plain, earlier_example(plain)):
             workflow, from_example = example, True
     if (
         original_workflow is not None
@@ -1697,9 +1716,9 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
     if preview:
         base = [asset_label(asset) for asset, _ in todo]
         if marker.is_file():
-            base.append("TeleComfy installation configuration")
+            base.append("TeleChant installation configuration")
         if not workflow_file.exists():
-            base.append("TeleComfy default workflow")
+            base.append("TeleChant default workflow")
         base += changes
 
         def tagger_items():
@@ -1820,7 +1839,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
             except Exception as error:
                 failures[name] = error
     say(
-        "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleComfy."
+        "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleChant."
     )
     if "WDTagger" in options and "WDTagger" not in failures:
         say(
