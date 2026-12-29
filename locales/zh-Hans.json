@@ -255,6 +255,7 @@
   "setup_failed_space": "主机磁盘空间不足，至少还要腾出 {missing}。腾出空间后请重新发送 /start。",
   "setup_options_failed": "群组已经可以使用，但以下选配没有装好：\n{items}\n请 Bot 主人在主机执行 setup_host.py --upscale 或 --tagger，查看原因并重试。",
   "setup_option_space": "（磁盘空间还缺 {missing}）",
+  "setup_failed_python": "ComfyUI 文件夹里的 Python 环境不能用来安装：{environments}。需要 Python {needed}。请 Bot 主人确认没有其他用途后，在主机移除该环境文件夹，再发送 /start。",
   "setup_failed_download": "下载中断或来源暂时无法连接。请发送 /start 重试。",
   "setup_activation_wait": "群组已启用。Telegram 暂缓语言菜单，Bot 会重发。",
   "setup_activation_reply_failed": "群组已启用。请发送 /start 重新打开语言菜单。",

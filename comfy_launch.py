@@ -204,6 +204,18 @@ def save_profile(path, value):
     write_json(path, value)
 
 
+def environments(workspace, system):
+    """Return the Python environments inside a workspace. The first one is used."""
+    binary = (
+        Path("Scripts", "python.exe") if system == "Windows" else Path("bin/python")
+    )
+    return [
+        (folder, folder / binary)
+        for folder in (workspace / ".venv", workspace / "venv")
+        if (folder / binary).is_file()
+    ]
+
+
 def interpreter(workspace, system, env):
     windows = system == "Windows"
     if is_portable(workspace, system):
@@ -212,10 +224,8 @@ def interpreter(workspace, system, env):
             return python, None, True
         raise LaunchError("launch_portable_python")
     binary = Path("Scripts", "python.exe") if windows else Path("bin", "python")
-    for folder in (".venv", "venv"):
-        root = workspace / folder
-        if (root / binary).is_file():
-            return root / binary, root, False
+    for root, python in environments(workspace, system):
+        return python, root, False
     for variable in ("VIRTUAL_ENV", "CONDA_PREFIX"):
         if path := env.get(variable):
             root = Path(path).expanduser().absolute()

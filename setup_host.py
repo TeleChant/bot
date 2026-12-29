@@ -25,6 +25,7 @@ from dotenv.main import DotEnv
 
 from comfy_launch import (
     comfy_folders,
+    environments,
     interpreter,
     launch_environment,
     model_folders,
@@ -50,8 +51,7 @@ CLI_VERSION = "1.33.0"
 # ComfyUI recommends Python 3.12 to 3.14, and some of its packages have no build for
 # later versions. The Python that runs TeleComfy does not matter for ComfyUI.
 ENGINE_PYTHON = "3.13"
-OLD_ENVIRONMENT = ".venv.old-"
-ENGINE_PYTHONS = range(10, 15)  # Minor versions that an unfinished setup can keep.
+ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have these.
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 NODE_NAME = "telecomfy_wd_tagger"
 WORKFLOW = "workflow.local.json"
@@ -159,19 +159,22 @@ print(json.dumps({
 # Put only this CLI process's config in the scratch directory. Installing a new
 # workspace should not change an existing CLI workspace or Manager setting.
 # comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
+# A Python that uv must download goes into the workspace, on the disk that was checked.
 INSTALL = """
 import os, subprocess, sys
 from comfy_cli import constants, resolve_python
-config, python = sys.argv.pop(1), sys.argv.pop(1)
+config, python, folder = (sys.argv.pop(1) for _ in range(3))
 constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
-def create_environment(workspace):
-    folder = os.path.join(workspace, ".venv")
-    subprocess.run(
-        [sys.executable, "-m", "uv", "venv", "--no-project", "--seed", "--python", python, folder],
-        check=True,
-    )
-    return resolve_python._get_python_binary(folder)
-resolve_python.create_workspace_venv = create_environment
+def chosen_environment(workspace):
+    found = resolve_python._get_python_binary(folder)
+    if not os.path.isfile(found):
+        subprocess.run(
+            [sys.executable, "-m", "uv", "venv", "--no-project", "--seed", "--python", python, folder],
+            env={**os.environ, "UV_PYTHON_INSTALL_DIR": os.path.join(workspace, ".uv-python")},
+            check=True,
+        )
+    return found
+resolve_python.ensure_workspace_python = chosen_environment
 from comfy_cli.cmdline import app
 app()
 """
@@ -207,6 +210,26 @@ class SpaceError(SetupError):
         # Round up, so freeing this much is always enough.
         self.missing = f"{math.ceil(missing * 10 / GIB) / 10:.1f} GiB"
         super().__init__(f"Free at least {self.missing} more in {folder}, then retry.")
+
+
+class EnvironmentsError(SetupError):
+    """The workspace has Python environments that ComfyUI cannot be installed into."""
+
+    def __init__(self, found):
+        def describe(name):
+            return ", ".join(
+                f"{name(folder)} (Python {version})" if version else str(name(folder))
+                for folder, version in found
+            )
+
+        # Only folder names, because groups see this too.
+        self.names = describe(lambda folder: folder.name)
+        oldest, newest = (".".join(map(str, version)) for version in ENGINE_PYTHONS)
+        self.needed = f"{oldest}–{newest}"
+        super().__init__(
+            f"ComfyUI needs Python {oldest} to {newest}, but this workspace has "
+            f"{describe(str)}. Remove or rename that if nothing else needs it, then retry."
+        )
 
 
 class SetupCliUnavailable(SetupError):
@@ -519,40 +542,54 @@ def host_backend(system, machine, requested):
     )
 
 
-def usable_environment(folder):
-    """Return whether an unfinished ComfyUI can go on with this Python environment."""
-    if not any(
-        (folder / python).is_file() for python in ("bin/python", "Scripts/python.exe")
-    ):
-        return False
+def python_version(python):
+    """Return the version of a Python, or None if it does not run."""
     try:
-        text = (folder / "pyvenv.cfg").read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return False
-    # uv writes "version_info", and Python's own venv writes "version".
-    found = re.search(r"^version(?:_info)?\s*=\s*3\.(\d+)", text, re.MULTILINE)
-    return found is not None and int(found[1]) in ENGINE_PYTHONS
+        return subprocess.run(
+            [
+                str(python),
+                "-I",
+                "-c",
+                "import platform; print(platform.python_version())",
+            ],
+            env=launch_environment(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
-def set_environment_aside(workspace):
-    """Let setup create a new environment, and keep the one that cannot work."""
-    folder = workspace / ".venv"
-    if missing_file(folder) or usable_environment(folder):
-        return
-    number = 1
-    while not missing_file(kept := workspace / f"{OLD_ENVIRONMENT}{number}"):
-        number += 1
-    folder.rename(kept)
-    say(f"ComfyUI gets Python {ENGINE_PYTHON}. The old environment is now {kept}")
+def choose_environment(workspace):
+    """Return the environment to install ComfyUI into. One that is there never changes."""
+    oldest, newest = ENGINE_PYTHONS
+    new = workspace / ".venv"
+    unsuitable = []
+    found = environments(workspace, platform.system())
+    for folder, python in found:
+        version = python_version(python)
+        numbers = re.match(r"(\d+)\.(\d+)\.", version or "")
+        if numbers and oldest <= tuple(map(int, numbers.groups())) <= newest:
+            if not unsuitable:
+                return folder
+            break  # It is used as soon as the others are gone.
+        unsuitable.append((folder, version))
+    else:
+        # Name everything in the way at once.
+        if new not in [folder for folder, _ in found] and not missing_file(new):
+            unsuitable.append((new, None))
+    if unsuitable:
+        raise EnvironmentsError(unsuitable)
+    return new
 
 
-def install_comfy(workspace, backend, restore=False):
+def install_comfy(workspace, backend, environment, restore=False):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
             "Run setup in the separate TeleComfy virtual environment with the locked dependencies."
         )
-    if restore:
-        set_environment_aside(workspace)
     with TemporaryDirectory(prefix="telecomfy-cli-") as config:
         subprocess.run(
             [
@@ -561,6 +598,7 @@ def install_comfy(workspace, backend, restore=False):
                 INSTALL,
                 config,
                 ENGINE_PYTHON,
+                str(environment),
                 "--skip-prompt",
                 "--workspace",
                 str(workspace),
@@ -583,6 +621,13 @@ def install_comfy(workspace, backend, restore=False):
         raise SetupError(
             "The installed ComfyUI checkout does not match the approved revision."
         )
+
+
+def checked_out(workspace):
+    try:
+        return git_value(workspace, "rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return None  # Setup stopped before there was a checkout.
 
 
 def git_value(workspace, *args):
@@ -963,16 +1008,21 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         cpu_flag = backend == "cpu"
         if cpu_flag and "--cpu" not in flags:
             flags.append("--cpu")
+        # Someone can have finished or updated this ComfyUI. Then it is used as it is.
         if (
             restore
             and (workspace / "main.py").is_file()
-            and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
+            and (
+                environments(workspace, platform.system())
+                or checked_out(workspace) == COMFY_COMMIT
+            )
         ):
             try:
                 inspected = inspect_workspace(workspace, flags)
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 pass
         if inspected is None:
+            environment = choose_environment(workspace)
             # ComfyUI reports its folders only after it is installed. Until then, a
             # model is counted only if nothing else can turn up to be used instead.
             base, unknown = model_folders(workspace, flags)
@@ -1017,18 +1067,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 for name, files in downloads.items()
                 if name not in failures
             }
-            present = folder_size(
-                workspace,
-                workspace / "models",
-                new_models,
-                *workspace.glob(f"{OLD_ENVIRONMENT}*"),
-                # It is replaced, so it does not count as a part of the installation.
-                *(
-                    ()
-                    if usable_environment(workspace / ".venv")
-                    else (workspace / ".venv",)
-                ),
-            )
+            present = folder_size(workspace, workspace / "models", new_models)
             engine_space = max(0, ENGINE_SPACE[backend] - present)
             failures.update(
                 options_without_space(
@@ -1066,7 +1105,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
             if progress is not None:
                 progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
-            install_comfy(workspace, backend, restore=workspace.exists())
+            install_comfy(workspace, backend, environment, restore=workspace.exists())
 
     python, cwd, process_env, catalog = inspected or inspect_workspace(workspace, flags)
     models = Path(catalog["models"])

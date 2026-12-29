@@ -15,6 +15,7 @@ from uuid import uuid4
 from setup_host import (
     HOST_LOCK,
     AssetVerificationError,
+    EnvironmentsError,
     MissingUpscalerError,
     SetupCliUnavailable,
     SetupError,
@@ -417,6 +418,9 @@ class TelegramSetup:
                 reason = "setup_failed_busy"
             elif isinstance(error, MissingUpscalerError):
                 reason, values = "setup_failed_upscaler", {"models": error.models}
+            elif isinstance(error, EnvironmentsError):
+                reason = "setup_failed_python"
+                values = {"environments": error.names, "needed": error.needed}
             elif isinstance(error, SpaceError):
                 reason, values = "setup_failed_space", {"missing": error.missing}
             elif isinstance(error, AssetVerificationError):

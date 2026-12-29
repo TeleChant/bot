@@ -17,7 +17,7 @@ import bot
 import telegram_api
 from tests.fake_telegram import FakeTransport, response, transport
 import telegram_setup
-from setup_host import SetupError, SetupPlan, SpaceError
+from setup_host import EnvironmentsError, SetupError, SetupPlan, SpaceError
 
 
 class TelegramSetupTest(unittest.TestCase):
@@ -472,6 +472,10 @@ class TelegramSetupTest(unittest.TestCase):
             (MissingUpscalerError({"/secret/gone.pth"}), "not have: gone.pth."),
             (URLError("/secret/downloader"), "download was interrupted"),
             (SpaceError("/secret", 3 * 2**30), "at least 3.0 GiB more"),
+            (
+                EnvironmentsError([(Path("/secret/.venv"), "3.15.1")]),
+                ".venv (Python 3.15.1). It needs Python 3.10–3.14.",
+            ),
         ):
             with self.subTest(error=type(error).__name__):
                 self.failure = error
