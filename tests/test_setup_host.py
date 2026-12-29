@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -890,9 +891,24 @@ class HostSetupTest(unittest.TestCase):
             target = models / "checkpoints" / setup_host.CHECKPOINT.name
             target.parent.mkdir(parents=True)
             target.write_bytes(b"done")
-            (self.workspace / "main.py").write_bytes(bytes(500))
             size = setup_host.UPSCALER.size
             self.free = size + size // 10
+            # An environment that is replaced saves nothing.
+            for name in (".venv", ".venv.old-1"):
+                with self.subTest(name=name):
+                    folder = self.workspace / name
+                    folder.mkdir()
+                    (folder / "torch").write_bytes(bytes(500))
+                    with (
+                        patch.dict(setup_host.ENGINE_SPACE, cpu=500),
+                        patch.object(setup_host, "SPARE_SPACE", 0),
+                    ):
+                        self.free = size
+                        failures = self.apply(preview=True).failures
+                        self.assertEqual(set(failures), {"Upscaler"})
+                    shutil.rmtree(folder)
+            self.free = size + size // 10
+            (self.workspace / "main.py").write_bytes(bytes(500))
             with patch.dict(setup_host.ENGINE_SPACE, cpu=500):
                 items = self.apply(preview=True).items
         self.assertNotIn(setup_host.asset_label(setup_host.CHECKPOINT), items)
@@ -1445,6 +1461,105 @@ class HostSetupTest(unittest.TestCase):
         self.assertIn("Not installed: Upscaler. Free at least 0.1 GiB", text)
         self.assertIn("Not installed: WDTagger. URLError", text)
         self.assertNotIn("/secret", text)
+
+    def add_environment(self, version, *, key="version_info", python="bin/python"):
+        folder = self.workspace / ".venv"
+        if python:
+            (folder / python).parent.mkdir(parents=True)
+            (folder / python).touch()
+        folder.mkdir(parents=True, exist_ok=True)
+        if version:
+            (folder / "pyvenv.cfg").write_text(f"home = /x\n{key} = {version}\n")
+        (folder / "mark").write_text("old")
+        return folder
+
+    def test_an_unfinished_installation_replaces_only_an_unsuitable_python(self):
+        for version, options, kept in (
+            ("3.15.1", {}, False),
+            ("3.15.1", {"key": "version"}, False),
+            ("3.15.1", {"python": "Scripts/python.exe"}, False),
+            ("3.9.6", {}, False),
+            ("3.13.2", {"python": None}, False),
+            (None, {}, False),
+            ("3.10.1", {}, True),
+            ("3.13.2", {"key": "version"}, True),
+            ("3.14.0rc1", {"python": "Scripts/python.exe"}, True),
+        ):
+            with self.subTest(version=version, **options), patch("builtins.print"):
+                shutil.rmtree(self.workspace, ignore_errors=True)
+                for number in (1, 2):
+                    folder = self.add_environment(version, **options)
+                    setup_host.set_environment_aside(self.workspace)
+                    self.assertEqual(folder.exists(), kept)
+                    old = self.workspace / f".venv.old-{number}" / "mark"
+                    self.assertEqual(old.is_file(), not kept)
+                    shutil.rmtree(folder, ignore_errors=True)
+
+    @unittest.skipIf(os.name == "nt", "Needs links")
+    def test_a_linked_environment_keeps_its_content(self):
+        real = self.root / "theirs"
+        self.add_environment("3.15.1").rename(real)
+        link = self.workspace / ".venv"
+        link.symlink_to(real)
+        with patch("builtins.print"):
+            setup_host.set_environment_aside(self.workspace)
+        self.assertFalse(link.is_symlink())
+        self.assertTrue((real / "mark").is_file())
+
+    def test_comfyui_gets_its_own_python(self):
+        """This runs comfy-cli itself, and only the programs it starts are fake."""
+        self.workspace.mkdir()
+        fake = self.root / "fake"
+        (fake / "uv").mkdir(parents=True)
+        (fake / "uv" / "__init__.py").touch()
+        (fake / "uv" / "__main__.py").write_text(
+            "import pathlib, sys\n"
+            "folder = pathlib.Path(sys.argv[-1])\n"
+            "for name in ('bin/python', 'Scripts/python.exe'):\n"
+            "    (folder / name).parent.mkdir(parents=True)\n"
+            "    (folder / name).touch()\n"
+            "(folder / 'arguments').write_text(' '.join(sys.argv[1:-1]))\n"
+        )
+        start, _ = setup_host.INSTALL.split("from comfy_cli.cmdline import app")
+        code = start + (
+            "import os\n" "print(resolve_python.ensure_workspace_python(sys.argv[1]))\n"
+        )
+        environment = setup_host.launch_environment(os.environ)
+        for _ in range(2):  # The second time, comfy-cli finds the environment.
+            result = setup_host.subprocess.run(
+                [sys.executable, "-c", code, "config", "3.13", str(self.workspace)],
+                env={**environment, "PYTHONPATH": str(fake)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(str(self.workspace / ".venv"), result.stdout.splitlines()[-1])
+        arguments = (self.workspace / ".venv" / "arguments").read_text()
+        self.assertEqual(arguments, "venv --no-project --seed --python 3.13")
+
+    def test_only_an_unfinished_installation_can_lose_its_environment(self):
+        """An existing ComfyUI keeps its Python, whatever its version is."""
+        folder = self.add_environment("3.15.1")
+        (self.workspace / "main.py").touch()
+        self.existing_checkpoint()
+        with self.inspected():
+            self.apply()
+        self.assertTrue((folder / "mark").is_file())
+        with (
+            patch.object(setup_host, "version", return_value=setup_host.CLI_VERSION),
+            patch.object(setup_host.subprocess, "run") as run,
+            patch.object(setup_host, "git_value", return_value=setup_host.COMFY_COMMIT),
+            patch.object(sys, "base_prefix", "/elsewhere"),
+            patch("builtins.print"),
+        ):
+            setup_host.install_comfy(self.workspace, "cpu")
+            self.assertTrue(folder.exists())
+            setup_host.install_comfy(self.workspace, "cpu", restore=True)
+            self.assertFalse(folder.exists())
+        command = run.call_args.args[0]
+        self.assertEqual(
+            command[command.index(setup_host.INSTALL) + 2], setup_host.ENGINE_PYTHON
+        )
 
     def test_new_install_platform_choices_are_bounded(self):
         self.assertEqual(setup_host.host_backend("Darwin", "arm64", None), "mac")

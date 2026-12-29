@@ -7,6 +7,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,11 @@ COMFY_SOURCE = "https://github.com/Comfy-Org/ComfyUI"
 COMFY_VERSION = "0.50.0"
 COMFY_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
 CLI_VERSION = "1.33.0"
+# ComfyUI recommends Python 3.12 to 3.14, and some of its packages have no build for
+# later versions. The Python that runs TeleComfy does not matter for ComfyUI.
+ENGINE_PYTHON = "3.13"
+OLD_ENVIRONMENT = ".venv.old-"
+ENGINE_PYTHONS = range(10, 15)  # Minor versions that an unfinished setup can keep.
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 NODE_NAME = "telecomfy_wd_tagger"
 WORKFLOW = "workflow.local.json"
@@ -152,11 +158,20 @@ print(json.dumps({
 
 # Put only this CLI process's config in the scratch directory. Installing a new
 # workspace should not change an existing CLI workspace or Manager setting.
+# comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
 INSTALL = """
-import sys
-from comfy_cli import constants
-config = sys.argv.pop(1)
+import os, subprocess, sys
+from comfy_cli import constants, resolve_python
+config, python = sys.argv.pop(1), sys.argv.pop(1)
 constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
+def create_environment(workspace):
+    folder = os.path.join(workspace, ".venv")
+    subprocess.run(
+        [sys.executable, "-m", "uv", "venv", "--no-project", "--seed", "--python", python, folder],
+        check=True,
+    )
+    return resolve_python._get_python_binary(folder)
+resolve_python.create_workspace_venv = create_environment
 from comfy_cli.cmdline import app
 app()
 """
@@ -504,11 +519,40 @@ def host_backend(system, machine, requested):
     )
 
 
+def usable_environment(folder):
+    """Return whether an unfinished ComfyUI can go on with this Python environment."""
+    if not any(
+        (folder / python).is_file() for python in ("bin/python", "Scripts/python.exe")
+    ):
+        return False
+    try:
+        text = (folder / "pyvenv.cfg").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    # uv writes "version_info", and Python's own venv writes "version".
+    found = re.search(r"^version(?:_info)?\s*=\s*3\.(\d+)", text, re.MULTILINE)
+    return found is not None and int(found[1]) in ENGINE_PYTHONS
+
+
+def set_environment_aside(workspace):
+    """Let setup create a new environment, and keep the one that cannot work."""
+    folder = workspace / ".venv"
+    if missing_file(folder) or usable_environment(folder):
+        return
+    number = 1
+    while not missing_file(kept := workspace / f"{OLD_ENVIRONMENT}{number}"):
+        number += 1
+    folder.rename(kept)
+    say(f"ComfyUI gets Python {ENGINE_PYTHON}. The old environment is now {kept}")
+
+
 def install_comfy(workspace, backend, restore=False):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
             "Run setup in the separate TeleComfy virtual environment with the locked dependencies."
         )
+    if restore:
+        set_environment_aside(workspace)
     with TemporaryDirectory(prefix="telecomfy-cli-") as config:
         subprocess.run(
             [
@@ -516,6 +560,7 @@ def install_comfy(workspace, backend, restore=False):
                 "-c",
                 INSTALL,
                 config,
+                ENGINE_PYTHON,
                 "--skip-prompt",
                 "--workspace",
                 str(workspace),
@@ -972,7 +1017,18 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
                 for name, files in downloads.items()
                 if name not in failures
             }
-            present = folder_size(workspace, workspace / "models", new_models)
+            present = folder_size(
+                workspace,
+                workspace / "models",
+                new_models,
+                *workspace.glob(f"{OLD_ENVIRONMENT}*"),
+                # It is replaced, so it does not count as a part of the installation.
+                *(
+                    ()
+                    if usable_environment(workspace / ".venv")
+                    else (workspace / ".venv",)
+                ),
+            )
             engine_space = max(0, ENGINE_SPACE[backend] - present)
             failures.update(
                 options_without_space(
