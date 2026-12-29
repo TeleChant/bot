@@ -88,7 +88,7 @@ from output_folders import (
     topic_folder,
     topic_number,
 )
-from host_screen import say
+from live import say
 from owner import OwnerRegistration
 from owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
 from owner_language import language_row, picker
@@ -1186,7 +1186,7 @@ def workspace_gone():
 
     Setup also saves the default folder there, so this was probably in use before.
     """
-    return names_workspace(os.environ.get("COMFYUI_DIR")) and not COMFY_DIR.exists()
+    return names_workspace(os.environ.get("COMFYUI_DIR")) and not COMFY_DIR.is_dir()
 
 
 def setup_stage():
@@ -1214,31 +1214,19 @@ def setup_stage():
         return None
 
 
-def next_steps(stage, used_before):
-    """Return what the person at the host does next, for the first setup."""
-    steps = []
+def next_steps(language=DEFAULT_LANGUAGE):
+    """Return what comes next in the first setup, or nothing after it."""
+    if (stage := setup_stage()) is None:
+        return []
+    keys = []
     if not (DATA / "owner.local.json").exists():
-        steps.append(
-            "Register as the owner of this bot. The code for it appears here as soon "
-            "as the bot is connected to Telegram."
-        )
+        keys.append("register")
     if not any(ROOMS_FILE.parent.glob("rooms*.json")):
-        steps.append(
-            "Add the bot to a Telegram group with Topics turned on, as an "
-            "administrator that can manage topics."
-        )
-    steps.append(
-        "Send /start in General of the group to continue the installation."
-        if stage == "unfinished"
-        else "Send /start in General of the group. The bot then offers to install "
-        "what is missing."
-    )
-    lines = ["Next steps:", *(f"{n}. {step}" for n, step in enumerate(steps, 1))]
-    if used_before:
-        lines.append(
-            "If you have used this bot before, stop it and check that data/ is complete."
-        )
-    return "\n".join(lines)
+        keys.append("group")
+    keys.append("continue" if stage == "unfinished" else "start")
+    steps = [translate(language, f"host_step_{key}") for key in keys]
+    numbered = (f"{number}. {step}" for number, step in enumerate(steps, 1))
+    return [translate(language, "host_next"), *numbered]
 
 
 def startup_issues(stage=None):
@@ -6462,10 +6450,12 @@ def main():
         logging.warning("%s", message)
     if comfy_configured():
         use_comfy_folders()
-    if (stage := setup_stage()) is not None:
-        no_owner = not (DATA / "owner.local.json").exists()
-        groups = any(ROOMS_FILE.parent.glob("rooms*.json"))
-        say(next_steps(stage, used_before and no_owner and not groups) + "\n")
+    stage = setup_stage()
+    if steps := next_steps():
+        say("\n".join(steps) + "\n")
+        known = (DATA / "owner.local.json", *ROOMS_FILE.parent.glob("rooms*.json"))
+        if used_before and not any(path.exists() for path in known):
+            say(translate(DEFAULT_LANGUAGE, "host_step_check") + "\n")
     try:
         issues = startup_issues(stage)
     except Exception as error:
@@ -6560,7 +6550,10 @@ def poll_bot(api, idle, workers):
         idle.jobs.append(future)
         return future
 
-    registration = OwnerRegistration(api, telegram_request, DATA / "owner.local.json")
+    registration = OwnerRegistration(
+        api, telegram_request, DATA / "owner.local.json", next_steps=next_steps
+    )
+    workers.callback(registration.screen.close)
     host_setup = TelegramSetup(
         api,
         telegram_request,

@@ -6,7 +6,8 @@ import os
 import secrets
 import time
 
-from host_screen import say, show
+from host_screen import OwnerScreen
+from live import say
 from owner_language import OwnerLanguage
 from setup_host import atomic_new
 from telegram_api import button
@@ -20,8 +21,10 @@ MAX_FAILURES = 5
 
 
 class OwnerRegistration:
-    def __init__(self, api, request, path):
+    def __init__(self, api, request, path, *, next_steps=lambda language: []):
         self.api = api
+        self.next_steps = next_steps
+        self.screen = OwnerScreen()
         self.request = request
         self.path = path
         self.languages = OwnerLanguage(path)
@@ -99,7 +102,13 @@ class OwnerRegistration:
         if replaced:
             text = "The previous code and link no longer work.\n" + text
             words += ["The previous code no longer works"]
-        show(text, words, link)
+        self.screen.waiting(
+            self.username, self.code, self.seconds_left, seconds, text, link, words
+        )
+
+    def seconds_left(self):
+        wall, monotonic = self.deadlines
+        return int(min(wall - time.time(), monotonic - time.monotonic()))
 
     def expired(self):
         wall, monotonic = self.deadlines
@@ -190,7 +199,13 @@ class OwnerRegistration:
                 )
         except OSError:
             pass  # The answer only stops the button's progress indicator.
-        self.request(self.api, "sendMessage", fields)
+        try:
+            self.request(self.api, "sendMessage", fields)
+        finally:
+            if key == "owner_registered":
+                self.screen.linked(self.username, language, self.next_steps(language))
+            elif not self.available:
+                self.screen.give_up()  # Another process registered an owner.
         if key == "owner_registered" and on_registered is not None:
             on_registered(user_id, language, chosen)
         return True
