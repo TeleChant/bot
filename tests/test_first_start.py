@@ -16,7 +16,6 @@ from unittest.mock import patch
 from dotenv import dotenv_values
 
 from tests.terminal import TerminalCase, folder
-
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT

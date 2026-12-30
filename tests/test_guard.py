@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard
-
 from app.comfy import api as comfy_api
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process

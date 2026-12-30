@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 from app import main
+from app.chat import panels, private_prompts, settings_views
 from app.comfy import api, folders, jobs, models, process, tagger
 from app.setup import startup_checks
 
@@ -20,8 +21,16 @@ def patch_users(modules, name, *args, **kwargs):
 
 def patch_comfy_requests(*args, **kwargs):
     return patch_users(
-        (main, api, folders, jobs, models, process, tagger, startup_checks),
+        (panels, api, folders, jobs, models, process, tagger, startup_checks),
         "request_json",
         *args,
         **kwargs,
     )
+
+
+def patch_private_prompt_requests(*args, **kwargs):
+    return patch_users((main, private_prompts), "telegram_request", *args, **kwargs)
+
+
+def patch_settings_checkpoints(*args, **kwargs):
+    return patch_users((main, settings_views), "checkpoints", *args, **kwargs)

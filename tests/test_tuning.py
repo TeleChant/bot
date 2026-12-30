@@ -15,8 +15,8 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
 from app.comfy import api as comfy_api
@@ -82,11 +82,13 @@ class TuningTest(unittest.TestCase):
         stack.enter_context(patch.object(state, "OUTPUT", self.root))
         stack.enter_context(
             patch.object(
-                bot, "checkpoints", return_value={"ab123456": "preferred.safetensors"}
+                tuning,
+                "checkpoints",
+                return_value={"ab123456": "preferred.safetensors"},
             )
         )
         stack.enter_context(
-            patch.object(bot, "all_samplers", return_value=(["euler", "heun"], True))
+            patch.object(tuning, "all_samplers", return_value=(["euler", "heun"], True))
         )
         self.requests = stack.enter_context(
             patch_comfy_requests(side_effect=self.request)
@@ -201,7 +203,7 @@ class TuningTest(unittest.TestCase):
         }
 
     def update(self, **event):
-        bot.handle_update(
+        updates.handle_update(
             event, self.groups, self.make_group, self.api, "TestBot", self.bot_id
         )
 
@@ -379,7 +381,9 @@ class TuningTest(unittest.TestCase):
 
     def test_tuning_applies_shared_prompts_without_showing_them(self):
         group = self.groups[self.chat]
-        group.shared_prompts = bot.SharedPrompts(self.root / "shared.local.json")
+        group.shared_prompts = shared_prompts.SharedPrompts(
+            self.root / "shared.local.json"
+        )
         group.shared_prompts.save_forced_prompts(
             {"positive": "bot-force", "negative": "bot-negative"}
         )
@@ -429,7 +433,7 @@ class TuningTest(unittest.TestCase):
             generate("unrelated")
             self.jobs.assert_not_called()
             del group.forced_prompts["positive"]
-            shared = bot.SharedPrompts(self.root / "shared.local.json")
+            shared = shared_prompts.SharedPrompts(self.root / "shared.local.json")
             shared.save_forced_prompts({"positive": "blocked subject"})
             group.shared_prompts = shared
             generate("unrelated")

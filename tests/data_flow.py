@@ -26,6 +26,7 @@ def listing():
 before = listing()
 from tests import guard  # noqa: E402  It stops every request that is not replaced.
 from app import main as bot  # noqa: E402
+from app.chat import commands, private_prompts  # noqa: E402
 from app.chat import progress as chat_progress  # noqa: E402
 from app.comfy import comfy_launch, state  # noqa: E402
 from app.comfy import folders as comfy_folders  # noqa: E402
@@ -249,7 +250,9 @@ def note_group(made):
 
 
 with (
-    patch_users((bot, chat_progress), "telegram_request", telegram),
+    patch_users(
+        (bot, commands, private_prompts, chat_progress), "telegram_request", telegram
+    ),
     patch.object(
         bot, "telegram_transport", lambda: __import__("contextlib").nullcontext()
     ),

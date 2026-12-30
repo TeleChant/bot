@@ -1,0 +1,169 @@
+"""Dispatch Telegram group messages and callback queries."""
+
+from app.comfy.folders import comfy_configured
+from app.comfy.jobs import submitter_id
+from app.messaging.telegram_api import reply_target, target
+from app.messaging.telegram_api import request as telegram_request
+from app.translations import DEFAULT_LANGUAGE, translate, user_language
+
+
+def handle_update(
+    update, groups, create_group, api, username, bot_id=None, host_setup=None
+):
+    if "message" in update:
+        message = update["message"]
+        chat = message["chat"]
+        if chat["type"] not in ("group", "supergroup"):
+            return
+        text = message.get("text", "").strip()
+        parts = text.split(maxsplit=1)
+        command, separator, addressed = (
+            parts[0].partition("@") if text.startswith("/") else ("", "", "")
+        )
+        if separator and addressed.casefold() != username.casefold():
+            return
+        if command == "/chat":
+            return
+        chat_id = chat["id"]
+        group = groups.get(chat_id)
+        if not chat.get("is_forum"):
+            if command == "/start":
+                if group is None and host_setup is not None:
+                    group = create_group(chat_id)
+                if group is not None and host_setup is not None:
+                    host_setup.prepare_group_language(group, submitter_id(message))
+                hint = (
+                    group.tr("enable_topics")
+                    if group is not None
+                    else translate(DEFAULT_LANGUAGE, "enable_topics")
+                )
+                telegram_request(
+                    api,
+                    "sendMessage",
+                    {
+                        **target(message),
+                        "reply_parameters": {"message_id": message["message_id"]},
+                        "text": hint,
+                    },
+                )
+            return
+        if group is None:
+            if command != "/start":
+                return
+            group = create_group(chat_id)
+        if not group.initialized:
+            if command != "/start":
+                return
+            sender = message.get("from") or {}
+            sender_chat = message.get("sender_chat")
+            admin = (
+                sender_chat.get("id") == chat_id
+                if sender_chat is not None
+                else group.admin_status(sender.get("id"))
+            )
+            if admin is not True:
+                language = (
+                    group.language
+                    if group.rooms_file.exists()
+                    else user_language(sender.get("language_code"))
+                )
+                key = (
+                    "group_activation_try_again"
+                    if admin is None
+                    else "group_activation_denied"
+                )
+                telegram_request(
+                    api,
+                    "sendMessage",
+                    {**reply_target(message), "text": translate(language, key)},
+                )
+                return
+        group.bot_id = bot_id
+        thread_id = message.get("message_thread_id")
+        if group.is_unresolved_topic(thread_id):
+            if command == "/topic_settings":
+                telegram_request(
+                    api,
+                    "sendMessage",
+                    {**target(message), "text": group.tr("topic_session_unavailable")},
+                )
+            return False
+        if group.initialized:  # Nothing is stored before the host approves a group.
+            group.note_topic_name(message)
+        if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
+            if text and not command:
+                reply = reply_target(message)
+                if session.source_image is None:
+                    group.handle_topic_input(message, text, reply, session)
+                else:
+                    group.tuning.handle_input(message, text, reply, session)
+            return False
+        if (
+            host_setup is not None
+            and command == "/start"
+            and (
+                not group.initialized
+                or group.start_panel_pending
+                or not comfy_configured()
+            )
+        ):
+            host_setup.begin(
+                group,
+                message,
+                reply_target(message),
+                resume=group.start_panel_pending and comfy_configured(),
+            )
+            return False
+        if thread_id in group.chat_only_topics:
+            reply = reply_target(message)
+            if command == "/topic_settings" and group.is_message_admin(message):
+                group.show_topic_settings(message, reply)
+            elif (
+                text
+                and not command
+                and (
+                    (
+                        pending := group.topic_inputs.get(
+                            (message.get("reply_to_message") or {}).get("message_id")
+                        )
+                    )
+                    is not None
+                    and pending.owner == message.get("from", {}).get("id")
+                )
+            ):
+                group.handle_topic_input(message, text, reply)
+            return False
+        group.handle_message(message, command)
+        if group.rooms:
+            groups[chat_id] = group
+        if command == "/start" and host_setup is not None:
+            host_setup.offer_options(group, message, reply_target(message))
+        return True
+    elif "callback_query" in update:
+        query = update["callback_query"]
+        if host_setup is not None and query.get("data", "").startswith("host-setup:"):
+            host_setup.confirm(query)
+            return False
+        message = query.get("message")
+        if message and message["chat"].get("is_forum"):
+            group = groups.get(message["chat"]["id"])
+            if group is None or not group.initialized:
+                return
+            group.bot_id = bot_id
+            thread_id = message.get("message_thread_id")
+            if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
+                group.handle_callback(query)  # Only shows a notice.
+                return False
+            if group.is_unresolved_topic(thread_id):
+                return False
+            if thread_id in group.topic_sessions.sessions:
+                group.handle_callback(query)
+                return False
+            if message.get("date") == 0 and group.chat_only_topics:
+                return
+            if thread_id in group.chat_only_topics and not query.get(
+                "data", ""
+            ).startswith(("t:", "cover:")):
+                return
+            group.handle_callback(query)
+            return True

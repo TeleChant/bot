@@ -15,7 +15,6 @@ from comfy_cli import constants, utils
 
 from tests.guard import allow_port
 from tests.patches import patch_users
-
 from app import main as bot
 from app import translations
 from app.comfy import api as comfy_api

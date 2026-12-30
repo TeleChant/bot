@@ -11,8 +11,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
-
+from tests.patches import patch_users
 from app import main as bot
+from app.chat import commands, private_prompts
 from app.comfy import state
 from app.setup import owner, owner_language
 from app.translations import translate
@@ -262,7 +263,11 @@ class OwnerRegistrationTest(unittest.TestCase):
             patch.object(state, "ROOMS_FILE", root / "rooms.json"),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "startup_issues", return_value=[]),
-            patch.object(bot, "telegram_request", side_effect=telegram),
+            patch_users(
+                (bot, commands, private_prompts),
+                "telegram_request",
+                side_effect=telegram,
+            ),
             patch.object(
                 bot,
                 "handle_update",

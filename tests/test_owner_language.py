@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 from tests.test_private_menu import ALICE, API, BOB, GROUP, FakeTelegram
 
+from tests.patches import patch_private_prompt_requests
 from app import main as bot
+from app.chat import private_prompts, shared_prompts
 from app.comfy import state
 from app.setup import owner
 from app.setup.owner_language import CALLBACK, FILE
@@ -54,7 +56,7 @@ class OwnerLanguageTest(unittest.TestCase):
         self.group.language = "ja"
         self.group.topic_names = {4: "任意名稱"}
         self.group.save_forced_prompts({"negative": "arbitrary prompt"})
-        self.shared = bot.SharedPrompts(self.root / "prompts.local.json")
+        self.shared = shared_prompts.SharedPrompts(self.root / "prompts.local.json")
         self.restart()
 
     def restart(self):
@@ -63,8 +65,8 @@ class OwnerLanguageTest(unittest.TestCase):
                 API, self.telegram, self.owner_path
             )
             self.registration.open("test_bot")
-        with patch.object(bot, "telegram_request", self.telegram):
-            self.settings = bot.PrivatePromptSettings(
+        with patch.object(private_prompts, "telegram_request", self.telegram):
+            self.settings = private_prompts.PrivatePromptSettings(
                 API,
                 {GROUP: self.group},
                 self.shared,
@@ -73,7 +75,7 @@ class OwnerLanguageTest(unittest.TestCase):
             )
 
     def route(self, update):
-        with patch.object(bot, "telegram_request", self.telegram):
+        with patch_private_prompt_requests(self.telegram):
             self.assertTrue(
                 self.registration.handle_update(
                     update, on_registered=self.settings.registered

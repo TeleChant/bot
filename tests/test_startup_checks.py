@@ -8,14 +8,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
+from tests.patches import patch_comfy_requests, patch_users
 from app import main as bot
+from app.chat import commands
 from app.comfy import state
 from app.paths import ASSETS
 from app.setup import startup_checks, telegram_setup
 from app.setup.setup_host import SetupCliUnavailable
 from app.workflow import canvas as workflow_canvas
 from app.workflow import workflow_defaults
-from tests.patches import patch_comfy_requests
 
 EXAMPLES = ASSETS / "examples"
 
@@ -63,7 +64,9 @@ class StartupCheckTest(unittest.TestCase):
 
         with (
             patch.object(state, "COMFY_CLI", None),
-            patch.object(bot, "telegram_request", side_effect=request) as telegram,
+            patch_users(
+                (bot, commands), "telegram_request", side_effect=request
+            ) as telegram,
             patch_comfy_requests() as comfy_api,
             patch.object(signal, "signal", register),
             patch.dict(

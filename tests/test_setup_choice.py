@@ -13,8 +13,8 @@ from unittest.mock import patch
 
 from tests.patches import patch_users
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
-
 from app import main as bot
+from app.chat import updates
 from app.comfy import api as comfy_api
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -75,7 +75,7 @@ class ChoiceCase(SetupCase):
         self.plan = self.ready_plan = found
         if active and -101 not in self.groups:
             self.activate_group()
-        with patch.object(bot, "comfy_configured", return_value=True):
+        with patch.object(updates, "comfy_configured", return_value=True):
             self.start(**kwargs)
         if self.route.job is not None:
             self.route.job[2].exception(timeout=3)

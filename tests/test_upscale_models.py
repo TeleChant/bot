@@ -10,8 +10,8 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
-
 from app import main as bot
+from app.chat import panels, updates
 from app.comfy import api as comfy_api
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -79,7 +79,7 @@ class UpscaleModelsTest(unittest.TestCase):
         for chat in (-101, -102):
             group = self.groups[chat] = self.load(chat)
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.rooms = {panels.SETTINGS: {"thread": 17}}
             group.initialize_generation_settings()
             group.save_rooms()
 
@@ -128,7 +128,7 @@ class UpscaleModelsTest(unittest.TestCase):
             }
         else:
             update = {"message": {**message, "text": text}}
-        bot.handle_update(
+        updates.handle_update(
             update, self.groups, self.load, "https://mock.telegram", "Bot", 9
         )
 

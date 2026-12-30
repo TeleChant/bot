@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard  # noqa: F401  It is installed on import.
-
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
