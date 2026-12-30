@@ -1,4 +1,3 @@
-import argparse
 import json
 import logging
 import os
@@ -12,6 +11,7 @@ from http.client import HTTPException
 from queue import SimpleQueue
 from urllib.error import HTTPError
 
+from app.cli import TEST_VERSION, cli, version_text
 from app.chat.bot import Bot
 from app.chat.bot.rooms import group_rooms_file, has_enabled_groups
 from app.chat.commands import queue_commands, run_command_updates
@@ -51,8 +51,14 @@ from app.messaging.telegram_api import (
     telegram_transport,
 )
 from app.messaging.telegram_api import request as telegram_request
+from app.paths import action_hint, command
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
-from app.setup.first_start import first_start, runtime_lock, setup_language
+from app.setup.first_start import (
+    first_start,
+    runtime_lock,
+    saved_host_language,
+    setup_language,
+)
 from app.setup.owner import OwnerRegistration
 from app.setup.startup_checks import next_steps, setup_stage, startup_issues
 from app.setup.telegram_setup import TelegramSetup
@@ -80,7 +86,6 @@ def bot_name(token):
     raise OSError("Telegram gave no answer") from None
 
 
-BOT_BUSY = "The Bot is already running or --setup is in progress."
 DOWNLOAD_NAMES = {
     CHECKPOINT.name: "SDXL 1.0",
     UPSCALER.name: "Real-ESRGAN x4plus",
@@ -90,6 +95,14 @@ DOWNLOAD_NAMES = {
 
 def comfy_running():
     return state.COMFY_RUNNING or (False if comfy_configured() else None)
+
+
+def bot_busy():
+    return translate(
+        saved_host_language(state.DATA / "owner.local.json"),
+        "host_bot_busy",
+        command=command("watch"),
+    )
 
 
 def main():
@@ -103,7 +116,7 @@ def main():
     try:
         with runtime_lock(state.DATA) as locked:
             if locked is False:
-                raise SystemExit(BOT_BUSY)
+                raise SystemExit(bot_busy())
             if locked is None:
                 say("File locking is unsupported in data/. Starting the Bot anyway.\n")
             prepare_data(state.DATA)
@@ -116,6 +129,9 @@ def main():
                 run_log(state.DATA / "bot.log"),
                 publish_status(state.DATA / STATUS_FILE, screen),
             ):
+                if TEST_VERSION is not None:
+                    language = saved_host_language(state.DATA / "owner.local.json")
+                    say(version_text(TEST_VERSION, language) + "\n")
                 run_bot(screen)
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
@@ -283,7 +299,9 @@ def run_bot_session(finish_polling, screen=None):
         screen.identity = lambda: (None, host_language)
     check_token_permissions(state.DIRECTORY, host_language, interactive)
     if interactive:
-        say(translate(host_language, "host_setup_hint") + "\n")
+        say(
+            translate(host_language, "host_setup_hint", command=command("setup")) + "\n"
+        )
     if comfy_configured():
         use_comfy_folders()
     stage = setup_stage()
@@ -759,30 +777,13 @@ def poll_bot(
     return offset
 
 
-class BotArguments(argparse.ArgumentParser):
-    def error(self, _message):
-        # A misplaced token must not be echoed back as an unknown argument.
-        super().error("Invalid arguments. Use --help for the supported options.")
-
-
-def cli(argv=None):
-    parser = BotArguments(description="Run TeleChant.", allow_abbrev=False)
-    parser.add_argument(
-        "--setup", action="store_true", help="choose the host language and ComfyUI"
-    )
-    parser.epilog = "Use --watch on its own to view a running Bot."
-    if not parser.parse_args(argv).setup:
-        try:
-            main()
-        except KeyboardInterrupt:
-            raise SystemExit(130) from None
-        return
+def setup_host():
     if not interactive_terminal():
-        raise SystemExit("Run --setup in a foreground terminal.")
+        raise SystemExit(f"Run {action_hint('setup')} in a foreground terminal.")
     try:
         with runtime_lock(state.DATA) as locked:
             if locked is False:
-                say(BOT_BUSY + "\n")
+                say(bot_busy() + "\n")
                 raise SystemExit(1)
             if locked is None:
                 say("File locking is unsupported in data/. Continuing setup anyway.\n")

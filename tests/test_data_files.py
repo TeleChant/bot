@@ -123,7 +123,7 @@ class DataFilesTest(unittest.TestCase):
                         bot.main()
                     poll.assert_not_called()
                     with (
-                        patch.object(setup_host, "PROJECT", self.root),
+                        patch.object(setup_host, "HOME", self.root),
                         patch.object(
                             setup_host, "file_lock", lambda *a, **k: patch.dict({})
                         ),

@@ -18,6 +18,18 @@ from tests import __path__ as tests_path
 ROOT = Path(tests_path[0]).resolve().parent
 DATA = ROOT / "data"
 ENV = ROOT / ".env"
+configured_home = Path(os.environ.get("TELECHANT_HOME", ""))
+EXTRA_SETTINGS = (
+    tuple(
+        (home / ".env", home / "data")
+        for home in {
+            Path(os.path.abspath(configured_home)),
+            Path(os.path.realpath(configured_home)),
+        }
+    )
+    if configured_home.is_absolute()
+    else ()
+)
 LOCAL = ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::", "")
 WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 CHANGES = {
@@ -80,7 +92,10 @@ def protected_path(path, *, resolve=False, directory=True):
             path = path.resolve()
     except (TypeError, ValueError, OSError, RuntimeError):
         return False
-    return path == ENV or (path.is_relative_to(DATA) and (directory or path != DATA))
+    for env, data in ((ENV, DATA), *EXTRA_SETTINGS):
+        if path == env or (path.is_relative_to(data) and (directory or path != data)):
+            return True
+    return False
 
 
 def audit(event, args):
@@ -109,12 +124,12 @@ def audit(event, args):
 
 
 def install():
-    from app.comfy import comfy_launch
-    import psutil
-
     for key in list(os.environ):
         if key.startswith(("COMFY", "TELEGRAM_", "TELECHANT_")):
             del os.environ[key]
+
+    from app.comfy import comfy_launch
+    import psutil
 
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
     bind, find, run = socket.socket.bind, socket.getaddrinfo, unittest.TestCase.run

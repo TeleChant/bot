@@ -134,6 +134,27 @@ class GroupNegativeTest(unittest.TestCase):
             }
         updates.handle_update(update, self.groups, self.open_group, self.api, "TestBot")
 
+    def test_photo_in_tagger_topic_explains_missing_tagger_setup(self):
+        self.tagger.unlink()
+        self.requests.reset_mock()
+
+        self.update(-101, self.tagger_topic, photo="fixture-photo")
+
+        replies = [
+            call.args[1]
+            for call in self.requests.call_args_list
+            if call.args[0].endswith("/sendMessage")
+        ]
+        self.assertEqual(
+            [reply["text"] for reply in replies],
+            [
+                "Image tagging is not set up. Run bot.py --install --tagger on the host, "
+                "or add your own tagger.local.json."
+            ],
+        )
+        self.assertEqual(replies[0]["message_thread_id"], self.tagger_topic)
+        self.jobs.assert_not_called()
+
     def test_new_and_replayed_images_use_request_group_and_topic(self):
         def node(kind, **inputs):
             return {"class_type": kind, "inputs": inputs}

@@ -20,7 +20,7 @@ from app.host.host_screen import (
 from app.host.mascot import Character
 from app.host.live import Timed, pad, split_line, text_page, width
 from app.host.playback import Actions, Changes, Frame, HEIGHT, PICTURE, Playback, WIDTH
-from app.paths import ASSETS
+from app.paths import ASSETS, command
 from app.status import Snapshot, status
 from app.translations import DEFAULT_LANGUAGE, translate
 
@@ -213,7 +213,7 @@ class StatusScreen:
         if snapshot is None:
             return (
                 translate(self.language, "host_watch_" + self.view.message),
-                translate(self.language, "host_watch_start"),
+                translate(self.language, "host_watch_start", command=command()),
             )
         text, note, _ = self.details(now)
         return (

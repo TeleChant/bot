@@ -42,7 +42,7 @@ from app import main as bot
 from app.setup import startup_checks
 from app.comfy import state
 from app.paths import PROJECT
-from app.storage import data_files
+from app.storage import files as storage_files
 from app.setup import owner_language
 from app.setup import token_screen
 if os.environ.get("FAIL_LANGUAGE_SAVE"):
@@ -75,7 +75,7 @@ if os.environ.get("LINK_ERROR"):
         raise OSError(code, os.strerror(code))
     os.link = fail_link
 if os.environ.get("NO_POSIX_MODES"):
-    data_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
+    storage_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
 state.DIRECTORY = root
 state.load_bot_env(root / ".env")
 state.DATA = root / "data"
@@ -881,6 +881,7 @@ class FirstStartTest(unittest.TestCase):
         with (
             runtime_lock(root) as held,
             patch.object(state, "DATA", root),
+            patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"}),
             patch("app.main.interactive_terminal", return_value=True),
             patch("app.setup.first_start.ask_language") as ask,
             patch.object(sys, "stdout", io.StringIO()) as output,
@@ -962,13 +963,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             with self.subTest(mode=mode):
                 root = folder(self)
                 command = [sys.executable, "-c", script, str(root)]
+                environment = {**os.environ, "LC_ALL": "en_US.UTF-8"}
                 with subprocess.Popen(
-                    [*command, mode], stdout=subprocess.PIPE, text=True
+                    [*command, mode], stdout=subprocess.PIPE, text=True, env=environment
                 ) as bot_process:
                     child = int(bot_process.stdout.readline())
                     try:
                         other = subprocess.run(
-                            [*command, "try"], capture_output=True, text=True, timeout=5
+                            [*command, "try"],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            env=environment,
                         )
                         self.assertNotEqual(other.returncode, 0)
                         self.assertIn("already running", other.stdout + other.stderr)
@@ -982,7 +988,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         bot_process.wait(timeout=5)
                         os.kill(child, 0)
                         restarted = subprocess.run(
-                            [*command, "try"], capture_output=True, text=True, timeout=5
+                            [*command, "try"],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            env=environment,
                         )
                         self.assertEqual(restarted.returncode, 0, restarted.stderr)
                         self.assertIn("started", restarted.stdout)

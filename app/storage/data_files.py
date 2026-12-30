@@ -1,16 +1,16 @@
-"""The place of every file that TeleChant writes. The settings in .env stay outside."""
+"""The Bot's data folder and its format. The settings in .env stay outside."""
 
-import errno
 import os
+import re
 import stat
 import tempfile
-from os import fstat
-from tempfile import TemporaryFile
 
-from app.paths import PROJECT
+from app.paths import HOME, PROJECT
+from app.storage.files import UNSUPPORTED, file_modes_unsupported
+from app.translations import system_language, translate
 
-DATA = PROJECT / "data"
-UNSUPPORTED = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
+DATA = HOME / "data"
+DATA_FORMAT = 1
 
 
 class DataFolderError(RuntimeError):
@@ -21,18 +21,21 @@ def data_folder(root):
     return root / DATA.name
 
 
-def file_modes_unsupported(folder):
-    if os.name == "nt":
-        return False
+def check_data_format(data):
+    path = data / "format.local"
     try:
-        with TemporaryFile(dir=folder) as probe:
-            try:
-                os.fchmod(probe.fileno(), 0o600)
-            except OSError:
-                pass  # Only the resulting mode establishes what the filesystem enforces.
-            return bool(stat.S_IMODE(fstat(probe.fileno()).st_mode) & ~0o600)
-    except OSError:
-        return False
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) != 1 or not re.fullmatch(r"[0-9]+", lines[0].strip()):
+            raise ValueError
+        if 0 < int(lines[0]) <= DATA_FORMAT:
+            return
+    except (FileNotFoundError, NotADirectoryError):
+        return  # Existing installations have format 1 without a marker.
+    except (OSError, ValueError):
+        pass
+    raise SystemExit(translate(system_language(), "host_data_format_update"))
 
 
 def private_mode(path, mode):
@@ -64,7 +67,12 @@ def prepare_data(folder=DATA):
         problem = error.strerror or type(error).__name__
     else:
         return folder
+    location = (
+        "under TELECHANT_HOME"
+        if HOME != PROJECT and folder == DATA
+        else "beside bot.py"
+    )
     raise DataFolderError(
-        f"TeleChant keeps its files in {folder.name}/ beside bot.py, but cannot use "
+        f"TeleChant keeps its files in {folder.name}/ {location}, but cannot use "
         f"that place ({problem}). Correct it, then start again."
     )
