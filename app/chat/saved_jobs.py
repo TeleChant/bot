@@ -108,6 +108,10 @@ def saved_image(image):
 
 
 class SavedJob:
+    # Set when the Bot leaves at once. What fails because of it is not a result.
+    # A signal can come at any time, so this is not an Event, which has a lock.
+    leaving = False
+
     def __init__(self, path, data):
         self.path, self.data = path, data
         self.lock = RLock()
@@ -131,13 +135,20 @@ class SavedJob:
                 remove(self.path, warn=False)
 
     def remove(self):
+        if SavedJob.leaving:
+            return
         with self.lock:
             self.done = True
             remove(self.path)
 
-    def begin_attempt(self):
+    def cover(self, message_id, covered):
+        """Keep the choice for a sent photo, because its edit can still wait."""
         with self.lock:
-            self.save(stage="running", interruptions=self.data["interruptions"] + 1)
+            self.save(covers=self.data["covers"] | {str(message_id): covered})
+
+    def begin_attempt(self, stage="running"):
+        with self.lock:
+            self.save(stage=stage, interruptions=self.data["interruptions"] + 1)
             self.counted_interruption = not self.done
 
     def undo_interruption(self):
@@ -148,7 +159,7 @@ class SavedJob:
             if (
                 self.done
                 or not self.counted_interruption
-                or self.data["stage"] != "running"
+                or not self.data["interruptions"]
                 or is_link(self.path.parent)
             ):
                 return
@@ -166,6 +177,7 @@ class SavedJob:
             self.save(
                 stage="rendered",
                 interruptions=0,
+                prompt_id=None,
                 result={
                     **{key: getattr(result, key) for key in RESULT_FIELDS},
                     "images": [saved_image(image) for image in result.images],
@@ -179,7 +191,7 @@ class SavedJob:
         images = [
             PreparedImage(
                 **(
-                    image
+                    {key: image[key] for key in IMAGE_FIELDS}
                     | {
                         "output_ref": (
                             tuple(image["output_ref"])
@@ -223,6 +235,7 @@ class SavedJobs:
                 progress_id=progress.message_id,
                 owner=progress.owner,
                 spoiler=None if progress.cover is None else progress.cover.covered,
+                covers={},
                 stage="queued",
                 prompt_id=None,
                 result=None,
@@ -291,6 +304,11 @@ def validate(record):
         and integer(data["progress_id"], optional=True, minimum=1)
         and integer(data["owner"], optional=True)
         and (data["spoiler"] is None or type(data["spoiler"]) is bool)
+        and isinstance(data["covers"], dict)
+        and all(
+            key.isdecimal() and type(value) is bool
+            for key, value in data["covers"].items()
+        )
         and (data["prompt_id"] is None or isinstance(data["prompt_id"], str))
         and type(data["queued_at"]) in (int, float)
         and math.isfinite(data["queued_at"])
@@ -569,8 +587,12 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
                     "message_id": image.message_id,
                     "message_thread_id": reply.get("message_thread_id"),
                 }
-                group.covers.add_photo(
-                    group, message, progress.cover, message["has_media_spoiler"]
+                group.covers.restore_photo(
+                    group,
+                    message,
+                    progress.cover,
+                    message["has_media_spoiler"],
+                    data["covers"].get(str(image.message_id)),
                 )
     group.submit_job(reply, job, argument, progress, restored=True)
     if progress_id is not None and progress_id != progress.message_id:

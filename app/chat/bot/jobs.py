@@ -174,7 +174,7 @@ class Jobs:
         if getattr(self, "saved_jobs", None) is not None:
             kind = "image" if isinstance(argument, dict) else "tags"
             options = job.keywords if isinstance(job, partial) else {}
-            progress.saved = self.saved_jobs.create(
+            saved = self.saved_jobs.create(
                 reply,
                 kind,
                 deepcopy(argument),
@@ -190,6 +190,7 @@ class Jobs:
                     else []
                 ),
             )
+            progress.keep(saved)
         self.submit_job(reply, job, argument, progress)
 
     def submit_job(self, reply, job, argument, progress, *, restored=False):
@@ -237,6 +238,7 @@ class Jobs:
             progress.check()
             data = saved.data
             previous = saved.result() if restored else None
+            old_prompt = data["prompt_id"]
             if data["stage"] == "rendered" and reusable(previous):
                 policy = (
                     job.keywords.get("content_filter")
@@ -244,6 +246,11 @@ class Jobs:
                     else None
                 )
                 if policy is not None:
+                    if data["interruptions"] >= 2:
+                        return self.tr("saved_job_interrupted")
+                    saved.begin_attempt("rendered")
+                    if old_prompt:
+                        stop_previous_prompt(old_prompt, progress)
                     images = [
                         (
                             f"{Path(image.path).relative_to(state.OUTPUT).as_posix()} [output]",
@@ -254,10 +261,10 @@ class Jobs:
                     ]
                     if notice := self.check_output(images, policy, progress):
                         return notice
+                    saved.rendered(previous)
                 return previous
             if data["interruptions"] >= 2:
                 return self.tr("saved_job_interrupted")
-            old_prompt = data["prompt_id"] if data["stage"] == "running" else None
             progress.replaying = restored and data["stage"] != "queued"
             progress.fixed_models = data["fixed_models"]
             saved.begin_attempt()

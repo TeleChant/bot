@@ -54,6 +54,7 @@ class Progress:
         self.process = None
         self.prompt_id = None
         if restored is not None:
+            self.keep(restored)
             self.message_id = restored.data["progress_id"]
             return
         sent = self.call(
@@ -67,6 +68,12 @@ class Progress:
         )
         if sent:
             self.message_id = sent["message_id"]
+
+    def keep(self, saved):
+        """Use this record to go on after a restart."""
+        self.saved = saved
+        if self.cover is not None:
+            self.cover.saved = saved
 
     def call(self, method, fields, *, final=False, timeout=30):
         try:
@@ -164,6 +171,8 @@ class Progress:
         post_comfy("interrupt", {"prompt_id": prompt_id})
 
     def show(self, text, final=False, timeout=None):
+        if self.saved is not None and self.saved.leaving:
+            return  # The next start goes on with this message.
         if self.note:
             text = f"{self.note}\n\n{text}"
         with self.message_lock:

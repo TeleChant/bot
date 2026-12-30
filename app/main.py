@@ -21,7 +21,7 @@ from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
 from app.chat.private_prompts import PrivatePromptSettings
-from app.chat.saved_jobs import SavedJobs, restore_job
+from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
 from app.chat.shared_prompts import SharedPrompts
 from app.chat.updates import handle_update
 from app.comfy import state
@@ -239,7 +239,7 @@ def run_bot(screen=None):
         if forcing:
             return
         if number != signal.SIGINT or interrupted or status.now().state == "stop":
-            forcing = True
+            forcing = SavedJob.leaving = True
             if delivery is not None:
                 delivery.stop_requested = lambda: True
             progress = delivery.render_progress if delivery is not None else None

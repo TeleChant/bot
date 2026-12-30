@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -23,9 +24,10 @@ from PIL import Image
 from app import main
 from app.chat import saved_jobs
 from app.chat.bot import jobs as bot_jobs
+from app.chat.covers import CoverUpdates
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.delivery import Delivery
-from app.comfy import api as comfy_api, state
+from app.comfy import api as comfy_api, jobs as comfy_jobs, state
 from app.comfy.idle import IdleTimer
 from app.host.run_log import PrivateFile, run_log
 from app.host.status_file import publish_status
@@ -217,7 +219,7 @@ class Session:
             path.unlink()
         return job
 
-    def poll(self, dispatch=None, *, real_signals=False):
+    def poll(self, dispatch=None, *, real_signals=False, real_cli=False):
         status = Status()
         delivery = self.delivery = Delivery(polling=True)
         with ExitStack() as stack:
@@ -251,7 +253,7 @@ class Session:
             stack.enter_context(
                 patch.multiple(
                     bot_jobs,
-                    render=self.render,
+                    render=comfy_jobs.render if real_cli else self.render,
                     fetch_render_image=self.fetch,
                     start_comfy=lambda *_: None,
                     download=lambda *_: b"fixture",
@@ -287,11 +289,14 @@ class Session:
                 stack.enter_context(
                     patch.multiple(
                         main,
-                        abort_comfy_cli=lambda: False,
                         own_comfy=lambda **_: None,
                         active_process_record=lambda: None,
                     )
                 )
+                if not real_cli:
+                    stack.enter_context(
+                        patch.object(main, "abort_comfy_cli", lambda: False)
+                    )
 
             def run(finish_polling, screen, **options):
                 with ExitStack() as workers:
@@ -360,7 +365,78 @@ def worker(root):
     session.poll(update, real_signals=True)
 
 
+def cli_worker(root):
+    session = Session(root)
+    cli = root / "comfy"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "parent = os.getppid()\n"
+        "Path('cli-ready').touch()\n"
+        "while os.getppid() == parent:\n"
+        "    time.sleep(0.02)\n"
+    )
+    cli.chmod(0o700)
+    session.settings(GROUP)
+    session.on_poll = lambda fields: [] if fields["offset"] else [{"update_id": 1}]
+    request, close = session.request, main.close_terminal_comfy
+
+    def record_request(api, method, fields, *args, **kwargs):
+        if method == "editMessageText":
+            session.mark("progress", fields["text"])
+        return request(api, method, fields, *args, **kwargs)
+
+    def close_and_observe(*, force=False):
+        close(force=force)
+        if force:
+            wait_for(lambda: not session.idle.pending_render())
+            (root / "render-ended").touch()
+
+    def submit(update, groups, *_):
+        group = groups[GROUP]
+        group.queue_image_reply(
+            reply(61), workflow(61), group.render_and_reply, owner=7
+        )
+
+    session.request = record_request
+    with (
+        patch.multiple(state, COMFY_CLI=cli, COMFY_DIR=root),
+        patch.multiple(
+            comfy_jobs,
+            start_comfy=lambda *_: None,
+            check_comfy_workspace=lambda: None,
+            post_comfy=lambda *_: None,
+            request_json=lambda *_a, **_kw: {},
+        ),
+        patch.object(main, "close_terminal_comfy", close_and_observe),
+    ):
+        session.poll(submit, real_signals=True, real_cli=True)
+
+
+def review_worker(root):
+    session = Session(root)
+    tag_workflow = root / "tagger.json"
+    tag_workflow.touch()
+
+    def crash(*_):
+        session.mark("review", "started")
+        os._exit(71)
+
+    session.on_poll = session.finish
+    with (
+        patch.object(state, "TAG_WORKFLOW", tag_workflow),
+        patch.object(bot_jobs, "tag_image", crash),
+    ):
+        session.poll()
+
+
 class SavedJobsTest(unittest.TestCase):
+    def setUp(self):
+        leaving = patch.object(saved_jobs.SavedJob, "leaving", False, create=True)
+        leaving.start()
+        self.addCleanup(leaving.stop)
+
     def session(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -368,6 +444,52 @@ class SavedJobsTest(unittest.TestCase):
         session.settings(GROUP)
         session.on_poll = session.finish
         return session
+
+    def test_forced_terminal_exit_preserves_failed_cli_render_for_restart(self):
+        for signum in (signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                session = self.session()
+                root = session.root
+                with subprocess.Popen(
+                    [sys.executable, "-m", "tests.test_saved_jobs", str(root), "cli"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ) as child:
+                    try:
+                        wait_for(lambda: (root / "cli-ready").exists())
+                        child.send_signal(signum)
+                        if signum == signal.SIGINT:
+                            wait_for(
+                                lambda: json.loads((root / "status.local").read_text())[
+                                    "state"
+                                ]
+                                == "stop"
+                            )
+                            child.send_signal(signal.SIGINT)
+                        self.assertEqual(child.wait(8), 128 + signum)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                self.assertTrue((root / "render-ended").exists())
+                self.assertIn(
+                    "comfy CLI returned no output", (root / "bot.log").read_text()
+                )
+                progress = [
+                    json.loads(line)
+                    for line in (root / "progress.jsonl").read_text().splitlines()
+                ]
+                records = list(session.store.read())
+                self.assertEqual(
+                    (
+                        len(records),
+                        [item for item in progress if item.startswith("❌")],
+                    ),
+                    (1, []),
+                )
+                self.assertEqual(records[0].data["interruptions"], 0)
+                session.poll()
+                self.assertEqual(session.renders, [61])
+                self.assertEqual(session.receipts, [(61, 0, GROUP, 11, False)])
 
     def test_real_sigterm_and_sigkill_resume_all_four_states(self):
         for signum in (signal.SIGTERM, signal.SIGKILL, signal.SIGHUP, signal.SIGINT):
@@ -475,6 +597,10 @@ class SavedJobsTest(unittest.TestCase):
             "inputs": {"model_name": "fake-upscaler"},
         }
         session.seed(14, thread=42).save(argument=hires)
+        image = session.rendered(15, thread=43)
+        image.data["result"]["images"][0]["future_metadata"] = {"example": True}
+        image.save()
+        session.rendered(16, thread=44)
         graphs = []
         render = session.render
 
@@ -493,11 +619,154 @@ class SavedJobsTest(unittest.TestCase):
                 (12, 0, OTHER, 31, False),
                 (13, "tags", GROUP, 41, False),
                 (14, 0, GROUP, 42, False),
+                (15, 0, GROUP, 43, False),
+                (16, 0, GROUP, 44, False),
             ],
         )
         self.assertEqual((session.root / "tagged.jsonl").read_text().strip(), "0.45")
         self.assertEqual(graphs[0]["1"]["_meta"], tuned["1"]["_meta"])
         self.assertEqual(graphs[1]["106"], hires["106"])
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_pending_batch_and_individual_spoiler_edits_resume(self):
+        for individual in (False, True):
+            with self.subTest(individual=individual):
+                session = self.session()
+                job = session.rendered(62)
+                result = job.result()
+                message = {
+                    "message_id": 902,
+                    "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+                    "from": {"id": 42, "is_bot": True},
+                    "photo": [{"file_id": "fake-photo"}],
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "Cover", "callback_data": "cover:on:7"}]
+                        ]
+                    },
+                    "has_media_spoiler": False,
+                }
+                result.images.insert(
+                    0,
+                    PreparedImage(
+                        None, ("3", 0, 2), message_id=902, telegram_photo=message
+                    ),
+                )
+                result.total = 2
+                job.rendered(result)
+                callback = {
+                    "update_id": 1,
+                    "callback_query": {
+                        "id": "cover",
+                        "data": "cover:on:7",
+                        "from": {"id": 7},
+                        "message": (
+                            message
+                            if individual
+                            else {
+                                "message_id": 162,
+                                "chat": message["chat"],
+                            }
+                        ),
+                    },
+                }
+
+                def poll(fields):
+                    if fields["offset"]:
+                        session.stop()
+                    return [callback, *({"update_id": i} for i in range(2, 101))]
+
+                session.on_poll = poll
+                dispatch = main.handle_update
+                with patch.object(
+                    main,
+                    "CoverUpdates",
+                    lambda request: CoverUpdates(request, threaded=False),
+                ):
+                    session.poll(
+                        lambda item, *args: (
+                            dispatch(item, *args) if "callback_query" in item else False
+                        )
+                    )
+                self.assertEqual(session.receipts, [])
+                self.assertFalse(
+                    any(method == "editMessageMedia" for method, _ in session.requests)
+                )
+                session.on_poll = session.finish
+                session.poll()
+                self.assertEqual(session.receipts, [(62, 0, GROUP, 11, not individual)])
+                self.assertEqual(
+                    [
+                        (fields["message_id"], fields["media"]["has_spoiler"])
+                        for method, fields in session.requests
+                        if method == "editMessageMedia"
+                    ],
+                    [(902, True)],
+                )
+
+    def test_recovered_output_review_counts_crashes_and_resets_after_success(self):
+        session = self.session()
+        session.settings(
+            GROUP,
+            content_filter_output_enabled=True,
+            content_filter_terms=["blocked"],
+            tag_threshold=0.5,
+        )
+        job = session.rendered(63)
+        graph = workflow(63)
+        graph["1"]["inputs"]["latent_image"] = ["4", 0]
+        graph["4"] = {"class_type": "EmptyLatentImage", "inputs": {}}
+        job.save(argument=graph)
+        counts = []
+        for _ in range(2):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.test_saved_jobs",
+                    str(session.root),
+                    "review",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 71, result.stderr)
+            counts.append(json.loads(job.path.read_text())["interruptions"])
+
+        accepted = session.rendered(64, interruptions=1)
+        accepted.save(argument=graph, interruptions=1)
+        successful_counts = []
+        reviews = []
+
+        def approve(name, *_):
+            reviews.append(name)
+            return "allowed"
+
+        def upload(number, index):
+            if number == 64:
+                successful_counts.append(
+                    json.loads(accepted.path.read_text())["interruptions"]
+                )
+
+        session.on_upload = upload
+        with (
+            patch.object(state, "TAG_WORKFLOW", session.root / "tagger.json"),
+            patch.object(bot_jobs, "tag_image", approve),
+        ):
+            session.poll()
+        self.assertEqual(
+            (counts, reviews, successful_counts, session.receipts),
+            ([1, 2], ["saved-64.png [output]"], [0], [(64, 0, GROUP, 11, False)]),
+        )
+        self.assertTrue(
+            any(
+                method == "editMessageText"
+                and fields["message_id"] == 163
+                and fields["text"] == translate("en", "saved_job_interrupted")
+                for method, fields in session.requests
+            )
+        )
         self.assertEqual(list(session.store.folder.iterdir()), [])
 
     def test_callbacks_from_second_batch_run_before_recovered_upload(self):
@@ -734,4 +1003,5 @@ def stat_mode(path):
 
 
 if __name__ == "__main__":
-    worker(Path(sys.argv[1]))
+    modes = {"cli": cli_worker, "review": review_worker}
+    modes.get(sys.argv[2] if len(sys.argv) > 2 else "", worker)(Path(sys.argv[1]))

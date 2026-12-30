@@ -77,6 +77,7 @@ class JobState:
     order: int = 0
     failures: int = 0  # Failed updates of the progress button since the last press.
     photos: list = field(default_factory=list)
+    saved: object = None  # The record for the next start of the Bot.
 
 
 class CoverUpdates:
@@ -147,6 +148,14 @@ class CoverUpdates:
             if photo.order < job.order and (photo.order or job.covered != sent):
                 self.want(photo, job.covered, job.order)
 
+    def restore_photo(self, group, message, job, sent, covered):
+        """Take over a photo from before a restart, and finish a change to it."""
+        with self.changed:
+            self.add_photo(group, message, job, sent)
+            if covered is not None and covered != sent:
+                self.order += 1
+                self.want(self.photos[group.chat_id, message["message_id"]], covered)
+
     def state(self, chat_id, message_id):
         """Return the last requested state of a photo, or None if nobody changed it."""
         with self.changed:
@@ -174,6 +183,8 @@ class CoverUpdates:
         photo.covered, photo.order = covered, order or self.order
         photo.failures = photo.limits = 0
         key = photo.group.chat_id, photo.message["message_id"]
+        if photo.job is not None and photo.job.saved is not None:
+            photo.job.saved.cover(key[1], covered)
         self.latest[key] = covered
         self.latest.move_to_end(key)
         if len(self.latest) > RECENT_PRESSES:
