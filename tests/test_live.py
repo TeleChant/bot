@@ -7,10 +7,159 @@ import sys
 import textwrap
 import time
 import unittest
+from pathlib import PurePosixPath
+from unittest.mock import patch
 
 import psutil
 
 from tests.terminal import TerminalCase, folder
+from app.host import live
+
+
+class TextColumnsTest(unittest.TestCase):
+    def test_clusters_and_shortening(self):
+        from app.setup import comfy_screen
+
+        cases = (
+            # Visible text, clusters, columns, and cleaned name.
+            ("中日", ["中", "日"], 4, "中日"),
+            ("e\u0301", ["e\u0301"], 1, "é"),
+            ("\u0301", ["\u0301"], 0, ""),
+            ("👨‍👩‍👧‍👦", ["👨‍👩‍👧‍👦"], 2, "👨‍👩‍👧‍👦"),
+            ("👍🏽", ["👍🏽"], 2, "👍🏽"),
+            ("🇹🇼🇯🇵", ["🇹🇼", "🇯🇵"], 4, "🇹🇼🇯🇵"),
+            ("1️⃣", ["1️⃣"], 2, "1️⃣"),
+            ("1\u20e3", ["1\u20e3"], 2, "1\u20e3"),
+            ("✈️", ["✈️"], 2, "✈️"),
+            ("ASCII", list("ASCII"), 5, "ASCII"),
+        )
+        for text, groups, columns, name in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(live.clusters(text)), groups)
+                self.assertEqual(live.width(text), columns)
+                self.assertEqual(live.display_name(text), name)
+                self.assertEqual(live.shorten(text, columns), text if columns else "")
+                prefixes = ["".join(groups[:cut]) for cut in range(len(groups) + 1)]
+                for limit in range(1, columns + 2):
+                    clipped = live.shorten(text + "ABC", limit)
+                    self.assertLessEqual(live.width(clipped), limit)
+                    self.assertTrue(clipped.endswith("…"))
+                    self.assertIn(clipped[:-1], prefixes)
+                self.assertEqual(live.shorten(text + "ABC", columns + 1), text + "…")
+
+        controls = (
+            ("\u202e\u2066e\u2069\u0301\u200f\n\x00", "é"),
+            ("\x1b[31m👍🏽\x1b[0m", "👍🏽"),
+            ("\x1b]0;title\x07👨‍👩‍👧‍👦\x9b0m", "👨‍👩‍👧‍👦"),
+            ("\x1b]8;;https://example.invalid\x1b\\✈️\x1b]8;;\x1b\\", "✈️"),
+            ("\x1b[31m\u202e\x00", ""),
+        )
+        for text, name in controls:
+            with self.subTest(text=text):
+                self.assertEqual(live.display_name(text), name)
+        styled = "\x1b[31me\x1b[0m\u0301中"
+        self.assertEqual(live.width(styled), 3)
+        self.assertEqual(live.shorten(styled, 2), "e\u0301…")
+
+        self.assertEqual(
+            comfy_screen.path_lines("a👨‍👩‍👧‍👦b📁verylong/末", 12),
+            ["a👨‍👩‍👧‍👦b📁…/末"],
+        )
+        self.assertEqual(
+            comfy_screen.full_path(PurePosixPath("abc👍🏽🇹🇼"), 7, " (7)"),
+            ["abc👍🏽", "🇹🇼 (7)"],
+        )
+
+    def test_comfy_confirmation_shows_invisible_path_characters(self):
+        from app.setup import comfy_screen
+
+        family = "👨‍👩‍👧‍👦"
+        workspace = PurePosixPath("/workspaces") / family
+
+        def confirmation(folder):
+            page = comfy_screen.Page(
+                [((workspace / folder, 9000), None)],
+                tuple,
+                lambda key: key,
+                "en",
+                speech="comfy_confirm",
+            )
+            return page.details(80)
+
+        shown = str(workspace).replace("\u200d", r"\u200d")
+        self.assertEqual(confirmation("ComfyUI"), [f"{shown}/ComfyUI (9000)"])
+        self.assertEqual(
+            confirmation("Comfy\u200dUI"),
+            [rf"{shown}/Comfy\u200dUI (9000)"],
+        )
+
+    def test_wrapped_clusters_are_split_once_regardless_of_line_count(self):
+        unit = "中e\u0301👨‍👩‍👧‍👦"
+        text = unit * 100
+        with patch.object(live, "clusters", wraps=live.clusters) as split_clusters:
+            self.assertEqual(list(live.wrapped(text, 500, literal=True)), [text])
+            one_line_calls = split_clusters.call_count
+            split_clusters.reset_mock()
+            self.assertEqual(list(live.wrapped(text, 5, literal=True)), [unit] * 100)
+            self.assertEqual(split_clusters.call_count, one_line_calls)
+            self.assertEqual(one_line_calls, 1)
+
+    def test_dialogue_box_right_edge_with_long_mixed_text(self):
+        from app.host import host_screen
+
+        mixed = "中日e\u0301👨‍👩‍👧‍👦👍🏽🇹🇼1️⃣"
+        columns = 46
+        top, body, bottom = host_screen.dialogue_box(
+            columns, host_screen.VIOLET, mixed * 30, "Enter", "Esc", [mixed]
+        )
+        self.assertEqual(live.CONTROL.sub("", top), f"╭─ {mixed * 3}… ─╮")
+        self.assertEqual(live.CONTROL.sub("", bottom)[-1], "╯")
+        self.assertEqual(body[-1][0], columns)
+        self.assertEqual(body[1][0] + live.width(body[1][1]), columns)
+        self.assertEqual(
+            [live.extent(row) for row in (top, body, bottom)], [columns] * 3
+        )
+
+    def test_wrap_options_at_cluster_boundaries(self):
+        from app.setup import comfy_screen
+
+        for words, ascii_lines, mixed_lines in (
+            (None, ["aa", "bbbb"], ["aa 中", "日"]),
+            (True, ["aa", "bbbb"], ["aa", "中日"]),
+            (False, ["aa b", "bbb"], ["aa 中", "日"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(
+                    list(live.wrapped("aa bbbb", 4, words=words)), ascii_lines
+                )
+                self.assertEqual(
+                    list(live.wrapped("aa 中日", 5, words=words)), mixed_lines
+                )
+
+        emoji = "👨‍👩‍👧‍👦"
+        self.assertEqual(live.split_line(emoji + "a", 1), ("", "a"))
+        self.assertEqual(list(live.wrapped(emoji + "a", 0)), [])
+        self.assertEqual(live.text_page([emoji, "ok", "later"], 1, 2), ["o", "k"])
+        self.assertEqual(live.text_page([emoji], 1, 1), [""])
+        self.assertEqual(live.text_page([emoji], 0, 1), [])
+        self.assertEqual(comfy_screen.path_lines(emoji, 1), [""])
+        self.assertEqual(comfy_screen.full_path(PurePosixPath(emoji), 0), [""])
+
+        red, reset = "\x1b[31m", live.RESET
+        styled = f"{red}e{reset}\u0301中"
+        self.assertEqual(live.shorten(styled, 0), "")
+        self.assertEqual(live.shorten(styled, 3), styled)
+        self.assertEqual(live.shorten(styled, 2), "e\u0301…")
+        punctuated = "甲乙 。丙"
+        self.assertEqual(
+            list(comfy_screen.wrapped(punctuated, 5)),
+            ["甲", "乙 。", "丙"],
+        )
+        self.assertEqual(
+            list(comfy_screen.wrapped(punctuated, 5, literal=True)),
+            ["甲乙 ", "。丙"],
+        )
+
 
 PROGRAM = """
 import logging, os, signal, sys, time
@@ -61,28 +210,62 @@ class DrawingTest(TerminalCase):
                 self.assertIn(message, history)
                 self.assertNotIn("SECRET", history)
 
-        self.run_code("""
-            def interrupt(*_):
-                raise SystemExit(129)
+        self.start(
+            sys.executable,
+            "-c",
+            PROGRAM + textwrap.dedent("""
+            import termios
+            from itertools import count
 
-            def hangup():
-                drawing.resume_output = resume_output
-                os.kill(os.getpid(), signal.SIGHUP)
+            class Interrupted(BaseException):
+                pass
 
-            signal.signal(signal.SIGHUP, interrupt)
-            resume_output = drawing.resume_output
-            time.sleep(0.4)
-            drawing.resume_output = hangup
-            try:
-                drawing.close()
-            except SystemExit as error:
-                assert error.code == 129
-            else:
-                raise AssertionError("close was not interrupted")
-            drawing.close()
-            """)
-        self.read("SECRET code")
-        self.assertEqual(self.ended(seconds=5), 0)
+            stdout, stderr = sys.stdout, sys.stderr
+            settings = termios.tcgetattr(stdout.fileno())
+            handlers = [signal.getsignal(sig) for sig in (signal.SIGTSTP, signal.SIGQUIT)]
+
+            def interrupt_return(frame, event, _):
+                global returns
+                if event == "return":
+                    returns += 1
+                    if returns == target:
+                        raise Interrupted(frame.f_code.co_name)
+
+            # Use a fresh drawing for each return, including returns in threading.
+            for target in count(1):
+                drawing = live.Live(stdout, lambda *_: ["SECRET code"]).start()
+                while not drawing.drawing:
+                    time.sleep(0.001)
+                returns = 0
+                try:
+                    sys.setprofile(interrupt_return)
+                    try:
+                        drawing.close()
+                    finally:
+                        sys.setprofile(None)
+                except Interrupted as error:
+                    print(f"return {target}: {error}", file=stdout, flush=True)
+                    drawing.close()
+
+                assert not drawing.thread.is_alive()
+                assert not drawing.alternate
+                assert sys.stdout is stdout and sys.stderr is stderr
+                assert termios.tcgetattr(stdout.fileno()) == settings
+                assert [signal.getsignal(sig) for sig in (signal.SIGTSTP, signal.SIGQUIT)] == handlers
+                if returns < target:
+                    assert target > 1
+                    print(f"restored after {target - 1} interruptions", flush=True)
+                    break
+            """),
+        )
+        self.assertEqual(self.ended(seconds=5), 0, self.output[-1400:])
+        interruptions = int(
+            re.search(r"restored after (\d+) interruptions", self.output)[1]
+        )
+        self.assertEqual(
+            re.findall(f"{re.escape(live.ENTER)}|{re.escape(live.LEAVE)}", self.output),
+            [live.ENTER, live.LEAVE] * (interruptions + 1),
+        )
 
     def test_resize_and_suspend_keep_one_screen_and_preserve_history(self):
         page = """

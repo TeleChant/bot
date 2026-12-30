@@ -25,6 +25,7 @@ from app.host.live import (
     extent,
     pad,
     say,
+    shorten,
     terminal_size,
     text_page,
     width,
@@ -228,9 +229,7 @@ def dialogue_box(
     inner = columns - 2
     label = f" {speech} " if speech and inner >= 5 else ""
     if label and width(label) > inner - 2:
-        while width(label) > inner - 4:
-            label = label[:-1]
-        label = label.rstrip() + "… "
+        label = shorten(label, inner - 3) + " "
     keys = next(
         (f" {line} " for line in (keys, short_keys) if width(line) + 2 <= inner - 1),
         "",

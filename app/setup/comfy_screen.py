@@ -21,7 +21,15 @@ from app.comfy.comfy_launch import (
     running_workspaces,
 )
 from app.host.host_screen import GRAY, GREEN, RED, SHORT, VIOLET, YELLOW, color, fits
-from app.host.live import beside, say, terminal_size, width
+from app.host.live import (
+    ELLIPSIS,
+    beside,
+    clusters,
+    fitting_groups,
+    say,
+    terminal_size,
+    width,
+)
 from app.host.live import wrapped as wrap_lines
 from app.setup.engine import install_marker
 from app.setup.folder_picker import picked_path, picker_command
@@ -82,22 +90,24 @@ def display(path):
 
 def path_lines(text, columns):
     """Shorten the middle. Wrap a final folder name too wide for one line."""
+    if columns < 1:
+        return [""]
     if width(text) <= columns:
         return [text]
-    end = re.search(r"[/\\]([^/\\]+)$", text.rstrip("/\\"))
+    end = re.search(r"[/\\][^/\\]+$", text.rstrip("/\\"))
     if not end:
-        return list(wrapped(text, columns))
+        return list(wrapped(text, columns)) or [""]
     suffix = end[0]
+    separator = next(clusters(suffix))
     room = min(columns - width(suffix) - 1, columns // 2)
-    prefix = text[: end.start()] or text[:1]
-    if room < width(prefix[:3]):
-        return [prefix[:3] + "…", *wrapped(end[1], columns)]
-    start = ""
-    for char in prefix:
-        if width(start + char) > room:
-            break
-        start += char
-    return [start + "…" + suffix]
+    prefix = list(clusters(text[: end.start()])) or [separator]
+    cut = fitting_groups(prefix, room)
+    if cut < min(3, len(prefix)):
+        cut = fitting_groups(prefix[:3], columns - 1)
+        head = "".join(prefix[:cut]) + ELLIPSIS
+        folder = suffix[1:] if len(separator) == 1 else suffix
+        return [head, *wrapped(folder, columns)]
+    return ["".join(prefix[:cut]) + ELLIPSIS + suffix]
 
 
 def full_path(path, columns, suffix=""):
@@ -105,13 +115,14 @@ def full_path(path, columns, suffix=""):
         c if c.isprintable() else repr(c)[1:-1] for c in str(home_relative(path))
     )
     lines = list(wrapped(text, columns, literal=True))
+    if not lines:
+        return [suffix]
     if width(lines[-1] + suffix) > columns:
-        last = lines.pop()
+        last = list(clusters(lines.pop()))
         # Keep the port together, with as much of the final path line as fits.
-        cut = len(last)
-        while width(last[cut - 1 :] + suffix) <= columns and cut > 1:
-            cut -= 1
-        lines.extend((last[:cut], last[cut:]))
+        kept = fitting_groups(reversed(last[1:]), columns - width(suffix))
+        cut = len(last) - kept
+        lines.extend(("".join(last[:cut]), "".join(last[cut:])))
     lines[-1] += suffix
     return lines
 
