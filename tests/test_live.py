@@ -7,10 +7,81 @@ import sys
 import textwrap
 import time
 import unittest
+from pathlib import PurePosixPath
 
 import psutil
 
 from tests.terminal import TerminalCase, folder
+from app.host import host_screen, live
+from app.setup import comfy_screen
+
+
+class TextColumnsTest(unittest.TestCase):
+    def test_clusters_and_shortening(self):
+        cases = (
+            # Visible text, clusters, columns, and cleaned name.
+            ("中日", ["中", "日"], 4, "中日"),
+            ("e\u0301", ["e\u0301"], 1, "é"),
+            ("\u0301", ["\u0301"], 0, ""),
+            ("👨‍👩‍👧‍👦", ["👨‍👩‍👧‍👦"], 2, "👨‍👩‍👧‍👦"),
+            ("👍🏽", ["👍🏽"], 2, "👍🏽"),
+            ("🇹🇼🇯🇵", ["🇹🇼", "🇯🇵"], 4, "🇹🇼🇯🇵"),
+            ("1️⃣", ["1️⃣"], 2, "1️⃣"),
+            ("1\u20e3", ["1\u20e3"], 2, "1\u20e3"),
+            ("✈️", ["✈️"], 2, "✈️"),
+            ("ASCII", list("ASCII"), 5, "ASCII"),
+        )
+        for text, groups, columns, name in cases:
+            with self.subTest(text=text):
+                self.assertEqual(list(live.clusters(text)), groups)
+                self.assertEqual(live.width(text), columns)
+                self.assertEqual(live.display_name(text), name)
+                self.assertEqual(live.shorten(text, columns), text if columns else "")
+                prefixes = ["".join(groups[:cut]) for cut in range(len(groups) + 1)]
+                for limit in range(1, columns + 2):
+                    clipped = live.shorten(text + "ABC", limit)
+                    self.assertLessEqual(live.width(clipped), limit)
+                    self.assertTrue(clipped.endswith("…"))
+                    self.assertIn(clipped[:-1], prefixes)
+                self.assertEqual(live.shorten(text + "ABC", columns + 1), text + "…")
+
+        controls = (
+            ("\u202e\u2066e\u2069\u0301\u200f\n\x00", "é"),
+            ("\x1b[31m👍🏽\x1b[0m", "👍🏽"),
+            ("\x1b]0;title\x07👨‍👩‍👧‍👦\x9b0m", "👨‍👩‍👧‍👦"),
+            ("\x1b]8;;https://example.invalid\x1b\\✈️\x1b]8;;\x1b\\", "✈️"),
+            ("\x1b[31m\u202e\x00", ""),
+        )
+        for text, name in controls:
+            with self.subTest(text=text):
+                self.assertEqual(live.display_name(text), name)
+        styled = "\x1b[31me\x1b[0m\u0301中"
+        self.assertEqual(live.width(styled), 3)
+        self.assertEqual(live.shorten(styled, 2), "e\u0301…")
+
+        self.assertEqual(
+            comfy_screen.path_lines("a👨‍👩‍👧‍👦b📁verylong/末", 12),
+            ["a👨‍👩‍👧‍👦b📁…/末"],
+        )
+        self.assertEqual(
+            comfy_screen.full_path(PurePosixPath("abc👨‍👩‍👧‍👦🇹🇼"), 7, " (7)"),
+            ["abc👨‍👩‍👧‍👦", "🇹🇼 (7)"],
+        )
+
+    def test_dialogue_box_right_edge_with_long_mixed_text(self):
+        mixed = "中日e\u0301👨‍👩‍👧‍👦👍🏽🇹🇼1️⃣"
+        columns = 46
+        top, body, bottom = host_screen.dialogue_box(
+            columns, host_screen.VIOLET, mixed * 30, "Enter", "Esc", [mixed]
+        )
+        self.assertEqual(live.CONTROL.sub("", top), f"╭─ {mixed * 3}… ─╮")
+        self.assertEqual(live.CONTROL.sub("", bottom)[-1], "╯")
+        self.assertEqual(body[-1][0], columns)
+        self.assertEqual(body[1][0] + live.width(body[1][1]), columns)
+        self.assertEqual(
+            [live.extent(row) for row in (top, body, bottom)], [columns] * 3
+        )
+
 
 PROGRAM = """
 import logging, os, signal, sys, time

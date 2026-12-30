@@ -18,7 +18,7 @@ from app.host.host_screen import (
     halves,
 )
 from app.host.mascot import Character
-from app.host.live import Timed, pad, split_line, text_page, width
+from app.host.live import Timed, pad, shorten, split_line, text_page, width
 from app.host.playback import Actions, Changes, Frame, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS, command
 from app.status import Snapshot, status
@@ -69,13 +69,6 @@ class Changing:
 
     def expired(self):
         return monotonic() >= self.end or time() >= self.wall_end
-
-
-def shorten(text, columns, *, words=False):
-    if width(text) <= columns:
-        return text
-    line, _ = split_line(text, columns - width("…"), words=words)
-    return line + "…"
 
 
 def finished(language, count):

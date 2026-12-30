@@ -13,13 +13,13 @@ import signal
 import sys
 import threading
 import time
-import unicodedata
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 from queue import Empty, SimpleQueue
+from unicodedata import category, east_asian_width, normalize
 
 FRAME = 0.125
 POLL = 0.2
@@ -30,36 +30,134 @@ RESET = "\033[0m"
 SYNC, UNSYNC = "\033[?2026h", "\033[?2026l"
 ENTER, LEAVE = "\033[?1049h\033[?25l", "\033[?1049l\033[?25h"
 CLEAR = "\033[2J"
-CONTROL = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+CONTROL = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI, including colors and cursor moves
+    r"|(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c)"  # OSC, including hyperlinks
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c)"
+    r"|\x1b[ -/]*[0-~]"
+)
 SINGLE_COLUMN = re.compile(r"[\x00-\x7f\u2500-\u259f]*")
+JOINER = "\u200d"
+ELLIPSIS = "…"
+
+
+def emoji_format(char):
+    """Return whether a format character can be part of an emoji."""
+    return char == JOINER or "\U000e0020" <= char <= "\U000e007f"
+
+
+def regional_indicator(char):
+    return "🇦" <= char <= "🇿"
+
+
+def clusters(text):
+    """Group accents, variation selectors, emoji modifiers, flags and joined emoji."""
+    group = ""
+    for char in text:
+        kind = category(char)
+        if not group or (
+            kind.startswith("M")
+            or emoji_format(char)
+            or "🏻" <= char <= "🏿"
+            or (
+                group.endswith(JOINER)
+                and category(group[0]).startswith("S")
+                and kind.startswith("S")
+            )
+            or (
+                len(group) == 1
+                and regional_indicator(group)
+                and regional_indicator(char)
+            )
+        ):
+            group += char
+        else:
+            yield group
+            group = char
+    if group:
+        yield group
+
+
+def group_width(group):
+    """Return the column count of one nonempty cluster."""
+    base = group[0]
+    if category(base).startswith("M") or emoji_format(base):
+        return 0
+    if (
+        east_asian_width(base) in "WF"
+        or "\ufe0f" in group
+        or "\u20e3" in group
+        or (
+            len(group) >= 2
+            and regional_indicator(base)
+            and regional_indicator(group[1])
+        )
+        or JOINER in group.rstrip(JOINER)
+    ):
+        return 2
+    return 1
 
 
 def width(text):
     """Return how many columns a text uses."""
+    if text.isascii() and "\x1b" not in text:
+        return len(text)
     text = CONTROL.sub("", text)
     if SINGLE_COLUMN.fullmatch(text):
         return len(text)
-    return len(text) + sum(unicodedata.east_asian_width(char) in "WF" for char in text)
+    return sum(map(group_width, clusters(text)))
+
+
+def fitting_groups(groups, columns):
+    """Count how many consecutive clusters fit, in iteration order."""
+    count = 0
+    for count, group in enumerate(groups, 1):
+        columns -= group_width(group)
+        if columns < 0:
+            return count - 1
+    return count
 
 
 def split_line(text, columns, *, words=False, literal=False, closing=()):
-    used = 0
-    for limit, char in enumerate(text):
-        used += width(char)
-        if used > columns:
-            if not limit:
-                return "", text[1:]
-            if literal:
-                return text[:limit], text[limit:]
-            if words or (
-                words is None and text[limit - 1].isascii() and char.isascii()
-            ):
-                space = text.rfind(" ", 1, limit + 1)
-                limit = space if space > 0 else limit
-            while limit > 1 and text[limit:].lstrip()[:1] in closing:
-                limit -= 1
-            return text[:limit].rstrip(), text[limit:].lstrip()
-    return text, ""
+    """Split text at a cluster boundary. `words` None keeps only ASCII words together."""
+    groups = list(clusters(text))
+    end = fitting_groups(groups, columns)
+    if end == len(groups):
+        return text, ""
+    if not end:
+        return "", "".join(groups[1:])
+    if not literal:
+        if words or (
+            words is None and groups[end - 1].isascii() and groups[end].isascii()
+        ):
+            end = next((n for n in range(end, 0, -1) if groups[n] == " "), end)
+        while end > 1 and "".join(groups[end:]).lstrip()[:1] in closing:
+            end -= 1
+    left, right = "".join(groups[:end]), "".join(groups[end:])
+    return (left, right) if literal else (left.rstrip(), right.lstrip())
+
+
+def shorten(text, columns, *, words=False):
+    """Add an ellipsis when text is too wide, cutting only between clusters."""
+    if columns <= 0:
+        return ""
+    if width(text) <= columns:
+        return text
+    line, _ = split_line(CONTROL.sub("", text), columns - 1, words=words)
+    return line + ELLIPSIS
+
+
+def display_name(text):
+    """Clean a Telegram name for terminal display. An empty result is allowed."""
+    text = "".join(
+        char
+        for char in CONTROL.sub("", text)
+        if emoji_format(char) or category(char) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    )
+    text = "".join(
+        group.rstrip(JOINER) for group in clusters(text) if group_width(group)
+    )
+    return normalize("NFC", text.strip())
 
 
 def wrapped(text, columns, **options):
