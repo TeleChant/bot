@@ -4,20 +4,24 @@ import json
 import os
 import shutil
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from unittest.mock import Mock, patch
 
+from tests.patches import patch_users
 from tests.test_setup_choice import ChoiceCase, host_setup
 from app.chat.bot.rooms import group_rooms_file
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.paths import ASSETS
-from app.setup import setup_host, telegram_setup
+from app.setup import assets, repair, setting_files, setup_host, space, tagger_node
+from app.setup.telegram_setup import host_run, restarts
+from app.setup.telegram_setup import jobs as setup_jobs
 from app.workflow import prompts as workflow_prompts
 from app.workflow import settings as workflow_settings
 from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
+    UPSCALER_PLACEHOLDER,
     fill_models,
     find_node,
     get_widget,
@@ -27,8 +31,8 @@ from app.workflow.workflow_defaults import (
 )
 
 EXAMPLES = ASSETS / "examples"
-DEFAULT = setup_host.CHECKPOINT.name
-DEFAULT_UPSCALER = setup_host.UPSCALER.name
+DEFAULT = assets.CHECKPOINT.name
+DEFAULT_UPSCALER = assets.UPSCALER.name
 
 
 def model_data(name):
@@ -111,7 +115,7 @@ def custom():
     numbers["unknown"] = {"é": [1e-7, None, True]}
     return {
         "shipped": example(),
-        "upscaler not chosen": example(upscaler=setup_host.UPSCALER_PLACEHOLDER),
+        "upscaler not chosen": example(upscaler=UPSCALER_PLACEHOLDER),
         "without hires": example(upscaler=None),
         "third party": third_party,
         "bypassed": bypassed,
@@ -141,26 +145,29 @@ class RepairCase(ChoiceCase):
         self.free = 10**12
         self.downloads = []
         self.broken_download = None
+        patches = ExitStack()
+        self.addCleanup(patches.close)
         for patcher in (
             patch.dict(os.environ, {"COMFYUI_DIR": str(self.workspace)}),
             patch.object(state, "COMFY_CLI", "comfy"),
             patch.object(state, "COMFY_DIR", self.workspace),
             patch.object(state, "WORKFLOW", self.workflow),
             patch.object(state, "TAG_WORKFLOW", self.tagger),
-            patch.object(telegram_setup, "host_setup", host_setup),
-            patch.object(telegram_setup, "file_lock", lambda *a, **k: nullcontext()),
+            patch.object(setup_jobs, "host_setup", host_setup),
+            patch_users(
+                (host_run, restarts), "file_lock", lambda *a, **k: nullcontext()
+            ),
             patch.object(setup_host, "inspect_workspace", self.inspect),
-            patch.object(setup_host, "install_asset", self.download),
+            patch_users((setup_host, tagger_node), "install_asset", self.download),
             patch.object(setup_host, "say", lambda *a, **k: None),
-            patch.object(setup_host, "compatible_checkpoint", self.compatible),
+            patch_users((assets, repair), "compatible_checkpoint", self.compatible),
             patch.object(
-                setup_host.shutil,
+                space.shutil,
                 "disk_usage",
                 lambda folder: type("Disk", (), {"free": self.free}),
             ),
         ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+            patches.enter_context(patcher)
 
     @staticmethod
     def compatible(path):
@@ -388,11 +395,17 @@ class RepairTest(RepairCase):
             "verification": (
                 "d",
                 "install_asset",
-                setup_host.AssetVerificationError("/secret"),
+                assets.AssetVerificationError("/secret"),
             ),
             "keeping": ("m0", "keep_copy", OSError("/secret")),
             "writing": ("m0", "replace_bytes", OSError("/secret")),
             "a full disk": ("m0", "NamedTemporaryFile", OSError(28, "/secret")),
+        }
+        users = {
+            "install_asset": (setup_host, tagger_node),
+            "keep_copy": (repair, setting_files),
+            "replace_bytes": (repair, setting_files),
+            "NamedTemporaryFile": (setting_files,),
         }
         for name, (choice, function, error) in failures.items():
             with self.subTest(name):
@@ -401,7 +414,7 @@ class RepairTest(RepairCase):
                 self.workflow.write_bytes(original)
                 self.begin()
                 self.tap(choice)
-                with patch.object(setup_host, function, side_effect=error):
+                with patch_users(users[function], function, side_effect=error):
                     self.tap("w")
                 self.assertEqual(self.workflow.read_bytes(), original)
                 self.assertNotIn("is repaired", self.text())
@@ -432,15 +445,17 @@ class RepairTest(RepairCase):
                         self.workflow.write_bytes(last)
                     return False
 
-                with patch.object(telegram_setup, "workflow_works", broken):
-                    real = setup_host.json_replace
+                with patch.object(setup_jobs, "workflow_works", broken):
+                    real = setting_files.json_replace
 
                     def save(path, value, data):
                         real(path, value, data)
                         if last is not None:
                             path.write_bytes(last)
 
-                    with patch.object(setup_host, "json_replace", save):
+                    with patch_users(
+                        (setup_host, repair, setting_files), "json_replace", save
+                    ):
                         number, shown = self.only(self.shown())
                         self.press(number, self.button(shown, "w"))
                         self.route.job[2].exception(timeout=5)
@@ -471,7 +486,7 @@ class RepairTest(RepairCase):
             self.assertIn("expired", answer or "", action)
         self.tap("m0", -101)
         self.tap("m0", -102)
-        with telegram_setup.HOST_BUSY:
+        with host_run.HOST_BUSY:
             number, shown = self.only(self.shown())
             self.press(number, self.button(shown, "w"))
             other, shown = self.only(self.shown(-102))
@@ -489,7 +504,7 @@ class RepairTest(RepairCase):
             self.tap("w", user=user)
         self.assertEqual(self.workflow.read_bytes(), b"")
         number, shown = self.only(self.shown())
-        real = setup_host.find_repair
+        real = repair.find_repair
 
         def lose(*args):
             self.admins.discard((-101, 7))  # After the press, before the repair.

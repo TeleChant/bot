@@ -36,7 +36,8 @@ from app.comfy import folders as comfy_folders  # noqa: E402
 from app.comfy import models as comfy_models  # noqa: E402
 from app.comfy import process as comfy_process  # noqa: E402
 from app.setup import owner as setup_owner  # noqa: E402
-from app.setup import setup_host, telegram_setup  # noqa: E402
+from app.setup import assets, repair, setup_host, space, tagger_node  # noqa: E402
+from app.setup.telegram_setup import TelegramSetup, host_run, restarts  # noqa: E402
 from app.workflow import settings as workflow_settings  # noqa: E402
 from tests.patches import patch_comfy_requests, patch_users  # noqa: E402
 
@@ -270,22 +271,23 @@ with (
     patch.object(
         bot, "OwnerRegistration", keep(setup_owner.OwnerRegistration, note_registration)
     ),
-    patch.object(bot, "TelegramSetup", keep(telegram_setup.TelegramSetup, note_route)),
+    patch.object(bot, "TelegramSetup", keep(TelegramSetup, note_route)),
     patch.object(bot, "Bot", keep(Bot, note_group)),
     patch.object(bot_panels, "comfy_queue", return_value=None),
     patch_comfy_requests(side_effect=ConnectionRefusedError),
     patch.object(state, "COMFY_CLI", "comfy"),
     patch.object(signal, "signal", lambda _, handler: stop.append(handler)),
-    patch.object(setup_host, "HOST_LOCK", ROOT.parent / "host.lock"),
-    patch.object(telegram_setup, "HOST_LOCK", ROOT.parent / "host.lock"),
+    patch_users(
+        (setup_host, host_run, restarts), "HOST_LOCK", ROOT.parent / "host.lock"
+    ),
     patch.object(setup_host, "install_comfy", install_comfy),
-    patch.object(setup_host, "install_asset", install_asset),
+    patch_users((setup_host, tagger_node), "install_asset", install_asset),
     patch.object(setup_host, "inspect_workspace", catalog),
-    patch.object(setup_host, "compatible_checkpoint", return_value=True),
+    patch_users((assets, repair), "compatible_checkpoint", return_value=True),
     patch.object(setup_host, "host_backend", return_value="cpu"),
     patch.object(setup_host, "choose_environment", return_value=WORKSPACE / ".venv"),
     patch.object(
-        setup_host.shutil,
+        space.shutil,
         "disk_usage",
         lambda folder: types.SimpleNamespace(free=10**12),
     ),

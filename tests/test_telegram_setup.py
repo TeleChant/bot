@@ -17,18 +17,14 @@ from app.chat.bot.rooms import group_rooms_file
 from app.comfy import state
 from app.messaging import telegram_api
 from app.paths import ASSETS
-from app.setup import telegram_setup
-from app.setup.setup_host import (
-    AssetVerificationError,
-    EnvironmentsError,
-    OptionPlan,
-    RepairChangedError,
-    RestoreError,
-    SetupError,
-    SetupPlan,
-    SpaceError,
-    WorkflowAccessError,
-)
+from app.setup.assets import AssetVerificationError
+from app.setup.engine import EnvironmentsError
+from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
+from app.setup.setup_host import OptionPlan, SetupPlan
+from app.setup.space import SpaceError
+from app.setup.telegram_setup import TelegramSetup, host_run
+from app.setup.telegram_setup import jobs as setup_jobs
+from app.storage.files import SetupError
 
 INSTALLED = OptionPlan(installed=True)
 UPSCALER = OptionPlan(("RealESRGAN (66,857,836 bytes)",), 66857836)
@@ -54,7 +50,7 @@ class SetupCase(unittest.TestCase):
         self.pending = threading.Event()
         self.addCleanup(self.pending.set)
         self.clock = 100
-        self.route = telegram_setup.TelegramSetup(
+        self.route = TelegramSetup(
             "api",
             telegram_api.request,
             self.activate,
@@ -85,8 +81,8 @@ class SetupCase(unittest.TestCase):
                 "open_rooms",
                 lambda group: group.rooms.update(settings={"thread": 55}),
             ),
-            patch.object(telegram_setup, "host_setup", self.setup_host),
-            patch.object(telegram_setup.time, "monotonic", lambda: self.clock),
+            patch.object(setup_jobs, "host_setup", self.setup_host),
+            patch.object(setup_jobs.time, "monotonic", lambda: self.clock),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -131,7 +127,7 @@ class SetupCase(unittest.TestCase):
         if not self.pending.wait(3):
             raise AssertionError("Installation test did not release worker")
         if not authorize():
-            raise telegram_setup.SetupDenied
+            raise host_run.SetupDenied
         if self.failure:
             raise self.failure
         self.ready = True
@@ -172,7 +168,7 @@ class SetupCase(unittest.TestCase):
     def tick_after_job(self):
         try:
             self.route.job[2].result(timeout=3)
-        except (OSError, telegram_setup.SetupDenied):
+        except (OSError, host_run.SetupDenied):
             pass
         self.route.tick()
 
@@ -438,13 +434,13 @@ class TelegramSetupTest(SetupCase):
     def test_worker_failure_categories_do_not_expose_host_details(self):
         from urllib.error import URLError
 
-        from app.setup.setup_host import CHECKPOINT, install_asset
+        from app.setup.assets import CHECKPOINT, install_asset
 
         self.pending.set()
         target = self.root / "model.safetensors"
         stream = io.BytesIO(b"payload")
         with (
-            patch("app.setup.setup_host.urlopen", return_value=stream),
+            patch("app.setup.assets.urlopen", return_value=stream),
             patch.object(
                 stream,
                 "read",
@@ -457,7 +453,7 @@ class TelegramSetupTest(SetupCase):
         self.assertFalse(list(self.root.glob(".telechant-*")))
         for error, expected in (
             (interrupted.exception, "download was interrupted"),
-            (telegram_setup.HostSetupBusy("/secret/lock"), "Another process"),
+            (host_run.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
             (WorkflowAccessError("/secret"), "permissions and links"),
             (RepairChangedError("/secret"), "changed after you confirmed"),

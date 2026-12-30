@@ -1,0 +1,298 @@
+"""Inspect and install the ComfyUI engine."""
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from app.comfy.comfy_launch import (
+    child_environment,
+    configured_port,
+    environments,
+    interpreter,
+    launch_environment,
+    probe_backend,
+    running_workspace,
+)
+from app.setup.assets import missing_file
+from app.setup.space import GIB
+from app.storage.files import SetupError
+
+COMFY_SOURCE = "https://github.com/Comfy-Org/ComfyUI"
+COMFY_VERSION = "0.50.0"
+COMFY_COMMIT = "908b255d84823bcd8449ce149bdd1ef3706a6490"
+CLI_VERSION = "1.33.0"
+# ComfyUI recommends Python 3.12 to 3.14, and some of its packages have no build for
+# later versions. The Python that runs TeleChant does not matter for ComfyUI.
+ENGINE_PYTHON = "3.13"
+ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have these.
+GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
+# Estimates on the safe side, because Python packages differ by platform.
+ENGINE_SPACE = {"mac": 4 * GIB, "cpu": 4 * GIB, "nvidia": 12 * GIB, "amd": 24 * GIB}
+CATALOG = """
+import itertools, json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import comfy.options
+comfy.options.enable_args_parsing()
+from comfy.cli_args import args
+import folder_paths as paths
+from utils.extra_config import load_extra_path_config
+default = Path(paths.__file__).with_name("extra_model_paths.yaml")
+if default.is_file():
+    load_extra_path_config(str(default))
+if args.extra_model_paths_config:
+    for config in itertools.chain.from_iterable(args.extra_model_paths_config):
+        load_extra_path_config(config)
+for option, setter in ((args.output_directory, paths.set_output_directory), (args.input_directory, paths.set_input_directory)):
+    if option:
+        setter(str(Path(option).resolve()))
+paths.add_model_folder_path("checkpoints", str(Path(paths.get_output_directory()) / "checkpoints"))
+print(json.dumps({
+    "models": paths.models_dir,
+    "custom_nodes": paths.get_folder_paths("custom_nodes"),
+    "input": paths.get_input_directory(),
+    "output": paths.get_output_directory(),
+    "disabled_nodes": args.disable_all_custom_nodes,
+    "whitelist": args.whitelist_custom_nodes,
+    "loaders": {
+        folder: {name: paths.get_full_path(folder, name) for name in paths.get_filename_list(folder)}
+        for folder in ("checkpoints", "upscale_models")
+    },
+}))
+"""
+# Put only this CLI process's config in the scratch directory. Installing a new
+# workspace should not change an existing CLI workspace or Manager setting.
+# comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
+# A Python that uv must download goes into the workspace, on the disk that was checked.
+INSTALL = """
+import os, subprocess, sys
+from comfy_cli import constants, resolve_python
+config, python, folder = (sys.argv.pop(1) for _ in range(3))
+constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
+def chosen_environment(workspace):
+    found = resolve_python._get_python_binary(folder)
+    if not os.path.isfile(found):
+        subprocess.run(
+            [sys.executable, "-m", "uv", "venv", "--no-project", "--seed", "--python", python, folder],
+            env={**os.environ, "UV_PYTHON_INSTALL_DIR": os.path.join(workspace, ".uv-python")},
+            check=True,
+        )
+    return found
+resolve_python.ensure_workspace_python = chosen_environment
+from comfy_cli.cmdline import app
+app()
+"""
+
+
+class EnvironmentsError(SetupError):
+    """The workspace has Python environments that ComfyUI cannot be installed into."""
+
+    def __init__(self, found):
+        def describe(name):
+            return ", ".join(
+                f"{name(folder)} (Python {version})" if version else str(name(folder))
+                for folder, version in found
+            )
+
+        # Only folder names, because groups see this too.
+        self.names = describe(lambda folder: folder.name)
+        oldest, newest = (".".join(map(str, version)) for version in ENGINE_PYTHONS)
+        self.needed = f"{oldest}–{newest}"
+        super().__init__(
+            f"ComfyUI needs Python {oldest} to {newest}, but this workspace has "
+            f"{describe(str)}. Remove that if nothing else needs it, then retry."
+        )
+
+
+def install_marker(workspace):
+    """Return the file that exists while an installation is unfinished."""
+    marker = workspace.parent / f".{workspace.name}.telechant-install.json"
+    earlier = marker.with_name(f".{workspace.name}.telecomfy-install.json")
+    # The installation can have started before the project was renamed.
+    return earlier if earlier.exists() and missing_file(marker) else marker
+
+
+def host_backend(system, machine, requested):
+    supported = {
+        "Darwin": (
+            {"mac", "cpu"} if machine.lower() in ("arm64", "aarch64") else {"cpu"}
+        ),
+        "Linux": {"amd", "nvidia", "cpu"},
+        "Windows": {"nvidia", "cpu"},
+    }.get(system, set())
+    if requested:
+        if requested in supported:
+            return requested
+        raise SetupError(
+            "That automatic install is unavailable on this host. Supply an existing supported ComfyUI workspace."
+        )
+    if "mac" in supported:
+        return "mac"
+    found = set()
+    if system == "Linux":
+        for path in Path("/sys/class/drm").glob("card[0-9]*/device/vendor"):
+            try:
+                gpu = {"0x10de": "nvidia", "0x1002": "amd"}.get(
+                    path.read_text().strip()
+                )
+            except OSError:
+                continue
+            if gpu:
+                found.add(gpu)
+    elif system == "Windows":
+        shell = shutil.which("powershell.exe")
+        if shell:
+            try:
+                devices = subprocess.check_output(
+                    [
+                        shell,
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-CimInstance Win32_VideoController).PNPDeviceID",
+                    ],
+                    env=child_environment(os.environ),
+                    text=True,
+                    timeout=10,
+                    stderr=subprocess.DEVNULL,
+                ).upper()
+            except (OSError, subprocess.SubprocessError):
+                devices = ""
+            if "VEN_1002" in devices:
+                found.add("amd")
+            if "VEN_10DE" in devices:
+                found.add("nvidia")
+    if found == {"amd"} and system == "Windows":
+        raise SetupError(
+            "For Windows AMD, supply an installed official ROCm Portable workspace, or explicitly choose --backend cpu."
+        )
+    if len(found) == 1 and found <= supported:
+        return found.pop()
+    choices = ", ".join(sorted(supported))
+    raise SetupError(
+        f"Could not identify one supported GPU. Choose --backend from {choices}, or supply an existing workspace."
+    )
+
+
+def python_version(python):
+    """Return the version of a Python, or None if it does not tell a clear one."""
+    try:
+        # With -S, files of installed packages cannot add their own output.
+        output = subprocess.run(
+            [
+                *(str(python), "-I", "-S", "-c"),
+                "import platform; print(platform.python_version())",
+            ],
+            env=launch_environment(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    # Groups see this, so it is a version and nothing else.
+    clear = re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?\+?", output, re.ASCII)
+    return output if clear else None
+
+
+def choose_environment(workspace):
+    """Return the environment to install ComfyUI into. One that is there never changes."""
+    oldest, newest = ENGINE_PYTHONS
+    new = workspace / ".venv"
+    unsuitable = []
+    found = environments(workspace, platform.system())
+    for folder, python in found:
+        version = python_version(python)
+        numbers = tuple(map(int, version.split(".")[:2])) if version else (0, 0)
+        if oldest <= numbers <= newest:
+            if not unsuitable:
+                return folder
+            break  # It is used as soon as the others are gone.
+        unsuitable.append((folder, version))
+    else:
+        # Name everything in the way at once.
+        if new not in [folder for folder, _ in found] and not missing_file(new):
+            unsuitable.append((new, None))
+    if unsuitable:
+        raise EnvironmentsError(unsuitable)
+    return new
+
+
+def install_comfy(workspace, backend, environment, restore=False):
+    if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
+        raise SetupError(
+            "Run setup in the separate TeleChant virtual environment with the locked dependencies."
+        )
+    with TemporaryDirectory(prefix="telechant-cli-") as config:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                INSTALL,
+                config,
+                ENGINE_PYTHON,
+                str(environment),
+                "--skip-prompt",
+                "--workspace",
+                str(workspace),
+                "install",
+                "--url",
+                COMFY_SOURCE,
+                "--version",
+                "nightly",
+                "--commit",
+                COMFY_COMMIT,
+                "--skip-manager",
+                GPU_FLAGS[backend],
+                *(["--restore"] if restore else []),
+            ],
+            cwd=workspace.parent,
+            env=launch_environment(os.environ),
+            check=True,
+        )
+    if git_value(workspace, "rev-parse", "HEAD") != COMFY_COMMIT:
+        raise SetupError(
+            "The installed ComfyUI checkout does not match the approved revision."
+        )
+
+
+def git_value(workspace, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(workspace), *args],
+        env=child_environment(os.environ),
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+
+
+def inspect_workspace(workspace, args, port=None):
+    python, environment, portable = interpreter(
+        workspace, platform.system(), os.environ
+    )
+    env = launch_environment(os.environ, environment)
+    cwd = workspace.parent if portable else workspace
+    if not running_workspace(
+        workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))
+    ):
+        probe = probe_backend(python, cwd, args, env)
+        if probe is None and "--cpu" not in args:
+            raise SetupError(
+                "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
+            )
+    result = subprocess.run(
+        [str(python), "-s", "-c", CATALOG, str(workspace), *args],
+        cwd=cwd,
+        env=child_environment(env),
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    return python, cwd, env, json.loads(result.stdout.splitlines()[-1])

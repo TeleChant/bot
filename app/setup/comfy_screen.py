@@ -22,8 +22,9 @@ from app.comfy.comfy_launch import (
 )
 from app.host.host_screen import GRAY, GREEN, RED, SHORT, VIOLET, YELLOW, color, fits
 from app.host.live import beside, say, terminal_size, width
+from app.setup.engine import install_marker
 from app.setup.folder_picker import picked_path, picker_command
-from app.setup.setup_host import EnvCaseError, SetupError, install_marker, write_env
+from app.setup.setting_files import EnvCaseError, write_env
 from app.setup.token_screen import (
     ESC,
     TEXT,
@@ -33,6 +34,7 @@ from app.setup.token_screen import (
     readable,
     run_page,
 )
+from app.storage.files import SetupError
 from app.translations import translate
 
 DIR, PORT = "COMFYUI_DIR", "COMFYUI_PORT"

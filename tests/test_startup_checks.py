@@ -13,8 +13,9 @@ from app import main as bot
 from app.chat import commands
 from app.comfy import state
 from app.paths import ASSETS
-from app.setup import startup_checks, telegram_setup
+from app.setup import startup_checks
 from app.setup.setup_host import SetupCliUnavailable
+from app.setup.telegram_setup.host_run import host_setup
 from app.workflow import canvas as workflow_canvas
 from app.workflow import workflow_defaults
 
@@ -79,7 +80,7 @@ class StartupCheckTest(unittest.TestCase):
         ):
             bot.main()
             with self.assertRaises(SetupCliUnavailable):
-                telegram_setup.host_setup(self.root)
+                host_setup(self.root)
         summary = [entry for entry in logs.output if "startup checks" in entry]
         self.assertEqual(len(summary), 1)
         for fragment in (

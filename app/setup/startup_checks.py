@@ -16,7 +16,8 @@ from app.comfy.tagger import (
     tag_workflow_configured,
 )
 from app.messaging.topic_sessions import positive_id
-from app.setup.setup_host import install_marker, missing_file
+from app.setup.assets import missing_file
+from app.setup.engine import install_marker
 from app.translations import DEFAULT_LANGUAGE, translate
 from app.workflow.canvas import HIRES_SWITCH, hires_node
 from app.workflow.upscale import dynamic_upscaler, upscale_names
