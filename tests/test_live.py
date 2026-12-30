@@ -12,12 +12,13 @@ from pathlib import PurePosixPath
 import psutil
 
 from tests.terminal import TerminalCase, folder
-from app.host import host_screen, live
-from app.setup import comfy_screen
+from app.host import live
 
 
 class TextColumnsTest(unittest.TestCase):
     def test_clusters_and_shortening(self):
+        from app.setup import comfy_screen
+
         cases = (
             # Visible text, clusters, columns, and cleaned name.
             ("中日", ["中", "日"], 4, "中日"),
@@ -69,6 +70,8 @@ class TextColumnsTest(unittest.TestCase):
         )
 
     def test_dialogue_box_right_edge_with_long_mixed_text(self):
+        from app.host import host_screen
+
         mixed = "中日e\u0301👨‍👩‍👧‍👦👍🏽🇹🇼1️⃣"
         columns = 46
         top, body, bottom = host_screen.dialogue_box(
@@ -80,6 +83,46 @@ class TextColumnsTest(unittest.TestCase):
         self.assertEqual(body[1][0] + live.width(body[1][1]), columns)
         self.assertEqual(
             [live.extent(row) for row in (top, body, bottom)], [columns] * 3
+        )
+
+    def test_wrap_options_at_cluster_boundaries(self):
+        from app.setup import comfy_screen
+
+        for words, ascii_lines, mixed_lines in (
+            (None, ["aa", "bbbb"], ["aa 中", "日"]),
+            (True, ["aa", "bbbb"], ["aa", "中日"]),
+            (False, ["aa b", "bbb"], ["aa 中", "日"]),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(
+                    list(live.wrapped("aa bbbb", 4, words=words)), ascii_lines
+                )
+                self.assertEqual(
+                    list(live.wrapped("aa 中日", 5, words=words)), mixed_lines
+                )
+
+        emoji = "👨‍👩‍👧‍👦"
+        self.assertEqual(live.split_line(emoji + "a", 1), ("", "a"))
+        self.assertEqual(list(live.wrapped(emoji + "a", 0)), [])
+        self.assertEqual(live.text_page([emoji, "ok", "later"], 1, 2), ["o", "k"])
+        self.assertEqual(live.text_page([emoji], 1, 1), [""])
+        self.assertEqual(live.text_page([emoji], 0, 1), [])
+        self.assertEqual(comfy_screen.path_lines(emoji, 1), [""])
+        self.assertEqual(comfy_screen.full_path(PurePosixPath(emoji), 0), [""])
+
+        red, reset = "\x1b[31m", live.RESET
+        styled = f"{red}e{reset}\u0301中"
+        self.assertEqual(live.shorten(styled, 0), "")
+        self.assertEqual(live.shorten(styled, 3), styled)
+        self.assertEqual(live.shorten(styled, 2), "e\u0301…")
+        punctuated = "甲乙 。丙"
+        self.assertEqual(
+            list(comfy_screen.wrapped(punctuated, 5)),
+            ["甲", "乙 。", "丙"],
+        )
+        self.assertEqual(
+            list(comfy_screen.wrapped(punctuated, 5, literal=True)),
+            ["甲乙 ", "。丙"],
         )
 
 
@@ -132,28 +175,62 @@ class DrawingTest(TerminalCase):
                 self.assertIn(message, history)
                 self.assertNotIn("SECRET", history)
 
-        self.run_code("""
-            def interrupt(*_):
-                raise SystemExit(129)
+        self.start(
+            sys.executable,
+            "-c",
+            PROGRAM + textwrap.dedent("""
+            import termios
+            from itertools import count
 
-            def hangup():
-                drawing.resume_output = resume_output
-                os.kill(os.getpid(), signal.SIGHUP)
+            class Interrupted(BaseException):
+                pass
 
-            signal.signal(signal.SIGHUP, interrupt)
-            resume_output = drawing.resume_output
-            time.sleep(0.4)
-            drawing.resume_output = hangup
-            try:
-                drawing.close()
-            except SystemExit as error:
-                assert error.code == 129
-            else:
-                raise AssertionError("close was not interrupted")
-            drawing.close()
-            """)
-        self.read("SECRET code")
-        self.assertEqual(self.ended(seconds=5), 0)
+            stdout, stderr = sys.stdout, sys.stderr
+            settings = termios.tcgetattr(stdout.fileno())
+            handlers = [signal.getsignal(sig) for sig in (signal.SIGTSTP, signal.SIGQUIT)]
+
+            def interrupt_return(frame, event, _):
+                global returns
+                if event == "return":
+                    returns += 1
+                    if returns == target:
+                        raise Interrupted(frame.f_code.co_name)
+
+            # Use a fresh drawing for each return, including returns in threading.
+            for target in count(1):
+                drawing = live.Live(stdout, lambda *_: ["SECRET code"]).start()
+                while not drawing.drawing:
+                    time.sleep(0.001)
+                returns = 0
+                try:
+                    sys.setprofile(interrupt_return)
+                    try:
+                        drawing.close()
+                    finally:
+                        sys.setprofile(None)
+                except Interrupted as error:
+                    print(f"return {target}: {error}", file=stdout, flush=True)
+                    drawing.close()
+
+                assert not drawing.thread.is_alive()
+                assert not drawing.alternate
+                assert sys.stdout is stdout and sys.stderr is stderr
+                assert termios.tcgetattr(stdout.fileno()) == settings
+                assert [signal.getsignal(sig) for sig in (signal.SIGTSTP, signal.SIGQUIT)] == handlers
+                if returns < target:
+                    assert target > 1
+                    print(f"restored after {target - 1} interruptions", flush=True)
+                    break
+            """),
+        )
+        self.assertEqual(self.ended(seconds=5), 0, self.output[-1400:])
+        interruptions = int(
+            re.search(r"restored after (\d+) interruptions", self.output)[1]
+        )
+        self.assertEqual(
+            re.findall(f"{re.escape(live.ENTER)}|{re.escape(live.LEAVE)}", self.output),
+            [live.ENTER, live.LEAVE] * (interruptions + 1),
+        )
 
     def test_resize_and_suspend_keep_one_screen_and_preserve_history(self):
         page = """

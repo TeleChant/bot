@@ -119,22 +119,30 @@ def fitting_groups(groups, columns):
 
 
 def split_line(text, columns, *, words=False, literal=False, closing=()):
-    """Split text at a cluster boundary. `words` None keeps only ASCII words together."""
+    """Split plain text without control codes at a cluster boundary.
+
+    `words` None keeps only ASCII words together.
+    """
     groups = list(clusters(text))
     end = fitting_groups(groups, columns)
     if end == len(groups):
         return text, ""
     if not end:
         return "", "".join(groups[1:])
-    if not literal:
-        if words or (
-            words is None and groups[end - 1].isascii() and groups[end].isascii()
-        ):
-            end = next((n for n in range(end, 0, -1) if groups[n] == " "), end)
-        while end > 1 and "".join(groups[end:]).lstrip()[:1] in closing:
-            end -= 1
-    left, right = "".join(groups[:end]), "".join(groups[end:])
-    return (left, right) if literal else (left.rstrip(), right.lstrip())
+    if literal:
+        return "".join(groups[:end]), "".join(groups[end:])
+    if words or (
+        words is None and groups[end - 1][-1].isascii() and groups[end][0].isascii()
+    ):
+        end = next((n for n in range(end, 0, -1) if groups[n] == " "), end)
+    while end > 1 and "".join(groups[end:]).lstrip()[:1] in closing:
+        end -= 1
+    left, right = end, end
+    while left and groups[left - 1].isspace():
+        left -= 1
+    while right < len(groups) and groups[right].isspace():
+        right += 1
+    return "".join(groups[:left]), "".join(groups[right:])
 
 
 def shorten(text, columns, *, words=False):

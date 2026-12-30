@@ -93,11 +93,13 @@ def display(path):
 
 def path_lines(text, columns):
     """Shorten the middle. Wrap a final folder name too wide for one line."""
+    if columns < 1:
+        return [""]
     if width(text) <= columns:
         return [text]
     end = re.search(r"[/\\][^/\\]+$", text.rstrip("/\\"))
     if not end:
-        return list(wrapped(text, columns))
+        return list(wrapped(text, columns)) or [""]
     suffix = end[0]
     separator = next(clusters(suffix))
     room = min(columns - width(suffix) - 1, columns // 2)
@@ -117,6 +119,8 @@ def full_path(path, columns, suffix=""):
         for c in str(home_relative(path))
     )
     lines = list(wrapped(text, columns, literal=True))
+    if not lines:
+        return [suffix]
     if width(lines[-1] + suffix) > columns:
         last = list(clusters(lines.pop()))
         # Keep the port together, with as much of the final path line as fits.
