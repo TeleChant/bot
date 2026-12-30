@@ -19,7 +19,9 @@ from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
-from app.translations import translate
+from app.host.live import CONTROL
+from app.setup.first_start import LanguageScreen
+from app.translations import LANGUAGES, translate
 
 PROGRAM = """
 import os, runpy, shutil, sys, threading, time
@@ -122,6 +124,8 @@ TOKEN_ENTRY = b"123456789:" + b"x" * 35 + b"\n"
 
 class FirstStartTerminalTest(TerminalCase):
     def launch(self, *args, environment=None):
+        environment = dict(environment or {})
+        environment["LC_ALL"] = environment.pop("LANG", "en_US.UTF-8")
         self.start(
             sys.executable,
             "-c",
@@ -221,8 +225,8 @@ class FirstStartTerminalTest(TerminalCase):
         self.assertIn("▀", self.output)
         self.type(b"\x1b")
         self.read("Escape prefix read")
-        self.type(b"[B\r")
-        self.read(translate("zh-Hans", "host_token_paste"))
+        self.type(b"[A\r")
+        self.read(translate("zh-Hans", "host_token_step_1"))
         self.type(TOKEN_ENTRY)
         self.read(translate("zh-Hans", "host_scan"))
         (self.root / "claim").touch()
@@ -265,7 +269,7 @@ class FirstStartTerminalTest(TerminalCase):
         self.read("Confirm ComfyUI")
         self.read("Your existing models and nodes will not be changed.")
         self.type(b"\r")
-        self.read(translate("en", "host_token_paste"))
+        self.read(translate("en", "host_token_step_1"))
         self.type(TOKEN_ENTRY)
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
@@ -469,6 +473,75 @@ server.serve_forever()
 
 
 class FirstStartTest(unittest.TestCase):
+    def test_language_order_and_preselection_follow_the_computer(self):
+        common = ("en", "ja", "zh-Hant", "zh-Hans")
+        self.assertEqual(tuple(LANGUAGES), common)
+        english = dict(
+            zip(
+                common,
+                ("English", "Japanese", "Traditional Chinese", "Simplified Chinese"),
+            )
+        )
+
+        def check_choice(preferred, saved=None):
+            screen = LanguageScreen(None, saved)
+            order = (preferred, *(code for code in common if code != preferred))
+            numbered = [
+                f"{number}. {LANGUAGES[code]}" for number, code in enumerate(order, 1)
+            ]
+            frame = [CONTROL.sub("", line) for line in screen.frame(0, 80, 24)]
+            self.assertEqual([line[2:] for line in frame[2:6]], numbered)
+            self.assertEqual(screen.plain.splitlines()[1:5], numbered)
+            with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as console:
+                with patch.object(sys, "stdout", console):
+                    fallback = screen.plain
+            self.assertEqual(
+                fallback.splitlines()[1:5],
+                [f"{number}. {english[code]}" for number, code in enumerate(order, 1)],
+            )
+            selected = saved or preferred
+            self.assertEqual(
+                frame[2 + order.index(selected)], "> " + numbered[order.index(selected)]
+            )
+            self.assertEqual(screen.handle(["\r"], None, None), selected)
+
+        for locale_name, preferred in (
+            ("en_US.UTF-8", "en"),
+            ("ja_JP.UTF-8", "ja"),
+            ("zh_HK.UTF-8", "zh-Hant"),
+            ("zh_SG.UTF-8", "zh-Hans"),
+            ("fr_FR.UTF-8", "en"),
+        ):
+            with (
+                self.subTest(locale=locale_name),
+                patch.dict(
+                    os.environ,
+                    {"LC_ALL": locale_name, "LANG": "ja_JP.UTF-8"},
+                    clear=True,
+                ),
+            ):
+                check_choice(preferred)
+                check_choice(
+                    preferred, saved="zh-Hans" if preferred != "zh-Hans" else "en"
+                )
+
+        command = ["/usr/bin/defaults", "read", "-g", "AppleLanguages"]
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.dict(os.environ, {"LANG": "ja_JP.UTF-8"}, clear=True),
+            patch("app.setup.first_start.subprocess.run") as defaults,
+        ):
+            defaults.return_value.stdout = '(\n    "zh-Hant-XX",\n    "en-US"\n)\n'
+            check_choice("zh-Hant")
+            self.assertEqual(defaults.call_args.args[0], command)
+            with patch.dict(os.environ, {"LC_ALL": "zh-Hans-XX"}):
+                defaults.reset_mock()
+                check_choice("zh-Hans")
+                defaults.assert_not_called()
+            for error in (OSError(), subprocess.TimeoutExpired(command, 0.3)):
+                defaults.side_effect = error
+                check_choice("ja")
+
     def test_existing_owner_groups_or_corrupt_owner_do_not_prompt(self):
         from app.setup.first_start import first_start
 

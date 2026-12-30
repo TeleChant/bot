@@ -3,8 +3,12 @@
 import errno
 import locale
 import os
+import re
+import subprocess
+import sys
 from contextlib import contextmanager
 
+from app.comfy.comfy_launch import child_environment
 from app.storage.data_files import DataFolderError
 from app.host.host_screen import VIOLET, YELLOW, Actor, color, fits
 from app.host.live import beside, say, width
@@ -111,15 +115,27 @@ def runtime_lock(data):
             yield True
 
 
+def mac_language():
+    try:
+        result = subprocess.run(
+            ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+            timeout=0.3,
+            env=child_environment(os.environ),
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+    first = re.match(r'\s*\(\s*"?([A-Za-z0-9_-]+)"?\s*[,)]', result.stdout)
+    return first[1] if first else ""
+
+
 def system_language():
-    name = next(
-        (
-            os.environ[key]
-            for key in ("LC_ALL", "LC_MESSAGES", "LANG")
-            if os.environ.get(key)
-        ),
-        "",
-    )
+    name = os.environ.get("LC_ALL")
+    if not name and sys.platform == "darwin":
+        name = mac_language()
+    name = name or os.environ.get("LC_MESSAGES") or os.environ.get("LANG")
     if not name and os.name == "nt":
         import ctypes
 
@@ -128,26 +144,25 @@ def system_language():
             name = buffer.value
         else:
             name = locale.getlocale()[0] or ""
-    code = name.partition(".")[0].partition("@")[0].replace("_", "-")
+    code = (name or "").partition(".")[0].partition("@")[0].replace("_", "-")
     if code.split("-")[0].lower() in ("zh", "ja"):
         return user_language(code)
     return DEFAULT_LANGUAGE
 
 
 class LanguageScreen(MenuSelection):
-    def __init__(self, actor, language):
+    def __init__(self, actor, language=None):
         self.actor = actor
-        self.codes = tuple(LANGUAGES)
-        super().__init__(self.codes.index(language))
+        preferred = system_language()
+        self.codes = (preferred, *(code for code in LANGUAGES if code != preferred))
+        super().__init__(self.codes.index(language or preferred))
 
     @property
     def language(self):
         return self.codes[self.index]
 
-    def options(self):
-        return [
-            f"{number}. {name}" for number, name in enumerate(LANGUAGES.values(), 1)
-        ]
+    def options(self, names=LANGUAGES):
+        return [f"{number}. {names[code]}" for number, code in enumerate(self.codes, 1)]
 
     @property
     def plain(self):
@@ -159,11 +174,21 @@ class LanguageScreen(MenuSelection):
                 "",
             ]
         )
-        return readable(
-            localized,
-            "Choose a language\n1. English\n2. Traditional Chinese\n"
-            "3. Simplified Chinese\n4. Japanese\nType 1-4 and press Enter.\n",
+        english = {
+            "en": "English",
+            "ja": "Japanese",
+            "zh-Hant": "Traditional Chinese",
+            "zh-Hans": "Simplified Chinese",
+        }
+        fallback = "\n".join(
+            [
+                "Choose a language",
+                *self.options(english),
+                "Type 1-4 and press Enter.",
+                "",
+            ]
         )
+        return readable(localized, fallback)
 
     def frame(self, seconds, columns, rows):
         language = self.language
@@ -179,7 +204,7 @@ class LanguageScreen(MenuSelection):
         if self.actor:
             speech = color(self.actor.says(language, "language"), VIOLET)
             for short in (False, True):
-                picture = self.actor.block("wait", seconds, short=short)
+                picture = self.actor.block("smile", seconds, short=short)
                 side = [speech, "", *words]
                 drawn = [*beside(picture, (side, max(map(width, side))), gap=1), keys]
                 if fits(drawn, columns, rows):
@@ -192,7 +217,7 @@ class LanguageScreen(MenuSelection):
 
 
 def ask_language(actor, language, keys):
-    return run_page(LanguageScreen(actor, language or system_language()), keys)
+    return run_page(LanguageScreen(actor, language), keys)
 
 
 def save_language(languages, owner, language):
