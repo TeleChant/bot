@@ -321,7 +321,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         api, groups, shared_prompts, registration.is_owner, registration=registration
     )
     offset = 0
-    online = False
+    online = retrying = False
     command_worker = None
     stopping = threading.Event()
 
@@ -416,7 +416,9 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 "getUpdates",
                 {
                     "offset": offset,
+                    # After an outage, an answer at once shows that it is over.
                     "timeout": min(
+                        0 if retrying else 25,
                         (
                             2
                             if host_setup.job
@@ -432,12 +434,14 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 },
                 timeout=35,
             )["result"]
+            retrying = False
             status.offline(False)
         except HTTPError as error:
             if error.code in (401, 404, 409):
                 raise SystemExit(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
+            retrying = True
             status.offline(error.code != 429)
             with error:
                 delay = telegram_error(error)[1] if error.code == 429 else 5
@@ -447,6 +451,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             time.sleep(delay)
             continue
         except (OSError, HTTPException, ValueError) as error:
+            retrying = True
             status.offline(True)
             logging.warning(
                 "Could not reach Telegram (%s). Retrying shortly.", type(error).__name__

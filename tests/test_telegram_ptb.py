@@ -349,7 +349,7 @@ class PtbTransportTest(unittest.TestCase):
                     "poll",
                     {
                         "offset": ["0"],
-                        "timeout": ["25"],
+                        "timeout": ["0"],
                         "allowed_updates": ['["message", "callback_query"]'],
                     },
                 ),

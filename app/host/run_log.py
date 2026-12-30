@@ -14,6 +14,12 @@ from app.storage.data_files import DATA
 
 INSTALL_LOG = "install.log"
 WARNING_SECONDS = 20
+HOME = os.path.expanduser("~").rstrip("/")
+
+
+def without_home(text):
+    """Shorten the home folder, which names the user of this computer."""
+    return text.replace(HOME, "~") if HOME else text
 
 
 class PrivateFile(RotatingFileHandler):
@@ -32,12 +38,16 @@ class PrivateFile(RotatingFileHandler):
             opener=lambda path, flags: os.open(path, flags, 0o600),
         )
 
+    def format(self, record):
+        return without_home(super().format(record))
+
     def handleError(self, record):
         pass  # A failed write must never print the record or interrupt the Bot.
 
     def terminal_record(self, record):
         if record.levelno >= logging.WARNING:
-            self.warning = time.monotonic(), " ".join(record.getMessage().split())
+            text = " ".join(record.getMessage().split())
+            self.warning = time.monotonic(), without_home(text)
         return not self.drawing or record.levelno >= logging.WARNING
 
 
@@ -107,9 +117,22 @@ def installer_output(folder=DATA):
     if not isinstance(sys.stdout, Live):
         yield {}
         return
-    with open(
-        folder / INSTALL_LOG,
-        "wb",
-        opener=lambda path, flags: os.open(path, flags, 0o600),
-    ) as log:
-        yield {"stdout": log, "stderr": subprocess.STDOUT}
+    try:
+        log = open(
+            folder / INSTALL_LOG,
+            "wb",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        )
+    except OSError as error:
+        logging.warning("Could not write install.log (%s)", type(error).__name__)
+        log = open(os.devnull, "wb")
+    else:
+        if os.name != "nt":
+            with suppress(OSError):
+                os.fchmod(log.fileno(), 0o600)
+        logging.info("Installation details: data/%s", INSTALL_LOG)
+    with log:
+        output = {"stdout": log}
+        if isinstance(sys.stderr, Live):
+            output["stderr"] = subprocess.STDOUT
+        yield output

@@ -171,7 +171,7 @@ class Live:
         # The latest. The thread always reads it again.
         self.view = frame, plain, None, None
         self.lines, self.size = [], None
-        self.failed = self.paused = False
+        self.failed = self.paused = self.resumed = False
         self.drawing = False  # Whether the lines are shown now, and not the text.
         self.on_drawing = None
         self.wake, self.closing = threading.Event(), threading.Event()
@@ -314,11 +314,12 @@ class Live:
                 deadline = self.due if limit is None else min(self.due, limit)
                 delay = max(0, min(POLL, began + deadline - time.monotonic()))
                 # A long wait means that the program was stopped, for example with
-                # Ctrl+Z. This clock also counts while the computer sleeps. A slow
-                # terminal does not count, because the lines are still where they were.
-                wall = time.time()
+                # Ctrl+Z. While the computer sleeps, only the other clock may go on. The
+                # lines are still where they were then, also with a slow terminal.
+                begin, wall, late = time.monotonic(), time.time(), delay + 3 * FRAME
                 self.wake.wait(delay)
-                self.paused = time.time() - wall > delay + 3 * FRAME
+                self.paused = time.monotonic() - begin > late
+                self.resumed = self.paused or time.time() - wall > late
         except (OSError, ValueError):
             pass  # The terminal is gone.
         except Exception as error:
@@ -344,10 +345,10 @@ class Live:
                 self.due = seconds + POLL
                 return False
             size = terminal_size(self.stream)
-            if self.paused:
-                if self.lines:
-                    self.lines = []  # Other text can be here now.
-                    self.output("\n", [])
+            if self.paused and self.lines:
+                self.lines = []  # Other text can be here now.
+                self.output("\n", [])
+            if self.resumed:
                 if (resume := getattr(frame, "resume", None)) is not None:
                     resume()
             if size != self.size and self.lines:
@@ -358,7 +359,7 @@ class Live:
                 size != self.size
                 or key != self.watched
                 or seconds >= self.due
-                or self.paused
+                or self.resumed
             ):
                 drawn = frame(seconds, *size)
                 if isinstance(drawn, Timed):
