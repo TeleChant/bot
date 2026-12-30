@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 import unittest
+from threading import Event
+from types import SimpleNamespace
 from contextlib import nullcontext
 from unittest.mock import patch
 
@@ -19,7 +21,10 @@ from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
-from app.host.live import CONTROL
+from app.host.host_screen import Actor
+from app.host.mascot import characters
+from app.host.live import CONTROL, extent, parts
+from app.setup import comfy_screen
 from app.setup.first_start import LanguageScreen
 from app.translations import LANGUAGES, translate
 
@@ -266,8 +271,14 @@ class FirstStartTerminalTest(TerminalCase):
             .replace("#", "\\#")
         )
         self.enter_comfy_path(1, dragged)
-        self.read("Confirm ComfyUI")
-        self.read("Your existing models and nodes will not be changed.")
+        self.read("Use this ComfyUI?")
+        self.read("(8188)")
+        self.read("Keeps your models and nodes")
+        self.read("Could not verify it is running")
+        self.read("Images will be saved here")
+        self.read("Use this location")
+        self.assertNotIn("temp files and settings", self.plain)
+        self.assertNotIn("Bot launch settings may change", self.plain)
         self.type(b"\r")
         self.read(translate("en", "host_token_step_1"))
         self.type(TOKEN_ENTRY)
@@ -283,6 +294,180 @@ class FirstStartTerminalTest(TerminalCase):
         executable.parent.mkdir(exist_ok=True)
         executable.write_text(f"#!{sys.executable}\n" + script)
         executable.chmod(0o755)
+
+    def test_comfy_layout_fits_four_languages_and_scrolls_to_the_selected_workspace(
+        self,
+    ):
+        self.root = folder(self)
+        workspaces = [
+            self.workspace("long-parent-" * 4 + f"/{middle}/portable/ComfyUI")
+            for middle in ("tools-2025-old", "tools-2026-new")
+        ]
+        output = self.root / "reported-output"
+        with patch("pathlib.Path.home", return_value=self.root):
+            self.assertEqual(
+                comfy_screen.full_path(self.root / "ComfyUI", 30, " (8188)"),
+                ["~/ComfyUI (8188)"],
+            )
+            self.assertEqual(
+                comfy_screen.full_path(self.root / "ComfyUI/output", 30),
+                ["~/ComfyUI/output"],
+            )
+            self.assertEqual(
+                "".join(comfy_screen.full_path(workspaces[0], 30)),
+                f"~/{workspaces[0].relative_to(self.root)}",
+            )
+        running = [(workspaces[i % 2], str(51001 + i)) for i in range(30)]
+        ready = Event()
+        actors = {character.kind: i for i, character in enumerate(characters())}
+
+        def discover(deadline, found, workspace=None):
+            found.extend(running)
+            ready.set()
+
+        def rendered(screen, columns, rows, *, art):
+            frame = screen.frame(0, columns, rows)
+            self.assertLessEqual(len(frame), rows)
+            self.assertTrue(all(extent(line) < columns for line in frame))
+            self.assertEqual(any(not isinstance(line, str) for line in frame), art)
+            return "\n".join(
+                CONTROL.sub("", text)
+                for line in frame
+                for column, text in parts(line)
+                if isinstance(line, str) or column > 1
+            )
+
+        live = SimpleNamespace(stream=None)
+        for plain in (False, True):
+            for batches in ((["4", "\r"],), (["4"], ["\r"]), (["\033[A", "\r"],)):
+                with self.subTest(plain=plain, batches=batches):
+                    options = tuple((i, f"Option {i}") for i in range(1, 8))
+                    page = comfy_screen.Page(
+                        [("Choose ComfyUI", None)],
+                        lambda: options,
+                        lambda key, **values: translate("en", key, **values),
+                        "en",
+                    )
+                    page.refresh_options()
+                    with patch.object(
+                        comfy_screen, "terminal_size", return_value=(80, 6)
+                    ):
+                        draw = (
+                            (lambda: page.plain)
+                            if plain
+                            else (lambda: page.frame(0, 80, 6))
+                        )
+                        draw()
+                        for batch in batches:
+                            self.assertIsNone(page.handle(batch, live, None))
+                        draw()
+                        self.assertEqual(
+                            page.handle(["\r"], live, None),
+                            7 if batches[0][0] == "\033[A" else 4,
+                        )
+                    with patch.object(
+                        comfy_screen, "terminal_size", return_value=(80, 24)
+                    ):
+                        if plain:
+                            _ = page.plain
+                        else:
+                            page.frame(0, 80, 24)
+                        self.assertEqual(page.handle(["2", "\r"], live, None), 2)
+
+        for language in LANGUAGES:
+
+            def tr(key, **values):
+                return translate(language, key, **values)
+
+            path_page = comfy_screen.Page(
+                [(tr("host_comfy_paste"), None)], tuple, tr, language, entry=True
+            )
+            self.assertIn(
+                tr("host_comfy_entry_keys"), rendered(path_page, 80, 24, art=True)
+            )
+            self.assertIn(tr("host_comfy_entry_keys"), path_page.plain)
+            self.assertIn("Enter / Esc", rendered(path_page, 20, 24, art=True))
+            for kind, number in actors.items():
+                with self.subTest(language=language, actor=kind):
+                    actor = Actor(number)
+                    calls = []
+                    ready.clear()
+
+                    def page(screen, *_, **__):
+                        if len(calls) == 4:
+                            return ""
+                        calls.append(screen.speech)
+                        self.assertTrue(ready.wait(2))
+                        screen.refresh_options()
+                        if screen.speech == "comfy_menu":
+                            number = "30" if len(calls) == 1 else "31"
+                            screen.choose(
+                                list(number), [key for key, _ in screen.selection[0]]
+                            )
+                            for columns, rows, art in ((80, 24, True), (60, 12, False)):
+                                shown = rendered(screen, columns, rows, art=art)
+                                self.assertIn(f"> {number}. ", shown)
+                                self.assertIn("ComfyUI", shown)
+                                self.assertIn(f"({51000 + int(number) - 1})", shown)
+                            return running[int(number) - 2]
+                        self.assertEqual(screen.mood, "smile")
+                        shown = rendered(screen, 80, 24, art=True)
+                        self.assertIn(actor.says(language, "comfy_confirm"), shown)
+                        selected = (len(calls) - 2) // 2
+                        rendered_path = shown.replace("\n", "")
+                        port = running[-2 + selected][1]
+                        self.assertIn(f"{workspaces[selected]} ({port})", rendered_path)
+                        self.assertIn(str(output.resolve()), rendered_path)
+                        self.assertIn(tr("host_comfy_count", count=0), rendered_path)
+                        self.assertIn(
+                            "".join(tr("host_comfy_old_images").split()),
+                            "".join(shown.split()),
+                        )
+                        self.assertNotIn(str(workspaces[1 - selected]), rendered_path)
+                        self.assertIn(translate(language, "host_comfy_yes"), shown)
+                        warning = translate(language, "host_comfy_args")
+                        self.assertIn("".join(warning.split()), "".join(shown.split()))
+                        return ""
+
+                    with (
+                        patch.object(comfy_screen, "running_workspaces", discover),
+                        patch.object(
+                            comfy_screen,
+                            "local_json",
+                            return_value={
+                                "system": {
+                                    "argv": [
+                                        "main.py",
+                                        "--output-directory",
+                                        str(output),
+                                    ]
+                                }
+                            },
+                        ),
+                        patch.object(comfy_screen, "picker_command", return_value=None),
+                        patch.object(comfy_screen, "run_page", side_effect=page),
+                        patch.object(
+                            comfy_screen, "occupied", side_effect=AssertionError
+                        ),
+                    ):
+                        self.assertIs(
+                            comfy_screen.choose_comfy(
+                                self.root,
+                                self.root / "Old",
+                                "51000",
+                                language,
+                                None,
+                                None,
+                                setup=True,
+                                external=False,
+                                revisit=False,
+                                stop=None,
+                                owns_port=None,
+                                actor=actor,
+                            ),
+                            False,
+                        )
+                    self.assertEqual(calls, ["comfy_menu", "comfy_confirm"] * 2)
 
     def test_setup_folder_picker_selects_cancels_and_falls_back(self):
         self.root = folder(self)
@@ -309,7 +494,7 @@ class FirstStartTerminalTest(TerminalCase):
         self.type(b"\x1b")
         self.read("Choose ComfyUI")
         self.type(b"2\r")
-        self.read("Confirm ComfyUI")
+        self.read("Use this ComfyUI?")
         self.type(b"\r")
         self.assertEqual(self.ended(), 0)
         self.assertEqual(dotenv_values(env)["COMFYUI_DIR"], str(place.resolve()))
@@ -353,13 +538,25 @@ class FirstStartTerminalTest(TerminalCase):
         script = workspace / "main.py"
         script.write_text("""
 import tests
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 class Comfy(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200 if self.path == "/prompt" else 404)
+        fixture = Path(__file__).parent
+        with (fixture / "requests").open("a") as log:
+            print(self.path, file=log)
+        stats = fixture / "stats.json"
+        if self.path == "/prompt":
+            payload = b'{"exec_info":{"queue_remaining":0}}'
+        elif self.path == "/system_stats" and stats.exists():
+            payload = stats.read_bytes()
+        else:
+            self.send_error(503)
+            return
+        self.send_response(200)
         self.end_headers()
-        self.wfile.write(b'{"exec_info":{"queue_remaining":0}}')
+        self.wfile.write(payload)
 
 server = HTTPServer(("127.0.0.1", 0), Comfy)
 print(server.server_port, flush=True)
@@ -376,15 +573,57 @@ server.serve_forever()
         self.addCleanup(child.terminate)
         port = child.stdout.readline().strip()
         self.assertTrue(port and port != "8188")
-        self.launch_comfy("--setup", FAKE_PID=str(child.pid), FAKE_PORT=port)
-        self.read(f"({port})")
-        self.type(b"2\r")
-        self.read(f"Running on port {port}")
-        self.type(b"\r")
-        self.assertEqual(self.ended(), 0)
+        output = self.root / "reported-output"
+        stats = workspace / "stats.json"
+        env = self.root / ".env"
+        for args in (
+            ["main.py", "--output-directory", str(output)],
+            ["main.py", "--output-directory", "relative"],
+            ["main.py", "--output-directory"],
+            None,
+        ):
+            with self.subTest(args=args):
+                env.unlink(missing_ok=True)
+                if args is None:
+                    stats.unlink()
+                else:
+                    stats.write_text(json.dumps({"system": {"argv": args}}))
+                self.launch_comfy(
+                    "--setup", FAKE_PID=str(child.pid), FAKE_PORT=port, TERM="dumb"
+                )
+                self.read(f"({port})")
+                self.type(b"2\r")
+                self.read("Use this ComfyUI?")
+                self.read("Use this location")
+                confirmation = self.plain.split("Use this ComfyUI?", 1)[1]
+                self.assertIn(
+                    f"{workspace} ({port})", "".join(confirmation.splitlines())
+                )
+                if args and args[-1] == str(output):
+                    self.assertIn("Images will be saved here", confirmation)
+                    self.assertIn(
+                        str(output.resolve()), "".join(confirmation.splitlines())
+                    )
+                    self.output = ""
+                    self.resize(80, 3)
+                    self.read("The window is too small")
+                    self.type(b"\r")
+                    self.read()
+                    self.assertFalse(env.exists())
+                    self.output = ""
+                    self.resize(80, 24)
+                    self.read("Use this location")
+                else:
+                    self.assertNotIn("Images will be saved here", confirmation)
+                self.type(b"\r")
+                self.assertEqual(self.ended(), 0)
+                self.assertEqual(
+                    dotenv_values(env),
+                    {"COMFYUI_DIR": str(workspace.resolve()), "COMFYUI_PORT": port},
+                )
         self.assertEqual(
-            dotenv_values(self.root / ".env"),
-            {"COMFYUI_DIR": str(workspace.resolve()), "COMFYUI_PORT": port},
+            set((workspace / "requests").read_text().splitlines()),
+            {"/prompt", "/system_stats"},
         )
         self.assertIsNone(child.poll())
 
@@ -406,7 +645,7 @@ server.serve_forever()
         self.read("The folder does not exist")
         self.output = ""
         self.enter_comfy_path(2, new)
-        self.read("Confirm ComfyUI")
+        self.read("Use this ComfyUI?")
         self.read("Use this location")
         self.resize(40, 3)
         self.read("The window is too small")
@@ -450,12 +689,16 @@ server.serve_forever()
                 secret = secrets.token_urlsafe(25)
                 self.type(b"2\r")
                 self.read("Paste or drag")
+                self.read("Enter Confirm   Esc Back")
+                path_screen = self.plain.split("Paste or drag", 1)[1]
+                self.assertNotIn("Arrows or number", path_screen)
                 self.type(f"123456789:{secret}".encode())
                 self.read("******")
                 self.type(b"\r")
                 self.read("This looks like a Bot token")
                 self.type(b"1\r")
                 self.assertEqual(self.ended(), 0)
+                self.assertFalse((self.root / ".env").exists())
                 transcript = "".join(self.plain.split())
                 self.assertFalse(
                     any(

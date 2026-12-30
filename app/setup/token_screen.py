@@ -338,12 +338,22 @@ def run_page(screen, keys, *, refresh=False):
                 live.start()
         except (OSError, RuntimeError, ValueError):
             drawn = False
+        if not drawn and hasattr(screen, "active"):
+            screen.active = False  # The page can have been laid out for drawing.
         status = getattr(screen, "plain_status", None) if not drawn else None
         previous = ""
         try:
             if not drawn:
                 say(plain)
             while True:
+                # Show changes before reading the keys that act on them.
+                if refresh and (updated := screen.plain) != plain:
+                    plain = updated
+                    if drawn:
+                        live.show(screen.frame, plain)
+                    else:
+                        say(("\n" if previous else "") + plain)
+                        previous = ""
                 if status:
                     try:
                         columns = terminal_size(sys.stdout)[0]
@@ -366,13 +376,6 @@ def run_page(screen, keys, *, refresh=False):
                             say("\n" + line)
                         previous = line
                 keys = read(0.1) if refresh else read()
-                if refresh and (updated := screen.plain) != plain:
-                    plain = updated
-                    if drawn:
-                        live.show(screen.frame, plain)
-                    else:
-                        say(("\n" if previous else "") + plain)
-                        previous = ""
                 if not keys:
                     continue
                 if "\x03" in keys:
@@ -459,6 +462,31 @@ def phone_step(step):
             row = row[:left] + color(row[left : right + 1], YELLOW) + row[right + 1 :]
         lines.append("│" + row + "│")
     return [*lines, "╰───────━━━━━━───────╯"]
+
+
+def dialogue_box(columns, shade, speech, keys, short_keys, typed=(), *, voice=None):
+    """Draw the dialogue borders and, when present, the input between them."""
+    inner = columns - 2
+    label = f" {speech} " if speech and inner >= 5 else ""
+    if label and width(label) > inner - 2:
+        while width(label) > inner - 4:
+            label = label[:-1]
+        label = label.rstrip() + "… "
+    keys = next(
+        (f" {line} " for line in (keys, short_keys) if width(line) + 2 <= inner - 1),
+        "",
+    )
+    top = color("╭─", shade) + color(label, voice or shade)
+    top += color("─" * (inner - 1 - width(label)) + "╮", shade)
+    side = color("│", shade)
+    return [
+        top,
+        *(
+            [(1, side), (2, color(pad(line, inner), GREEN)), (columns, side)]
+            for line in typed
+        ),
+        color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
+    ]
 
 
 class TokenScreen:
@@ -587,27 +615,17 @@ class TokenScreen:
         yield beside((bottom, actor_width), (heading + phone, TEXT), gap=1)
 
     def box(self, state, language, shade, seconds, columns, speech=""):
-        inner = columns - 2
-        keys = f" {self.instructions} "
-        label = f" {speech} " if speech and inner >= 5 else ""
-        if label and width(label) > inner - 2:
-            while width(label) > inner - 4:
-                label = label[:-1]
-            label = label.rstrip() + "… "
-        if width(keys) > inner - 1:
-            keys = " " + self.keys(language).split("   ", 1)[0] + " "
-            if width(keys) > inner - 1:
-                keys = ""
-        title = "─" + label if label else ""
-        typed = f" > {self.entry.masked(inner - 6)}"
+        typed = f" > {self.entry.masked(columns - 8)}"
         if state in ("wait", "bad", "offline") and int(seconds * 2) % 2 == 0:
             typed += "█"
-        side = color("│", shade)
-        return [
-            color("╭" + title + "─" * (inner - width(title)) + "╮", shade),
-            [(1, side), (2, color(pad(typed, inner), GREEN)), (columns, side)],
-            color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
-        ]
+        return dialogue_box(
+            columns,
+            shade,
+            speech,
+            self.instructions,
+            self.keys(language).split("   ", 1)[0],
+            [typed],
+        )
 
     @property
     def instructions(self):
