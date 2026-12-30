@@ -145,8 +145,13 @@ def close_terminal_comfy(*, force=False):
     def close():
         launching = abort_comfy_cli() if force else False
         if (saved := own_comfy(remember=False)) is not None:
-            if not force and comfy_queue():  # Somebody uses its web page.
-                logging.warning("ComfyUI stays open, because it still has other jobs")
+            # Somebody can use its web page.
+            if not force and (busy := comfy_queue()) is not False:
+                logging.warning(
+                    "ComfyUI stays open, because it still has other jobs"
+                    if busy
+                    else "ComfyUI stays open, because it does not tell about its jobs"
+                )
                 return
             try:
                 if stop_owned_comfy(saved, timeout=1.5, log_failure=logging.warning):
@@ -273,8 +278,6 @@ def run_bot_session(finish_polling):
             except KeyboardInterrupt:
                 status.stopping()
                 logging.info("Shutting down with %s jobs remaining", idle.pending())
-                while idle.pending():  # Windows cannot interrupt joining a thread.
-                    time.sleep(0.2)
                 raise
             finally:
                 finish_polling()
@@ -425,6 +428,8 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     def stop_commands():
         stopping.set()
         command_updates.put(None)
+        while idle.pending():  # Windows cannot interrupt joining a thread.
+            time.sleep(0.2)
         if command_worker is not None:
             command_worker.join()
 
