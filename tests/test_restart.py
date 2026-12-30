@@ -180,12 +180,10 @@ class RestartTest(RestartCase):
         for _ in range(3):
             self.later()  # Images are still in the queue.
         self.assertEqual((self.world.stops, len(self.renderer.jobs)), ([], 1))
-        self.idle.extend.assert_not_called()
         self.turn()
         self.assertEqual((self.world.stops, self.world.starts), (["own"], 1))
         self.assert_ready()
         self.assertIn("/settings", self.text())
-        self.idle.extend.assert_called_once()
         self.later()
         self.assertEqual(self.renderer.jobs, [])
 

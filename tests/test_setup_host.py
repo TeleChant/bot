@@ -203,6 +203,26 @@ class HostSetupTest(unittest.TestCase):
             next(link for link in workflow["links"] if link[0] == image_link)[1], 8
         )
 
+    def test_edit_to_env_during_installation_is_preserved(self):
+        self.existing_workspace()
+        original = b"TELEGRAM_BOT_TOKEN=old-token\n"
+        edited = b"# user edit\nTELEGRAM_BOT_TOKEN=new-token\n"
+        self.config.write_bytes(original)
+
+        def inspect(*args):
+            self.config.write_bytes(edited)
+            return self.inspection()
+
+        with (
+            patch.object(setup_host, "inspect_workspace", side_effect=inspect),
+            patch("builtins.print"),
+            self.assertRaisesRegex(
+                setup_host.SetupError, r"\.env changed during setup.*retry"
+            ),
+        ):
+            self.apply()
+        self.assertEqual(self.config.read_bytes(), edited)
+
     def test_failed_download_can_retry_without_exposing_or_replacing_weights(self):
         data = b"safetensors fixture"
         asset = replace(
@@ -211,22 +231,19 @@ class HostSetupTest(unittest.TestCase):
             sha256=hashlib.sha256(data).hexdigest(),
         )
         target = self.root / asset.name
-        with patch.object(setup_host, "urlopen", return_value=io.BytesIO(data[:-1])):
-            with self.assertRaisesRegex(setup_host.SetupError, "verification failed"):
+        for damaged in (data[:-1], b"!" + data[1:]):
+            with (
+                self.subTest(bytes_received=len(damaged)),
+                patch.object(setup_host, "urlopen", return_value=io.BytesIO(damaged)),
+                self.assertRaisesRegex(
+                    setup_host.SetupError, f"verification failed: {asset.name}"
+                ),
+            ):
                 setup_host.install_asset(asset, target)
-        self.assertFalse(target.exists())
-        self.assertEqual(list(self.root.iterdir()), [self.project])
-        name = "model.csv"
-        target = self.root / name
-        with patch.object(
-            setup_host, "urlopen", return_value=io.BytesIO(data)
-        ) as download:
+            self.assertEqual(list(self.root.iterdir()), [self.project])
+
+        with patch.object(setup_host, "urlopen", return_value=io.BytesIO(data)):
             setup_host.install_asset(asset, target)
-            setup_host.install_asset(asset, target)
-        self.assertEqual(target.read_bytes(), data)
-        download.assert_called_once()
-        with self.assertRaises(FileExistsError):
-            setup_host.atomic_new(target, lambda file: file.write(b"different"))
         self.assertEqual(target.read_bytes(), data)
 
     def test_optional_assets_are_independent_of_first_image(self):

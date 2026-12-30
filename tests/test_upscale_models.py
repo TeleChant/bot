@@ -197,10 +197,22 @@ class UpscaleModelsTest(unittest.TestCase):
 
         self.set_models()
         first = self.groups[-101]
-        self.assertTrue(first.save_generation_settings(direct=True))
+        sampling = {"cfg": 8.25, "sampler_name": "heun", "scheduler": "karras"}
+        template = bot.load_workflow()
+        bot.set_widget(
+            bot.find_node(template, "KSampler"), "scheduler", sampling["scheduler"]
+        )
+        bot.WORKFLOW.write_text(json.dumps(template))
+        first.save_generation_settings(
+            direct=True, cfg=sampling["cfg"], sampler_name=sampling["sampler_name"]
+        )
         self.update(-101, 40, text="test image")
         direct = self.jobs.call_args.args[2]
         self.assertEqual(bot.upscale_names(direct), ("topic.pth",))
+        hires_stage = bot.hires_node(direct, bot.HIRES_SAMPLER)
+        self.assertEqual(
+            {key: bot.get_widget(hires_stage, key) for key in sampling}, sampling
+        )
         schema = {
             "UpscaleModelLoader": {
                 "input": {"required": {"model_name": [self.available]}}
@@ -227,12 +239,16 @@ class UpscaleModelsTest(unittest.TestCase):
             if int(key) not in bot.HIRES_NODES and key != "201"
         }
         plain["11"]["inputs"]["image"] = ["9", 0]
+        plain["6"]["inputs"].update(sampling)
         meta = PngImagePlugin.PngInfo()
         meta.add_text("prompt", json.dumps(plain))
         Image.new("RGB", (16, 16)).save(path, pnginfo=meta)
         first.handle_image("hires", message, path)
         dynamic = self.jobs.call_args.args[2]
         self.assertEqual(dynamic["101"]["inputs"]["model_name"], "models/group.pth")
+        self.assertEqual(
+            {key: dynamic["105"]["inputs"][key] for key in sampling}, sampling
+        )
         self.assertEqual(self.jobs.call_args.args[0]["message_thread_id"], 40)
 
     def test_runtime_refuses_removed_model_and_reports_load_failure(self):

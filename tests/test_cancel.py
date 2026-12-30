@@ -245,6 +245,8 @@ class CancelTest(unittest.TestCase):
             patch.object(bot, "run_workflow", side_effect=run),
             patch.object(bot, "upload", side_effect=upload),
         ):
+            preview = {"filename": "cat.png", "subfolder": "", "type": "temp"}
+            self.history["outputs"]["preview"] = {"images": [preview]}
             self.run_job()
         self.assertEqual(
             [

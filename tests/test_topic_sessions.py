@@ -2,17 +2,20 @@ import io
 import json
 import tempfile
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
 import bot
 import telegram_api
 from tests.workflows import filled_example
 import topic_sessions
+
+QUEUE_JOB = bot.Bot.queue_job
 
 
 class TemporaryTopicTest(unittest.TestCase):
@@ -379,11 +382,39 @@ class TemporaryTopicTest(unittest.TestCase):
         self.groups[self.chat] = group = self.open_group(self.chat)
         self.assertEqual(group.chat_only_topics, {self.source})
 
-        self.say("owl while chat-only")
-        self.say("/topic_settings@TheBot", user=self.member)
-        self.assertEqual(group.topic_sessions.sessions, {})
-        self.jobs.assert_not_called()
+        def say_without_running_comfy(text):
+            active = self.groups[self.chat]
+            active.idle = bot.IdleTimer(5)
+            active.renderer = Mock(submit=Mock(return_value=Future()))
+            with patch.object(bot.Bot, "queue_job", QUEUE_JOB):
+                self.say(text, user=self.member)
 
+        say_without_running_comfy("owl while chat-only")
+        self.say("/topic_settings@TheBot", user=self.member)
+        self.assertFalse(self.messages)
+
+        # Without permission to create a workspace, the administrator gets a
+        # panel in the chat-only topic itself. A member can see its buttons.
+        self.manage = False
+        self.say("/topic_settings@TheBot")
+        panel = self.messages[self.chat, self.next_message]
+        [[enable_generation]] = panel["reply_markup"]["inline_keyboard"]
+        before = group.rooms_file.read_bytes()
+        self.update(
+            callback_query={
+                "id": "member-press",
+                "from": {"id": self.member},
+                "message": panel,
+                "data": enable_generation["callback_data"],
+            }
+        )
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertIn(f"{group.tr('topic_chat_mode')}: {group.tr('on')}", panel["text"])
+        messages = self.messages.copy()
+        say_without_running_comfy("owl is still only chat")
+        self.assertEqual(self.messages, messages)
+
+        self.manage = True
         session = self.start(command="/topic_settings@TheBot")
         panel = self.messages[self.chat, session.panel]
         self.assertIn(f"{group.tr('topic_chat_mode')}: {group.tr('on')}", panel["text"])
@@ -427,10 +458,10 @@ class TemporaryTopicTest(unittest.TestCase):
         )
         self.jobs.assert_not_called()
         self.groups[self.chat] = self.open_group(self.chat)
-        self.assertEqual(self.groups[self.chat].chat_only_topics, set())
-        self.say("owl after reopening")
-        self.jobs.assert_called_once()
-        self.assertEqual(self.jobs.call_args.args[0]["message_thread_id"], self.source)
+        say_without_running_comfy("owl after reopening")
+        progress = self.messages[self.chat, self.next_message]
+        self.assertEqual(progress["text"], group.tr("received"))
+        self.assertEqual(progress["message_thread_id"], self.source)
 
     def test_chat_mode_save_is_atomic_and_stale_panels_do_not_override_it(self):
         first = self.groups[self.chat]

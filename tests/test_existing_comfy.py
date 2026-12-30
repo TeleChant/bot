@@ -109,6 +109,27 @@ class ExistingComfyTest(unittest.TestCase):
         process.assert_not_called()
         cli.assert_not_called()
 
+    def test_stop_leaves_a_replacement_with_the_same_pid_running(self):
+        saved = {"pid": 42, "started": 100, "settings": "same"}
+        self.record.write_text(json.dumps(saved))
+        stopped = self.root / "stopped"
+        replacement = Mock()
+        replacement.create_time.return_value = 200
+        replacement.terminate.side_effect = stopped.touch
+        with (
+            patch.object(bot, "comfy_queue", return_value=False),
+            patch.object(bot, "process_started", return_value=100),
+            patch.object(bot, "answering_processes", return_value=[replacement]),
+            patch.object(bot.psutil, "wait_procs", return_value=([replacement], [])),
+            patch.object(bot, "forget_background"),
+        ):
+            group = self.press_stop()
+        self.assertFalse(stopped.exists(), "The replacement process was stopped")
+        self.assertEqual(
+            group.send_room.call_args.args[1]["text"],
+            bot.translate("en", "stop_external"),
+        )
+
     def test_idle_stops_owned_comfyui_after_bot_restart_or_a_new_launch(self):
         for owned in (False, True):
             with (

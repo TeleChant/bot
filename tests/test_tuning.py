@@ -666,6 +666,7 @@ class TuningTest(unittest.TestCase):
         original = graph()
         original["6"]["inputs"]["scheduler"] = "simple"
         original = bot.add_hires(original, self.root / "source.png", "upscale.pth")
+        original["105"]["inputs"]["scheduler"] = "karras"
         original["108"] = node(
             "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
         )
@@ -725,9 +726,10 @@ class TuningTest(unittest.TestCase):
                     sampler["seed"],
                     sampler["cfg"],
                     sampler["sampler_name"],
+                    sampler["scheduler"],
                     sampler["steps"],
                 ),
-                (71, 8.25, "heun", steps),
+                (71, 8.25, "heun", "simple", steps),
             )
         self.assertEqual(
             [hires["103"]["inputs"][axis] for axis in ("width", "height")],
