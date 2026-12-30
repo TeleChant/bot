@@ -328,6 +328,7 @@ main.startup_issues = lambda stage: []
 main.setup_stage = lambda: None
 main.next_steps = lambda language: ["Program instructions"]
 main.telegram_transport = nullcontext
+main.run_command_updates = lambda *_: None
 main.state.COMFY_RUNNING = True
 
 def telegram(api, method, fields, **kwargs):
