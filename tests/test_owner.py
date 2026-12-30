@@ -347,7 +347,7 @@ class OwnerRegistrationTest(unittest.TestCase):
                 )
 
     def test_poll_loop_registers_once_and_keeps_the_code_out_of_logs(self):
-        root, stop, routed, replies = self.path.parent, [], [], []
+        root, stop, routed, replies, edits = self.path.parent, [], [], [], []
 
         def telegram(api, method, fields=None, **kwargs):
             if method == "getMe":
@@ -357,6 +357,8 @@ class OwnerRegistrationTest(unittest.TestCase):
             if method == "sendMessage":
                 replies.append(fields)
                 return {"result": {"message_id": len(replies)}}
+            if method == "editMessageText":
+                edits.append(fields)
             if method != "getUpdates":
                 return {"result": True}
             if fields["offset"] == 0:
@@ -365,6 +367,17 @@ class OwnerRegistrationTest(unittest.TestCase):
                 updates = (
                     self.message(code, chat=group),
                     self.message(f"/start {code}"),
+                    {
+                        "callback_query": {
+                            "id": "language",
+                            "from": {"id": ALICE, "language_code": "zh-Hant"},
+                            "data": bot.OWNER_LANGUAGE_CALLBACK + "ja",
+                            "message": {
+                                "chat": {"id": ALICE, "type": "private"},
+                                "message_id": 2,
+                            },
+                        }
+                    },
                     self.message(code, BOB),
                 )
                 return {
@@ -405,6 +418,14 @@ class OwnerRegistrationTest(unittest.TestCase):
         self.assertIn(
             self.tr("group_join_choose"), [key["text"] for row in rows for key in row]
         )
+        self.assertEqual(edits[0]["text"], translate("ja", "group_join_next"))
+        labels = [
+            key["text"]
+            for row in edits[0]["reply_markup"]["inline_keyboard"]
+            for key in row
+        ]
+        self.assertIn("グループを追加", labels)
+        self.assertIn("全グループの強制プロンプト", labels)
         for code in self.codes():
             self.assertNotIn(
                 code, "".join(logs.output + [reply["text"] for reply in replies])

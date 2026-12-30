@@ -207,16 +207,42 @@ class GroupJoinTest(SetupCase):
         self.assertFalse(self.methods("editMessageText"))
 
     def test_group_button_checks_current_administrator(self):
-        self.admins.discard((CHAT, OWNER["id"]))
-        self.group_recheck()
-        self.assertIsNone(self.route.job)
+        actor = {"id": 10, "language_code": "ja"}
+        self.member["can_delete_messages"] = False
+        self.message(text="/start@qa_bot setup")
+        notice = self.methods("sendMessage")[-1]
         self.assertIn(
-            translate("zh-Hant", "group_join_unmanageable"),
-            self.methods("answerCallbackQuery")[-1]["text"],
+            translate("zh-Hant", "group_join_delete_messages"), notice["text"]
         )
+        recheck = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertLessEqual(len(recheck.encode()), 64)
+        self.group_recheck(actor, data=recheck)
+        self.assertIsNone(self.route.job)
+        self.assertEqual(
+            self.methods("answerCallbackQuery")[-1]["text"],
+            translate("zh-Hant", "group_join_unmanageable"),
+        )
+        rooms_file = bot.group_rooms_file(CHAT)
+        self.assertFalse(rooms_file.exists())
+        self.group_recheck(actor)
+        self.assertEqual(
+            self.methods("answerCallbackQuery")[-1]["text"],
+            translate(bot.DEFAULT_LANGUAGE, "group_join_unmanageable"),
+        )
+        saved = '{"language": "zh-Hans"}'
+        rooms_file.write_text(saved, encoding="utf-8")
+        self.group_recheck(actor, data=recheck)
+        self.assertEqual(
+            self.methods("answerCallbackQuery")[-1]["text"],
+            translate("zh-Hans", "group_join_unmanageable"),
+        )
+        self.assertEqual(rooms_file.read_text(encoding="utf-8"), saved)
+        rooms_file.unlink()
+        self.calls.clear()
+        self.member = RIGHTS.copy()
         self.assertFalse(self.methods("editMessageText"))
-        self.admins.add((CHAT, OWNER["id"]))
         self.group_recheck(data="group-join:check:-999")
+        self.group_recheck(data="group-join:recheck:zh-Hant:-999")
         self.assertIsNone(self.route.job)
 
         with self.subTest(link_sender="member"):
@@ -328,6 +354,12 @@ class GroupJoinTest(SetupCase):
 
     def test_private_missing_permissions_stay_private_until_recheck(self):
         self.private_start()
+        start = self.private_panel()
+        self.message(chat={"type": "private", "id": OWNER["id"]}, text="/settings")
+        settings = self.private_panel()
+        self.assertEqual(start["text"], translate("zh-Hant", "group_join_next"))
+        self.assertEqual(settings["text"], start["text"])
+        self.assertEqual(settings["reply_markup"], start["reply_markup"])
         self.member["can_delete_messages"] = False
         self.share()
         self.assertFalse(self.texts())
@@ -339,6 +371,20 @@ class GroupJoinTest(SetupCase):
         self.press_private(f"{RECHECK_GROUP}{CHAT}")
         self.tick_after_job()
         self.assert_activated()
+        self.chat["title"] = "Test group"
+        self.private_start()
+        self.assertEqual(
+            self.private_panel()["text"], translate("zh-Hant", "forced_groups")
+        )
+        rows = self.private_panel()["reply_markup"]["inline_keyboard"]
+        buttons = {
+            item["callback_data"]: item["text"]
+            for row in rows
+            for item in row
+            if "callback_data" in item
+        }
+        self.assertEqual(buttons[PICK_GROUP], "新增群組")
+        self.assertEqual(buttons[f"force:group:{CHAT}"], f"Test group ({CHAT})")
 
     def test_link_does_not_overwrite_the_install_offer(self):
         self.ready = False
