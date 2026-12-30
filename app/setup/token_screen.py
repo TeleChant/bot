@@ -255,8 +255,7 @@ def keyboard():
     silent[3] &= ~(termios.ICANON | termios.ECHO | termios.ECHONL)
 
     disabled = bytes([os.fpathconf(terminal, "PC_VDISABLE")])
-    for index in (termios.VSUSP, termios.VQUIT):
-        silent[6][index] = disabled
+    silent[6][termios.VQUIT] = disabled
     if sys.platform == "darwin":
         silent[6][11] = disabled  # VDSUSP (Ctrl+Y) is missing from some Python builds.
 
@@ -300,10 +299,15 @@ def keyboard():
             with suppress(OSError, termios.error):
                 drop()
 
+    def suspend(*_):
+        restore()
+        os.kill(os.getpid(), signal.SIGSTOP)
+        termios.tcsetattr(terminal, termios.TCSANOW, silent)
+
     handlers = {
         signal.SIGTERM: end,
         signal.SIGHUP: end,
-        signal.SIGTSTP: signal.SIG_IGN,
+        signal.SIGTSTP: suspend,
     }
     saved = {number: signal.signal(number, do) for number, do in handlers.items()}
     try:

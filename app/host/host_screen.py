@@ -292,6 +292,10 @@ class OwnerScreen:
         if not live.DRAWS:
             still_screen.show(text, words, link)
             return
+        # The plain instructions still serve terminals that cannot draw at all.
+        # Once a live page is possible, keep the code off the primary screen.
+        if self.live is not None or can_draw(sys.stdout, NEEDED):
+            text = f"@{username}\nResize the terminal to show the registration code.\n"
         replaced, self.shows_code = self.shows_code, True
         try:
             picture, side = draw_code(link)

@@ -1,4 +1,4 @@
-"""Keep some changing lines at the bottom of a terminal, below all other output.
+"""Draw changing lines in a terminal's alternate screen.
 
 One thread writes everything. The rest of the program only leaves text for it, so a
 terminal that stops taking output, for example after Ctrl+S, never holds up the Bot.
@@ -8,6 +8,7 @@ import atexit
 import logging
 import os
 import re
+import select
 import signal
 import sys
 import threading
@@ -24,6 +25,9 @@ POLL = 0.2
 DRAWS = os.name != "nt"
 MAX_WAITING = 2000  # Pieces of output that wait for a stopped terminal.
 RESET = "\033[0m"
+SYNC, UNSYNC = "\033[?2026h", "\033[?2026l"
+ENTER, LEAVE = "\033[?1049h\033[?25l", "\033[?1049l\033[?25h"
+CLEAR = "\033[2J"
 CONTROL = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
 SINGLE_COLUMN = re.compile(r"[\x00-\x7f\u2500-\u259f]*")
 
@@ -171,10 +175,13 @@ class Live:
         # The latest. The thread always reads it again.
         self.view = frame, plain, None, None
         self.lines, self.size = [], None
-        self.failed = self.paused = self.resumed = False
+        self.failed = self.resumed = self.alternate = self.partial = False
         self.drawing = False  # Whether the lines are shown now, and not the text.
         self.on_drawing = None
         self.wake, self.closing = threading.Event(), threading.Event()
+        self.suspending, self.suspended = False, threading.Event()
+        self.stop_handler = None
+        self.fd = None
         self.undo = []
         self.thread = threading.Thread(target=self.run, name="terminal", daemon=True)
 
@@ -213,6 +220,15 @@ class Live:
         """Take over the terminal. After an error, everything is as it was before."""
         try:
             self.stream.flush()
+            # Use a separate descriptor so a slow terminal never changes how the
+            # shell or other users of stdout write.
+            self.fd = os.open(
+                os.ttyname(self.fileno()), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK
+            )
+            if threading.current_thread() is threading.main_thread():
+                previous = signal.getsignal(signal.SIGTSTP)
+                if previous != signal.SIG_IGN:
+                    self.stop_handler = signal.signal(signal.SIGTSTP, self.suspend)
             for handler in logging.getLogger().handlers:
                 stream = getattr(handler, "stream", None)
                 if stream in (sys.stdout, sys.stderr) and self.is_terminal(stream):
@@ -225,6 +241,9 @@ class Live:
         except BaseException:
             self.ended = True
             self.release()
+            self.restore_handler()
+            if self.fd is not None:
+                os.close(self.fd)
             atexit.unregister(self.close)
             raise
         return self
@@ -255,7 +274,31 @@ class Live:
             self.ended = True
         if not self.stuck:
             self.release()
+        self.restore_handler()
         atexit.unregister(self.close)
+
+    def restore_handler(self):
+        if (
+            self.stop_handler is not None
+            and threading.current_thread() is threading.main_thread()
+        ):
+            signal.signal(signal.SIGTSTP, self.stop_handler)
+            self.stop_handler = None
+
+    def suspend(self, number, frame):
+        if self.suspending or not in_front(self.stream):
+            return
+        self.suspending = True
+        try:
+            if not self.ended:
+                self.suspended.wait(1.5)
+            if callable(self.stop_handler):
+                self.stop_handler(number, frame)
+            else:
+                os.kill(os.getpid(), signal.SIGSTOP)
+        finally:
+            self.resumed = True
+            self.suspending = False
 
     def release(self):
         while self.undo:
@@ -277,6 +320,14 @@ class Live:
         self.cached, self.watched = None, None
         self.due, self.failed = 0, False
 
+    def pause(self):
+        self.leave()
+        self.suspended.set()
+        while self.suspending and not self.closing.is_set():
+            self.wake.wait(POLL)
+            self.wake.clear()
+        self.suspended.clear()
+
     def run(self):
         view, previous, text, plain = None, None, "", ""
         try:
@@ -285,6 +336,9 @@ class Live:
                 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
             while True:
                 self.wake.clear()
+                if self.suspending and not self.closing.is_set():
+                    self.pause()
+                    continue
                 request = self.view
                 if request is not previous:
                     view = previous = request
@@ -292,6 +346,8 @@ class Live:
                     self.reset_frame()
                 frame, plain, limit, following = view
                 closing = self.closing.is_set()
+                if closing and limit is None and not self.alternate:
+                    break
                 seconds = time.monotonic() - began
                 over = limit is not None and (closing or seconds >= limit)
                 shown = not over and self.draw(frame, seconds)
@@ -317,14 +373,18 @@ class Live:
                 # Ctrl+Z. While the computer sleeps, only the other clock may go on. The
                 # lines are still where they were then, also with a slow terminal.
                 begin, wall, late = time.monotonic(), time.time(), delay + 3 * FRAME
+                self.resumed = False
                 self.wake.wait(delay)
-                self.paused = time.monotonic() - begin > late
-                self.resumed = self.paused or time.time() - wall > late
+                self.resumed |= (
+                    time.monotonic() - begin > late or time.time() - wall > late
+                )
         except (OSError, ValueError):
             pass  # The terminal is gone.
         except Exception as error:
             text = f"Could not draw ({type(error).__name__})\n{plain}"
         finally:
+            with suppress(Exception):
+                self.leave()
             with suppress(Exception):
                 self.set_drawing(None, False)
                 self.output(text, [])
@@ -333,6 +393,8 @@ class Live:
             self.release()
             with suppress(Exception):
                 self.output("", [])
+            os.close(self.fd)
+            self.suspended.set()
 
     def draw(self, frame, seconds):
         if self.failed:
@@ -340,27 +402,17 @@ class Live:
             return False
         try:
             if not in_front(self.stream):
-                self.lines = []  # The shell has the place where they were.
                 self.reset_frame()
                 self.due = seconds + POLL
                 return False
             size = terminal_size(self.stream)
-            if self.paused and self.lines:
-                self.lines = []  # Other text can be here now.
-                self.output("\n", [])
             if self.resumed:
                 if (resume := getattr(frame, "resume", None)) is not None:
                     resume()
-            if size != self.size and self.lines:
-                self.output("", [])  # The terminal may have wrapped the lines.
+            resized = size != self.size
             watch = getattr(frame, "watch", None)
             key = watch() if watch is not None else None
-            if (
-                size != self.size
-                or key != self.watched
-                or seconds >= self.due
-                or self.resumed
-            ):
+            if resized or key != self.watched or seconds >= self.due or self.resumed:
                 drawn = frame(seconds, *size)
                 if isinstance(drawn, Timed):
                     self.cached, self.due = drawn.lines, drawn.until
@@ -369,9 +421,9 @@ class Live:
                 self.size, self.watched = size, key
             if self.cached is None:
                 return False
-            if self.cached is not self.lines or self.waiting:
-                self.output("", self.cached)
-            return True
+            if resized or self.cached is not self.lines or self.waiting:
+                self.output("", self.cached, clear=resized)
+            return bool(self.cached)
         except OSError:
             if not self.stream.isatty():
                 raise
@@ -381,9 +433,22 @@ class Live:
         self.due = seconds + POLL
         return False
 
-    def output(self, text, lines):
+    def leave(self):
+        if self.alternate:
+            self.send(("\x18" if self.partial else SYNC) + RESET + LEAVE + UNSYNC)
+            self.alternate = self.partial = False
+        self.lines = []
+
+    def output(self, text, lines, *, clear=False):
         """Print what waits, then the text, then change the drawing to these lines."""
-        with self.lock:
+        # A signal handler can be waiting for us while interrupting a write().
+        while not self.lock.acquire(timeout=FRAME):
+            if self.closing.is_set():
+                self.leave()
+                return
+            if self.suspending:
+                self.pause()
+        try:
             printed = "".join(self.waiting)
             self.waiting.clear()
             if self.lost:
@@ -394,42 +459,54 @@ class Live:
                 printed, newline, rest = printed.rpartition("\n")
                 printed += newline
                 self.waiting.appendleft(rest)
-        up = f"\033[{len(self.lines) - 1}A" if len(self.lines) > 1 else ""
-        if printed or len(lines) != len(self.lines):
-            start = f"\r{up}\033[J{printed}" if self.lines else printed
+        finally:
+            self.lock.release()
+        if self.partial:
+            self.leave()
+        if not lines:
+            self.leave()
+            if printed:
+                self.send(printed)
+            return
+        start = ""
+        before = self.lines
+        if printed or not self.alternate:
+            start = (LEAVE if self.alternate else "") + printed + ENTER
+            clear = True
+        if clear or len(lines) != len(before):
+            start += CLEAR
             before = [None] * len(lines)
-        else:
-            start, before = f"\r{up}", self.lines
-        if lines and lines != before:
-            try:
-                changed = "\r\n".join(
-                    "" if old == new else redraw(old, new)
-                    for old, new in zip(before, lines)
-                )
-            except Exception:
-                with self.lock:
-                    self.waiting.appendleft(printed)  # The caller prints it later.
-                raise
-            # The first and last sequences keep a terminal from showing half of it. The
-            # cursor stays visible, so there is nothing to restore, however this ends.
-            self.send(f"\033[?2026h{start}{changed}\033[?2026l")
-        elif not lines and (self.lines or printed):
-            self.send(f"{start}{RESET}")
+        try:
+            changed = "".join(
+                f"\033[{row};1H{redraw(old, new)}"
+                for row, (old, new) in enumerate(zip(before, lines), 1)
+                if old != new
+            )
+        except Exception:
+            with self.lock:
+                self.waiting.appendleft(printed)
+            raise
+        if start or changed:
+            self.alternate = self.partial = True
+            self.send(SYNC + start + changed + UNSYNC)
+            self.partial = False
         self.lines = lines
 
     def send(self, data):
         """Write past the buffer of the stream, which would keep its lock meanwhile."""
-        if os.name == "nt":
-            self.stream.write(data)
-            self.stream.flush()
-            return
         data = data.encode(self.stream.encoding or "ascii", "replace")
+        deadline = None
         while data:
             try:
-                data = data[os.write(self.stream.fileno(), data) :]
-            except OSError:  # For example, another program changed it, and it is full.
-                if not self.stream.isatty():
-                    raise  # The terminal is gone.
-                if self.closing.is_set():
-                    return
-                time.sleep(FRAME)
+                data = data[os.write(self.fd, data) :]
+            except BlockingIOError:
+                if self.closing.is_set() or self.suspending:
+                    if deadline is None:
+                        import termios
+
+                        # Ctrl+S can otherwise prevent even the restore sequence.
+                        termios.tcflow(self.fd, termios.TCOON)
+                        deadline = time.monotonic() + 0.4
+                    elif time.monotonic() >= deadline:
+                        raise
+                select.select([], [self.fd], [], FRAME)

@@ -395,9 +395,15 @@ class BotTerminalTest(TerminalCase):
         self.command("while drawing")
         self.read("warning while drawing")
         self.read()
-        self.assertIn(
-            "Generating 45%", self.output.split("warning while drawing", 1)[1]
-        )
+        warning = self.output.index("warning while drawing")
+        update = self.output[
+            self.output.rfind("\033[?2026h", 0, warning) : self.output.index(
+                "\033[?2026l", warning
+            )
+        ]
+        self.assertIn("\033[?1049l", update[: update.index("warning while drawing")])
+        self.assertIn("\033[?1049h", update)
+        self.assertIn("Generating 45%", update)
         self.read("\033[2G\033[38;2;200;145;20m warning while drawing")
         self.assertNotIn("info while drawing", self.output)
         self.resize(80, 23)
@@ -413,7 +419,11 @@ class BotTerminalTest(TerminalCase):
         self.assertEqual(self.ended(), 130)
         self.assertIn("Stopping", self.output)
         self.assertIn("Exiting. Please wait.", self.output)
-        self.assertNotIn("Generating", self.output[self.output.rfind("\033[J") :])
+        history, _ = self.screen
+        self.assertIn("Program instructions", history)
+        self.assertIn("warning while drawing", history)
+        self.assertIn("info while small", history)
+        self.assertNotIn("Generating", history)
 
     def test_no_or_broken_pictures_fall_back(self):
         for mode in ("absent", "damaged"):
@@ -463,5 +473,7 @@ class BotTerminalTest(TerminalCase):
                 check=True,
                 timeout=15,
             )
-        self.assertIn("plain history", (redirected / "stdout.log").read_text())
+        output = (redirected / "stdout.log").read_text()
+        self.assertIn("plain history", output)
+        self.assertNotIn("\033[?", output)
         self.assertFalse((redirected / "bot.log").exists())
