@@ -87,6 +87,7 @@ class PendingReply:
     result: PreparedReply
     future: object
     offline: bool = False
+    given_up: bool = False
     limited: int = 0  # Since the stop.
 
     def complete(self):
@@ -109,6 +110,7 @@ class Delivery:
         self.ending = False  # The polling has ended. Images can still come.
         self.stopping = False
         self.deadline = None  # For one outage after the polling has ended.
+        self.tell_until = None  # For the last edits after the polling has ended.
         self.abandoned = False
         self.sending = None
         self.worker = ThreadPoolExecutor(1, thread_name_prefix="telegram-delivery")
@@ -146,11 +148,16 @@ class Delivery:
             len(self.pending),
         )
         for job in self.pending:
-            if job.future is not self.sending:
-                job.complete()
-        self.pending = [job for job in self.pending if job.future is self.sending]
+            job.given_up = True
+        self.release_given_up()
         self.abandoned, self.waiting_for_poll = True, False
         self.retry_at = self.deadline = None
+
+    def release_given_up(self):
+        for job in [job for job in self.pending if job.given_up]:
+            if job.future is not self.sending:  # Otherwise when that has ended.
+                self.pending.remove(job)
+                job.complete()
 
     def connected(self):
         with self.changed:
@@ -159,7 +166,9 @@ class Delivery:
 
     def edit_timeout(self, final):
         """Return how long a progress edit may take, or None to leave it out."""
-        if self.waiting_for_poll or self.ending and self.retry_at is not None:
+        if self.ending and self.retry_at is not None:
+            return STOP_SECONDS if final else None
+        if self.waiting_for_poll:
             return OFFLINE_EDIT_SECONDS if final else None
         return CONNECT_SECONDS
 
@@ -195,12 +204,23 @@ class Delivery:
 
     def defer_final(self, edit):
         with self.changed:
-            if not self.stopping:
+            if not self.ending:
                 self.final_edits.append((monotonic(), edit))
+                return
+            now = monotonic()
+            if self.tell_until is None:
+                self.tell_until = now + STOP_SECONDS
+            again = now + RETRY_SECONDS < self.tell_until
+        if again:  # No polling thread is left to do it later.
+            sleep(RETRY_SECONDS)
+            edit()
+        else:
+            logging.warning("Stopped before a chat could be told how its job ended")
 
     def take(self):
         with self.changed:
             while self.pending or not self.stopping:
+                self.release_given_up()
                 now = monotonic()
                 for job in self.pending:
                     if job.progress.cancelled:

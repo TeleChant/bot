@@ -84,7 +84,11 @@ class Progress:
                     and not isinstance(error, HTTPError)
                 )
             ):
-                self.defer_final(lambda: self.call(method, fields, final=True))
+                self.defer_final(
+                    lambda: self.call(
+                        method, fields, final=True, timeout=self.edit_timeout(True)
+                    )
+                )
             logging.warning(
                 "Could not update progress (%s)",
                 getattr(error, "code", type(error).__name__),
