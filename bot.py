@@ -1,3 +1,4 @@
+import argparse
 import html
 import io
 import json
@@ -97,6 +98,7 @@ from output_folders import (
     topic_number,
 )
 from live import say
+from first_start import first_start, runtime_lock, setup_language
 from owner import OwnerRegistration
 from group_join import GroupJoin, join_link, start_reply
 from owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
@@ -108,6 +110,7 @@ from setup_host import install_marker, missing_file
 from telegram_setup import TelegramSetup
 from upgrade import DONE, upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
+from token_screen import interactive_terminal
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -137,8 +140,16 @@ from tune_graph import (
     parse_input,
 )
 
+
+def load_bot_env(path):
+    key = "TELEGRAM_BOT_TOKEN"
+    if not os.environ.get(key, "").strip():
+        os.environ.pop(key, None)
+    load_dotenv(path)
+
+
 DIRECTORY = Path(__file__).resolve().parent
-load_dotenv(DIRECTORY / ".env")
+load_bot_env(DIRECTORY / ".env")
 
 
 COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
@@ -6636,6 +6647,27 @@ def handle_update(
             return True
 
 
+def bot_name(token):
+    """Return the name of a token's bot, or None if Telegram does not know it.
+
+    Raise OSError if Telegram cannot tell. An error can hold the address with the token,
+    so none may leave this function.
+    """
+    try:
+        with telegram_transport():
+            api = f"https://api.telegram.org/bot{token}"
+            return telegram_request(api, "getMe", {}, timeout=15)["result"]["username"]
+    except HTTPError as error:
+        if error.code in (401, 404):
+            return None
+    except (OSError, HTTPException, KeyError, TypeError, ValueError):
+        pass
+    raise OSError("Telegram gave no answer") from None
+
+
+BOT_BUSY = "The Bot is already running or --setup is in progress."
+
+
 def main():
     global COMFY_PORT
     try:
@@ -6646,20 +6678,41 @@ def main():
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     try:
-        prepare_data(DATA)
+        with runtime_lock(DATA) as locked:
+            if locked is False:
+                raise SystemExit(BOT_BUSY)
+            if locked is None:
+                say("File locking is unsupported in data/. Starting the Bot anyway.\n")
+            prepare_data(DATA)
+            run_bot()
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
+
+
+def run_bot():
+    interactive = interactive_terminal()
     used_before = (DATA / DONE).exists()  # The next step creates it.
     for message in upgrade_settings(DIRECTORY, os.environ, DATA):
         logging.warning("%s", message)
+    configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    token, actor, language, languages = first_start(
+        DIRECTORY,
+        DATA / "owner.local.json",
+        configured_token if configured_token.strip() else "",
+        bot_name,
+        interactive=interactive,
+    )
+    host_language = language or DEFAULT_LANGUAGE
+    if interactive:
+        say(translate(host_language, "host_setup_hint") + "\n")
     if comfy_configured():
         use_comfy_folders()
     stage = setup_stage()
-    if steps := next_steps():
+    if steps := next_steps(host_language):
         say("\n".join(steps) + "\n")
         known = (DATA / "owner.local.json", *ROOMS_FILE.parent.glob("rooms*.json"))
         if used_before and not any(path.exists() for path in known):
-            say(translate(DEFAULT_LANGUAGE, "host_step_check") + "\n")
+            say(translate(host_language, "host_step_check") + "\n")
     try:
         issues = startup_issues(stage)
     except Exception as error:
@@ -6673,16 +6726,15 @@ def main():
             "\n".join(issues),
         )
     try:
-        token = os.environ["TELEGRAM_BOT_TOKEN"]
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
-    except (KeyError, ValueError):
-        raise SystemExit(
-            "Set TELEGRAM_BOT_TOKEN and a numeric COMFY_IDLE_MINUTES in .env."
-        ) from None
+    except ValueError:
+        raise SystemExit("Set a numeric COMFY_IDLE_MINUTES in .env.") from None
     api = f"https://api.telegram.org/bot{token}"
     with telegram_transport():
         with ExitStack() as workers:
-            offset = poll_bot(api, idle, workers)
+            offset = poll_bot(
+                api, idle, workers, actor=actor, language=language, languages=languages
+            )
         if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
             telegram_request(
                 api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -6690,7 +6742,7 @@ def main():
         logging.info("Bot stopped")
 
 
-def poll_bot(api, idle, workers):
+def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     # Leaves last, after the jobs that can still send photos.
     covers = workers.enter_context(CoverUpdates(telegram_request))
     renderer = workers.enter_context(ThreadPoolExecutor(1))
@@ -6755,7 +6807,13 @@ def poll_bot(api, idle, workers):
         return future
 
     registration = OwnerRegistration(
-        api, telegram_request, DATA / "owner.local.json", next_steps=next_steps
+        api,
+        telegram_request,
+        DATA / "owner.local.json",
+        next_steps=next_steps,
+        actor=actor,
+        language=language,
+        languages=languages,
     )
     workers.callback(registration.screen.close)
     host_setup = TelegramSetup(
@@ -6940,5 +6998,34 @@ def poll_bot(api, idle, workers):
             offset = update["update_id"] + 1
 
 
+class BotArguments(argparse.ArgumentParser):
+    def error(self, _message):
+        # A misplaced token must not be echoed back as an unknown argument.
+        super().error("Invalid arguments. Use --help for the supported options.")
+
+
+def cli(argv=None):
+    parser = BotArguments(description="Run TeleChant.", allow_abbrev=False)
+    parser.add_argument("--setup", action="store_true", help="change the host language")
+    if not parser.parse_args(argv).setup:
+        try:
+            main()
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        return
+    if not interactive_terminal():
+        raise SystemExit("Run --setup in a foreground terminal.")
+    try:
+        with runtime_lock(DATA) as locked:
+            if locked is False:
+                say(BOT_BUSY + "\n")
+                raise SystemExit(1)
+            if locked is None:
+                say("File locking is unsupported in data/. Continuing setup anyway.\n")
+            setup_language(DATA / "owner.local.json")
+    except DataFolderError as error:
+        raise SystemExit(str(error)) from None
+
+
 if __name__ == "__main__":
-    main()
+    cli()

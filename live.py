@@ -159,6 +159,7 @@ class Live:
         self.view = frame, plain, None  # The latest. The thread always reads it again.
         self.lines, self.size = [], None
         self.failed = self.paused = False
+        self.drawing = False  # Whether the lines are shown now, and not the text.
         self.wake, self.closing = threading.Event(), threading.Event()
         self.undo = []
         self.thread = threading.Thread(target=self.run, name="terminal", daemon=True)
@@ -260,7 +261,7 @@ class Live:
                 frame, plain, limit = view
                 seconds = time.monotonic() - began
                 over = limit is not None and seconds >= limit
-                shown = not over and self.draw(frame, seconds)
+                shown = self.drawing = not over and self.draw(frame, seconds)
                 if not shown and limit is not None:
                     text = "" if told else plain
                     break

@@ -104,13 +104,16 @@ class ExistingComfyTest(unittest.TestCase):
                 os.environ, {"COMFYUI_PORT": port, "TELEGRAM_BOT_TOKEN": "test"}
             ),
             patch.object(bot, "COMFY_PORT", "8188"),
-            patch.object(bot, "prepare_data"),
+            patch.object(bot, "interactive_terminal", return_value=False),
+            patch.object(bot, "DATA", self.root / "data"),
             patch.object(bot, "upgrade_settings", return_value=[]),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "setup_stage", return_value=None),
             patch.object(bot, "startup_issues", return_value=[]),
             patch.object(bot, "telegram_transport"),
-            patch.object(bot, "poll_bot", side_effect=lambda *_: bot.ensure_comfy()),
+            patch.object(
+                bot, "poll_bot", side_effect=lambda *_, **__: bot.ensure_comfy()
+            ),
             patch.object(bot, "use_comfy_folders"),
             patch.object(
                 bot,

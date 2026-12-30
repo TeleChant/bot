@@ -66,7 +66,17 @@ class HostScreenTest(unittest.TestCase):
         host_screen.shared_actor.cache_clear()
         self.addCleanup(host_screen.shared_actor.cache_clear)
 
-    def frames(self, size, *, left=600, actor=0, link=LINK, seconds=(0,), rounds=1):
+    def frames(
+        self,
+        size,
+        *,
+        left=600,
+        actor=0,
+        link=LINK,
+        seconds=(0,),
+        rounds=1,
+        language="en",
+    ):
         """Return what the owner screen draws, without starting it."""
         with (
             patch.dict(os.environ, COLOR, clear=True),
@@ -76,7 +86,7 @@ class HostScreenTest(unittest.TestCase):
             patch.object(host_screen, "say") as say,
         ):
             drawing.return_value.start.return_value.ended = False
-            screen = host_screen.OwnerScreen(host_screen.Actor(actor))
+            screen = host_screen.OwnerScreen(host_screen.Actor(actor), language)
             for _ in range(rounds):
                 screen.waiting("test_bot", CODE, lambda: left, 600, TEXT, link)
             if not drawing.called:
@@ -158,8 +168,15 @@ class HostScreenTest(unittest.TestCase):
             (lines,) = self.frames(size, left=0)
             text = "\n".join(t for line in lines for _, t in live.parts(line))
             self.assertIn(translate("en", "host_expired"), text)
-        (lines,) = self.frames((140, 34), rounds=2)
-        self.assertIn(translate("en", "host_replaced"), str(lines))
+        for size, language in itertools.product(SIZES, LANGUAGES):
+            with self.subTest(size=size, language=language):
+                (lines,) = self.frames(size, rounds=2, language=language)
+                self.code_in(lines)
+                text = "\n".join(t for line in lines for _, t in live.parts(line))
+                self.assertIn(translate(language, "host_replaced"), text)
+                self.assertIn("10:00", text)
+                self.assertIn(CODE, text.replace(LINK, ""))
+                self.assertIn(LINK, text)
 
     def test_the_words_fit_in_every_language(self):
         for language in LANGUAGES:

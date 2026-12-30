@@ -27,13 +27,14 @@ Bot の運用や画像の生成・共有にあたっては、適用される法�
 ```sh
 git clone https://github.com/TeleChant/bot.git
 cd bot
-```
-
-`.env.example` を `.env` としてコピーし、`TELEGRAM_BOT_TOKEN` にトークンを入力してから、Bot を起動します。
-
-```sh
 uv run --locked --no-dev bot.py
 ```
+
+クローンしたフォルダーで、ターミナルから `uv run --locked --no-dev bot.py` を実行します。初回は言語を選び、BotFather のトークンを貼り付けて Enter を押します。Bot がトークンを確認し、`.env` に保存します。QR コードを読み取り、Telegram で **Start** を押すと Bot のオーナーとして登録できます。Telegram で先に言語を選んでいればその選択が優先され、未選択ならホストで選んだ言語が使われます。
+
+方向キーか数字の 1～4 で言語を選び、Enter で確定します。トークン入力画面で Esc を押すと言語選択に戻れます。Windows の標準コンソールではテキスト表示になり、言語の番号を入力してから案内に従ってトークンを貼り付けます。QR コードを読み取れない場合は、登録リンクを開くか、個人チャットで Bot に認証コードを送ってください。
+
+あとで言語を変更するには、Bot を停止して `uv run --locked --no-dev bot.py --setup` を実行し、選び終えたら通常どおり起動します。ターミナルを使わずに実行する場合は、先に `.env.example` を `.env` としてコピーし、`TELEGRAM_BOT_TOKEN` を入力するか、同名の環境変数を設定してください。
 
 既存の ComfyUI や Windows Portable を使う場合は `COMFYUI_DIR` を設定します。未設定なら新規インストール先は TeleChant 内の `ComfyUI/` です。Telegram からホストへのインストールを実行できるのは [Bot のオーナー](#bot-のオーナー)だけで、実行するグループの管理者権限も必要です。初めてインストールする前にオーナーを登録してください。
 
