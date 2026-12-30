@@ -277,7 +277,11 @@ def run_bot_session(finish_polling):
                 )
             except KeyboardInterrupt:
                 status.stopping()
-                logging.info("Shutting down with %s jobs remaining", idle.pending())
+                logging.info(
+                    "Shutting down with %s jobs remaining",
+                    idle.pending(),
+                    extra={"notice": True},
+                )
                 raise
             finally:
                 finish_polling()
@@ -436,7 +440,11 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     workers.callback(stop_commands)
     while True:
         if stopping.is_set():
-            logging.info("Shutting down with %s jobs remaining", idle.pending())
+            logging.info(
+                "Shutting down with %s jobs remaining",
+                idle.pending(),
+                extra={"notice": True},
+            )
             return offset
         try:
             if online:

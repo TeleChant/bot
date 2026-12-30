@@ -179,6 +179,19 @@ def in_front(stream):
     return os.tcgetpgrp(stream.fileno()) == os.getpgrp()
 
 
+def has_other_screen():
+    """Return whether drawings can stay away from what the terminal showed before."""
+    if os.environ.get("STY"):
+        return False  # GNU Screen ignores it unless its settings turn it on.
+    try:
+        import curses
+
+        curses.setupterm()
+        return curses.tigetstr("smcup") is not None
+    except Exception:
+        return True  # An unknown terminal is most likely a new one.
+
+
 def can_draw(stream, text=""):
     """Return whether changing lines with this text can be shown."""
     try:
@@ -188,6 +201,7 @@ def can_draw(stream, text=""):
             and stream.isatty()
             and in_front(stream)
             and understands_colors(stream)
+            and has_other_screen()
         )
     except (AttributeError, OSError, ValueError, LookupError, ImportError):
         return False
@@ -221,6 +235,7 @@ class Live:
         self.wake, self.closing = threading.Event(), threading.Event()
         self.suspending, self.suspended = False, threading.Event()
         self.stop_handler = None
+        self.quits = False
         self.fd = None
         self.undo = []
         self.thread = threading.Thread(target=self.run, name="terminal", daemon=True)
@@ -262,13 +277,20 @@ class Live:
             self.stream.flush()
             # Use a separate descriptor so a slow terminal never changes how the
             # shell or other users of stdout write.
-            self.fd = os.open(
-                os.ttyname(self.fileno()), os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK
-            )
+            try:
+                self.fd = os.open(
+                    os.ttyname(self.fileno()),
+                    os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK,
+                )
+            except OSError:  # For example, the terminal belongs to another user.
+                self.fd = os.dup(self.fileno())
             if threading.current_thread() is threading.main_thread():
                 previous = signal.getsignal(signal.SIGTSTP)
                 if previous != signal.SIG_IGN:
                     self.stop_handler = signal.signal(signal.SIGTSTP, self.suspend)
+                if signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL:
+                    signal.signal(signal.SIGQUIT, self.quit)
+                    self.quits = True
             for handler in logging.getLogger().handlers:
                 stream = getattr(handler, "stream", None)
                 if stream in (sys.stdout, sys.stderr) and self.is_terminal(stream):
@@ -318,12 +340,19 @@ class Live:
         atexit.unregister(self.close)
 
     def restore_handler(self):
-        if (
-            self.stop_handler is not None
-            and threading.current_thread() is threading.main_thread()
-        ):
+        if threading.current_thread() is not threading.main_thread():
+            return
+        if self.stop_handler is not None:
             signal.signal(signal.SIGTSTP, self.stop_handler)
             self.stop_handler = None
+        if self.quits:
+            signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+            self.quits = False
+
+    def quit(self, number, _frame):
+        """Ctrl+\\ ends the program at once, but not before the terminal is as it was."""
+        self.close()
+        os.kill(os.getpid(), number)
 
     def suspend(self, number, frame):
         if self.suspending or not in_front(self.stream):
