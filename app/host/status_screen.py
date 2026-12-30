@@ -163,7 +163,6 @@ class StatusScreen:
                 ),
                 columns,
                 rows,
-                words=self.language == "en",
             )
             return Timed(lines, seconds + until - now)
         return self.draw(seconds, columns, now, min(until, frame.until), frame)

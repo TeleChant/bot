@@ -330,7 +330,6 @@ class OwnerScreen:
                         ),
                         columns,
                         rows,
-                        words=language == "en",
                     ),
                     seconds + 1,
                 )

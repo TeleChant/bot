@@ -70,12 +70,12 @@ def wrapped(text, columns, **options):
             yield line
 
 
-def text_page(items, columns, rows, *, words=False):
+def text_page(items, columns, rows):
     """Wrap messages in priority order and keep the rows that fit."""
     if columns < 1 or rows < 1:
         return []
     lines = (
-        line for text in items if text for line in wrapped(text, columns, words=words)
+        line for text in items if text for line in wrapped(text, columns, words=None)
     )
     return list(islice(lines, rows)) or [""]
 
