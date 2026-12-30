@@ -10,14 +10,16 @@ import subprocess
 import sys
 import time
 import unittest
-from unittest.mock import patch
 from contextlib import nullcontext
+from unittest.mock import patch
+
+from dotenv import dotenv_values
 
 from tests.terminal import TerminalCase, folder
+
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
-from dotenv import dotenv_values
 from app.translations import translate
 
 PROGRAM = """
@@ -31,6 +33,7 @@ from app.setup import comfy_screen
 from app.setup import folder_picker
 import psutil
 from app import main as bot
+from app.setup import startup_checks
 from app.comfy import state
 from app.paths import PROJECT
 from app.storage import data_files
@@ -91,7 +94,7 @@ bot.telegram_transport = nullcontext
 def poll(api, idle, workers, *, actor=None, language="en", languages=None):
     registration = OwnerRegistration(
         api, lambda *_: None, state.DATA / "owner.local.json",
-        next_steps=bot.next_steps, actor=actor, language=language, languages=languages,
+        next_steps=startup_checks.next_steps, actor=actor, language=language, languages=languages,
     )
     workers.callback(registration.screen.close)
     if os.environ.get("EXPECT_OWNER"):

@@ -6,6 +6,8 @@ Run by test_data_files.py in another process, because the places are fixed on im
 import json
 import os
 import runpy
+import signal
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -24,9 +26,15 @@ def listing():
 before = listing()
 from tests import guard  # noqa: E402  It stops every request that is not replaced.
 from app import main as bot  # noqa: E402
-from app.comfy import state  # noqa: E402
-from app.setup import setup_host  # noqa: E402
-from app.setup import telegram_setup  # noqa: E402
+from app.chat import progress as chat_progress  # noqa: E402
+from app.comfy import comfy_launch, state  # noqa: E402
+from app.comfy import folders as comfy_folders  # noqa: E402
+from app.comfy import models as comfy_models  # noqa: E402
+from app.comfy import process as comfy_process  # noqa: E402
+from app.setup import owner as setup_owner  # noqa: E402
+from app.setup import setup_host, telegram_setup  # noqa: E402
+from app.workflow import settings as workflow_settings  # noqa: E402
+from tests.patches import patch_comfy_requests, patch_users  # noqa: E402
 
 assert listing() == before, "Importing the program wrote something"
 
@@ -153,33 +161,33 @@ def steps():
     group.save_forced_prompts({"positive": "made up", "negative": ""})
     group.topic_sessions.save()
     shared[0].save_forced_prompts({"negative": "nsfw"})
-    bot.save_profile(state.COMFY_PROFILE, "auto")
+    comfy_launch.save_profile(state.COMFY_PROFILE, "auto")
     with patch.object(
-        bot,
+        comfy_folders,
         "request_json",
         return_value={"system": {"argv": ["main.py", "--output-directory", "/x"]}},
     ):
-        bot.use_comfy_folders()
+        comfy_folders.use_comfy_folders()
     # ComfyUI of a Windows bundle starts without comfy-cli.
     plan = types.SimpleNamespace(
         environment=None, args=(), direct_command=lambda: (ROOT, ["x"])
     )
     with (
-        patch.object(bot, "select_launch", return_value=plan),
-        patch.object(bot, "comfy_queue", side_effect=[None, False]),
-        patch.object(bot.subprocess, "Popen"),
-        patch.object(bot.subprocess, "DETACHED_PROCESS", 0, create=True),
-        patch.object(bot.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True),
+        patch.object(comfy_process, "select_launch", return_value=plan),
+        patch.object(comfy_process, "comfy_queue", side_effect=[None, False]),
+        patch.object(subprocess, "Popen"),
+        patch.object(subprocess, "DETACHED_PROCESS", 0, create=True),
+        patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True),
         patch.object(state, "COMFY_DIRECT_PROCESS", None),
     ):
-        bot.ensure_comfy()
-    bot.remember_process(os.getpid(), "settings")
+        comfy_process.ensure_comfy()
+    comfy_process.remember_process(os.getpid(), "settings")
     state.WORKFLOW.write_bytes(b"broken")
     yield message("/start")
     yield from wait_for_host()
     yield press("w")
     yield from wait_for_host()
-    assert bot.workflow_works(bot.load_workflow())
+    assert workflow_settings.workflow_works(comfy_models.load_workflow())
 
 
 groups, shared = {}, []
@@ -241,19 +249,19 @@ def note_group(made):
 
 
 with (
-    patch.object(bot, "telegram_request", telegram),
+    patch_users((bot, chat_progress), "telegram_request", telegram),
     patch.object(
         bot, "telegram_transport", lambda: __import__("contextlib").nullcontext()
     ),
     patch.object(
-        bot, "OwnerRegistration", keep(bot.OwnerRegistration, note_registration)
+        bot, "OwnerRegistration", keep(setup_owner.OwnerRegistration, note_registration)
     ),
-    patch.object(bot, "TelegramSetup", keep(bot.TelegramSetup, note_route)),
+    patch.object(bot, "TelegramSetup", keep(telegram_setup.TelegramSetup, note_route)),
     patch.object(bot, "Bot", keep(bot.Bot, note_group)),
     patch.object(bot, "comfy_queue", return_value=None),
-    patch.object(bot, "request_json", side_effect=ConnectionRefusedError),
+    patch_comfy_requests(side_effect=ConnectionRefusedError),
     patch.object(state, "COMFY_CLI", "comfy"),
-    patch.object(bot.signal, "signal", lambda _, handler: stop.append(handler)),
+    patch.object(signal, "signal", lambda _, handler: stop.append(handler)),
     patch.object(setup_host, "HOST_LOCK", ROOT.parent / "host.lock"),
     patch.object(telegram_setup, "HOST_LOCK", ROOT.parent / "host.lock"),
     patch.object(setup_host, "install_comfy", install_comfy),

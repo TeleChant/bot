@@ -9,19 +9,20 @@ from queue import SimpleQueue
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-
 from tests.fake_telegram import FakeTransport
+
 from app import main as bot
+from app import translations
 from app.comfy import state
-from app.paths import ASSETS
 from app.messaging import telegram_api
+from app.paths import ASSETS
 from app.setup import telegram_setup
 from app.setup.setup_host import (
     AssetVerificationError,
     EnvironmentsError,
+    OptionPlan,
     RepairChangedError,
     RestoreError,
-    OptionPlan,
     SetupError,
     SetupPlan,
     SpaceError,
@@ -276,7 +277,7 @@ class TelegramSetupTest(SetupCase):
         self.start(user=10, **{"from": {"id": 10, "language_code": "ja"}})
         self.assertEqual(
             self.methods("sendMessage")[-1]["text"],
-            bot.translate("ja", "group_activation_denied"),
+            translations.translate("ja", "group_activation_denied"),
         )
         bot.group_rooms_file(-101).write_text(
             '{"initialized": false, "language": "zh-Hant"}', encoding="utf-8"
@@ -284,7 +285,7 @@ class TelegramSetupTest(SetupCase):
         self.start(user=10, **{"from": {"id": 10, "language_code": "ja"}})
         self.assertEqual(
             self.methods("sendMessage")[-1]["text"],
-            bot.translate("zh-Hant", "group_activation_denied"),
+            translations.translate("zh-Hant", "group_activation_denied"),
         )
 
     def test_non_general_install_edits_one_panel_and_only_deletes_that_panel(self):
@@ -434,8 +435,9 @@ class TelegramSetupTest(SetupCase):
         self.assertFalse(shown["reply_markup"]["inline_keyboard"])
 
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from app.setup.setup_host import CHECKPOINT, install_asset
         from urllib.error import URLError
+
+        from app.setup.setup_host import CHECKPOINT, install_asset
 
         self.pending.set()
         target = self.root / "model.safetensors"

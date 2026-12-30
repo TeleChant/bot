@@ -11,10 +11,19 @@ from urllib.error import HTTPError
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
-from app.comfy import state
-from app.messaging import telegram_api
+from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
+
+from app import main as bot
+from app.chat import photos as chat_photos
+from app.chat import progress as chat_progress
+from app.comfy import idle as comfy_idle
+from app.comfy import jobs as comfy_jobs
+from app.comfy import state
+from app.comfy import tagger as comfy_tagger
+from app.messaging import telegram_api
+from app.workflow import canvas as workflow_canvas
+from app.workflow import workflow_defaults
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -37,13 +46,13 @@ class CancelTest(unittest.TestCase):
                 TAG_WORKFLOW=root / "no-tagger.json",
             )
         )
-        stack.enter_context(patch.object(bot, "start_comfy", Mock()))
+        stack.enter_context(
+            patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy", Mock())
+        )
         self.root = root
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
         self.next_id = 100
-        requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
-        )
+        requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
@@ -51,7 +60,7 @@ class CancelTest(unittest.TestCase):
         for chat in (GROUP, OTHER):
             renderer = Mock()
             renderer.submit.side_effect = self.enqueue
-            group = bot.Bot(API, chat, bot.IdleTimer(5), renderer, SimpleQueue())
+            group = bot.Bot(API, chat, comfy_idle.IdleTimer(5), renderer, SimpleQueue())
             group.initialized = True
             group.rooms = {bot.SETTINGS: {"thread": 17}}
             self.groups[chat] = group
@@ -172,11 +181,11 @@ class CancelTest(unittest.TestCase):
             progress.prompt_id = progress.process = None
 
         with (
-            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(comfy_jobs, "run_workflow", side_effect=run),
             patch.object(
-                bot, "upload", side_effect=AssertionError("unexpected upload")
+                chat_photos, "upload", side_effect=AssertionError("unexpected upload")
             ),
-            patch.object(bot, "post_comfy", side_effect=post_comfy) as post,
+            patch.object(chat_progress, "post_comfy", side_effect=post_comfy) as post,
         ):
             self.run_job()
         self.assertEqual(
@@ -214,7 +223,7 @@ class CancelTest(unittest.TestCase):
             response.headers = {}
             return response
 
-        return patch.object(bot, "urlopen", side_effect=view)
+        return patch.object(comfy_jobs, "urlopen", side_effect=view)
 
     def test_prompt_queues_and_uploads_in_its_topic_despite_late_cancel(self):
         group = self.groups[GROUP]
@@ -227,8 +236,8 @@ class CancelTest(unittest.TestCase):
         sent = []
 
         def run(workflow, progress):
-            prompt = bot.prompt_node(workflow, "positive")
-            self.assertIn("a cat", bot.get_widget(prompt, "text"))
+            prompt = workflow_canvas.prompt_node(workflow, "positive")
+            self.assertIn("a cat", workflow_defaults.get_widget(prompt, "text"))
             return {"prompt_id": "job"}
 
         def upload(api, method, fields, kind, name, data):
@@ -243,8 +252,8 @@ class CancelTest(unittest.TestCase):
 
         with (
             self.render_image(different_local_image=True),
-            patch.object(bot, "run_workflow", side_effect=run),
-            patch.object(bot, "upload", side_effect=upload),
+            patch.object(comfy_jobs, "run_workflow", side_effect=run),
+            patch.object(chat_photos, "upload", side_effect=upload),
         ):
             preview = {"filename": "cat.png", "subfolder": "", "type": "temp"}
             self.history["outputs"]["preview"] = {"images": [preview]}
@@ -294,14 +303,16 @@ class CancelTest(unittest.TestCase):
                     self.history["outputs"] = {}
                 with (
                     patch.object(
-                        bot, "run_workflow", return_value={"prompt_id": "job"}
+                        comfy_jobs, "run_workflow", return_value={"prompt_id": "job"}
                     ),
-                    patch.object(bot, "upload", side_effect=uploads) as upload,
+                    patch.object(chat_photos, "upload", side_effect=uploads) as upload,
                 ):
                     if failure == "invalid image":
                         bad_image = io.BytesIO(b"invalid")
                         bad_image.headers = {}
-                        with patch.object(bot, "urlopen", return_value=bad_image):
+                        with patch.object(
+                            comfy_jobs, "urlopen", return_value=bad_image
+                        ):
                             self.run_job(-1)
                     else:
                         self.run_job(-1)
@@ -360,7 +371,7 @@ class CancelTest(unittest.TestCase):
             patch.object(bot, "tag_workflow_configured", return_value=True),
             patch.object(self.groups[GROUP], "tagging_threshold", return_value=0.35),
             patch.object(bot, "download", return_value=b"downloaded photo"),
-            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(comfy_tagger, "run_workflow", side_effect=run),
         ):
             self.submit(
                 text="", photo=[{"file_id": "image"}], **{"from": {"id": ALICE}}

@@ -11,10 +11,19 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests, patch_users
+
 from app import main as bot
+from app.comfy import api as comfy_api
+from app.comfy import idle as comfy_idle
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
 from app.comfy import state
-from app.paths import ASSETS
+from app.comfy import tagger as comfy_tagger
 from app.messaging import telegram_api
+from app.paths import ASSETS
+from app.workflow import content_filter
+from app.workflow import prompts as workflow_prompts
 
 
 class FilterReadinessTest(unittest.TestCase):
@@ -27,12 +36,12 @@ class FilterReadinessTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.object(bot, "start_comfy"))
+        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.tagger = self.root / "tagger.json"
         self.catalog = set()
         self.admins = {(self.chat, self.admin), (self.other_chat, self.admin)}
-        self.idle = bot.IdleTimer(5)
+        self.idle = comfy_idle.IdleTimer(5)
         self.executor = Mock()
         stack.enter_context(
             patch.multiple(
@@ -45,7 +54,7 @@ class FilterReadinessTest(unittest.TestCase):
             )
         )
         self.requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(
@@ -128,7 +137,7 @@ class FilterReadinessTest(unittest.TestCase):
                 self.assertGreater(len(cards), 1)
                 pasted = "\n".join(map(self.copied, cards))
                 self.assertEqual(pasted, "\n".join(terms))
-                self.assertEqual(bot.parse_terms(pasted), terms)
+                self.assertEqual(content_filter.parse_terms(pasted), terms)
         self.group.save_generation_settings(content_filter_terms=["x" * 9000])
         self.assertEqual("".join(map(self.copied, self.shown_cards())), "x" * 9000)
 
@@ -171,7 +180,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.assertFalse(self.load().filter_output_enabled())
         self.click("image-on")
         self.executor.submit.assert_called_once()
-        failed.set_exception(bot.ComfyError("generation_failed"))
+        failed.set_exception(comfy_api.ComfyError("generation_failed"))
         self.group.tick_filter_probe()
         self.assertIn(
             self.group.tr("filter_probe_failed"),
@@ -180,7 +189,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.assertFalse(self.load().filter_output_enabled())
 
         passed = self.prepare_probe()
-        self.executor.submit.assert_called_with(bot.verify_tagger, 0.35)
+        self.executor.submit.assert_called_with(comfy_tagger.verify_tagger, 0.35)
         passed.set_result(None)
         self.group.tick_filter_probe()
         self.assertTrue(self.load().filter_output_enabled())
@@ -193,12 +202,14 @@ class FilterReadinessTest(unittest.TestCase):
         self,
     ):
         self.click("on")
-        allowed = bot.build_workflow(bot.load_workflow(), "lighthouse")
-        denied = bot.build_workflow(bot.load_workflow(), "cat")
+        allowed = workflow_prompts.build_workflow(
+            comfy_models.load_workflow(), "lighthouse"
+        )
+        denied = workflow_prompts.build_workflow(comfy_models.load_workflow(), "cat")
         self.assertEqual(
             self.group.prepare_render(allowed), self.group.render_and_reply
         )
-        with self.assertRaisesRegex(bot.ComfyError, "filter_prompt_blocked"):
+        with self.assertRaisesRegex(comfy_api.ComfyError, "filter_prompt_blocked"):
             self.group.prepare_render(denied)
 
         self.write_tagger_workflow()
@@ -216,7 +227,7 @@ class FilterReadinessTest(unittest.TestCase):
         output = next(
             str(node["id"]) for node in denied["nodes"] if node["type"] == "SaveImage"
         )
-        for tags in ("cat", bot.ComfyError("generation_failed")):
+        for tags in ("cat", comfy_api.ComfyError("generation_failed")):
             with (
                 patch.object(
                     bot,

@@ -1,21 +1,35 @@
 import io
 import json
 import tempfile
+import time
 import unittest
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
-from urllib.error import HTTPError
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
-from app.comfy import state
-from app.messaging import telegram_api
+from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-from app.messaging import topic_sessions
+
+from app import main as bot
+from app.chat import covers as chat_covers
+from app.chat import photos as chat_photos
+from app.comfy import api as comfy_api
+from app.comfy import images as comfy_images
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
+from app.comfy import state
+from app.comfy import tagger as comfy_tagger
+from app.messaging import telegram_api, topic_sessions
+from app.workflow import canvas as workflow_canvas
+from app.workflow import prompts as workflow_prompts
+from app.workflow import upscale as workflow_upscale
+from app.workflow import workflow_defaults
 from app.workflow.tune_graph import MAX_SEED
 
 
@@ -59,7 +73,7 @@ class TuningTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.object(bot, "start_comfy"))
+        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         workflow = filled_example(self.root)
         stack.enter_context(patch.object(state, "WORKFLOW", workflow))
@@ -75,7 +89,7 @@ class TuningTest(unittest.TestCase):
             patch.object(bot, "all_samplers", return_value=(["euler", "heun"], True))
         )
         self.requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(
@@ -84,11 +98,9 @@ class TuningTest(unittest.TestCase):
         )
         self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
         self.now = stack.enter_context(
-            patch.object(bot.time, "monotonic", return_value=5000)
+            patch.object(time, "monotonic", return_value=5000)
         )
-        self.clock = stack.enter_context(
-            patch.object(bot.time, "time", return_value=5000)
-        )
+        self.clock = stack.enter_context(patch.object(time, "time", return_value=5000))
         self.next_id, self.next_query = 100, 0
         self.next_thread = {self.chat: 300, self.other_chat: 300}
         self.fail_send = False
@@ -200,7 +212,9 @@ class TuningTest(unittest.TestCase):
                 for key, entry in workflow.items():
                     if entry["class_type"] == "CLIPTextEncode":
                         entry["_meta"] = {
-                            bot.TUNE_PROMPT: entry["inputs"]["text"].split(", old")[0],
+                            workflow_canvas.TUNE_PROMPT: entry["inputs"]["text"].split(
+                                ", old"
+                            )[0],
                         }
             info.add_text("prompt", json.dumps(workflow))
         Image.new("RGB", (8, 8)).save(self.root / name, pnginfo=info)
@@ -210,10 +224,10 @@ class TuningTest(unittest.TestCase):
     ):
         message = self.message(chat, thread, self.source_id, sender)
         message["photo"] = [{"file_id": "preview"}]
-        toolbar = [[bot.button("Original", f"original:{name}")]]
+        toolbar = [[telegram_api.button("Original", f"original:{name}")]]
         if native:
             toolbar.append(
-                [bot.button("Tune", "tune:" + ":".join(map(str, ref or ())))]
+                [telegram_api.button("Tune", "tune:" + ":".join(map(str, ref or ())))]
             )
         message["reply_markup"] = {"inline_keyboard": toolbar}
         return message
@@ -384,8 +398,8 @@ class TuningTest(unittest.TestCase):
             ("positive", "bot-force, current-force, new cat"),
             ("negative", "bot-negative, current-negative"),
         ):
-            prompt = bot.prompt_node(workflow, side)
-            self.assertEqual(bot.get_widget(prompt, "text"), text)
+            prompt = workflow_canvas.prompt_node(workflow, side)
+            self.assertEqual(workflow_defaults.get_widget(prompt, "text"), text)
 
     def test_filter_checks_positive_and_freezes_group_rules_before_uploading_batch(
         self,
@@ -450,7 +464,7 @@ class TuningTest(unittest.TestCase):
             (["fine", ""], None),
         ):
             with self.subTest(notice=notice):
-                progress = Mock(cover=bot.JobState(False))
+                progress = Mock(cover=chat_covers.JobState(False))
                 with (
                     patch.object(bot, "render", return_value=paths),
                     patch.object(bot, "fetch_render_image", return_value=b"image"),
@@ -524,13 +538,13 @@ class TuningTest(unittest.TestCase):
             tag_threshold=0.55,
         )
         workflow = graph()
-        with self.assertRaisesRegex(bot.ComfyError, "^filter_unavailable$"):
+        with self.assertRaisesRegex(comfy_api.ComfyError, "^filter_unavailable$"):
             group.prepare_render(workflow)
         tag_workflow = self.root / "tag-workflow.json"
         tag_workflow.touch()
         with patch.object(state, "TAG_WORKFLOW", tag_workflow):
             workflow["11"]["class_type"] = "UnknownImageNode"
-            with self.assertRaisesRegex(bot.ComfyError, "^filter_unavailable$"):
+            with self.assertRaisesRegex(comfy_api.ComfyError, "^filter_unavailable$"):
                 group.prepare_render(workflow)
             workflow["11"]["class_type"] = "ImageScale"
             job = group.prepare_render(workflow)
@@ -587,7 +601,7 @@ class TuningTest(unittest.TestCase):
             ("one empty string", success, [""], 3),
         ):
             with self.subTest(name=name):
-                progress = Mock(cover=bot.JobState(False))
+                progress = Mock(cover=chat_covers.JobState(False))
                 histories = [
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
                     {"status": success, "outputs": {"3": {"text": ["fine"]}}},
@@ -600,12 +614,12 @@ class TuningTest(unittest.TestCase):
                         bot, "matching_render_path", return_value=self.root / "test.png"
                     ),
                     patch.object(
-                        bot,
+                        comfy_tagger,
                         "run_workflow",
                         side_effect=[{"prompt_id": str(i)} for i in range(3)],
                     ) as run,
                     patch.object(
-                        bot,
+                        comfy_tagger,
                         "request_json",
                         side_effect=[
                             {str(i): history} for i, history in enumerate(histories)
@@ -638,7 +652,9 @@ class TuningTest(unittest.TestCase):
     def test_selected_hires_keeps_source_and_edits_only_active_stage(self):
         original = graph(count=4)
         self.write_png("selected.png", original)
-        hires = bot.add_hires(original, self.root / "selected.png", "upscale.pth")
+        hires = comfy_images.add_hires(
+            original, self.root / "selected.png", "upscale.pth"
+        )
         hires["105"]["inputs"]["seed"] = 42
         self.write_png("hires.png", hires)
         self.button(self.source("hires.png", ref=("12", 0, 1)), "tune:12:0:1")
@@ -650,7 +666,7 @@ class TuningTest(unittest.TestCase):
         self.enter(panel, "size", "768 × 1024")
         self.press(panel, "submit")
         workflow = self.jobs.call_args.args[2]
-        self.assertEqual(bot.graph_nodes(workflow, "KSampler"), ["105"])
+        self.assertEqual(workflow_canvas.graph_nodes(workflow, "KSampler"), ["105"])
         self.assertEqual(workflow["103"]["inputs"]["width"], 768)
         self.assertEqual(workflow["103"]["inputs"]["height"], 1024)
         selection = workflow[workflow["102"]["inputs"]["image"][0]]
@@ -666,7 +682,9 @@ class TuningTest(unittest.TestCase):
     def test_tuned_standard_result_keeps_its_builtin_hires_action_and_parameters(self):
         original = graph()
         original["6"]["inputs"]["scheduler"] = "simple"
-        original = bot.add_hires(original, self.root / "source.png", "upscale.pth")
+        original = comfy_images.add_hires(
+            original, self.root / "source.png", "upscale.pth"
+        )
         original["105"]["inputs"]["scheduler"] = "karras"
         original["108"] = node(
             "ComfySwitchNode", switch=False, on_false=["8", 0], on_true=["107", 0]
@@ -681,7 +699,7 @@ class TuningTest(unittest.TestCase):
         self.press(panel, "menu:ckpt_name")
         self.press(panel, "pick:ab123456")
         self.press(panel, "menu:sampler_name")
-        self.press(panel, f"pick:{bot.crc32(b'heun'):08x}")
+        self.press(panel, f"pick:{zlib.crc32(b'heun'):08x}")
         self.press(panel, "menu:seed")
         self.press(panel, "ask:seed")
         self.reply(self.deliveries[-1], "71")
@@ -699,8 +717,8 @@ class TuningTest(unittest.TestCase):
         self.assertFalse(tuned["108"]["inputs"]["switch"])
         self.assertEqual(tuned["11"]["inputs"]["image"], ["108", 0])
         self.write_png("tuned.png", tuned, proven=False)
-        with patch.object(bot, "upload") as upload:
-            bot.send_photo(
+        with patch.object(chat_photos, "upload") as upload:
+            chat_photos.send_photo(
                 self.api,
                 {"chat_id": self.chat, "message_thread_id": self.topic},
                 self.root / "tuned.png",
@@ -734,7 +752,7 @@ class TuningTest(unittest.TestCase):
             )
         self.assertEqual(
             [hires["103"]["inputs"][axis] for axis in ("width", "height")],
-            bot.hires_size(768, 1024),
+            workflow_upscale.hires_size(768, 1024),
         )
         self.assertEqual(hires["5"]["inputs"]["text"], "later-force, owl")
         self.assertEqual(hires["7"]["inputs"]["text"], "later-negative, mist")
@@ -744,28 +762,33 @@ class TuningTest(unittest.TestCase):
 
     def test_rendered_photo_keyboard_opens_exact_output_with_canvas_provenance(self):
         actual = graph(seed=313)
-        plan = bot.build_workflow(bot.load_workflow(), "owl")
-        bot.apply_group_prompts(
+        plan = workflow_prompts.build_workflow(comfy_models.load_workflow(), "owl")
+        workflow_prompts.apply_group_prompts(
             plan,
             "soft focus",
             {"positive": ["opaque force"], "negative": []},
             record_base=("positive", "negative"),
         )
-        self.assertNotIn(bot.TUNE_PROMPT, bot.load_workflow().get("extra", {}))
+        self.assertNotIn(
+            workflow_canvas.TUNE_PROMPT, comfy_models.load_workflow().get("extra", {})
+        )
         actual["5"]["inputs"]["text"] = "owl, opaque force"
         actual["7"]["inputs"]["text"] = "soft focus"
-        positive_id = str(bot.prompt_node(plan, "positive")["id"])
+        positive_id = str(workflow_canvas.prompt_node(plan, "positive")["id"])
         mapped_base = {
-            "5": plan["extra"][bot.TUNE_PROMPT][positive_id],
+            "5": plan["extra"][workflow_canvas.TUNE_PROMPT][positive_id],
             "7": "soft focus",
         }
         info = PngImagePlugin.PngInfo()
         info.add_text("prompt", json.dumps(actual))
-        info.add_text("workflow", json.dumps({"extra": {bot.TUNE_PROMPT: mapped_base}}))
+        info.add_text(
+            "workflow",
+            json.dumps({"extra": {workflow_canvas.TUNE_PROMPT: mapped_base}}),
+        )
         path = self.root / "canvas.png"
         Image.new("RGB", (8, 8)).save(path, pnginfo=info)
-        with (patch.object(bot, "upload") as upload,):
-            bot.send_photo(
+        with (patch.object(chat_photos, "upload") as upload,):
+            chat_photos.send_photo(
                 self.api,
                 {"chat_id": self.chat, "message_thread_id": self.topic},
                 path,

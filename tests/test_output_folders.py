@@ -11,16 +11,24 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
-
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests, patch_users
+from tests.workflows import filled_example
+
 from app import main as bot
+from app.chat import photos as chat_photos
+from app.comfy import api as comfy_api
+from app.comfy import idle as comfy_idle
+from app.comfy import images as comfy_images
+from app.comfy import process as comfy_process
 from app.comfy import state
+from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.storage import output_folders
-from app.messaging import telegram_api
-from tests.workflows import filled_example
+from app.workflow import canvas as workflow_canvas
+from app.workflow import workflow_defaults
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -1001234567890, -1001234567891
@@ -58,24 +66,26 @@ class OutputFolderTest(unittest.TestCase):
             "DATA": data,
         }.items():
             stack.enter_context(patch.object(state, name, value))
-        for name, value in {
-            "render": self.render,
-            "fetch_render_image": self.fetch_render_image,
-            "upload": self.upload,
-            "comfy_queue": lambda: False,
-            "use_comfy_folders": lambda: None,
+        for (module, name), value in {
+            (bot, "render"): self.render,
+            (bot, "fetch_render_image"): self.fetch_render_image,
+            (chat_photos, "upload"): self.upload,
         }.items():
-            stack.enter_context(patch.object(bot, name, value))
-        requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            stack.enter_context(patch.object(module, name, value))
+        stack.enter_context(
+            patch_users((bot, comfy_idle, comfy_process), "comfy_queue", lambda: False)
         )
+        stack.enter_context(
+            patch_users((bot, comfy_process), "use_comfy_folders", lambda: None)
+        )
+        requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
         self.photos, self.sent, self.files, self.next_id = [], [], [], 100
         self.title_error = None
         self.admins = set()
-        self.idle = bot.IdleTimer(5)
+        self.idle = comfy_idle.IdleTimer(5)
         self.renderer = stack.enter_context(ThreadPoolExecutor(1))
         self.groups = {}
         for chat in (GROUP, OTHER):
@@ -106,14 +116,14 @@ class OutputFolderTest(unittest.TestCase):
         """Save an image with the prompt that ComfyUI would store in it."""
         if "nodes" in workflow:
             saves = [
-                bot.get_widget(node, "filename_prefix")
+                workflow_defaults.get_widget(node, "filename_prefix")
                 for node in workflow["nodes"]
                 if node["type"] == "SaveImage"
             ]
         else:
             saves = [
                 workflow[key]["inputs"]["filename_prefix"]
-                for key in bot.graph_nodes(workflow, "SaveImage")
+                for key in workflow_canvas.graph_nodes(workflow, "SaveImage")
             ]
         (prefix,) = saves
         path = comfy_save(self.output, prefix)
@@ -403,10 +413,10 @@ class OutputFolderTest(unittest.TestCase):
         def refused(prefix="TeleChant", thread=33):
             workflow = json.loads(self.example_text())
             node = next(n for n in workflow["nodes"] if n["type"] == "SaveImage")
-            bot.set_widget(node, "filename_prefix", prefix)
-            with self.assertRaisesRegex(bot.ComfyError, "output_link"):
+            workflow_defaults.set_widget(node, "filename_prefix", prefix)
+            with self.assertRaisesRegex(comfy_api.ComfyError, "output_link"):
                 place = group.output_folder({"message_thread_id": thread})
-                bot.place_images(workflow, place)
+                comfy_images.place_images(workflow, place)
 
         group.topic_names.update({34: "貓咪", 35: "貓咪"})
         year = str(time.localtime().tm_year)
@@ -456,7 +466,7 @@ class OutputFolderTest(unittest.TestCase):
             (name.replace("貓咪", "Renamed"), name),
         ):
             with self.subTest(path=path):
-                file = bot.output_file(path)
+                file = comfy_images.output_file(path)
                 self.assertEqual(
                     file and file.relative_to(self.output).as_posix(), found
                 )
@@ -465,11 +475,11 @@ class OutputFolderTest(unittest.TestCase):
         for source in (name.replace("(33)", "(34)"), "link/old.png", "gone.png"):
             with self.subTest(source=source):
                 graph["20"] = node("LoadImage", image=f"{source} [output]")
-                with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
-                    bot.place_images(graph, "TeleChant/A (1)/B (2)")
+                with self.assertRaisesRegex(comfy_api.ComfyError, "image_missing"):
+                    comfy_images.place_images(graph, "TeleChant/A (1)/B (2)")
         graph["20"] = node("LoadImage", image="plain/old.png [output]")
         graph["21"] = node("LoadImage", image="upload.png")  # Not an output image.
-        bot.place_images(graph, "TeleChant/A (1)/B (2)")
+        comfy_images.place_images(graph, "TeleChant/A (1)/B (2)")
         self.assertEqual(graph["20"]["inputs"]["image"], "plain/old.png [output]")
         self.assertEqual(graph["21"]["inputs"]["image"], "upload.png")
 
@@ -477,11 +487,11 @@ class OutputFolderTest(unittest.TestCase):
         copy = cats.with_name("Copy (33)") / "TeleChant_00001_.png"
         self.save(copy)
         for path in (self.output / name, copy):
-            found = bot.output_file(path.relative_to(self.output).as_posix())
+            found = comfy_images.output_file(path.relative_to(self.output).as_posix())
             self.assertEqual(found, path)
         # The other folder's image is not a replacement for a deleted one.
         (self.output / name).unlink()
-        self.assertIsNone(bot.output_file(name))
+        self.assertIsNone(comfy_images.output_file(name))
 
     def example_text(self):
         return (self.example / "text-to-image-hires.json").read_text(encoding="utf-8")
@@ -514,13 +524,13 @@ class OutputFolderTest(unittest.TestCase):
             self.assertFalse(self.marker.exists())
             path = self.tree()[0]
             graph = {"20": node("LoadImage", image=f"{path} [output]")}
-            with self.assertRaisesRegex(bot.ComfyError, "image_other_location"):
-                bot.place_images(graph, str(Path(path).parent))
+            with self.assertRaisesRegex(comfy_api.ComfyError, "image_other_location"):
+                comfy_images.place_images(graph, str(Path(path).parent))
             self.save(new / "reference.png")
             graph["20"]["inputs"]["image"] = "reference.png [output]"
-            bot.place_images(graph, str(Path(path).parent))
+            comfy_images.place_images(graph, str(Path(path).parent))
             self.assertEqual(graph["20"]["inputs"]["image"], "reference.png [output]")
-            with self.assertRaisesRegex(bot.ComfyError, "image_other_location"):
+            with self.assertRaisesRegex(comfy_api.ComfyError, "image_other_location"):
                 group.image_file(first, "reference.png", strict=True)
             fresh = self.prompt()
         self.assertRegex(self.name_of(fresh), r"@TeleChant~~[a-z0-9]{3}_00001_\.png")
@@ -575,8 +585,8 @@ class OutputFolderTest(unittest.TestCase):
             "class_type": "LoadImage",
             "inputs": {"image": f"{name} [output]"},
         }
-        self.assertIsNotNone(bot.output_file(name))
-        bot.place_images(graph, "TeleChant/A (1)/B (2)")
+        self.assertIsNotNone(comfy_images.output_file(name))
+        comfy_images.place_images(graph, "TeleChant/A (1)/B (2)")
         renamed = name.replace("貓咪 (33)", "Renamed (33)")
         self.assertEqual(graph["20"]["inputs"]["image"], f"{renamed} [output]")
 

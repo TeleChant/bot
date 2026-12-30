@@ -14,6 +14,10 @@ from queue import Empty, SimpleQueue
 from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
+from app.comfy import state
+from app.comfy.tagger import tag_workflow_configured
+from app.messaging.telegram_api import button, telegram_error
+from app.messaging.topic_sessions import positive_id
 from app.setup.setup_host import (
     HOST_LOCK,
     AssetVerificationError,
@@ -31,9 +35,8 @@ from app.setup.setup_host import (
     file_lock,
     setup,
 )
-from app.messaging.telegram_api import button, telegram_error
-from app.messaging.topic_sessions import positive_id
 from app.translations import translate, user_language
+from app.workflow.settings import workflow_works
 
 # The bits of a choice in the buttons, with the keys of the texts.
 OPTIONS = ((1, "Upscaler", "upscaler"), (2, "WDTagger", "tagger"))
@@ -140,8 +143,6 @@ def host_setup(
     root, plan=None, choice=0, authorize=None, progress=None, repairs=None, files=None
 ):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
-    from app.comfy import state
-
     if not state.COMFY_CLI:
         raise SetupCliUnavailable
     names = chosen_names(choice)
@@ -517,8 +518,6 @@ class TelegramSetup:
     @staticmethod
     def repairs(start, chosen=None, model=None, authorize=None):
         """Tell setup how to look for a broken workflow, and what was chosen."""
-        from app.main import tag_workflow_configured, workflow_works
-
         return Namespace(
             works=workflow_works,
             tagger_works=tag_workflow_configured,

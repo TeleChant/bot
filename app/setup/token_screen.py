@@ -16,7 +16,6 @@ from contextlib import contextmanager, suppress
 
 from dotenv.parser import parse_stream
 
-from app.storage.data_files import file_modes_unsupported
 from app.host.host_screen import (
     GRAY,
     GREEN,
@@ -39,7 +38,8 @@ from app.host.live import (
     terminal_size,
     width,
 )
-from app.setup.setup_host import SetupError, keeps_settings, replace_env
+from app.storage.data_files import file_modes_unsupported
+from app.storage.files import SetupError, keeps_settings, replace_env
 from app.translations import DEFAULT_LANGUAGE, translate
 
 BOTFATHER = "https://t.me/BotFather"

@@ -14,11 +14,16 @@ from urllib.error import HTTPError
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests, patch_users
+
 from app import main as bot
-from app.comfy import state
-from app.paths import ASSETS
 from app.chat import covers
+from app.chat import photos as chat_photos
+from app.comfy import idle as comfy_idle
+from app.comfy import process as comfy_process
+from app.comfy import state
 from app.messaging import telegram_api
+from app.paths import ASSETS
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -47,19 +52,21 @@ class CoverTest(unittest.TestCase):
             "OUTPUT": self.root,
         }.items():
             stack.enter_context(patch.object(state, name, value))
-        for name, value in {
-            "render": self.render,
-            "fetch_render_image": lambda image, progress: (
+        for (module, name), value in {
+            (bot, "render"): self.render,
+            (bot, "fetch_render_image"): lambda image, progress: (
                 self.root / image["filename"]
             ).read_bytes(),
-            "upload": self.upload,
-            "comfy_queue": lambda: False,
-            "use_comfy_folders": lambda: None,
+            (chat_photos, "upload"): self.upload,
         }.items():
-            stack.enter_context(patch.object(bot, name, value))
-        requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            stack.enter_context(patch.object(module, name, value))
+        stack.enter_context(
+            patch_users((bot, comfy_idle, comfy_process), "comfy_queue", lambda: False)
         )
+        stack.enter_context(
+            patch_users((bot, comfy_process), "use_comfy_folders", lambda: None)
+        )
+        requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
@@ -71,10 +78,10 @@ class CoverTest(unittest.TestCase):
         clock = patch.object(covers.time, "monotonic", side_effect=lambda: self.now)
         self.clock = stack.enter_context(clock)
         self.covers = covers.CoverUpdates(
-            lambda *args, **kwargs: bot.telegram_request(*args, **kwargs),
+            lambda *args, **kwargs: telegram_api.request(*args, **kwargs),
             threaded=False,
         )
-        self.idle = bot.IdleTimer(5)
+        self.idle = comfy_idle.IdleTimer(5)
         self.renderer = stack.enter_context(ThreadPoolExecutor(1))
         self.groups = {chat: self.open_group(chat) for chat in (GROUP, OTHER)}
         self.addCleanup(self.render_gate.set)

@@ -11,9 +11,15 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
+from tests.patches import patch_users
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
+
 from app import main as bot
+from app.comfy import api as comfy_api
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
 from app.comfy import state
+from app.comfy import tagger as comfy_tagger
 from app.paths import ASSETS
 from app.setup import telegram_setup
 from app.setup.setup_host import (
@@ -22,6 +28,8 @@ from app.setup.setup_host import (
     SetupPlan,
     SpaceError,
 )
+from app.workflow import canvas as workflow_canvas
+from app.workflow import workflow_defaults
 from app.workflow.workflow_defaults import fill_models, omit_example_hires
 
 READY = OptionPlan()
@@ -379,7 +387,9 @@ class NewOptionTest(unittest.TestCase):
         omit_example_hires(plain)
         fill_models(full, checkpoint="a.safetensors", upscaler="new.pth")
         edited = deepcopy(plain)
-        bot.set_widget(bot.find_node(edited, "KSampler"), "steps", 7)
+        workflow_defaults.set_widget(
+            workflow_defaults.find_node(edited, "KSampler"), "steps", 7
+        )
         fill_models(edited, upscaler="new.pth")
         for name, after in (("unedited", full), ("edited", edited)):
             for direct in (None, False, True):
@@ -389,20 +399,23 @@ class NewOptionTest(unittest.TestCase):
                     group = bot.Bot("", -101, None, None, SimpleQueue())
                     self.assertTrue(group.initialize_generation_settings(activate=True))
                     self.assertIsNone(group.generation_settings["direct"])
-                    self.assertIsNone(bot.host_upscaler())
+                    self.assertIsNone(comfy_models.host_upscaler())
                     group.save_generation_settings(direct=direct)
                     self.workflow.write_text(json.dumps(after))
                     # The same after a restart, which reads the saved settings.
                     for group in (group, bot.Bot("", -101, None, None, SimpleQueue())):
                         self.assertTrue(group.initialize_generation_settings())
                         self.assertEqual(group.generation_settings["direct"], direct)
-                        self.assertEqual(bot.host_upscaler(), "new.pth")
+                        self.assertEqual(comfy_models.host_upscaler(), "new.pth")
                         active = group.generation_workflow(42)
-                        switch = bot.hires_node(active, bot.HIRES_SWITCH)
+                        switch = workflow_canvas.hires_node(
+                            active, workflow_canvas.HIRES_SWITCH
+                        )
                         self.assertEqual(switch is not None, name == "unedited")
                         if switch:
                             self.assertEqual(
-                                bot.get_widget(switch, "switch"), direct is True
+                                workflow_defaults.get_widget(switch, "switch"),
+                                direct is True,
                             )
 
     def test_an_active_group_gets_its_threshold_when_it_tags(self):
@@ -412,13 +425,13 @@ class NewOptionTest(unittest.TestCase):
         group = bot.Bot("", -101, None, None, SimpleQueue())
         self.assertTrue(group.initialize_generation_settings(activate=True))
         self.assertNotIn("tag_threshold", group.generation_settings)
-        self.assertFalse(bot.tag_workflow_configured())
+        self.assertFalse(comfy_tagger.tag_workflow_configured())
         self.tagger.write_text((ASSETS / "examples/image-to-text.json").read_text())
-        self.assertTrue(bot.tag_workflow_configured())
-        self.assertEqual(group.tagging_threshold(), bot.get_threshold())
+        self.assertTrue(comfy_tagger.tag_workflow_configured())
+        self.assertEqual(group.tagging_threshold(), comfy_tagger.get_threshold())
 
     def test_tagging_before_a_restart_says_what_to_do(self):
-        failed = bot.ComfyError("generation_failed")
+        failed = comfy_api.ComfyError("generation_failed")
         for answer, expected in (
             ({}, "tagger_not_loaded"),
             ({"WDTagger": {}}, "generation_failed"),
@@ -427,16 +440,18 @@ class NewOptionTest(unittest.TestCase):
         ):
             with (
                 self.subTest(answer=answer),
-                patch.object(bot, "run_workflow", side_effect=failed),
-                patch.object(bot, "request_json", side_effect=[answer]),
-                self.assertRaises(bot.ComfyError) as raised,
+                patch.object(comfy_tagger, "run_workflow", side_effect=failed),
+                patch.object(comfy_api, "request_json", side_effect=[answer]),
+                self.assertRaises(comfy_api.ComfyError) as raised,
             ):
-                bot.tag_image("a.png", 0.3, None)
+                comfy_tagger.tag_image("a.png", 0.3, None)
             self.assertEqual(str(raised.exception), expected)
         with (
-            patch.object(bot, "run_workflow", side_effect=bot.Cancelled),
-            patch.object(bot, "request_json") as ask,
-            self.assertRaises(bot.Cancelled),
+            patch.object(
+                comfy_tagger, "run_workflow", side_effect=comfy_jobs.Cancelled
+            ),
+            patch_users((comfy_api, comfy_tagger), "request_json") as ask,
+            self.assertRaises(comfy_jobs.Cancelled),
         ):
-            bot.tag_image("a.png", 0.3, None)
+            comfy_tagger.tag_image("a.png", 0.3, None)
         ask.assert_not_called()

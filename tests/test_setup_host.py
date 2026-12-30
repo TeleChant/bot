@@ -16,9 +16,12 @@ from urllib.error import URLError
 from dotenv import dotenv_values
 
 import tests  # noqa: F401  Install the test guard.
-from app import main as bot
+from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import setup_host
+from app.workflow import canvas as workflow_canvas
+from app.workflow import upscale as workflow_upscale
+from app.workflow import workflow_defaults
 
 ASSETS = (setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS)
 
@@ -158,11 +161,11 @@ class HostSetupTest(unittest.TestCase):
         download.assert_not_called()
         install.assert_not_called()
         # Only the example's placeholder changes, in both places that name a model.
-        expected = bot.load_workflow(custom)
-        loader = bot.find_node(expected, "CheckpointLoaderSimple")
+        expected = comfy_models.load_workflow(custom)
+        loader = workflow_defaults.find_node(expected, "CheckpointLoaderSimple")
         loader["widgets_values"] = [chosen]
         loader["widgets_values_named"]["ckpt_name"] = chosen
-        self.assertEqual(bot.load_workflow(self.workflow), expected)
+        self.assertEqual(comfy_models.load_workflow(self.workflow), expected)
         self.assertEqual(
             [
                 file.read_bytes()
@@ -202,15 +205,20 @@ class HostSetupTest(unittest.TestCase):
         self.assertIn("--cpu", inspect.call_args.args[1])
         config = dotenv_values(self.config)
         self.assertIn("--cpu", config["COMFY_LAUNCH_ARGS"])
-        workflow = bot.load_workflow(self.workflow)
-        self.assertIsNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
+        workflow = comfy_models.load_workflow(self.workflow)
+        self.assertIsNone(
+            workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SWITCH)
+        )
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name"
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(workflow, "CheckpointLoaderSimple"),
+                "ckpt_name",
             ),
             setup_host.CHECKPOINT.name,
         )
-        image_link = bot.find_node(workflow, "ImageScale")["inputs"][0]["link"]
+        image_link = workflow_defaults.find_node(workflow, "ImageScale")["inputs"][0][
+            "link"
+        ]
         self.assertEqual(
             next(link for link in workflow["links"] if link[0] == image_link)[1], 8
         )
@@ -279,9 +287,11 @@ class HostSetupTest(unittest.TestCase):
         )
         self.assertEqual(set(dotenv_values(self.config)), {"COMFYUI_DIR"})
         self.assertTrue((self.project / setup_host.TAGGER_WORKFLOW).is_file())
-        workflow = bot.load_workflow(self.workflow)
+        workflow = comfy_models.load_workflow(self.workflow)
         self.assertEqual(
-            bot.get_widget(bot.hires_node(workflow, 101), "model_name"),
+            workflow_defaults.get_widget(
+                workflow_canvas.hires_node(workflow, 101), "model_name"
+            ),
             setup_host.UPSCALER.name,
         )
 
@@ -414,17 +424,23 @@ class HostSetupTest(unittest.TestCase):
             patch.object(setup_host, "install_tagger", side_effect=install) as tagger,
         ):
             self.assertEqual(set(self.apply().failures), broken)
-            workflow = bot.load_workflow(self.workflow)
-            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-            self.assertEqual(bot.get_widget(loader, "ckpt_name"), chosen)
-            self.assertIsNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
+            workflow = comfy_models.load_workflow(self.workflow)
+            loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+            self.assertEqual(workflow_defaults.get_widget(loader, "ckpt_name"), chosen)
+            self.assertIsNone(
+                workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SWITCH)
+            )
             self.assertFalse((self.project / setup_host.TAGGER_WORKFLOW).exists())
             broken.remove("Upscaler")
             self.assertEqual(set(self.apply().failures), {"WDTagger"})
             # The retry gives the same workflow as an installation without a failure.
-            workflow = bot.load_workflow(self.workflow)
-            self.assertEqual(bot.upscale_names(workflow), (setup_host.UPSCALER.name,))
-            self.assertIsNotNone(bot.hires_node(workflow, bot.HIRES_SWITCH))
+            workflow = comfy_models.load_workflow(self.workflow)
+            self.assertEqual(
+                workflow_upscale.upscale_names(workflow), (setup_host.UPSCALER.name,)
+            )
+            self.assertIsNotNone(
+                workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SWITCH)
+            )
             broken.clear()
             self.assertEqual(self.apply().failures, {})
         self.assertEqual((assets.call_count, tagger.call_count), (2, 3))
@@ -575,24 +591,24 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"half")
             self.assertTrue(self.workflow.is_file())
             # A workflow can name a broken checkpoint too.
-            workflow = bot.load_workflow(self.workflow)
-            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-            bot.set_widget(loader, "ckpt_name", "short.safetensors")
+            workflow = comfy_models.load_workflow(self.workflow)
+            loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+            workflow_defaults.set_widget(loader, "ckpt_name", "short.safetensors")
             self.workflow.write_text(json.dumps(workflow))
             short = self.root / "short.safetensors"
             short.write_bytes((self.root / "shared.safetensors").read_bytes()[:-9])
             loaders = self.catalog["loaders"]["checkpoints"]
             loaders[short.name] = str(short)
             self.apply()
-            workflow = bot.load_workflow(self.workflow)
-            loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-            self.assertEqual(bot.get_widget(loader, "ckpt_name"), chosen)
+            workflow = comfy_models.load_workflow(self.workflow)
+            loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+            self.assertEqual(workflow_defaults.get_widget(loader, "ckpt_name"), chosen)
             # Any complete build is fine, whatever its hash is.
             self.add_upscaler("d-own.pth")
             self.workflow.unlink()
             self.assertEqual(self.apply().failures, {})
-        workflow = bot.load_workflow(self.workflow)
-        self.assertEqual(bot.upscale_names(workflow), ("d-own.pth",))
+        workflow = comfy_models.load_workflow(self.workflow)
+        self.assertEqual(workflow_upscale.upscale_names(workflow), ("d-own.pth",))
 
     def test_a_tagger_that_cannot_be_installed_does_not_stop_the_base(self):
         self.existing_workspace()

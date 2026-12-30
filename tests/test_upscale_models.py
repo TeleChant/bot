@@ -9,10 +9,19 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests
+
 from app import main as bot
+from app.comfy import api as comfy_api
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
+from app.comfy import process as comfy_process
 from app.comfy import state
-from app.paths import ASSETS
 from app.messaging import telegram_api
+from app.paths import ASSETS
+from app.workflow import canvas as workflow_canvas
+from app.workflow import upscale as workflow_upscale
+from app.workflow import workflow_defaults
 
 
 class UpscaleModelsTest(unittest.TestCase):
@@ -21,7 +30,7 @@ class UpscaleModelsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.workflow = self.root / "workflow.json"
-        self.template = bot.load_workflow(
+        self.template = comfy_models.load_workflow(
             ASSETS / "examples" / "text-to-image-hires.json"
         )
         self.template["nodes"] += [
@@ -37,7 +46,9 @@ class UpscaleModelsTest(unittest.TestCase):
             [item[0], 201, *item[2:]] if item[1] == 101 and item[3] == 107 else item
             for item in self.template["links"]
         ]
-        bot.set_widget(bot.hires_node(self.template, 101), "model_name", "native-a.pth")
+        workflow_defaults.set_widget(
+            workflow_canvas.hires_node(self.template, 101), "model_name", "native-a.pth"
+        )
         self.workflow.write_text(json.dumps(self.template))
         stack.enter_context(
             patch.multiple(
@@ -56,7 +67,7 @@ class UpscaleModelsTest(unittest.TestCase):
             "other.pth",
         ]
         self.requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(
@@ -142,16 +153,20 @@ class UpscaleModelsTest(unittest.TestCase):
         return data, keyboard
 
     def names(self, chat, thread):
-        return set(bot.upscale_names(self.groups[chat].generation_workflow(thread)))
+        return set(
+            workflow_upscale.upscale_names(
+                self.groups[chat].generation_workflow(thread)
+            )
+        )
 
     def set_models(self):
-        self.pick(-101, 17, "um:" + bot.upscaler_id("models/group.pth"))
-        self.pick(-101, 40, "um:" + bot.upscaler_id("topic.pth"))
-        self.pick(-102, 40, "um:" + bot.upscaler_id("other.pth"))
+        self.pick(-101, 17, "um:" + comfy_models.upscaler_id("models/group.pth"))
+        self.pick(-101, 40, "um:" + comfy_models.upscaler_id("topic.pth"))
+        self.pick(-102, 40, "um:" + comfy_models.upscaler_id("other.pth"))
 
     def test_admin_lists_group_topic_inheritance_restart_and_cross_scope(self):
-        self.pick(-101, 17, "um:" + bot.upscaler_id("other.pth"), owner=10)
-        self.pick(-101, 17, "um:" + bot.upscaler_id("other.pth"), sender=15)
+        self.pick(-101, 17, "um:" + comfy_models.upscaler_id("other.pth"), owner=10)
+        self.pick(-101, 17, "um:" + comfy_models.upscaler_id("other.pth"), sender=15)
         self.assertNotIn("upscale_model", self.groups[-101].generation_settings)
         self.set_models()
         self.assertTrue(self.groups[-101].initialize_generation_settings())
@@ -200,9 +215,11 @@ class UpscaleModelsTest(unittest.TestCase):
         self.set_models()
         first = self.groups[-101]
         sampling = {"cfg": 8.25, "sampler_name": "heun", "scheduler": "karras"}
-        template = bot.load_workflow()
-        bot.set_widget(
-            bot.find_node(template, "KSampler"), "scheduler", sampling["scheduler"]
+        template = comfy_models.load_workflow()
+        workflow_defaults.set_widget(
+            workflow_defaults.find_node(template, "KSampler"),
+            "scheduler",
+            sampling["scheduler"],
         )
         state.WORKFLOW.write_text(json.dumps(template))
         first.save_generation_settings(
@@ -210,10 +227,11 @@ class UpscaleModelsTest(unittest.TestCase):
         )
         self.update(-101, 40, text="test image")
         direct = self.jobs.call_args.args[2]
-        self.assertEqual(bot.upscale_names(direct), ("topic.pth",))
-        hires_stage = bot.hires_node(direct, bot.HIRES_SAMPLER)
+        self.assertEqual(workflow_upscale.upscale_names(direct), ("topic.pth",))
+        hires_stage = workflow_canvas.hires_node(direct, workflow_canvas.HIRES_SAMPLER)
         self.assertEqual(
-            {key: bot.get_widget(hires_stage, key) for key in sampling}, sampling
+            {key: workflow_defaults.get_widget(hires_stage, key) for key in sampling},
+            sampling,
         )
         schema = {
             "UpscaleModelLoader": {
@@ -230,15 +248,15 @@ class UpscaleModelsTest(unittest.TestCase):
         first.handle_image("hires", message, path)
         selected = self.jobs.call_args.args[2]
         self.assertTrue(selected["108"]["inputs"]["switch"])
-        self.assertEqual(bot.upscale_names(selected), ("topic.pth",))
+        self.assertEqual(workflow_upscale.upscale_names(selected), ("topic.pth",))
         self.pick(-101, 40, "inherit:upscale_model")
-        self.assertEqual(bot.upscale_names(direct), ("topic.pth",))
-        self.assertEqual(bot.upscale_names(selected), ("topic.pth",))
+        self.assertEqual(workflow_upscale.upscale_names(direct), ("topic.pth",))
+        self.assertEqual(workflow_upscale.upscale_names(selected), ("topic.pth",))
         self.assertEqual(self.names(-101, 40), {"models/group.pth"})
         plain = {
             key: node
             for key, node in graph.items()
-            if int(key) not in bot.HIRES_NODES and key != "201"
+            if int(key) not in workflow_defaults.HIRES_NODES and key != "201"
         }
         plain["11"]["inputs"]["image"] = ["9", 0]
         plain["6"]["inputs"].update(sampling)
@@ -259,12 +277,12 @@ class UpscaleModelsTest(unittest.TestCase):
         self.available.remove("topic.pth")
         self.available.remove("native-a.pth")  # The host's own model is gone too.
         with (
-            patch.object(bot, "ensure_comfy"),
-            patch.object(bot, "comfy_queue", return_value=False),
-            patch.object(bot, "comfy") as cli,
-            self.assertRaisesRegex(bot.ComfyError, "host_upscaler_missing"),
+            patch.object(comfy_process, "ensure_comfy"),
+            patch.object(comfy_process, "comfy_queue", return_value=False),
+            patch.object(comfy_jobs, "comfy") as cli,
+            self.assertRaisesRegex(comfy_api.ComfyError, "host_upscaler_missing"),
         ):
-            bot.run_workflow(workflow, Mock(tr=lambda key, **values: key))
+            comfy_jobs.run_workflow(workflow, Mock(tr=lambda key, **values: key))
         cli.assert_not_called()
         self.available.append("native-a.pth")
         history = {
@@ -281,5 +299,5 @@ class UpscaleModelsTest(unittest.TestCase):
                 ],
             },
         }
-        with self.assertRaisesRegex(bot.ComfyError, "upscale_model_load_failed"):
-            bot.history_result("job", history)
+        with self.assertRaisesRegex(comfy_api.ComfyError, "upscale_model_load_failed"):
+            comfy_jobs.history_result("job", history)

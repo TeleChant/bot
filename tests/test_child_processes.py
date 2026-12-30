@@ -9,10 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard  # noqa: F401  It is installed on import.
-from app import main as bot
-from app.comfy import state
+
+from app.comfy import comfy_launch, state
+from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.comfy import comfy_launch
 from app.setup import setup_host
 
 ROOT = PROJECT
@@ -45,8 +45,10 @@ class ChildProcessTest(unittest.TestCase):
             "probe": lambda: comfy_launch.probe_backend(
                 Path(sys.executable), root, (), os.environ
             ),
-            "comfy": lambda: bot.comfy("stop"),
-            "comfy in an environment": lambda: bot.comfy("stop", environment=root),
+            "comfy": lambda: comfy_process.comfy("stop"),
+            "comfy in an environment": lambda: comfy_process.comfy(
+                "stop", environment=root
+            ),
             "git": lambda: setup_host.git_value(root, "status"),
             "packages": lambda: setup_host.has_tagger_packages(
                 sys.executable, root, os.environ

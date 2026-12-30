@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard
-from app import main as bot
-from app.comfy import state
+
+from app.comfy import api as comfy_api
+from app.comfy import comfy_launch, state
+from app.comfy import process as comfy_process
 from app.paths import PROJECT
 
 
@@ -23,10 +25,10 @@ class GuardTest(unittest.TestCase):
 
     def test_nothing_reaches_comfyui_or_the_internet(self):
         for action in (
-            lambda: bot.request_json("http://127.0.0.1:8188/queue"),
-            lambda: bot.request_json("http://localhost:8188/system_stats"),
-            bot.comfy_queue,
-            bot.tagger_loaded,
+            lambda: comfy_api.request_json("http://127.0.0.1:8188/queue"),
+            lambda: comfy_api.request_json("http://localhost:8188/system_stats"),
+            comfy_process.comfy_queue,
+            comfy_api.tagger_loaded,
             lambda: urllib.request.urlopen("https://api.telegram.org/"),
             lambda: socket.create_connection(("192.0.2.1", 80)),
             lambda: socket.socket().connect_ex(("127.0.0.1", 8188)),
@@ -71,7 +73,7 @@ class GuardTest(unittest.TestCase):
                 lambda: other.replace(data / "rooms.json"),
                 lambda: (data / "link").symlink_to(other),
                 lambda: tempfile.NamedTemporaryFile(dir=data),
-                lambda: bot.save_profile(state.COMFY_PROFILE, "auto"),
+                lambda: comfy_launch.save_profile(state.COMFY_PROFILE, "auto"),
             ):
                 self.blocked(action)
         self.assertEqual(data.exists(), there)
@@ -80,7 +82,7 @@ class GuardTest(unittest.TestCase):
         class Careless(unittest.TestCase):
             def runTest(self):
                 try:
-                    bot.comfy_queue()
+                    comfy_process.comfy_queue()
                 except BaseException:
                     pass
 
