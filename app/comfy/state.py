@@ -17,7 +17,7 @@ from app.comfy.comfy_launch import (
     known_folders,
     parse_launch_args,
 )
-from app.paths import PROJECT
+from app.paths import HOME
 from app.storage.data_files import DATA
 from app.workflow.workflow_defaults import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 
@@ -31,7 +31,7 @@ def load_bot_env(path):
     load_dotenv(path)
 
 
-DIRECTORY = PROJECT
+DIRECTORY = HOME
 # Cache the temporary directory before .env can change it.
 tempfile.gettempdir()
 load_bot_env(DIRECTORY / ".env")

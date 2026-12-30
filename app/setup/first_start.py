@@ -4,6 +4,7 @@ import errno
 import os
 from contextlib import contextmanager
 
+from app.paths import action_hint, command
 from app.storage.data_files import DataFolderError
 from app.host.host_screen import VIOLET, YELLOW, color, current_actor, fits
 from app.host.live import beside, say, width
@@ -194,6 +195,15 @@ def save_language(languages, owner, language):
     return False
 
 
+def saved_host_language(owner_path):
+    languages = OwnerLanguage(owner_path)
+    try:
+        owner = read_owner(owner_path)
+    except OWNER_RECORD_ERRORS:
+        owner = None
+    return languages.read(owner) or languages.host_language() or system_language()
+
+
 def first_start(
     root, owner_path, token, check, *, interactive, select_comfy, token_saved=None
 ):
@@ -263,7 +273,7 @@ def setup_language(owner_path, root, select_comfy):
         owner = read_owner(owner_path)
     except OWNER_RECORD_ERRORS:
         raise SystemExit(
-            "Restore the Bot owner record before running --setup."
+            f"Restore the Bot owner record before running {action_hint('setup')}."
         ) from None
     languages = OwnerLanguage(owner_path)
     saved = languages.read(owner) if owner is not None else languages.host_language()
@@ -281,4 +291,11 @@ def setup_language(owner_path, root, select_comfy):
                 break
             saved = language
     key = "host_setup_done"
-    say(readable(translate(language, key), translate(DEFAULT_LANGUAGE, key)) + "\n")
+    values = {"command": command()}
+    say(
+        readable(
+            translate(language, key, **values),
+            translate(DEFAULT_LANGUAGE, key, **values),
+        )
+        + "\n"
+    )

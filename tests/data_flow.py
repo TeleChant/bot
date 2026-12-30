@@ -13,8 +13,9 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(sys.argv[1])
-sys.path.insert(0, str(ROOT))
+PROGRAM = Path(sys.argv[1])
+ROOT = Path(sys.argv[2]) if len(sys.argv) > 2 else PROGRAM
+sys.path.insert(0, str(PROGRAM))
 for name in [name for name in os.environ if name.startswith(("COMFY", "TELE"))]:
     del os.environ[name]
 
@@ -25,6 +26,10 @@ def listing():
 
 before = listing()
 from tests import guard  # noqa: E402  It stops every request that is not replaced.
+
+if ROOT != PROGRAM:
+    os.environ["TELECHANT_HOME"] = str(ROOT)
+
 from app import main as bot  # noqa: E402
 from app.chat import commands, private_prompts  # noqa: E402
 from app.chat.bot import Bot  # noqa: E402
@@ -42,6 +47,10 @@ from app.workflow import settings as workflow_settings  # noqa: E402
 from tests.patches import patch_comfy_requests, patch_users  # noqa: E402
 
 assert listing() == before, "Importing the program wrote something"
+assert state.DIRECTORY == ROOT
+assert state.DATA == ROOT / "data"
+assert state.COMFY_DIR == ROOT / "ComfyUI"
+assert state.OUTPUT == state.COMFY_DIR / "output"
 
 OWNER, GROUP = 7, -100123
 WORKSPACE = ROOT / "ComfyUI"
@@ -299,7 +308,7 @@ with (
     ),
     patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "made-up"}),
 ):
-    sys.argv = [str(ROOT / "bot.py")]
+    sys.argv = [str(PROGRAM / "bot.py")]
     runpy.run_path(sys.argv[0], run_name="__main__")
 
 assert not guard.found, guard.found

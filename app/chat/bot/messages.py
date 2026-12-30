@@ -11,6 +11,7 @@ from app.comfy.models import checkpoints, selected_upscaler
 from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target
 from app.messaging.telegram_api import request as telegram_request
+from app.paths import command
 from app.translations import LANGUAGES
 from app.workflow.prompts import build_workflow
 from app.workflow.settings import NUMBERS, get_scale, set_size, workflow_size
@@ -120,7 +121,12 @@ class Messages:
                     telegram_request(
                         self.api,
                         "sendMessage",
-                        {**reply, "text": self.tr("tagger_disabled")},
+                        {
+                            **reply,
+                            "text": self.tr(
+                                "tagger_disabled", command=command("install")
+                            ),
+                        },
                     )
                 elif room not in (None, TAGGER):
                     telegram_request(

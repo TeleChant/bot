@@ -16,6 +16,7 @@ from app.comfy.tagger import (
     tag_workflow_configured,
 )
 from app.messaging.topic_sessions import positive_id
+from app.paths import command
 from app.setup.assets import missing_file
 from app.setup.engine import install_marker
 from app.translations import DEFAULT_LANGUAGE, translate
@@ -172,7 +173,7 @@ def startup_issues(stage=None):
             if not upscalers:
                 if stage is None:  # Before that, /start offers it.
                     optional.append(
-                        "No hires upscaler selected. Choose one in the group settings or install one with bot.py --install --upscale."
+                        f"No hires upscaler selected. Choose one in the group settings or install one with {command('install')} --upscale."
                     )
             elif known_upscalers is None:
                 optional.append(
@@ -183,7 +184,7 @@ def startup_issues(stage=None):
                     repr(name) for name in sorted(upscalers - known_upscalers)
                 )
                 optional.append(
-                    f"Hires models unavailable: {names}. Select an installed upscaler or run bot.py --install --upscale."
+                    f"Hires models unavailable: {names}. Select an installed upscaler or run {command('install')} --upscale."
                 )
         except (AttributeError, KeyError, IndexError, TypeError, ValueError):
             optional.append(
@@ -251,7 +252,7 @@ def startup_issues(stage=None):
         pass  # Nobody chose it yet.
     elif not tag_workflow_configured():
         optional.append(
-            "WDTagger workflow is missing or invalid. Run bot.py --install --tagger or correct tagger.local.json."
+            f"WDTagger workflow is missing or invalid. Run {command('install')} --tagger or correct tagger.local.json."
         )
     elif catalog is None:
         optional.append(
@@ -264,7 +265,7 @@ def startup_issues(stage=None):
             if missing:
                 names = ", ".join(repr(name) for name in sorted(missing))
                 optional.append(
-                    f"WDTagger nodes are missing: {names}. Run bot.py --install --tagger and check custom-node settings."
+                    f"WDTagger nodes are missing: {names}. Run {command('install')} --tagger and check custom-node settings."
                 )
         except (
             OSError,

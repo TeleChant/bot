@@ -4,17 +4,33 @@ import errno
 import io
 import json
 import os
+import stat
+from os import fstat
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryFile
 
 from dotenv.parser import parse_stream
 from dotenv.variables import parse_variables
 
-from app.storage.data_files import UNSUPPORTED, file_modes_unsupported
+UNSUPPORTED = (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
 
 
 class SetupError(RuntimeError):
     pass
+
+
+def file_modes_unsupported(folder):
+    if os.name == "nt":
+        return False
+    try:
+        with TemporaryFile(dir=folder) as probe:
+            try:
+                os.fchmod(probe.fileno(), 0o600)
+            except OSError:
+                pass  # Only the resulting mode establishes what the filesystem enforces.
+            return bool(stat.S_IMODE(fstat(probe.fileno()).st_mode) & ~0o600)
+    except OSError:
+        return False
 
 
 def write_file(path, write):

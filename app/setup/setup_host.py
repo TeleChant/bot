@@ -1,6 +1,5 @@
 """Prepare TeleChant on the host. This entry point never contacts Telegram."""
 
-import argparse
 import json
 import platform
 import subprocess
@@ -10,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from tempfile import gettempdir
 
+from app.cli import BotArguments
 from app.comfy.comfy_launch import (
     comfy_folders,
     configured_port,
@@ -17,7 +17,7 @@ from app.comfy.comfy_launch import (
     parse_launch_args,
     workspace_path,
 )
-from app.paths import ASSETS, PROJECT
+from app.paths import ASSETS, HOME, command, require_home
 from app.setup.assets import (
     AssetVerificationError,
     CHECKPOINT,
@@ -73,7 +73,12 @@ from app.setup.tagger_node import (
     plan_tagger,
     verify_tagger_installation,
 )
-from app.storage.data_files import DataFolderError, data_folder, prepare_data
+from app.storage.data_files import (
+    DataFolderError,
+    check_data_format,
+    data_folder,
+    prepare_data,
+)
 from app.storage.files import SetupError
 from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
@@ -165,7 +170,7 @@ def failure_text(error):
     return str(error) if isinstance(error, SetupError) else type(error).__name__
 
 
-def setup(args, root=PROJECT, *, asset_root=ASSETS, preview=False, progress=None):
+def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else None
@@ -716,8 +721,8 @@ def setup(args, root=PROJECT, *, asset_root=ASSETS, preview=False, progress=None
     return SetupPlan((), updates, failures)
 
 
-def main():
-    parser = argparse.ArgumentParser(prog="bot.py --install", description=__doc__)
+def main(argv=None):
+    parser = BotArguments(prog=command("install"), description=__doc__)
     parser.add_argument(
         "--workspace", help="An existing ComfyUI workspace or a new installation path"
     )
@@ -740,12 +745,15 @@ def main():
         action="store_true",
         help="Confirm the advertised host installation (automation)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
+    require_home()
+    data = data_folder(HOME)
+    check_data_format(data)
     try:
         with file_lock(HOST_LOCK, timeout=0):
-            prepare_data(data_folder(PROJECT))
-            failures = setup(args).failures
+            prepare_data(data)
+            failures = setup(args, HOME).failures
     except DataFolderError as error:
         raise SystemExit(f"Setup failed: {error}") from None
     except (
