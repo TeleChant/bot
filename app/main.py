@@ -40,6 +40,7 @@ from app.comfy.process import (
 from app.host.host_screen import NEEDED
 from app.host.live import Live, can_draw, say
 from app.host.run_log import run_log
+from app.host.status_file import FILE as STATUS_FILE, publish_status
 from app.host.status_screen import StatusScreen
 from app.messaging import telegram_api
 from app.messaging.telegram_api import (
@@ -78,6 +79,15 @@ def bot_name(token):
 
 
 BOT_BUSY = "The Bot is already running or --setup is in progress."
+DOWNLOAD_NAMES = {
+    CHECKPOINT.name: "SDXL 1.0",
+    UPSCALER.name: "Real-ESRGAN x4plus",
+    **{asset.name: "WD Tagger" for asset in TAGGER_ASSETS},
+}
+
+
+def comfy_running():
+    return state.COMFY_RUNNING or (False if comfy_configured() else None)
 
 
 def main():
@@ -95,8 +105,16 @@ def main():
             if locked is None:
                 say("File locking is unsupported in data/. Starting the Bot anyway.\n")
             prepare_data(state.DATA)
-            with run_log(state.DATA / "bot.log"):
-                run_bot()
+            screen = StatusScreen(
+                data=state.DATA,
+                counts=lambda _: (comfy_running(), 0),
+                download_names=DOWNLOAD_NAMES,
+            )
+            with (
+                run_log(state.DATA / "bot.log"),
+                publish_status(state.DATA / STATUS_FILE, screen),
+            ):
+                run_bot(screen)
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
 
@@ -182,7 +200,7 @@ def close_terminal_comfy(*, force=False):
         warning.join(0.1)
 
 
-def run_bot():
+def run_bot(screen=None):
     interrupted = False
     polling = True
     forcing = False
@@ -226,7 +244,7 @@ def run_bot():
             previous = signal.signal(number, terminal_signal)
             handlers.callback(signal.signal, number, previous)
         try:
-            run_bot_session(finish_polling)
+            run_bot_session(finish_polling, screen)
         finally:
             if interrupted:
                 close_terminal_comfy()
@@ -234,7 +252,7 @@ def run_bot():
             raise KeyboardInterrupt
 
 
-def run_bot_session(finish_polling):
+def run_bot_session(finish_polling, screen=None):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     access = None
@@ -259,6 +277,8 @@ def run_bot_session(finish_polling):
         token_saved=token_saved,
     )
     host_language = language or DEFAULT_LANGUAGE
+    if screen is not None:
+        screen.identity = lambda: (None, host_language)
     check_token_permissions(state.DIRECTORY, host_language, interactive)
     if interactive:
         say(translate(host_language, "host_setup_hint") + "\n")
@@ -295,6 +315,7 @@ def run_bot_session(finish_polling):
                     language=language,
                     languages=languages,
                     access=access,
+                    screen=screen,
                 )
             except KeyboardInterrupt:
                 status.stopping()
@@ -323,7 +344,15 @@ def group_access(api):
 
 
 def poll_bot(
-    api, idle, workers, *, actor=None, language=None, languages=None, access=None
+    api,
+    idle,
+    workers,
+    *,
+    actor=None,
+    language=None,
+    languages=None,
+    access=None,
+    screen=None,
 ):
     registration = None
     access = access if access is not None else group_access(api)
@@ -407,20 +436,18 @@ def poll_bot(
         if (setup_job := host_setup.job) is not None:
             jobs += (setup_job[2],)
         # Before the setup is complete, nothing looks whether ComfyUI runs.
-        running = state.COMFY_RUNNING or (False if comfy_configured() else None)
-        return running, sum(
+        return comfy_running(), sum(
             not job.done() and (state_name == "stop" or not job.running())
             for job in jobs
         )
 
+    screen = screen or StatusScreen(data=state.DATA, download_names=DOWNLOAD_NAMES)
+
     def running_screen(username, host_language):
-        names = {
-            CHECKPOINT.name: "SDXL 1.0",
-            UPSCALER.name: "Real-ESRGAN x4plus",
-            **{asset.name: "WD Tagger" for asset in TAGGER_ASSETS},
-        }
-        frame = StatusScreen(username, host_language, state.DATA, screen_counts, names)
-        return frame, frame.running + "\n"
+        return (
+            screen,
+            translate(host_language, "host_status_running", name=f"@{username}") + "\n",
+        )
 
     registration = OwnerRegistration(
         api,
@@ -450,6 +477,13 @@ def poll_bot(
         restart_blocker=restart_blocker,
         files=state.DATA,
         initial_language=registration.languages.for_group,
+    )
+    screen.counts = screen_counts
+    screen.identity = lambda: (
+        registration.username,
+        registration.languages.preferred
+        or registration.host_language
+        or (registration.registration_reply or (DEFAULT_LANGUAGE,))[0],
     )
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(
@@ -673,6 +707,7 @@ def cli(argv=None):
     parser.add_argument(
         "--setup", action="store_true", help="choose the host language and ComfyUI"
     )
+    parser.epilog = "Use --watch on its own to view a running Bot."
     if not parser.parse_args(argv).setup:
         try:
             main()

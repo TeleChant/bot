@@ -9,7 +9,7 @@ import traceback
 from contextlib import contextmanager, suppress
 from logging.handlers import RotatingFileHandler
 
-from app.host.live import Live, can_draw
+from app.host.live import CONTROL, Live, can_draw
 from app.storage.data_files import DATA
 
 INSTALL_LOG = "install.log"
@@ -24,7 +24,6 @@ def without_home(text):
 
 class PrivateFile(RotatingFileHandler):
     drawing = False
-    warning = None  # When the latest one came, and its text.
 
     def _open(self):
         if os.name != "nt":
@@ -47,15 +46,35 @@ class PrivateFile(RotatingFileHandler):
     def terminal_record(self, record):
         # A record can say that it must, or need not, appear on the drawing.
         notice = getattr(record, "notice", record.levelno >= logging.WARNING)
-        if notice:
-            text = " ".join(record.getMessage().split())
-            self.warning = time.monotonic(), without_home(text)
         return not self.drawing or notice or record.levelno >= logging.WARNING
+
+
+class Warnings(logging.Handler):
+    latest = None
+
+    def emit(self, record):
+        if getattr(record, "notice", record.levelno >= logging.WARNING):
+            expires = time.monotonic() + WARNING_SECONDS
+            text = without_home(" ".join(CONTROL.sub("", record.getMessage()).split()))
+            text = "".join(char for char in text if char.isprintable())
+            self.latest = (expires, text) if text else None
 
 
 @contextmanager
 def run_log(path):
     root = logging.getLogger()
+    warnings = Warnings()
+    root.addHandler(warnings)
+    try:
+        with terminal_log(path, root):
+            yield
+    finally:
+        root.removeHandler(warnings)
+        warnings.close()
+
+
+@contextmanager
+def terminal_log(path, root):
     console = [
         handler
         for handler in root.handlers
@@ -100,10 +119,10 @@ def run_log(path):
 def recent_warning():
     """Return the end of the time to show the latest warning, and its text."""
     for handler in logging.getLogger().handlers:
-        if isinstance(handler, PrivateFile) and handler.warning is not None:
-            came, text = handler.warning
-            if time.monotonic() < came + WARNING_SECONDS:
-                return came + WARNING_SECONDS, text
+        if isinstance(handler, Warnings):
+            warning = handler.latest
+            if warning is not None and time.monotonic() < warning[0]:
+                return warning
     return None
 
 

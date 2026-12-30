@@ -69,6 +69,8 @@ uv run --locked --no-dev bot.py
 
 要更改語言或 ComfyUI，先按 Ctrl+C 停止，再加上 `--setup` 執行。
 
+Bot 在背景執行時，可以另開終端機，在同一個資料夾執行 `uv run --locked --no-dev bot.py --watch` 查看目前狀態。按 q、Ctrl+C 或關閉該終端機即可結束檢視，Bot 會繼續執行。
+
 <details>
 <summary>遇到問題</summary>
 

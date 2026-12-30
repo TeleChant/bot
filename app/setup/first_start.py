@@ -1,14 +1,9 @@
 """Select the host language, resume onboarding, and guard explicit setup."""
 
 import errno
-import locale
 import os
-import re
-import subprocess
-import sys
 from contextlib import contextmanager
 
-from app.comfy.comfy_launch import child_environment
 from app.storage.data_files import DataFolderError
 from app.host.host_screen import VIOLET, YELLOW, color, current_actor, fits
 from app.host.live import beside, say, width
@@ -23,7 +18,13 @@ from app.setup.token_screen import (
     readable,
     run_page,
 )
-from app.translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
+from app.translations import (
+    DEFAULT_LANGUAGE,
+    LANGUAGES,
+    mac_language,
+    system_language,
+    translate,
+)
 
 LOCK_FILE = "bot.lock"
 
@@ -113,41 +114,6 @@ def runtime_lock(data):
             yield lock_error(error, path, locking=True)
         else:
             yield True
-
-
-def mac_language():
-    try:
-        result = subprocess.run(
-            ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
-            capture_output=True,
-            encoding="utf-8",
-            check=True,
-            timeout=0.3,
-            env=child_environment(os.environ),
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return ""
-    first = re.match(r'\s*\(\s*"?([A-Za-z0-9_-]+)"?\s*[,)]', result.stdout)
-    return first[1] if first else ""
-
-
-def system_language():
-    name = os.environ.get("LC_ALL")
-    if not name and sys.platform == "darwin":
-        name = mac_language()
-    name = name or os.environ.get("LC_MESSAGES") or os.environ.get("LANG")
-    if not name and os.name == "nt":
-        import ctypes
-
-        buffer = ctypes.create_unicode_buffer(85)
-        if ctypes.windll.kernel32.GetUserDefaultLocaleName(buffer, len(buffer)):
-            name = buffer.value
-        else:
-            name = locale.getlocale()[0] or ""
-    code = (name or "").partition(".")[0].partition("@")[0].replace("_", "-")
-    if code.split("-")[0].lower() in ("zh", "ja"):
-        return user_language(code)
-    return DEFAULT_LANGUAGE
 
 
 class LanguageScreen(MenuSelection):
