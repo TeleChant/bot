@@ -370,6 +370,7 @@ class GroupAccessTest(unittest.TestCase):
             image.set_result(None)
 
         def stop():
+            self.probe = lambda: []
             self.assertTrue(self.open)
             self.failures = [HTTPError(API, 500, "test outage", {}, io.BytesIO())]
             register.call_args.args[1]()

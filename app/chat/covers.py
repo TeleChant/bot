@@ -110,6 +110,10 @@ class CoverUpdates:
             job.covered, job.order, job.failures = covered, self.order, 0
             for photo in job.photos:
                 self.want(photo, covered)
+            self.refresh_buttons(group, progress)
+
+    def refresh_buttons(self, group, progress):
+        with self.changed:
             self.add_task(
                 ("buttons", id(progress)), group, lambda: self.draw(group, progress)
             )

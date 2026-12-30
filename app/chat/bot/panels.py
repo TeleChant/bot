@@ -183,7 +183,7 @@ class Panels:
     # bot status 房間
 
     def status_view(self):
-        queue, jobs = comfy_queue(), self.idle.pending()
+        queue, jobs = comfy_queue(), self.idle.pending_render()
         if queue is None:
             text = self.tr("booting" if self.booting or jobs else "offline")
         elif queue or jobs:
@@ -287,7 +287,7 @@ class Panels:
             self.booting = True
             self.idle.jobs.append(self.renderer.submit(self.boot))
         elif value == "off":
-            pending, busy = self.idle.pending(), comfy_queue()
+            pending, busy = self.idle.pending_render(), comfy_queue()
             if busy is not None:
                 try:
                     stop_comfy(pending or busy)

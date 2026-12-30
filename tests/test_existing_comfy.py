@@ -99,7 +99,7 @@ class ExistingComfyTest(unittest.TestCase):
 
     def press_stop(self):
         group = Mock()
-        group.idle.pending.return_value = 0
+        group.idle.pending_render.return_value = 0
         group.tr.side_effect = lambda key: translations.translate("en", key)
         Bot.handle_power(group, "off")
         return group

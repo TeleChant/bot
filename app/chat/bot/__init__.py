@@ -31,6 +31,7 @@ class Bot(
         command_updates,
         *,
         transfers=None,
+        delivery=None,
         shared_prompts=None,
         covers=None,
     ):
@@ -42,6 +43,7 @@ class Bot(
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
         self.transfers = transfers
+        self.delivery = delivery
         self.shared_prompts = shared_prompts
         self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates

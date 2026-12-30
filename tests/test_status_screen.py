@@ -299,6 +299,29 @@ class TextTest(unittest.TestCase):
                             lines[20],
                         )
 
+            screen = status_screen.StatusScreen(
+                "test_bot", "en", root, lambda _: (True, 0), {}
+            )
+            with (
+                patch.object(status_screen, "monotonic", side_effect=[0, 0.21, 0.41]),
+                patch.object(status_screen.status, "now") as snapshot,
+            ):
+                snapshot.return_value = Snapshot("paint", 0, share=0.45)
+                screen.watch()
+                screen(0, 80, 24)
+                screen(0.21, 80, 24)
+                began = screen.player.began
+                snapshot.return_value = Snapshot("send", 0.41)
+                screen.watch()
+                lines = screen(0.41, 80, 24).lines
+            self.assertEqual(
+                (screen.player.state, screen.player.segment, screen.player.began),
+                ("paint", "loop", began),
+            )
+            self.assertEqual(screen.player.share, 1)
+            self.assertIn("Drawing now", lines[20])
+            self.assertIn("Uploading to Telegram", dict(lines[21])[2])
+
         for language in ("ja", "zh-Hant", "zh-Hans"):
             reason = "詳" * 35 + "下一步"
             with (

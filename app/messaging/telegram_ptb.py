@@ -4,17 +4,17 @@ import asyncio
 import io
 import json
 import logging
-from concurrent.futures import wait
+from concurrent.futures import CancelledError, wait
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from threading import Lock, Thread
+from threading import RLock, Thread
 from urllib.error import HTTPError
 
 import httpx
 from telegram.error import NetworkError
 from telegram.request import HTTPXRequest
 
-from app.messaging.errors import RequestNotSent
+from app.messaging.errors import PollInterrupted, RequestNotSent
 
 CONNECT_TIMEOUT = 30
 # More than the threads that send messages and files at the same time.
@@ -33,10 +33,24 @@ class Attempt:
     gets a time limit here, because httpcore runs it without one.
     """
 
-    def __init__(self, limit):
+    def __init__(self, limit, connect_limit=None):
         self.limit = limit
         self.connecting = self.handshake = self.expired = False
         self.timer = self.stream = self.status = None
+        self.connect_timer = None
+        if connect_limit is not None:
+            self.connect_timer = asyncio.get_running_loop().call_later(
+                connect_limit, self.expire, asyncio.current_task()
+            )
+
+    def expire(self, task):
+        self.expired = True
+        task.cancel()
+
+    def end_connect(self):
+        if self.connect_timer is not None:
+            self.connect_timer.cancel()
+            self.connect_timer = None
 
     async def trace(self, event, info):
         if event.endswith("connect_tcp.started"):
@@ -44,25 +58,23 @@ class Attempt:
         elif event.endswith("connect_tcp.complete"):
             self.stream = info["return_value"]
         elif event.endswith("setup_socks5_connection.started"):
-            task = asyncio.current_task()
-
-            def expire():
-                self.expired = True
-                task.cancel()
-
             self.handshake = True
-            self.timer = asyncio.get_running_loop().call_later(self.limit, expire)
+            self.timer = asyncio.get_running_loop().call_later(
+                self.limit, self.expire, asyncio.current_task()
+            )
         elif event.endswith("setup_socks5_connection.complete"):
             self.handshake = False
             self.timer.cancel()
         elif event.endswith("send_request_headers.started"):
             if info["request"].method != b"CONNECT":
                 self.connecting = False
+                self.end_connect()
         elif event.endswith("receive_response_headers.complete"):
             if not self.connecting:
                 self.status = info["return_value"][1]
 
     async def close(self):
+        self.end_connect()
         if self.timer is not None:
             self.timer.cancel()
         if self.handshake and self.stream is not None:
@@ -123,7 +135,9 @@ class PtbTransport:
         self.poll_options = poll_options or {}
         self.api_options = api_options or {}
         self.pending = set()
-        self.lock = Lock()
+        self.poll_future = None
+        self.poll_interrupted = False
+        self.lock = RLock()  # Canceling a request calls forget() at once.
         self.accepting = False
         self.busy = {}  # How many requests use each client.
         # A logger keeps one copy of a function, so each transport adds its own.
@@ -243,31 +257,48 @@ class PtbTransport:
         finally:
             self.stop_loop()
 
-    def submit(self, function, *args):
+    def interrupt_poll(self):
+        with self.lock:
+            if self.poll_future is None or not self.poll_future.cancel():
+                # The poll may be between selecting its timeout and submitting.
+                self.poll_interrupted = True
+
+    def submit(self, function, *args, polling=False):
         with self.lock:
             if not self.accepting:
                 raise OSError("Telegram transport is closed")
+            if polling and self.poll_interrupted:
+                self.poll_interrupted = False
+                raise PollInterrupted
             future = asyncio.run_coroutine_threadsafe(function(*args), self.loop)
             self.pending.add(future)
+            if polling:
+                self.poll_future = future
         future.add_done_callback(self.forget)
         return future
 
     def forget(self, future):
         with self.lock:
             self.pending.discard(future)
+            if self.poll_future is future:
+                self.poll_future = None
 
-    def run(self, function, *args):
-        future = self.submit(function, *args)
+    def run(self, function, *args, polling=False):
+        future = self.submit(function, *args, polling=polling)
         try:
             return future.result()
+        except CancelledError:
+            if polling:
+                raise PollInterrupted from None
+            raise
         except KeyboardInterrupt:
             future.cancel()
             raise
 
     @staticmethod
-    async def exchange(client, url, method, data, timeout):
+    async def exchange(client, url, method, data, timeout, connect_limit=None):
         connect_timeout = min(timeout, CONNECT_TIMEOUT)
-        current = Attempt(connect_timeout)
+        current = Attempt(connect_timeout, connect_limit)
         attempt.set(current)
         try:
             code, body = await client.do_request(
@@ -281,7 +312,7 @@ class PtbTransport:
         except asyncio.CancelledError:
             if not current.expired:
                 raise
-            raise RequestNotSent("SOCKS proxy timeout") from None
+            raise RequestNotSent("Telegram connection timed out") from None
         except Exception as error:
             cause = error.__cause__ if isinstance(error, NetworkError) else error
             # A broken SOCKS answer raises errors that HTTPX does not map.
@@ -302,23 +333,33 @@ class PtbTransport:
             )
         return body
 
-    async def exchange_upload(self, url, data, timeout):
+    async def exchange_upload(self, url, data, timeout, connect_limit=None):
         # A failed TLS handshake through a proxy permanently occupies a pool slot in
         # httpcore. A separate client keeps upload retries from blocking messages.
         client = self.new_client(1, self.api_options)
         try:
             await client.initialize()
-            return await self.exchange(client, url, "POST", data, timeout)
+            return await self.exchange(
+                client, url, "POST", data, timeout, connect_limit
+            )
         finally:
             await self.close_client(client)
 
-    def request(self, api, method, fields, timeout):
-        return self.run(self.request_result, api, method, fields, timeout)
+    def request(self, api, method, fields, timeout, *, connect_limit=None):
+        return self.run(
+            self.request_result,
+            api,
+            method,
+            fields,
+            timeout,
+            connect_limit,
+            polling=method == "getUpdates" and (fields or {}).get("limit") != 1,
+        )
 
     def submit_request(self, api, method, fields, timeout):
         return self.submit(self.request_result, api, method, fields, timeout)
 
-    async def request_result(self, api, method, fields, timeout):
+    async def request_result(self, api, method, fields, timeout, connect_limit=None):
         data = BotAPIData(fields) if fields is not None else None
         body = await self.exchange_shared(
             "poll" if method == "getUpdates" else "api",
@@ -326,6 +367,7 @@ class PtbTransport:
             "POST" if data is not None else "GET",
             data,
             timeout,
+            connect_limit,
         )
         return self.read_result(body)
 
@@ -348,17 +390,30 @@ class PtbTransport:
             raise TransportError("Telegram returned no result")
         return payload
 
-    def upload(self, api, method, fields, kind, filename, data, *, limit=None):
+    def upload(
+        self,
+        api,
+        method,
+        fields,
+        kind,
+        filename,
+        data,
+        *,
+        limit=None,
+        connect_limit=None,
+    ):
         files = {kind: (filename, data, "application/octet-stream")}
         data = BotAPIData(fields, files)
         url = f"{api}/{method}"
         if limit is None:
-            return self.read_result(self.run(self.exchange_upload, url, data, 300))
+            return self.read_result(
+                self.run(self.exchange_upload, url, data, 300, connect_limit)
+            )
 
         async def limited_upload():
             try:
                 return await asyncio.wait_for(
-                    self.exchange_upload(url, data, 300), limit
+                    self.exchange_upload(url, data, 300, connect_limit), limit
                 )
             except asyncio.TimeoutError:
                 raise TransportError("Telegram upload took too long") from None

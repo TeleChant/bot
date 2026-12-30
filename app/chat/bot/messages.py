@@ -218,6 +218,14 @@ class Messages:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
+        if not present and action in ("cancel", "cover") and not message.get("photo"):
+            future, progress = self.running.get(message["message_id"], (None, None))
+            # A queued press can arrive with the keyboard Telegram shows now.
+            present = (
+                future is not None
+                and not future.done()
+                and (action == "cancel" or progress.cover is not None)
+            )
         session = self.topic_sessions.sessions.get(message.get("message_thread_id"))
         if (
             present
@@ -248,7 +256,7 @@ class Messages:
             answer["text"] = self.tr("cancel_denied")
         try:
             telegram_request(self.api, "answerCallbackQuery", answer)
-        except HTTPError:
+        except OSError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
         if not present or denied:
             return
