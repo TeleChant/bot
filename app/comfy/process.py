@@ -261,6 +261,8 @@ def stop_owned_comfy(saved):
         logging.warning(
             "Could not clear the comfy-cli background record (%s)", type(error).__name__
         )
+    if str(saved.get("port", DEFAULT_PORT)) == state.COMFY_PORT:
+        state.COMFY_RUNNING = False
     return True
 
 

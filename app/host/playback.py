@@ -1,0 +1,160 @@
+"""Read the action sheet and choose a frame using the caller's clock."""
+
+import json
+import lzma
+import math
+import random
+from dataclasses import dataclass
+
+WIDTH, HEIGHT = 80, 40
+PICTURE = WIDTH * HEIGHT
+IDLE_SECONDS = 30
+RESUME_GAP = 1
+
+
+@dataclass(frozen=True)
+class Segment:
+    interval: float
+    rows: tuple
+
+
+@dataclass(frozen=True)
+class Frame:
+    state: str
+    segment: str
+    index: int
+    picture: int
+    until: float
+
+
+class Actions:
+    @classmethod
+    def load(cls, path):
+        try:
+            with lzma.open(path) as file:
+                return cls(json.loads(file.readline()), file.read())
+        except Exception:
+            return None
+
+    def __init__(self, header, pixels):
+        self.steps = header["steps"]
+        self.colors = (
+            None,
+            *(tuple(bytes.fromhex(color)) for color in header["colors"]),
+        )
+        self.pixels = pixels
+        self.states = {
+            name: {
+                phase: Segment(part["ms"] / 1000, part["frames"])
+                for phase, part in parts.items()
+            }
+            for name, parts in header["states"].items()
+        }
+        self.idles = tuple(
+            name for name in self.states if name == "idle" or name.startswith("idle_")
+        )
+        self.standing = next(iter(self.states.values()))["in"].rows[0][0]
+
+
+class Playback:
+    def __init__(self, actions, choose=random.choice):
+        self.actions, self.choose = actions, choose
+        self.state = self.segment = self.last = None
+        self.until = 0
+
+    def enter(self, target, now, share, *, avoid=None):
+        if target == "idle":
+            choices = self.actions.idles
+            target = (
+                self.choose([name for name in choices if name != avoid] or choices)
+                if choices
+                else None
+            )
+        self.state = target if target in self.actions.states else None
+        self.segment, self.began, self.entered, self.share = "in", now, now, share
+
+    def frame(self, snapshot, now, *, leave=False):
+        """Return None at the standing pose when the caller wants to swap characters."""
+        target = snapshot.state
+        matches = self.state == target or (
+            target == "idle" and self.state in self.actions.idles
+        )
+        resume = self.last is None or now - max(self.last, self.until) > RESUME_GAP
+        self.last = now
+        if resume or (target == "stop" and not matches) or self.state is None:
+            if leave:
+                return None
+            self.enter(target, now, snapshot.share)
+            matches = True
+        if self.state is None:
+            return self.still(target)
+
+        if matches:
+            self.share = snapshot.share
+        changing = leave or not matches
+        parts = self.actions.states[self.state]
+        segment = parts[self.segment]
+        duration = segment.interval * len(segment.rows[0])
+        end = self.began + duration
+
+        if self.segment == "in" and now >= end:
+            self.segment, self.began = ("out", now) if changing else ("loop", end)
+        elif self.segment == "loop":
+            if changing:
+                self.segment, self.began = "out", now
+            elif self.rotates_idle():
+                if now >= self.idle_end(duration):
+                    self.segment, self.began = "out", now
+        elif self.segment == "out" and now >= end:
+            if leave:
+                return None
+            avoid = self.state if target == "idle" else None
+            self.enter(target, now, snapshot.share, avoid=avoid)
+            if self.state is None:
+                return self.still(target)
+            parts = self.actions.states[self.state]
+
+        segment = parts[self.segment]
+        rows = segment.rows
+        row = rows[
+            round((self.share or 0) * (self.actions.steps - 1)) if len(rows) > 1 else 0
+        ]
+        step = max(0, math.floor((now - self.began) / segment.interval + 1e-9))
+        index = step % len(row) if self.segment == "loop" else min(step, len(row) - 1)
+        if self.segment == "loop":
+            changes = next(
+                (
+                    offset
+                    for offset in range(1, len(row))
+                    if row[(index + offset) % len(row)] != row[index]
+                ),
+                math.inf,
+            )
+            until = self.began + (step + changes) * segment.interval
+            if self.rotates_idle():
+                until = min(until, self.idle_end(len(row) * segment.interval))
+        else:
+            next_step = next(
+                (
+                    offset
+                    for offset in range(index + 1, len(row))
+                    if row[offset] != row[index]
+                ),
+                len(row),
+            )
+            until = self.began + next_step * segment.interval
+        self.until = until
+        return Frame(self.state, self.segment, index, row[index], until)
+
+    def still(self, target):
+        self.until = math.inf
+        return Frame(target, "in", 0, self.actions.standing, self.until)
+
+    def rotates_idle(self):
+        return self.state in self.actions.idles and len(self.actions.idles) > 1
+
+    def idle_end(self, duration):
+        cycles = max(
+            1, math.ceil((self.entered + IDLE_SECONDS - self.began) / duration)
+        )
+        return self.began + cycles * duration

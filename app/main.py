@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import signal
+import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPException
@@ -31,9 +33,13 @@ from app.comfy.process import (
     restart_comfy,
     stop_comfy,
 )
-from app.host.live import say
+from app.host.host_screen import NEEDED
+from app.host.live import can_draw, say
+from app.host.run_log import run_log
+from app.host.status_screen import StatusScreen
 from app.messaging.telegram_api import telegram_error, telegram_transport
 from app.messaging.telegram_api import request as telegram_request
+from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
 from app.setup.first_start import first_start, runtime_lock, setup_language
 from app.setup.owner import OwnerRegistration
 from app.setup.startup_checks import next_steps, setup_stage, startup_issues
@@ -80,7 +86,19 @@ def main():
             if locked is None:
                 say("File locking is unsupported in data/. Starting the Bot anyway.\n")
             prepare_data(state.DATA)
-            run_bot()
+            with run_log(state.DATA / "bot.log"):
+                try:
+                    run_bot()
+                except Exception as error:
+                    location = traceback.extract_tb(error.__traceback__)[-1]
+                    logging.error(
+                        "Unhandled %s at %s:%s (%s)",
+                        type(error).__name__,
+                        os.path.basename(location.filename),
+                        location.lineno,
+                        location.name,
+                    )
+                    raise
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
 
@@ -189,7 +207,14 @@ def run_bot():
 
 
 def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
-    # Leaves last, after the jobs that can still send photos.
+    registration = None
+
+    def close_screen():
+        if registration is not None:
+            registration.screen.close()
+
+    workers.callback(close_screen)
+    # Leaves last among the workers, after the jobs that can still send photos.
     covers = workers.enter_context(CoverUpdates(telegram_request))
     renderer = workers.enter_context(ThreadPoolExecutor(1))
     transfers = workers.enter_context(
@@ -254,6 +279,24 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         idle.jobs.append(future)
         return future
 
+    def screen_counts(state_name):
+        jobs = tuple(idle.jobs)
+        if (setup_job := host_setup.job) is not None:
+            jobs += (setup_job[2],)
+        return state.COMFY_RUNNING, sum(
+            not job.done() and (state_name == "stop" or not job.running())
+            for job in jobs
+        )
+
+    def running_screen(username, host_language):
+        names = {
+            CHECKPOINT.name: "SDXL 1.0",
+            UPSCALER.name: "Real-ESRGAN x4plus",
+            **{asset.name: "WD Tagger" for asset in TAGGER_ASSETS},
+        }
+        frame = StatusScreen(username, host_language, state.DATA, screen_counts, names)
+        return frame, frame.running + "\n"
+
     registration = OwnerRegistration(
         api,
         telegram_request,
@@ -262,8 +305,12 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         actor=actor,
         language=language,
         languages=languages,
+        running_screen=(
+            running_screen
+            if interactive_terminal() and can_draw(sys.stdout, NEEDED)
+            else None
+        ),
     )
-    workers.callback(registration.screen.close)
     host_setup = TelegramSetup(
         api,
         telegram_request,
@@ -401,8 +448,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 raise SystemExit(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
-            if error.code != 429:
-                status.offline(True)
+            status.offline(error.code != 429)
             with error:
                 delay = telegram_error(error)[1] if error.code == 429 else 5
             logging.warning(

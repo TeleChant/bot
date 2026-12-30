@@ -11,8 +11,6 @@ import random
 import zlib
 from functools import cache
 
-from PIL import Image, ImageDraw, ImageFont
-
 from app.paths import ASSETS
 
 WIDTH, HEIGHT = 52, 56
@@ -70,6 +68,8 @@ def character_by_id(choice):
 
 def preview():
     """Render the numbered character catalog as PNG bytes for the private picker."""
+    from PIL import Image, ImageDraw, ImageFont
+
     found = characters()
     columns = PREVIEW_COLUMNS
     rows = (len(found) + columns - 1) // columns

@@ -28,6 +28,7 @@ from app.host.host_screen import (
     VIOLET,
     YELLOW,
     color,
+    dialogue_box,
     halves,
     fits,
     shared_actor,
@@ -462,31 +463,6 @@ def phone_step(step):
             row = row[:left] + color(row[left : right + 1], YELLOW) + row[right + 1 :]
         lines.append("│" + row + "│")
     return [*lines, "╰───────━━━━━━───────╯"]
-
-
-def dialogue_box(columns, shade, speech, keys, short_keys, typed=(), *, voice=None):
-    """Draw the dialogue borders and, when present, the input between them."""
-    inner = columns - 2
-    label = f" {speech} " if speech and inner >= 5 else ""
-    if label and width(label) > inner - 2:
-        while width(label) > inner - 4:
-            label = label[:-1]
-        label = label.rstrip() + "… "
-    keys = next(
-        (f" {line} " for line in (keys, short_keys) if width(line) + 2 <= inner - 1),
-        "",
-    )
-    top = color("╭─", shade) + color(label, voice or shade)
-    top += color("─" * (inner - 1 - width(label)) + "╮", shade)
-    side = color("│", shade)
-    return [
-        top,
-        *(
-            [(1, side), (2, color(pad(line, inner), GREEN)), (columns, side)]
-            for line in typed
-        ),
-        color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
-    ]
 
 
 class TokenScreen:

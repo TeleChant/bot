@@ -47,8 +47,10 @@ class OwnerRegistration:
         actor=None,
         language=None,
         languages=None,
+        running_screen=None,
     ):
         self.api = api
+        self.running_screen = running_screen
         self.next_steps = next_steps
         self.languages = languages if languages is not None else OwnerLanguage(path)
         self.host_language = language or self.languages.host_language()
@@ -92,6 +94,10 @@ class OwnerRegistration:
         self.username = username
         if self.available:
             self.issue()
+        elif self.owner is not None and self.running_screen is not None:
+            self.screen.show(
+                *self.running_screen(username, self.host_language or DEFAULT_LANGUAGE)
+            )
 
     def issue(self):
         """Print a new code. It must not reach logging, errors, or Telegram."""
@@ -230,8 +236,16 @@ class OwnerRegistration:
         finally:
             if key == "owner_registered":
                 host_language = self.host_language or language
+                transition = {}
+                if self.running_screen is not None:
+                    transition["following"] = self.running_screen(
+                        self.username, host_language
+                    )
                 self.screen.linked(
-                    self.username, host_language, self.next_steps(host_language)
+                    self.username,
+                    host_language,
+                    self.next_steps(host_language),
+                    **transition,
                 )
             elif not self.available:
                 self.screen.give_up()  # Another process registered an owner.
