@@ -195,6 +195,24 @@ def has_other_screen():
         return True  # An unknown terminal is most likely a new one.
 
 
+def release_output(fd):
+    """Let a terminal write again after Ctrl+S."""
+    import termios
+
+    # In the background, this would otherwise stop the whole program.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
+    try:
+        termios.tcflow(fd, termios.TCOON)
+        settings = termios.tcgetattr(fd)
+        if sys.platform == "linux" and settings[0] & termios.IXON:
+            # There, only turning Ctrl+S off ends its effect.
+            changed = [settings[0] & ~termios.IXON, *settings[1:]]
+            termios.tcsetattr(fd, termios.TCSANOW, changed)
+            termios.tcsetattr(fd, termios.TCSANOW, settings)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
 def can_draw(stream, text=""):
     """Return whether changing lines with this text can be shown."""
     try:
@@ -329,9 +347,8 @@ class Live:
     def resume_output(self):
         """Undo Ctrl+S. The thread can wait in a write that only this ends."""
         with suppress(Exception):
-            import termios
-
-            termios.tcflow(self.fileno(), termios.TCOON)
+            if in_front(self.stream):  # The shell has the terminal otherwise.
+                release_output(self.fileno())
 
     def close(self):
         """Remove the drawing, and give the terminal back."""
@@ -583,10 +600,8 @@ class Live:
             except BlockingIOError:
                 if self.closing.is_set() or self.suspending:
                     if deadline is None:
-                        import termios
-
                         # Ctrl+S can otherwise prevent even the restore sequence.
-                        termios.tcflow(self.fd, termios.TCOON)
+                        release_output(self.fd)
                         deadline = time.monotonic() + 0.4
                     elif time.monotonic() >= deadline:
                         raise
