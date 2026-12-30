@@ -355,8 +355,8 @@ class OwnerRegistrationTest(unittest.TestCase):
             if method == "getWebhookInfo":
                 return {"result": {"url": ""}}
             if method == "sendMessage":
-                replies.append(fields["text"])
-                return {"result": {"message_id": 1}}
+                replies.append(fields)
+                return {"result": {"message_id": len(replies)}}
             if method != "getUpdates":
                 return {"result": True}
             if fields["offset"] == 0:
@@ -398,9 +398,17 @@ class OwnerRegistrationTest(unittest.TestCase):
         self.assertEqual(len(self.codes()), 2, "setUp and the first main() print one")
         self.assertEqual(json.loads(self.path.read_text()), {"owner_id": ALICE})
         self.assertEqual([chat["id"] for chat in routed], [-100, -100])
-        self.assertEqual(replies[0], self.tr("owner_registered"))
+        self.assertEqual(replies[0]["text"], self.tr("owner_registered"))
+        self.assertNotIn("reply_markup", replies[0])
+        self.assertIn(self.tr("group_join_next"), replies[1]["text"])
+        rows = replies[1]["reply_markup"]["inline_keyboard"]
+        self.assertIn(
+            self.tr("group_join_choose"), [key["text"] for row in rows for key in row]
+        )
         for code in self.codes():
-            self.assertNotIn(code, "".join(logs.output + replies))
+            self.assertNotIn(
+                code, "".join(logs.output + [reply["text"] for reply in replies])
+            )
 
     def test_replies_use_the_telegram_language(self):
         for code, language in (
