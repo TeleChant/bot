@@ -56,7 +56,7 @@ class Warnings(logging.Handler):
         if getattr(record, "notice", record.levelno >= logging.WARNING):
             expires = time.monotonic() + WARNING_SECONDS
             text = without_home(" ".join(CONTROL.sub("", record.getMessage()).split()))
-            text = "".join(char for char in text if char.isprintable())[:300]
+            text = "".join(char for char in text if char.isprintable())
             self.latest = (expires, text) if text else None
 
 

@@ -19,6 +19,7 @@ from app.translations import CATALOGS
 
 FILE = "status.local"
 VERSION = 1
+WARNING_LENGTH = 2000
 
 
 def account(name):
@@ -37,7 +38,7 @@ def record(view, names):
         jobs=view.jobs,
         running=view.running,
         reason=snapshot.reason if snapshot.reason in CATALOGS["en"] else None,
-        warning=view.warning,
+        warning=view.warning and (view.warning[0], view.warning[1][:WARNING_LENGTH]),
         language=view.language,
         name=view.name if account(view.name) else None,
         character=view.character.id,

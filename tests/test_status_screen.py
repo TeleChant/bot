@@ -584,7 +584,7 @@ class BotTerminalTest(TerminalCase):
         self.assertEqual(
             (view.snapshot.finished, view.name, view.language), (1, "test_bot", "en")
         )
-        self.assertEqual(view.warning[1], "~ " + "w" * 298)
+        self.assertEqual(view.warning[1], "~ " + "w" * 350)
         first = view.character
         replacement = next(actor for actor in mascot.characters() if actor is not first)
         self.command(f"character {replacement.id}")
