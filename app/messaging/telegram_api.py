@@ -30,14 +30,21 @@ def telegram_transport():
         _active_transport = None
 
 
+def interrupt_poll():
+    interrupt = getattr(_active_transport, "interrupt_poll", None)
+    if interrupt is not None:
+        interrupt()
+
+
 def delivery_uncertain(error):
     return getattr(error, "delivery_uncertain", False)
 
 
-def request(api, method, fields=None, timeout=30):
+def request(api, method, fields=None, timeout=30, *, connect_limit=None):
     if _active_transport is None:
         raise OSError("Telegram transport is closed")
-    return _active_transport.request(api, method, fields, timeout)
+    options = {} if connect_limit is None else {"connect_limit": connect_limit}
+    return _active_transport.request(api, method, fields, timeout, **options)
 
 
 def submit_request(api, method, fields, timeout):
@@ -46,10 +53,23 @@ def submit_request(api, method, fields, timeout):
     return _active_transport.submit_request(api, method, fields, timeout)
 
 
-def upload(api, method, fields, kind, filename, data, *, retry=True, limit=None):
+def upload(
+    api,
+    method,
+    fields,
+    kind,
+    filename,
+    data,
+    *,
+    retry=True,
+    limit=None,
+    connect_limit=None,
+):
     """Upload a file. A function for `fields` is read again before every attempt."""
     current = fields if callable(fields) else lambda: fields
     options = {} if limit is None else {"limit": limit}
+    if connect_limit is not None:
+        options["connect_limit"] = connect_limit
     for retry_delay in (*UPLOAD_RETRY_DELAYS, None) if retry else (None,):
         try:
             return _active_transport.upload(

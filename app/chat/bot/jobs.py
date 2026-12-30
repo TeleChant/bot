@@ -1,15 +1,20 @@
 """Prepare, queue, and deliver image jobs."""
 
+import hashlib
 import html
 import logging
 import time
+from concurrent.futures import Future
 from contextlib import ExitStack
 from copy import deepcopy
 from functools import partial
 from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryFile
 from urllib.error import HTTPError
 
 from app.chat.covers import KEEP_SECONDS, cover_owner
+from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.photos import send_original, send_photo
 from app.chat.progress import Progress
 from app.comfy import state
@@ -30,7 +35,8 @@ from app.comfy.models import (
 )
 from app.comfy.process import start_comfy
 from app.comfy.tagger import describe, tag_image
-from app.messaging.telegram_api import download, reply_target
+from app.messaging.errors import RequestNotSent
+from app.messaging.telegram_api import delivery_uncertain, download, reply_target
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
 from app.storage.output_folders import (
@@ -160,11 +166,33 @@ class Jobs:
         self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
     def queue_job(self, reply, job, argument, **submission):
-        waiting = self.idle.pending()
+        waiting = self.idle.pending_render()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
         progress = Progress(self.api, reply, text, self.tr, **submission)
-        future = self.renderer.submit(job, reply, argument, progress)
-        self.idle.jobs.append(future)
+        if self.delivery is None:
+            future = self.renderer.submit(job, reply, argument, progress)
+            self.idle.jobs.append(future)
+        else:
+            progress.defer_final = self.delivery.defer_final
+            progress.edit_timeout = self.delivery.edit_timeout
+            future = Future()
+
+            def prepare():
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    result = job(reply, argument, progress)
+                    if result is None:
+                        future.set_result(None)
+                    else:
+                        self.delivery.add(self, reply, progress, result, future)
+                except Exception as error:
+                    logging.error(
+                        "Could not prepare a reply (%s)", type(error).__name__
+                    )
+                    future.set_exception(error)
+
+            self.idle.track(future, self.renderer.submit(prepare))
         self.forget_jobs()
         # Without a progress message there is nothing to press, but the job still ends.
         self.running[progress.message_id or progress] = future, progress
@@ -223,13 +251,13 @@ class Jobs:
         future, progress = self.running.get(message_id, (None, None))
         if future is None or future.done():
             self.edit(message_id, self.tr("finished"), [])
-        elif progress.sending:
-            return  # The images are on their way.
         elif future.cancel():  # 還在排隊
             progress.closed = time.monotonic()  # Skip waiting button updates.
             progress.show(self.tr("cancelled"), final=True)
         else:
             progress.cancel()
+            if self.delivery is not None:
+                self.delivery.wake()
 
     def image_file(self, message, name, *, strict=False):
         """Find the image that a button on this message names."""
@@ -367,118 +395,201 @@ class Jobs:
                         return self.tr("filter_unavailable")
                     if content_filter.matches(tags):
                         return self.tr("filter_image_blocked")
-            sent = unavailable = 0
-            for image, output_ref in images:
-                try:
-                    content = fetch_render_image(image, progress)
-                except ComfyError:
-                    unavailable += 1
-                    logging.warning("Could not retrieve a ComfyUI image")
-                    continue
-                path = matching_render_path(image, content)
-                can_attach = code is not None
-                if path is not None and can_attach:
-                    output = state.OUTPUT
-                    tagged = IMAGE_CODE.search(path.name)
+            result = PreparedReply(can_upscale=can_upscale, total=len(images))
+            try:
+                for image, output_ref in images:
                     try:
-                        can_attach = (
-                            path.is_relative_to(output)
-                            and write_location(
-                                output,
-                                state.DATA / LOCATION_RECORD,
-                                tagged[1] if tagged else "",
-                            )
-                            and state.OUTPUT == output
+                        result.images.append(
+                            self.prepare_image(image, output_ref, code, progress)
                         )
-                    except (OSError, ValueError) as error:
-                        can_attach = False
-                        logging.warning(
-                            "Could not confirm the image location (%s)",
-                            type(error).__name__,
-                        )
-                if not can_attach:
-                    path = None
-                try:
-                    message, covered = send_photo(
-                        self.api,
-                        reply,
-                        path,
-                        self.tr,
-                        output_ref,
-                        image_bytes=content,
-                        progress=progress,
-                        can_upscale=can_upscale,
-                        cover=progress.cover,
-                        owner=progress.owner,
-                    )
-                except ComfyError:
-                    unavailable += 1
-                    logging.warning("ComfyUI returned an invalid image")
-                except (HTTPException, OSError, ValueError) as error:
-                    logging.error(
-                        "Telegram photo delivery failed (%s)",
-                        getattr(error, "code", type(error).__name__),
-                    )
-                else:
-                    sent += 1
-                    status.delivered()
-                    self.covers.add_photo(self, message, progress.cover, covered)
-                    if (
-                        image["type"] == "output"
-                        and path is None
-                        and not self.image_buttons_notice
-                    ):
-                        try:
-                            telegram_request(
-                                self.api,
-                                "sendMessage",
-                                {
-                                    **reply,
-                                    "text": self.tr(
-                                        "image_buttons_unavailable"
-                                        if can_attach
-                                        else "image_location_unknown"
-                                    ),
-                                },
-                            )
-                        except (HTTPException, OSError):
-                            logging.warning(
-                                "Could not send the missing image buttons notice"
-                            )
-                        else:
-                            self.image_buttons_notice = True
-                finally:
-                    del content
-            if not sent:
-                key = "image_retrieve_failed" if unavailable else "telegram_failed"
-                status.failed(key)
-                return self.tr(key)
-            if sent < len(images):
-                status.failed("telegram_failed")
-                return self.tr("telegram_partial", sent=sent, total=len(images))
+                    except (ComfyError, OSError):
+                        result.unavailable += 1
+                        logging.warning("Could not retrieve a ComfyUI image")
+                progress.check()
+            except BaseException:
+                result.release()
+                raise
+            return result
 
         with ExitStack() as painting:
-            self.finish(work, reply, progress)
+            return self.finish(work, reply, progress)
+
+    def prepare_image(self, image, output_ref, code, progress):
+        content = fetch_render_image(image, progress)
+        path = matching_render_path(image, content)
+        buttons = code is not None
+        if path is not None and buttons:
+            output = state.OUTPUT
+            tagged = IMAGE_CODE.search(path.name)
+            try:
+                buttons = (
+                    path.is_relative_to(output)
+                    and write_location(
+                        output,
+                        state.DATA / LOCATION_RECORD,
+                        tagged[1] if tagged else "",
+                    )
+                    and state.OUTPUT == output
+                )
+            except (OSError, ValueError) as error:
+                buttons = False
+                logging.warning(
+                    "Could not confirm the image location (%s)", type(error).__name__
+                )
+        if image["type"] == "temp":
+            return PreparedImage(None, output_ref, content=content)
+        notice = None
+        if path is None or not buttons:
+            notice = (
+                "image_buttons_unavailable" if buttons else "image_location_unknown"
+            )
+        if path is not None:
+            return PreparedImage(
+                str(path),
+                output_ref,
+                digest=hashlib.sha256(content).hexdigest(),
+                buttons=buttons,
+                notice=notice,
+            )
+        file = TemporaryFile()  # The system removes it, however the Bot ends.
+        try:
+            file.write(content)
+        except OSError:
+            file.close()
+            raise
+        return PreparedImage(None, output_ref, file=file, notice=notice)
+
+    def deliver(
+        self, reply, progress, result, *, connect_limit=None, resend=lambda: True
+    ):
+        if result.text is not None:
+            if result.uncertain_attempts == 2:
+                return self.tr("tag_delivery_uncertain")
+            progress.begin_send()
+            try:
+                result.message_id = telegram_request(
+                    self.api,
+                    "sendMessage",
+                    {**reply, "parse_mode": "HTML", "text": result.text},
+                    **(
+                        {}
+                        if connect_limit is None
+                        else {"connect_limit": connect_limit}
+                    ),
+                )["result"]["message_id"]
+                if self.delivery is not None:
+                    self.delivery.connected()
+            except (HTTPException, OSError) as error:
+                if connect_limit is None or not delivery_uncertain(error):
+                    raise
+                result.uncertain_attempts = (
+                    result.uncertain_attempts + 1 if resend() else 2
+                )
+                if result.uncertain_attempts == 2:
+                    status.failed("job_failed")
+                raise RequestNotSent("Telegram reply interrupted") from error
+            return
+        while result.next_image < len(result.images):
+            progress.check()
+            image = result.images[result.next_image]
+            try:
+                content = image.read()
+                message, covered = send_photo(
+                    self.api,
+                    reply,
+                    Path(image.path) if image.buttons else None,
+                    self.tr,
+                    image.output_ref,
+                    image_bytes=content,
+                    progress=progress,
+                    can_upscale=result.can_upscale,
+                    cover=progress.cover,
+                    owner=progress.owner,
+                    connect_limit=connect_limit,
+                )
+            except ComfyError:
+                result.unavailable += 1
+                logging.warning("ComfyUI returned an invalid image")
+            except (HTTPException, OSError, ValueError) as error:
+                if connect_limit is not None and (
+                    isinstance(error, RequestNotSent)
+                    or isinstance(error, HTTPError)
+                    and error.code == 429
+                ):
+                    raise
+                if connect_limit is not None and delivery_uncertain(error):
+                    image.uncertain_attempts = (
+                        image.uncertain_attempts + 1 if resend() else 2
+                    )
+                    if image.uncertain_attempts == 2:
+                        image.content = None
+                        result.next_image += 1
+                        if result.next_image == len(result.images):
+                            status.failed("telegram_failed")
+                    raise RequestNotSent("Telegram photo interrupted") from error
+                logging.error(
+                    "Telegram photo delivery failed (%s)",
+                    getattr(error, "code", type(error).__name__),
+                )
+            else:
+                image.message_id = message["message_id"]
+                if self.delivery is not None:
+                    self.delivery.connected()
+                status.delivered()
+                self.covers.add_photo(self, message, progress.cover, covered)
+                if image.notice and not self.image_buttons_notice:
+                    self.send_image_notice(reply, image.notice)
+            finally:
+                content = None
+            image.content = None
+            result.next_image += 1
+        sent = result.sent_count
+        if any(image.uncertain_attempts == 2 for image in result.images):
+            if result.images[-1].uncertain_attempts != 2:
+                status.failed("telegram_failed")
+            if result.total == 1:
+                return self.tr("image_delivery_uncertain")
+            return self.tr("telegram_partial_uncertain", sent=sent, total=result.total)
+        if not sent:
+            key = "image_retrieve_failed" if result.unavailable else "telegram_failed"
+            status.failed(key)
+            return self.tr(key)
+        if sent < result.total:
+            status.failed("telegram_failed")
+            return self.tr("telegram_partial", sent=sent, total=result.total)
+
+    def send_image_notice(self, reply, notice):
+        try:
+            telegram_request(
+                self.api, "sendMessage", {**reply, "text": self.tr(notice)}, timeout=10
+            )
+        except (HTTPException, OSError):
+            logging.warning("Could not send the missing image buttons notice")
+        else:
+            self.image_buttons_notice = True
 
     def describe_and_reply(self, reply, request, progress):
         def work():
             file_id, threshold = request
             text = describe(download(self.api, file_id), threshold, progress)
-            telegram_request(
-                self.api,
-                "sendMessage",
-                {
-                    **reply,
-                    "parse_mode": "HTML",
-                    "text": f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>",
-                },
+            progress.check()
+            return PreparedReply(
+                text=f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>"
             )
 
-        self.finish(work, reply, progress)
+        return self.finish(work, reply, progress)
 
-    def finish(self, work, reply, progress):
+    def finish(self, work, reply, progress, *, delivery=False):
         try:
             notice = work()
+            if isinstance(notice, PreparedReply):
+                if self.delivery is not None:
+                    return notice
+                result = notice
+                try:
+                    notice = self.deliver(reply, progress, result)
+                finally:
+                    result.release()
             if notice:
                 progress.show(notice, final=True)
                 return
@@ -495,10 +606,14 @@ class Jobs:
             text = self.tr(str(error), **error.values)
             progress.show(f"❌ {text}", final=True)
         except HTTPError as error:
+            if delivery and error.code == 429:
+                raise
             status.failed("telegram_failed")
             logging.error("Telegram upload failed (HTTP %s)", error.code)
             progress.show(self.tr("telegram_failed"), final=True)
         except Exception as error:  # 執行緒內的例外不記錄就會消失
+            if delivery and isinstance(error, RequestNotSent):
+                raise
             status.failed("job_failed")
             logging.error("Job failed (%s)", type(error).__name__)
             progress.show(self.tr("job_failed"), final=True)

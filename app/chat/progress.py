@@ -3,6 +3,8 @@
 import logging
 import threading
 import time
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from app.chat.covers import JobState, cover_button
 from app.comfy.api import post_comfy
@@ -27,11 +29,14 @@ class Progress:
         spoiler=None,
         owner=None,
     ):
+        self.defer_final = None
+        self.edit_timeout = lambda final: 30
         self.api = api
         self.tr = tr
         self.cover = None if spoiler is None else JobState(spoiler)
-        self.sending = False
+        self.sending = self.cancel_wanted = False
         self.closed = None
+        self.send_lock = threading.Lock()
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.chat_id = reply["chat_id"]
@@ -57,12 +62,33 @@ class Progress:
         if sent:
             self.message_id = sent["message_id"]
 
-    def call(self, method, fields):
+    def call(self, method, fields, *, final=False, timeout=30):
         try:
             return telegram_request(
-                self.api, method, {"chat_id": self.chat_id, **fields}
+                self.api,
+                method,
+                {"chat_id": self.chat_id, **fields},
+                timeout=timeout,
             )["result"]
-        except (OSError, ValueError) as error:  # 進度顯示失敗不能影響生圖
+        except (
+            HTTPException,
+            OSError,
+            ValueError,
+        ) as error:  # 進度顯示失敗不能影響生圖
+            if (
+                final
+                and self.defer_final
+                and (
+                    isinstance(error, HTTPException)
+                    or isinstance(error, OSError)
+                    and not isinstance(error, HTTPError)
+                )
+            ):
+                self.defer_final(
+                    lambda: self.call(
+                        method, fields, final=True, timeout=self.edit_timeout(True)
+                    )
+                )
             logging.warning(
                 "Could not update progress (%s)",
                 getattr(error, "code", type(error).__name__),
@@ -100,8 +126,22 @@ class Progress:
         if self.cancelled:
             raise Cancelled
 
+    def begin_send(self):
+        with self.send_lock:
+            self.check()
+            self.sending = True
+
+    def pause_send(self):
+        with self.send_lock:
+            self.sending = False
+            self.cancelled = self.cancelled or self.cancel_wanted
+
     def cancel(self):
-        self.cancelled = True
+        with self.send_lock:
+            if self.sending:
+                self.cancel_wanted = True  # In case it must be sent again.
+                return
+            self.cancelled = True
         prompt_id, process = self.prompt_id, self.process
         if prompt_id:
             self.stop_prompt(prompt_id)
@@ -113,19 +153,26 @@ class Progress:
         post_comfy("queue", {"delete": [prompt_id]})
         post_comfy("interrupt", {"prompt_id": prompt_id})
 
-    def show(self, text, final=False):
+    def show(self, text, final=False, timeout=None):
         if self.note:
             text = f"{self.note}\n\n{text}"
         with self.message_lock:
             if final:
                 self.closed = time.monotonic()
-            if self.message_id and text != self.shown:
+            timeout = timeout or self.edit_timeout(final)
+            if self.message_id and text != self.shown and timeout is not None:
                 markup = {} if final else {"reply_markup": self.keyboard()}
-                self.call(
-                    "editMessageText",
-                    {"message_id": self.message_id, "text": text, **markup},
-                )
-                self.shown, self.edited = text, time.monotonic()
+                if (
+                    self.call(
+                        "editMessageText",
+                        {"message_id": self.message_id, "text": text, **markup},
+                        final=final,
+                        timeout=timeout,
+                    )
+                    is not None
+                ):
+                    self.shown = text
+                self.edited = time.monotonic()
 
     def on_event(self, event):
         now = time.monotonic()
@@ -166,4 +213,9 @@ class Progress:
         with self.message_lock:
             self.closed = time.monotonic()
             if self.message_id:
-                self.call("deleteMessage", {"message_id": self.message_id})
+                self.call(
+                    "deleteMessage",
+                    {"message_id": self.message_id},
+                    final=True,
+                    timeout=self.edit_timeout(True),
+                )

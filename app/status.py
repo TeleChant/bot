@@ -6,6 +6,7 @@ from threading import get_ident
 from time import monotonic
 
 _PRIORITY = {
+    "send": 0,
     "start": 1,
     "paint": 2,
     "detail": 2,
@@ -68,7 +69,7 @@ class Status:
             self._active[thread] = replace(work, share=share)
 
     def delivered(self):
-        """Count one photo sent by the Bot's single render worker."""
+        """Count one photo sent by the Bot's delivery worker."""
         self._images += 1
 
     def finished(self):
@@ -93,7 +94,12 @@ class Status:
         current, offline, outcome = self._stop, self._offline, self._outcome
         if current is None and offline is not None and now - offline.started >= 10:
             current = offline
-        if current is None and outcome is not None:
+        active = max(
+            self._active.copy().values(),
+            key=lambda work: (_PRIORITY[work.state], work.started),
+            default=self._idle,
+        )
+        if current is None and outcome is not None and active is self._idle:
             result, last_start = outcome
             lifetime = 8 if result.state == "failed" else 3
             if self._last_start is not last_start:
@@ -101,11 +107,7 @@ class Status:
             if now - result.started < lifetime:
                 current = result
         if current is None:
-            current = max(
-                self._active.copy().values(),
-                key=lambda work: (_PRIORITY[work.state], work.started),
-                default=self._idle,
-            )
+            current = active
         return replace(current, finished=self._images)
 
 

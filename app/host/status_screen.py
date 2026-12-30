@@ -1,7 +1,7 @@
 """The status drawing and the few Bot details that can appear on it."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from time import monotonic, time
 
@@ -116,7 +116,11 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
         text = tr("offline", time=f"{seconds // 60}:{seconds % 60:02}")
     elif state == "stop":
         shade, text = YELLOW, tr("stop", count=jobs)
-        note = tr("stop_wait" if jobs else "stop_exit")
+        note = tr(
+            "stop_telegram"
+            if snapshot.reason == "host_status_stop_telegram"
+            else "stop_wait" if jobs else "stop_exit"
+        )
     elif state in ("paint", "download"):
         share = round(100 * (snapshot.share or 0))
         item = None
@@ -169,6 +173,7 @@ class StatusScreen:
         self.download_names = download_names or {}
         self.identity = lambda: (name, language)
         self.source = source
+        self.stop_reason = lambda: None
         self.character = self.player = self.picture = self.change = None
 
     def drawing(self, shown):
@@ -179,6 +184,8 @@ class StatusScreen:
 
     def sample(self):
         snapshot = status.now()
+        if snapshot.state == "stop":
+            snapshot = replace(snapshot, reason=self.stop_reason())
         name, language = self.identity()
         return View(
             language,
@@ -266,6 +273,8 @@ class StatusScreen:
         return self.draw(seconds, columns, now, min(until, frame.until), frame)
 
     def animation(self, snapshot, character, now):
+        if snapshot.state == "send":  # The picture stays done while it is sent.
+            snapshot = replace(snapshot, state="paint", share=1)
         stopping = snapshot.state == "stop"
         if self.change is None:
             old = self.character

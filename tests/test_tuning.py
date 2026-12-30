@@ -450,7 +450,7 @@ class TuningTest(unittest.TestCase):
         paths = []
         for index in range(2):
             path = self.root / f"image-{index}.png"
-            path.touch()
+            path.write_bytes(b"image")
             output = next(
                 str(node["id"])
                 for node in workflow["nodes"]
@@ -472,11 +472,6 @@ class TuningTest(unittest.TestCase):
                 with (
                     patch.object(bot_jobs, "render", return_value=paths),
                     patch.object(bot_jobs, "fetch_render_image", return_value=b"image"),
-                    patch.object(
-                        bot_jobs,
-                        "matching_render_path",
-                        return_value=self.root / "test.png",
-                    ),
                     patch.object(bot_jobs, "tag_image", side_effect=responses) as tag,
                     patch.object(bot_jobs, "send_photo") as upload,
                 ):
@@ -580,7 +575,7 @@ class TuningTest(unittest.TestCase):
         paths = []
         for index in range(3):
             path = self.root / f"test-{index}.png"
-            path.touch()
+            path.write_bytes(b"image")
             paths.append(
                 (
                     {"filename": path.name, "subfolder": "", "type": "output"},
@@ -616,11 +611,6 @@ class TuningTest(unittest.TestCase):
                 with (
                     patch.object(bot_jobs, "render", return_value=paths),
                     patch.object(bot_jobs, "fetch_render_image", return_value=b"image"),
-                    patch.object(
-                        bot_jobs,
-                        "matching_render_path",
-                        return_value=self.root / "test.png",
-                    ),
                     patch.object(
                         comfy_tagger,
                         "run_workflow",

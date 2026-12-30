@@ -28,6 +28,7 @@ def send_photo(
     can_upscale=False,
     cover=None,
     owner=None,
+    connect_limit=None,
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
     source = path if image_bytes is None else io.BytesIO(image_bytes)
@@ -83,10 +84,14 @@ def send_photo(
         }
 
     if progress is not None:
-        progress.check()
-        progress.sending = True
+        progress.begin_send()
         progress.show(tr("uploading"))
-    sent = upload(api, "sendPhoto", fields, "photo", "telechant.jpg", jpeg)
+    options = (
+        {}
+        if connect_limit is None
+        else {"retry": False, "connect_limit": connect_limit}
+    )
+    sent = upload(api, "sendPhoto", fields, "photo", "telechant.jpg", jpeg, **options)
     return sent["result"], covered
 
 

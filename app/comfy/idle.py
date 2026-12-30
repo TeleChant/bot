@@ -20,14 +20,31 @@ class IdleTimer:
     def __init__(self, minutes):
         self.seconds = minutes * 60
         self.jobs = []
+        self.rendering = {}
         self.checked_record = None
         self.extend()
 
     def extend(self):
         self.deadline = time.monotonic() + self.seconds
 
+    def track(self, job, render):
+        self.jobs.append(job)
+        self.rendering[job] = render
+
+    def rendered(self, job):
+        """Return whether a job only waits until its result is sent."""
+        render = self.rendering.get(job)
+        return render is not None and render.done()
+
+    def pending_render(self):
+        self.pending()
+        return sum(not self.rendering.get(job, job).done() for job in self.jobs)
+
     def pending(self):
         self.jobs = [job for job in self.jobs if not job.done()]
+        self.rendering = {
+            job: render for job, render in self.rendering.items() if not job.done()
+        }
         return len(self.jobs)
 
     def shows_stop_time(self):
@@ -41,7 +58,7 @@ class IdleTimer:
                 return
             self.extend()
         # 只有確定佇列是空的才算閒置；有工作（含網頁送出的）、沒開或沒回應都重新計時
-        if self.pending() or comfy_queue() is not False:
+        if self.pending_render() or comfy_queue() is not False:
             self.extend()
         elif time.monotonic() >= self.deadline:
             self.deadline = None

@@ -86,6 +86,8 @@ class CancelTest(unittest.TestCase):
             return {"result": {"title": "Studio"}}
         if method == "job":
             return {"job": self.history}
+        if method == "sendMessage" and fields.get("disable_notification"):
+            self.assertEqual(kwargs["timeout"], 30)
         self.calls.append((method, fields))
         self.next_id += 1
         return {"result": {"message_id": self.next_id}}
