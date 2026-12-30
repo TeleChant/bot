@@ -4,12 +4,14 @@ import errno
 import io
 import json
 import os
+import re
 import secrets
 import stat
 import subprocess
 import sys
 import time
 import unittest
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from contextlib import nullcontext
@@ -23,7 +25,7 @@ from app.comfy import state
 from app.paths import PROJECT
 from app.host.host_screen import Actor, halves
 from app.host.mascot import characters
-from app.host.live import CONTROL, extent, parts, width
+from app.host.live import CONTROL, extent, parts, redraw, width
 from app.host.setup_layout import PEOPLE
 from app.host.playback import Actions, PICTURE, WIDTH
 from app.setup import comfy_screen
@@ -304,7 +306,7 @@ class FirstStartTerminalTest(TerminalCase):
 
     def test_setup_small_start_and_resize_preserve_scroll_and_typed_path(self):
         self.root = folder(self)
-        workspace = self.workspace("Tiny-ComfyUI")
+        workspace = self.workspace("Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI")
         self.launch(
             "--setup",
             environment={"CHOOSE_COMFY": "1", "MANY_COMFY": "1"},
@@ -333,18 +335,19 @@ class FirstStartTerminalTest(TerminalCase):
         self.read()
         self.type(b"\r")
         self.read("Type or drag")
-        self.type(str(workspace).encode())
+        self.type(str(workspace).encode() + "👨‍👩‍👧‍👦".encode() + b"\x7f\x1b[A")
         self.read("Tiny-ComfyUI")
         self.resize(80, 24)
         self.read("╭─ Path")
         self.read()
-        self.assertIn("Tiny-ComfyUI", self.screen_lines[12])
+        self.assertIn(r"Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI", self.plain)
         self.resize(40, 10)
         self.read()
         self.type(b"\r")
         self.read("Checking ComfyUI")
         self.read("Use this ComfyUI?")
         self.read("Use folder")
+        self.assertIn(r"Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI (8188)", self.plain)
         self.assertTrue(all(width(line) <= 40 for line in self.screen_lines))
         self.type(b"\r")
         self.assertEqual(self.ended(), 0)
@@ -888,6 +891,81 @@ class FirstStartTest(unittest.TestCase):
                     self.assertEqual(span, halves(grid)[0])
                     self.assertEqual(width(span), end)
 
+    def test_setup_path_border_survives_animation_updates(self):
+        screen = comfy_screen.Page(
+            "host_comfy_paste",
+            tuple,
+            lambda key: translate("en", key),
+            actor=Actor(2),
+            entry=True,
+        )
+        rows = (11, 12, 13)
+        output = {row: "" for row in rows}
+        previous = [[] for _ in range(24)]
+        with patch("app.host.setup_layout.monotonic", return_value=0) as clock:
+            for step in range(24):
+                clock.return_value = step / 10
+                current = screen(step / 10, 80, 24).lines
+                for row in rows:
+                    output[row] += redraw(previous[row], current[row])
+                previous = current
+        for row, border in zip(rows, "╭│╰"):
+            with self.subTest(row=row):
+                writes = CONTROL.sub(
+                    lambda match: match[0] if match[0].endswith("G") else "",
+                    output[row],
+                )
+                self.assertGreater(writes.count("\033[1G"), 1)
+                cells = [" "] * 80
+                for column, text in re.findall(r"\033\[(\d+)G([^\033]*)", writes):
+                    start = int(column) - 1
+                    cells[start : start + len(text)] = text
+                self.assertEqual(cells[35], border)
+                self.assertEqual(cells[77], {"╭": "╮", "│": "│", "╰": "╯"}[border])
+
+    def test_setup_paths_escape_invisible_characters_in_both_layouts(self):
+        tr = lambda key, **values: translate("en", key, **values)
+        family = "👨‍👩‍👧‍👦"
+        path = Path("/" + "long-parent/" * 8 + f"Parent\u200b{family}/ComfyUI")
+        output = path / "Out\u202eput"
+        review = comfy_screen.Page(
+            "host_comfy_confirm",
+            tuple,
+            tr,
+            confirmation=comfy_screen.Confirmation(
+                path, "51000", "1.0", "0 models", output, []
+            ),
+        )
+        entry = comfy_screen.Page("host_comfy_paste", tuple, tr, entry=True)
+        raw = f"/Work\u200b{family}"
+        keys = [*raw, "\x1b[A", "\x9b", "e", "\u0301", "\x7f"]
+        self.assertIsNone(entry.handle(keys, None, None))
+        self.assertEqual(entry.entry.text, raw)
+        checking = comfy_screen.Page(
+            "host_comfy_checking", tuple, tr, checking=True, checked_path=raw
+        )
+        for columns, rows in ((40, 10), (80, 24)):
+            for screen, snippets in (
+                (
+                    review,
+                    (r"Parent\u200b" + family + "/ComfyUI", r"Out\u202eput", "51000"),
+                ),
+                (entry, (r"/Work\u200b" + family,)),
+                (checking, (r"/Work\u200b" + family,)),
+            ):
+                with self.subTest(columns=columns, title=screen.title):
+                    lines = screen(0, columns, rows).lines
+                    self.assertTrue(all(extent(line) <= columns for line in lines))
+                    shown = "\n".join(
+                        CONTROL.sub("", text)
+                        for line in lines
+                        for _, text in parts(line)
+                    )
+                    for snippet in snippets:
+                        self.assertIn(snippet, shown)
+                    self.assertNotIn("\u200b", shown)
+                    self.assertNotIn("\u202e", shown)
+
     def test_language_order_and_preselection_follow_the_computer(self):
         common = ("en", "ja", "zh-Hant", "zh-Hans")
         self.assertEqual(tuple(LANGUAGES), common)
@@ -901,9 +979,8 @@ class FirstStartTest(unittest.TestCase):
         def check_choice(preferred, saved=None):
             screen = LanguageScreen(None, saved)
             order = (preferred, *(code for code in common if code != preferred))
-            names = dict(LANGUAGES, **{"zh-Hans": "簡體中文"})
             numbered = [
-                f"{number}. {names[code]}" for number, code in enumerate(order, 1)
+                f"{number}. {LANGUAGES[code]}" for number, code in enumerate(order, 1)
             ]
             frame = screen(0, 80, 24).lines
             for index, number in enumerate(numbered):

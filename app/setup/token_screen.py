@@ -14,6 +14,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import contextmanager, suppress
+from unicodedata import category
 
 from dotenv.parser import parse_stream
 
@@ -37,6 +38,7 @@ from app.host.live import (
     Live,
     beside,
     can_draw,
+    clusters,
     in_front,
     pad,
     say,
@@ -195,11 +197,14 @@ class Entry:
             elif key == ESC and back:
                 return ESC
             elif key in "\x7f\b":
-                self.text = self.text[:-1]
+                remove = (
+                    len(list(clusters(self.text))[-1]) if visible and self.text else 1
+                )
+                self.text = self.text[:-remove]
             elif key == "\x15":
                 self.text = ""
             elif len(key) == 1 and (
-                key.isprintable()
+                category(key) not in ("Cc", "Cs")
                 if visible
                 else "!" <= key <= "~" and len(self.text) < LONGEST
             ):

@@ -501,7 +501,6 @@
   "host_setup_check": "检查",
   "host_setup_confirm": "确定",
   "host_setup_select": "选择",
-  "host_setup_simplified": "簡體中文",
   "host_language_plain": "请输入 1–4，再按 Enter。",
   "host_language_save_failed": "无法保存语言。",
   "host_token_plain": "1/5 打开 @BotFather — 在 Telegram 里，按“开始”\n2/5 按 Open — 在画面左下角\n3/5 按 Create a New Bot — 在 My bots 下面\n4/5 填好后按 Create Bot — 用户名结尾要是 bot\n5/5 按 Copy — 回到这里粘贴\nhttps://t.me/BotFather\n粘贴从 @BotFather 获取的 token，再按 Enter。输入内容会隐藏。",

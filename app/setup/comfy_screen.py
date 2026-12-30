@@ -115,10 +115,12 @@ def path_lines(text, columns):
     return ["".join(prefix[:cut]) + ELLIPSIS + suffix]
 
 
+def escaped(text):
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def full_path(path, columns, suffix=""):
-    text = "".join(
-        c if c.isprintable() else repr(c)[1:-1] for c in str(home_relative(path))
-    )
+    text = escaped(str(home_relative(path)))
     lines = list(wrapped(text, columns, literal=True))
     if not lines:
         return [suffix]
@@ -210,7 +212,7 @@ class Page(MenuSelection):
 
     def typed(self):
         text = self.entry.text if self.entry is not None else self.checked_path
-        return "*" * len(text) if looks_like_token(text) else text
+        return "*" * len(text) if looks_like_token(text) else escaped(text)
 
     def key_pairs(self, count):
         back = ("Esc", self.tr("host_setup_back"))
@@ -274,11 +276,15 @@ class Page(MenuSelection):
                 confirm = self.confirmation
                 version = self.tr("host_comfy_version", version=confirm.version)
                 facts = f"{version}   {confirm.models}"
+                suffix = f" ({confirm.port})"
+                path = escaped(str(home_relative(confirm.workspace)))
+                location_lines = (
+                    [layout.tail(path, columns - width(suffix)) + suffix]
+                    if width(suffix) < columns
+                    else [layout.tail(path, columns), *wrapped(suffix.strip(), columns)]
+                )
                 body = [
-                    layout.tail(
-                        " ".join(location(confirm.workspace, confirm.port, columns)),
-                        columns,
-                    ),
+                    *location_lines,
                     *(
                         [facts]
                         if width(facts) <= columns
@@ -292,7 +298,9 @@ class Page(MenuSelection):
                 if confirm.output is not None:
                     body += [
                         self.tr("host_comfy_output"),
-                        layout.tail(display(confirm.output), columns),
+                        layout.tail(
+                            escaped(str(home_relative(confirm.output))), columns
+                        ),
                     ]
                 body.append(
                     shorten(self.tr("host_comfy_writes").rstrip(".。"), columns)
@@ -302,8 +310,8 @@ class Page(MenuSelection):
         elif self.entry is not None or self.checking:
             content = (
                 "> " + layout.tail(self.typed(), columns - 2)
-                if not plain
-                and (self.entry is not None or self.checked_path is not None)
+                if self.checked_path is not None
+                or (not plain and self.entry is not None)
                 else ""
             )
             notes = [line for note in self.notes for line in wrapped(note, columns)]
@@ -376,7 +384,9 @@ class Page(MenuSelection):
         confirm = self.confirmation
 
         def path_at(row, path, shade):
-            first, rest = split_line(display(path), 42, literal=True)
+            first, rest = split_line(
+                escaped(str(home_relative(path))), 42, literal=True
+            )
             runs.extend(
                 [(36, row, first, shade), (36, row + 1, layout.tail(rest, 42), shade)]
             )
@@ -689,15 +699,16 @@ def choose_comfy(
     @contextmanager
     def notice(key, path=None):
         screen = Page(key, tuple, tr, actor=actor, checking=True, checked_path=path)
+        plain = screen.plain
         if not page_can_draw():
-            say(screen.title + "\n")
+            say(plain)
             yield
             return
-        live = Live(sys.stdout, screen, screen.title + "\n")
+        live = Live(sys.stdout, screen, plain)
         try:
             live.start()
         except (OSError, RuntimeError, ValueError):
-            say(screen.title + "\n")
+            say(plain)
             yield
             return
         try:
@@ -777,7 +788,7 @@ def choose_comfy(
         selected_port = port
         running = isinstance(choice, tuple)
         try:
-            with notice("host_comfy_checking", entered if choice == "path" else None):
+            with notice("host_comfy_checking", entered):
                 if running:
                     workspace, selected_port = choice
                 elif choice == "new":

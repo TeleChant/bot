@@ -501,7 +501,6 @@
   "host_setup_check": "確認",
   "host_setup_confirm": "決定",
   "host_setup_select": "選択",
-  "host_setup_simplified": "簡體中文",
   "host_language_plain": "1～4 を入力して Enter を押してください。",
   "host_language_save_failed": "言語を保存できませんでした。",
   "host_token_plain": "1/5 @BotFather を開く — Telegram で「開始」を押す\n2/5 Open を押す — 画面の左下にあります\n3/5 Create a New Bot を押す — My bots の下にあります\n4/5 入力して Create Bot — ユーザー名の最後は bot\n5/5 Copy を押す — ここに貼り付けます\nhttps://t.me/BotFather\n@BotFather で取得したトークンを貼り付けて Enter を押してください。入力内容は表示されません。",

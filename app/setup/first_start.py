@@ -130,21 +130,8 @@ class LanguageScreen(MenuSelection):
     def language(self):
         return self.codes[self.index]
 
-    def labels(self):
-        return [
-            (
-                translate(self.language, "host_setup_simplified")
-                if code == "zh-Hans"
-                else LANGUAGES[code]
-            )
-            for code in self.codes
-        ]
-
-    def options(self, names=None):
-        labels = (
-            self.labels() if names is None else [names[code] for code in self.codes]
-        )
-        return [f"{number}. {label}" for number, label in enumerate(labels, 1)]
+    def options(self, names=LANGUAGES):
+        return [f"{number}. {names[code]}" for number, code in enumerate(self.codes, 1)]
 
     @property
     def plain(self):
@@ -204,7 +191,7 @@ class LanguageScreen(MenuSelection):
         pixels = {}
         runs = [(38, 6, title, layout.ACCENT)]
         layout.header(pixels, runs, 38, 3, 1, "TeleChant")
-        for index, label in enumerate(self.labels()):
+        for index, label in enumerate(LANGUAGES[code] for code in self.codes):
             layout.option(
                 pixels, runs, 9 + index * 2, index + 1, label, index == self.index, 5
             )

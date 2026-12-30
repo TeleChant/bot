@@ -76,22 +76,28 @@ class TextColumnsTest(unittest.TestCase):
         family = "👨‍👩‍👧‍👦"
         workspace = PurePosixPath("/workspaces") / family
 
-        def confirmation(folder):
-            page = comfy_screen.Page(
-                [((workspace / folder, 9000), None)],
-                tuple,
-                lambda key: key,
-                "en",
-                speech="comfy_confirm",
-            )
-            return page.details(80)
-
-        shown = str(workspace).replace("\u200d", r"\u200d")
-        self.assertEqual(confirmation("ComfyUI"), [f"{shown}/ComfyUI (9000)"])
-        self.assertEqual(
-            confirmation("Comfy\u200dUI"),
-            [rf"{shown}/Comfy\u200dUI (9000)"],
-        )
+        for folder, expected in (
+            ("ComfyUI", f"{workspace}/ComfyUI"),
+            ("Comfy\u200dUI", rf"{workspace}/Comfy\u200dUI"),
+        ):
+            with self.subTest(folder=folder):
+                page = comfy_screen.Page(
+                    "host_comfy_confirm",
+                    tuple,
+                    lambda key, **values: key,
+                    confirmation=comfy_screen.Confirmation(
+                        workspace / folder, "9000", "1.0", "0 models", None, []
+                    ),
+                )
+                self.assertEqual(next(page.text_confirmation(80)), f"{expected} (9000)")
+                for columns, rows in ((40, 10), (80, 24)):
+                    text = [
+                        live.CONTROL.sub("", span)
+                        for line in page(0, columns, rows).lines
+                        for _, span in live.parts(line)
+                    ]
+                    self.assertTrue(any(expected in span for span in text))
+                    self.assertTrue(any("9000" in span for span in text))
 
     def test_wrapped_clusters_are_split_once_regardless_of_line_count(self):
         unit = "中e\u0301👨‍👩‍👧‍👦"

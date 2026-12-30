@@ -501,7 +501,6 @@
   "host_setup_check": "Check",
   "host_setup_confirm": "Confirm",
   "host_setup_select": "Select",
-  "host_setup_simplified": "簡體中文",
   "host_language_plain": "Type 1–4 and press Enter.",
   "host_language_save_failed": "Could not save the language.",
   "host_token_plain": "1/5 Open @BotFather — In Telegram, tap Start\n2/5 Tap Open — At the bottom left\n3/5 Tap Create a New Bot — Under My bots\n4/5 Fill in, tap Create Bot — Username must end in bot\n5/5 Tap Copy — Then paste it here\nhttps://t.me/BotFather\nPaste the bot token from @BotFather and press Enter. It is not shown.",

@@ -109,7 +109,7 @@ def compose(portrait, pixels, runs):
         spans.sort()
         if portrait and portrait[row]:
             end = spans[0][0] - 1 if spans else COLUMNS
-            art = portrait[row][:end]
+            art = [line[:end] for line in portrait[row]]
             if art:
                 spans.insert(0, (1, halves(art)[0]))
     for row in {y // 2 for _, y in pixels}:
