@@ -540,7 +540,16 @@ class FilterReadinessTest(unittest.TestCase):
         )
         for tags in ("cat", bot.ComfyError("generation_failed")):
             with (
-                patch.object(bot, "render", return_value=[(path, (output, 0, 1))]),
+                patch.object(
+                    bot,
+                    "render",
+                    return_value=[
+                        (
+                            {"filename": path.name, "subfolder": "", "type": "output"},
+                            (output, 0, 1),
+                        )
+                    ],
+                ),
                 patch.object(bot, "tag_image", side_effect=[tags]) as tagger,
                 patch.object(bot, "send_photo") as photo,
             ):

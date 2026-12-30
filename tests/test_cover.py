@@ -48,6 +48,9 @@ class CoverTest(unittest.TestCase):
             "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.root,
             "render": self.render,
+            "fetch_render_image": lambda image, progress: (
+                self.root / image["filename"]
+            ).read_bytes(),
             "upload": self.upload,
             "comfy_queue": lambda: False,
             "use_comfy_folders": lambda: None,
@@ -95,7 +98,10 @@ class CoverTest(unittest.TestCase):
         self.rendering.set()
         self.assertTrue(self.render_gate.wait(5))
         progress.check()
-        return self.paths[: self.count]
+        return [
+            ({"filename": path.name, "subfolder": "", "type": "output"}, ref)
+            for path, ref in self.paths[: self.count]
+        ]
 
     def store(self, fields, **extra):
         with self.lock:

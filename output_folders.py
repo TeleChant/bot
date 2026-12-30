@@ -192,6 +192,6 @@ def place_prefix(prefix, folder):
     prefix = posixpath.normpath(prefix)
     if prefix.startswith(("/", "../")) or re.match(r"[A-Za-z]:", prefix):
         prefix = posixpath.basename(prefix)  # Never leave the folder.
-    if prefix in ("", ".", ".."):
-        prefix = "ComfyUI"
-    return posixpath.join(folder, prefix)
+    parent, name = posixpath.split(prefix)
+    name = re.sub(r"\.{2,}", ".", name)
+    return posixpath.join(folder, parent, "ComfyUI" if name in ("", ".") else name)

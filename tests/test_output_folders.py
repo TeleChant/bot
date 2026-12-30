@@ -114,6 +114,17 @@ class NameTest(unittest.TestCase):
 class OutputFolderTest(unittest.TestCase):
     """Runs real jobs with a fake ComfyUI that numbers files like the real one."""
 
+    def test_filename_dots_are_normalized_without_renaming_the_folder(self):
+        self.assertEqual(
+            output_folders.place_prefix("folder..name/a...b", "target"),
+            "target/folder..name/a.b",
+        )
+        self.assertEqual(output_folders.place_prefix("...", "target"), "target/ComfyUI")
+        self.assertEqual(
+            output_folders.place_prefix("folder..name/...", "target"),
+            "target/folder..name/ComfyUI",
+        )
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -127,6 +138,7 @@ class OutputFolderTest(unittest.TestCase):
             "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.output,
             "render": self.render,
+            "fetch_render_image": self.fetch_render_image,
             "upload": self.upload,
             "comfy_queue": lambda: False,
             "use_comfy_folders": lambda: None,
@@ -184,7 +196,19 @@ class OutputFolderTest(unittest.TestCase):
         (prefix,) = saves
         path = comfy_save(self.output, prefix)
         self.save(path, prefix)
-        return [(path, ("12", 0, 1))]
+        return [
+            (
+                {
+                    "filename": path.name,
+                    "subfolder": path.parent.relative_to(self.output).as_posix(),
+                    "type": "output",
+                },
+                ("12", 0, 1),
+            )
+        ]
+
+    def fetch_render_image(self, image, progress):
+        return (self.output / image["subfolder"] / image["filename"]).read_bytes()
 
     def save(self, path, prefix="TeleChant"):
         path.parent.mkdir(parents=True, exist_ok=True)
