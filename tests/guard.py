@@ -13,7 +13,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from weakref import WeakSet
 
-ROOT = Path(__file__).resolve().parents[1]
+from tests import __path__ as tests_path
+
+ROOT = Path(tests_path[0]).resolve().parent
 DATA = ROOT / "data"
 ENV = ROOT / ".env"
 LOCAL = ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::", "")
@@ -107,7 +109,7 @@ def audit(event, args):
 
 
 def install():
-    import comfy_launch
+    from app.comfy import comfy_launch
     import psutil
 
     for key in list(os.environ):

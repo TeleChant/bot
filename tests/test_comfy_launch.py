@@ -6,10 +6,10 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
-import bot
-import telegram_api
+from app import main as bot
+from app.telegram import telegram_api
 from tests.fake_telegram import FakeTransport
-import comfy_launch
+from app.comfy import comfy_launch
 from tests.bot_env import without_environment
 
 

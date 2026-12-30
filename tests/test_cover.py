@@ -14,9 +14,10 @@ from urllib.error import HTTPError
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
-import bot
-import covers
-import telegram_api
+from app import main as bot
+from app.paths import ASSETS
+from app.chat import covers
+from app.telegram import telegram_api
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -30,7 +31,7 @@ class CoverTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        workflow = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+        workflow = ASSETS / "examples" / "text-to-image-hires.json"
         self.paths = []
         for number in range(3):
             path = self.root / f"{number}.png"

@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard
-import bot
+from app import main as bot
+from app.paths import PROJECT
 
 
 class GuardTest(unittest.TestCase):
@@ -56,7 +57,7 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(owner.read_text(), '{"owner_id": 42}')
 
     def test_nothing_changes_the_files_of_this_checkout(self):
-        data = Path(bot.__file__).parent / "data"
+        data = PROJECT / "data"
         self.assertEqual(guard.DATA, data.resolve())
         there = data.exists()
         with tempfile.TemporaryDirectory() as folder:
@@ -90,7 +91,7 @@ class GuardTest(unittest.TestCase):
 
     def test_every_test_is_behind_the_guard(self):
         """A module that runs on its own must install it too."""
-        for path in Path(__file__).parent.glob("test_*.py"):
+        for path in (PROJECT / "tests").glob("test_*.py"):
             text = path.read_text(encoding="utf-8")
             self.assertRegex(text, r"(?m)^(from|import) tests\b", path.name)
 

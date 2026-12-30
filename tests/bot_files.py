@@ -2,7 +2,7 @@
 
 from unittest.mock import patch
 
-import bot
+from app import main as bot
 
 
 def bot_files(folder):

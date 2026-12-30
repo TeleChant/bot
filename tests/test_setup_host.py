@@ -16,8 +16,9 @@ from urllib.error import URLError
 from dotenv import dotenv_values
 
 import tests  # noqa: F401  Install the test guard.
-import bot
-import setup_host
+from app import main as bot
+from app.paths import ASSETS as BUNDLED_ASSETS
+from app.setup import setup_host
 
 ASSETS = (setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS)
 
@@ -29,7 +30,8 @@ class HostSetupTest(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.project = self.root / "TeleChant"
         self.project.mkdir()
-        shutil.copytree(setup_host.ROOT / "examples", self.project / "examples")
+        self.asset_root = self.project / "app"
+        shutil.copytree(BUNDLED_ASSETS / "examples", self.asset_root / "examples")
         self.workspace = self.root / "ComfyUI"
         self.config = self.project / ".env"
         self.workflow = self.project / "workflow.local.json"
@@ -62,7 +64,10 @@ class HostSetupTest(unittest.TestCase):
     def apply(self, args=None, *, preview=False):
         with patch.dict(os.environ, clear=True):
             return setup_host.setup(
-                args or self.args, root=self.project, preview=preview
+                args or self.args,
+                root=self.project,
+                asset_root=self.asset_root,
+                preview=preview,
             )
 
     def existing_workspace(self):
@@ -136,7 +141,7 @@ class HostSetupTest(unittest.TestCase):
         self.config.write_text(
             "# deployment note\nTELEGRAM_BOT_TOKEN=fake-local-token\n"
         )
-        custom = self.project / "examples" / "text-to-image-hires.json"
+        custom = self.asset_root / "examples" / "text-to-image-hires.json"
         shutil.copyfile(custom, self.workflow)
         original = self.workflow.read_bytes()
 
@@ -287,7 +292,9 @@ class HostSetupTest(unittest.TestCase):
         (self.workspace / "main.py").touch()
         self.existing_checkpoint()
         self.args.tagger = True
-        shutil.copytree(setup_host.ROOT / "custom_nodes", self.project / "custom_nodes")
+        shutil.copytree(
+            BUNDLED_ASSETS / "custom_nodes", self.asset_root / "custom_nodes"
+        )
         custom_tagger = self.project / setup_host.TAGGER_WORKFLOW
         custom_tagger.write_text('{"existing": true}')
         self.config.write_text("TELEGRAM_BOT_TOKEN=synthetic-local-token\n")
@@ -330,23 +337,32 @@ class HostSetupTest(unittest.TestCase):
             patch("builtins.print"),
         ):
             windows.name = "nt"
-            plan = setup_host.setup(self.args, root=self.project, preview=True)
+            plan = setup_host.setup(
+                self.args, root=self.project, asset_root=self.asset_root, preview=True
+            )
             self.assertNotIn(setup_host.asset_label(assets[0]), plan.items)
             self.assertIn(setup_host.asset_label(assets[1]), plan.items)
-            setup_host.setup(self.args, root=self.project)
+            setup_host.setup(self.args, root=self.project, asset_root=self.asset_root)
             download.assert_called_once_with(assets[1].url, timeout=60)
             self.assertEqual(
                 node.read_bytes(),
                 (
-                    self.project / "custom_nodes" / setup_host.NODE_NAME / "__init__.py"
+                    self.asset_root
+                    / "custom_nodes"
+                    / setup_host.NODE_NAME
+                    / "__init__.py"
                 ).read_bytes(),
             )
             self.assertFalse(node.is_symlink())
             self.assertEqual(paths[1].read_bytes(), data[1])
             self.catalog.update(disabled_nodes=True, whitelist=[node.parent.name])
-            complete = setup_host.setup(self.args, root=self.project, preview=True)
+            complete = setup_host.setup(
+                self.args, root=self.project, asset_root=self.asset_root, preview=True
+            )
             self.assertEqual(complete.items, ())
-            ready = setup_host.setup(self.args, root=self.project)
+            ready = setup_host.setup(
+                self.args, root=self.project, asset_root=self.asset_root
+            )
             self.assertEqual(ready.failures, {})
             self.assertEqual(list(node.parent.parent.iterdir()), [node.parent])
             self.assertEqual(
@@ -359,7 +375,12 @@ class HostSetupTest(unittest.TestCase):
             paths[0].write_bytes(b"x" * len(local_weights))
             config = self.config.read_bytes()
             for preview in (True, False):
-                result = setup_host.setup(self.args, root=self.project, preview=preview)
+                result = setup_host.setup(
+                    self.args,
+                    root=self.project,
+                    asset_root=self.asset_root,
+                    preview=preview,
+                )
                 self.assertEqual(result.items, ())
                 self.assertIsInstance(
                     result.failures["WDTagger"], setup_host.AssetVerificationError

@@ -9,11 +9,12 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
-from workflow_defaults import omit_example_hires
+from app import main as bot
+from app.paths import ASSETS
+from app.telegram import telegram_api
+from app.workflow.workflow_defaults import omit_example_hires
 
-EXAMPLE = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+EXAMPLE = ASSETS / "examples" / "text-to-image-hires.json"
 
 
 def node(kind, **inputs):

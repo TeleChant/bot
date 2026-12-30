@@ -3,9 +3,11 @@
 import json
 from pathlib import Path
 
-from workflow_defaults import fill_models
+from app.paths import ASSETS
 
-EXAMPLES = Path(__file__).parents[1] / "examples"
+from app.workflow.workflow_defaults import fill_models
+
+EXAMPLES = ASSETS / "examples"
 
 
 def filled_example(folder, upscaler="upscale.pth"):

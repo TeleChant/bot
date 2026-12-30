@@ -10,7 +10,8 @@ import time
 import unittest
 from pathlib import Path
 
-import live
+from app.host import live
+from app.paths import PROJECT
 
 try:
     import fcntl
@@ -62,7 +63,6 @@ class TerminalCase(unittest.TestCase):
         self.output, self.told = "", b""
         self.note, note = os.pipe()
         self.addCleanup(os.close, self.note)
-        root = str(Path(live.__file__).parent)
         holder = subprocess.Popen(
             [sys.executable, "-c", HOLDER, str(note), *command],
             stdin=side,
@@ -73,7 +73,7 @@ class TerminalCase(unittest.TestCase):
             env={
                 "PATH": os.environ["PATH"],
                 "TERM": "xterm-256color",
-                "PYTHONPATH": root,
+                "PYTHONPATH": str(PROJECT),
                 **(environment or {}),
             },
         )

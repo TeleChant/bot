@@ -11,11 +11,11 @@ import httpx
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import covers
-import telegram_api
+from app import main as bot
+from app.chat import covers
+from app.telegram import telegram_api
 from tests.workflows import filled_example
-from telegram_ptb import PtbTransport
+from app.telegram.telegram_ptb import PtbTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -101, -102

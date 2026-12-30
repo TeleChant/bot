@@ -12,7 +12,7 @@ from tests.terminal import TerminalCase, folder
 PROGRAM = """
 import logging, os, signal, sys, time
 import tests
-import live
+from app.host import live
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 def frame(seconds, columns, rows):
     if columns < 20:
@@ -38,7 +38,8 @@ OWNER = """
 import logging, os, pathlib, signal, sys, threading, time
 import tests
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-import host_screen, live, owner
+from app.host import host_screen, live
+from app.setup import owner
 host_screen.CHANT_SECONDS = float(os.environ.get("CHANT", "0.3"))
 def note(*words):
     with open(sys.argv[2], "a") as file:

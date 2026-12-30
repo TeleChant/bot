@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 from tests.test_private_menu import ALICE, API, BOB, GROUP, FakeTelegram
 
-import bot
-import owner
-from owner_language import CALLBACK, FILE
-from translations import LANGUAGES, translate
+from app import main as bot
+from app.setup import owner
+from app.setup.owner_language import CALLBACK, FILE
+from app.translations import LANGUAGES, translate
 
 
 class LanguageTelegram(FakeTelegram):
@@ -173,7 +173,7 @@ class OwnerLanguageTest(unittest.TestCase):
         self.say("/start")
         self.tap(CALLBACK + "ja")
         self.telegram.failed_send = ALICE
-        with patch("owner_language.write_json", side_effect=PermissionError):
+        with patch("app.setup.owner_language.write_json", side_effect=PermissionError):
             with self.assertRaisesRegex(OSError, "Send failed"):
                 self.say(self.registration.code)
         self.say("/start")
@@ -185,7 +185,7 @@ class OwnerLanguageTest(unittest.TestCase):
         original = self.menu()["message_id"]
         self.telegram.failed_edit = (ALICE, original)
         self.telegram.failed_send = ALICE
-        with patch("owner_language.write_json", side_effect=PermissionError):
+        with patch("app.setup.owner_language.write_json", side_effect=PermissionError):
             with self.assertRaisesRegex(OSError, "Send failed"):
                 self.tap(CALLBACK + "ja")
         self.say("/settings")

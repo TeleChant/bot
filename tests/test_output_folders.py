@@ -15,9 +15,10 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import output_folders
-import telegram_api
+from app import main as bot
+from app.paths import ASSETS
+from app.storage import output_folders
+from app.telegram import telegram_api
 from tests.workflows import filled_example
 
 API = "https://telegram.test/api"
@@ -47,7 +48,7 @@ class OutputFolderTest(unittest.TestCase):
         self.output.mkdir(parents=True)
         data = root / "data"
         data.mkdir()
-        self.example = Path(bot.__file__).with_name("examples")
+        self.example = ASSETS / "examples"
         for name, value in {
             "ROOMS_FILE": root / "rooms.json",
             "WORKFLOW": filled_example(root),
