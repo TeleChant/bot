@@ -308,7 +308,7 @@ def is_portable(workspace, system):
     )
 
 
-def launch_folders(workspace, args):
+def launch_folders(workspace, args, *, strict=False):
     """Return ComfyUI's start folder, base folder and folder arguments."""
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     for name in ("base", "input", "output"):
@@ -317,16 +317,31 @@ def launch_folders(workspace, args):
     try:
         chosen, _ = parser.parse_known_args(args)
     except (argparse.ArgumentError, SystemExit):
+        if strict:
+            raise ValueError("Invalid ComfyUI folder arguments") from None
         chosen = parser.parse_args([])  # ComfyUI does not start with these.
+    if strict:
+        folders = [
+            chosen.base_directory,
+            chosen.input_directory,
+            chosen.output_directory,
+        ]
+        folders.extend(
+            path for group in chosen.extra_model_paths_config or () for path in group
+        )
+        if any(
+            folder is not None and not Path(folder).is_absolute() for folder in folders
+        ):
+            raise ValueError("ComfyUI reported a relative folder argument")
     portable = is_portable(workspace, platform.system())
     start = workspace.parent if portable else workspace
     base = start / chosen.base_directory if chosen.base_directory else workspace
     return start, base, chosen
 
 
-def comfy_folders(workspace, args):
+def comfy_folders(workspace, args, *, strict=False):
     """Return the input and output folders that ComfyUI uses with these arguments."""
-    start, base, chosen = launch_folders(workspace, args)
+    start, base, chosen = launch_folders(workspace, args, strict=strict)
     return tuple(
         (start / folder if folder else base / name).resolve()
         for folder, name in (

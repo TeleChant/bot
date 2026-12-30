@@ -265,7 +265,9 @@ def first_start(root, owner_path, token, check, *, interactive, select_comfy):
                 save_language(languages, owner, language)
             if token:
                 break
-            selection = select_comfy(language, keys, original, revisit=revisit)
+            selection = select_comfy(
+                language, keys, original, actor=actor, revisit=revisit
+            )
             if selection is False:
                 choose_language = True
                 continue
@@ -296,12 +298,16 @@ def setup_language(owner_path, root, select_comfy):
     languages = OwnerLanguage(owner_path)
     saved = languages.read(owner) if owner is not None else languages.host_language()
     original = read_env(root / ".env", writable=False)
+    actor = Actor()
     with keyboard() as keys:
         while True:
-            language = ask_language(Actor(), saved, keys)
+            language = ask_language(actor, saved, keys)
             if not save_language(languages, owner, language):
                 raise SystemExit(1)
-            if select_comfy(language, keys, original, setup=True) is not False:
+            if (
+                select_comfy(language, keys, original, actor=actor, setup=True)
+                is not False
+            ):
                 break
             saved = language
     key = "host_setup_done"

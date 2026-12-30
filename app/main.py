@@ -84,7 +84,9 @@ def main():
         raise SystemExit(str(error)) from None
 
 
-def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
+def select_host_comfy(
+    language, keys, original, *, actor=None, setup=False, revisit=False
+):
     from app.setup.comfy_screen import ChoiceError, choose_comfy
 
     port = state.COMFY_PORT
@@ -119,6 +121,8 @@ def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
         revisit=revisit,
         stop=stop,
         owns_port=lambda: own_comfy(remember=False) is not None,
+        actor=actor,
+        launch_args=state.COMFY_ARGS,
     )
     if selection is not False and selection[1]:
         apply_setup_config(selection[1], None)

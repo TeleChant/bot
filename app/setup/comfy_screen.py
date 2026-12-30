@@ -1,32 +1,43 @@
 """Choose a local ComfyUI from the host terminal."""
 
 import os
+import platform
 import re
 import socket
 import sys
-import platform
-from shlex import split
 import threading
 import time
 from pathlib import Path
-from textwrap import wrap
+from shlex import split
 
 from app.comfy.comfy_launch import (
     LaunchError,
+    comfy_folders,
     interpreter,
+    launch_folders,
+    local_json,
     names_workspace,
-    running_workspaces,
     running_workspace,
+    running_workspaces,
 )
+from app.host.host_screen import GRAY, GREEN, RED, SHORT, VIOLET, YELLOW, color, fits
+from app.host.live import beside, say, terminal_size, width
 from app.setup.folder_picker import picked_path, picker_command
-from app.host.host_screen import fits
-from app.host.live import say, terminal_size, width
 from app.setup.setup_host import EnvCaseError, SetupError, install_marker, write_env
-from app.setup.token_screen import ESC, Entry, MenuSelection, readable, run_page
+from app.setup.token_screen import (
+    ESC,
+    TEXT,
+    Entry,
+    MenuSelection,
+    dialogue_box,
+    readable,
+    run_page,
+)
 from app.translations import translate
 
 DIR, PORT = "COMFYUI_DIR", "COMFYUI_PORT"
 INVALID = "host_comfy_invalid"
+CLOSING_PUNCTUATION = frozenset(".,;:!?%)]}、。，．？！；：％）］｝〉》」』】〕〗〙〛…")
 
 
 class ChoiceError(Exception):
@@ -57,36 +68,81 @@ def check_workspace(workspace, *, python=False, default=False):
     raise ChoiceError(INVALID)
 
 
+def home_relative(path):
+    home = Path.home()
+    return Path("~") / path.relative_to(home) if path.is_relative_to(home) else path
+
+
 def display(path):
-    if path.is_relative_to(Path.home()):
-        path = Path("~") / path.relative_to(Path.home())
-    return tail(visible(str(path)), 46)
+    return "".join(c for c in str(home_relative(path)) if c.isprintable())
 
 
-def visible(text):
-    return "".join(c for c in text if c.isprintable())
-
-
-def tail(text, columns):
+def path_lines(text, columns):
+    """Shorten the middle. Wrap a final folder name too wide for one line."""
     if width(text) <= columns:
-        return text
-    end = ""
-    for char in reversed(text):
-        if width(char + end) >= columns:
+        return [text]
+    end = re.search(r"[/\\]([^/\\]+)$", text.rstrip("/\\"))
+    if not end:
+        return list(wrapped(text, columns))
+    suffix = end[0]
+    room = min(columns - width(suffix) - 1, columns // 2)
+    prefix = text[: end.start()] or text[:1]
+    if room < width(prefix[:3]):
+        return [prefix[:3] + "…", *wrapped(end[1], columns)]
+    start = ""
+    for char in prefix:
+        if width(start + char) > room:
             break
-        end = char + end
-    return "…" + end
+        start += char
+    return [start + "…" + suffix]
 
 
-def wrapped(text, columns):
-    for line in wrap(text, columns) or [""]:
-        while width(line) > columns:
-            limit = next(
-                i for i in range(1, len(line) + 1) if width(line[:i]) > columns
-            )
-            yield line[: limit - 1]
-            line = line[limit - 1 :]
-        yield line
+def full_path(path, columns, suffix=""):
+    text = "".join(
+        c if c.isprintable() else repr(c)[1:-1] for c in str(home_relative(path))
+    )
+    lines = list(wrapped(text, columns, literal=True))
+    if width(lines[-1] + suffix) > columns:
+        last = lines.pop()
+        # Keep the port together, with as much of the final path line as fits.
+        cut = len(last)
+        while width(last[cut - 1 :] + suffix) <= columns and cut > 1:
+            cut -= 1
+        lines.extend((last[:cut], last[cut:]))
+    lines[-1] += suffix
+    return lines
+
+
+def location(path, port, columns):
+    suffix = f" ({port})" if port else ""
+    if width(suffix) + 8 > columns:
+        return [*path_lines(display(path), columns), suffix.strip()]
+    lines = path_lines(display(path), columns - width(suffix))
+    lines[-1] += suffix
+    return lines
+
+
+def wrapped(text, columns, *, literal=False):
+    while width(text) > columns:
+        used = 0
+        for cut, char in enumerate(text, 1):
+            used += width(char)
+            if used > columns:
+                break
+        limit = max(1, cut - 1)
+        if literal:
+            yield text[:limit]
+            text = text[limit:]
+            continue
+        if text[limit - 1].isascii() and text[limit].isascii():
+            space = text.rfind(" ", 1, limit + 1)
+            limit = space if space > 0 else limit
+        # Carry the preceding character over with any closing punctuation.
+        while limit > 1 and text[limit:].lstrip()[:1] in CLOSING_PUNCTUATION:
+            limit -= 1
+        yield text[:limit].rstrip()
+        text = text[limit:].lstrip()
+    yield text
 
 
 def looks_like_token(text):
@@ -94,92 +150,258 @@ def looks_like_token(text):
 
 
 class Page(MenuSelection):
-    def __init__(self, lines, options, keys, *, entry=False, selected=None, enlarge=""):
-        self.lines, self.options, self.keys = lines, options, keys
-        self.selected, self.enlarge = selected, enlarge
-        self.fitted = self.small = False
+    def __init__(
+        self,
+        lines,
+        options,
+        tr,
+        language,
+        *,
+        actor=None,
+        speech="comfy_menu",
+        mood="smile",
+        search=None,
+        entry=False,
+    ):
+        self.selection = (), 0
         super().__init__()
-        self.entry, self.shown = Entry() if entry else None, ()
+        self.lines, self.options, self.tr = lines, options, tr
+        self.language = language
+        self.actor, self.speech, self.mood = actor, speech, mood
+        self.search = search
+        self.entry = Entry() if entry else None
+        self.active = self.small = self.plain_small = False
+        # Plain text also refreshes while the graphical page is active.
+        self.presented = self.plain_presented = None
 
-    def words(self, *, plain=False):
-        if plain:
-            options = tuple(self.options())
+    @property
+    def index(self):
+        return self.selection[1]
+
+    @index.setter
+    def index(self, index):
+        self.selection = self.selection[0], index
+
+    def refresh_options(self):
+        options = tuple(self.options())
+        shown, index = self.selection
+        if options != shown:
             # Keep the chosen row when discovery inserts running workspaces.
-            if options != self.shown:
-                previous = self.shown[self.index][0] if self.shown else None
-                self.index = next(
-                    (i for i, (key, _) in enumerate(options) if key == previous), 0
-                )
-                self.shown = options
-        return [
-            *self.lines,
-            *(
-                f"{'> ' if i == self.index and not plain else ''}{i + 1}. {label}"
-                for i, (_, label) in enumerate(self.shown)
-            ),
-            *([self.input_line()] if self.entry is not None and not plain else []),
-            self.keys,
-        ]
+            previous = shown[index][0] if shown else None
+            index = next(
+                (i for i, (key, _) in enumerate(options) if key == previous), 0
+            )
+            self.selection = options, index
 
-    def input_line(self):
+    def details(self, columns, *, plain=False):
+        lines = []
+        for value, shade in self.lines:
+            if isinstance(value, Path):
+                words = full_path(value, columns)
+            elif isinstance(value, tuple):
+                path, port = value
+                if self.speech == "comfy_confirm":
+                    words = full_path(path, columns, f" ({port})")
+                else:
+                    words = location(path, port, columns)
+            elif isinstance(value, list):
+                combined, *separate = value
+                words = (
+                    [combined]
+                    if width(combined) <= columns
+                    else [line for word in separate for line in wrapped(word, columns)]
+                )
+            else:
+                words = list(wrapped(value, columns))
+            lines.extend(
+                color(word, shade) if shade and not plain else word for word in words
+            )
+        return lines
+
+    def option(self, index, columns, selection, *, plain=False):
+        shown, selected_index = selection
+        choice, label = shown[index]
+        selected = index == selected_index and not plain
+        prefix = "" if plain else "> " if selected else "  "
+        number = f"{prefix}{index + 1}. "
+        indent = " " * width(number)
+        first, *more = wrapped(label, columns - len(indent))
+        lines = [number + first, *(indent + line for line in more)]
+        if selected:
+            lines = [color(line, YELLOW) for line in lines]
+        if isinstance(choice, tuple):
+            lines += [
+                indent + (line if plain else color(line, GRAY))
+                for line in location(*choice, columns - len(indent))
+            ]
+        return lines
+
+    def input_lines(self, columns):
         text = self.entry.text
-        return "> " + ("*" * len(text) if looks_like_token(text) else text)
+        if looks_like_token(text):
+            text = "*" * min(len(text), columns - 2)
+        first, *more = path_lines(text, columns - 2)
+        return ["> " + first, *("  " + line for line in more)]
 
     def plain_status(self, columns):
-        line = (
-            self.input_line()
+        if self.plain_small:
+            return ""
+        lines = (
+            self.input_lines(max(4, columns))
             if self.entry is not None
-            else self.selected(self.index + 1)
+            else wrapped(self.tr("host_comfy_selected", number=self.index + 1), columns)
         )
-        shown = "\n".join(wrapped(line, columns))
+        shown = "\n".join(lines)
         return readable(shown, shown)
 
-    def layout(self, columns, *, plain=False):
-        return [
-            line
-            for word in self.words(plain=plain)
-            for paragraph in word.split("\n")
-            for line in wrapped(paragraph, columns - 1)
-        ]
+    @property
+    def instructions(self):
+        key = "host_comfy_entry_keys" if self.entry is not None else "host_comfy_keys"
+        return self.tr(key)
 
     @property
     def plain(self):
         try:
-            columns = max(4, terminal_size(sys.stdout)[0])
+            columns, rows = terminal_size(sys.stdout)
         except OSError:
-            columns = 80
-        words = "\n".join(self.layout(columns, plain=True)) + "\n"
+            columns, rows = 80, 24
+        columns = max(2, columns - 1)
+        self.refresh_options()
+        keys = self.instructions
+        if self.entry is not None and width(keys) > columns:
+            keys = "Enter / Esc"
+        footer = list(wrapped(keys, columns))
+        status = (
+            self.input_lines(max(4, columns))
+            if self.entry is not None
+            else list(
+                wrapped(self.tr("host_comfy_selected", number=self.index + 1), columns)
+            )
+        )
+        lines, self.plain_presented = (
+            self.body(
+                columns, rows - len(footer) - len(status), self.selection, plain=True
+            )
+            if columns >= 12
+            else (None, None)
+        )
+        self.plain_small = lines is None
+        if self.plain_small:
+            lines = list(wrapped(self.tr("host_comfy_enlarge"), columns))[:rows]
+        else:
+            lines += footer
+        words = "\n".join(lines) + "\n"
         return readable(words, words)
 
-    def full_frame(self, columns, rows):
-        if columns >= 4:
-            words = self.layout(columns)
-            if fits(words, columns, rows):
-                return words
+    def body(self, columns, rows, selection, *, plain=False):
+        shown, selected = selection
+        lines = self.details(columns, plain=plain)
+        if not shown:
+            return (lines if len(lines) <= rows else None), None
+        chosen = self.option(selected, columns, selection, plain=plain)
+        room = rows - len(lines) - len(chosen) - 1
+        if room < 0:
+            lines = [line for line in lines if line]
+            room = rows - len(lines) - len(chosen) - 1
+            if room < 0:
+                return None, None
+        before, after = [], []
+        remaining = len(shown) - 1
+        for index in range(selected - 1, -1, -1):
+            option = self.option(index, columns, selection, plain=plain)
+            if len(option) > room:
+                break
+            before[:0] = option
+            room -= len(option)
+            remaining -= 1
+        for index in range(selected + 1, len(shown)):
+            option = self.option(index, columns, selection, plain=plain)
+            if len(option) > room:
+                break
+            after.extend(option)
+            room -= len(option)
+            remaining -= 1
+        return [*lines, "", *before, *chosen, *after], (
+            shown[selected][0] if remaining else None
+        )
+
+    def full_frame(self, seconds, columns, rows, *, present=False):
+        if columns < 20:
+            return None
+        box_width = min(columns - 1, 100)
+        typed = self.input_lines(box_width - 6) if self.entry is not None else []
+        if typed and int(seconds * 2) % 2 == 0:
+            typed[-1] += "█"
+        typed = [" " + line for line in typed]
+        room = rows - 2 - len(typed)
+        speech = self.actor.says(self.language, self.speech) if self.actor else ""
+        selection = self.selection
+        for actor in (self.actor, None) if self.actor else (None,):
+            if actor:
+                if columns < 80 or room < SHORT:
+                    continue
+                body, marked = self.body(TEXT, min(room, SHORT), selection)
+            else:
+                body, marked = self.body(min(79, columns - 1), room, selection)
+            if body is None:
+                continue
+            if actor:
+                searching = self.search and self.search.is_alive()
+                mood = "scan" if searching and self.mood == "smile" else self.mood
+                picture = actor.block(mood, seconds, short=True)
+                body = beside(picture, (body, TEXT), gap=1)
+            drawn = body + dialogue_box(
+                box_width,
+                VIOLET,
+                speech,
+                self.instructions,
+                "Enter / Esc",
+                typed,
+                voice=YELLOW,
+            )
+            if fits(drawn, columns, rows):
+                if present:
+                    self.presented = marked
+                return drawn
 
     def frame(self, seconds, columns, rows):
-        words = self.full_frame(columns, rows)
+        self.active = True
+        words = self.full_frame(seconds, columns, rows, present=True)
         self.small = words is None
-        if words is not None:
-            self.fitted = True
-        elif self.fitted:
+        if self.small:
             return (
-                list(wrapped(self.enlarge, columns - 1))[:rows] if columns >= 3 else []
+                list(wrapped(self.tr("host_comfy_enlarge"), columns - 1))[:rows]
+                if columns >= 3 and rows
+                else [""]
             )
         return words
 
     def handle(self, keys, live, drop):
-        if self.fitted and any(key in ("\r", "\n") for key in keys):
-            try:
-                visible = not self.small and self.full_frame(
-                    *terminal_size(live.stream)
-                )
-            except OSError:
-                visible = False
+        if any(key in ("\r", "\n") for key in keys):
+            visible = not self.plain_small
+            if self.active:
+                try:
+                    visible = not self.small and self.full_frame(
+                        0, *terminal_size(live.stream)
+                    )
+                except OSError:
+                    visible = False
             if not visible:
                 keys = [key for key in keys if key not in ("\r", "\n")]
         if self.entry is None:
-            return self.choose(keys, [choice for choice, _ in self.shown])
+            options = [choice for choice, _ in self.selection[0]]
+            marked = self.presented if self.active else self.plain_presented
+            for key in keys:
+                if (
+                    key in ("\r", "\n")
+                    and marked is not None
+                    and options
+                    and options[self.index] != marked
+                ):
+                    continue
+                if (result := self.choose([key], options)) is not None:
+                    return result
+            return None
         action = self.entry.feed(keys, back=True, visible=True)
         if action:
             return "" if action == ESC else self.entry.text
@@ -301,6 +523,21 @@ def version_at(workspace):
         return None
 
 
+def running_output(workspace, port):
+    """Report an output folder only when the running instance supplies usable args."""
+    try:
+        args = local_json(port, "/system_stats", timeout=2)["system"]["argv"]
+        if not isinstance(args, list) or not args or not args[0]:
+            return None
+        if not all(isinstance(arg, str) and "\0" not in arg for arg in args):
+            return None
+        if args[0].startswith("-"):
+            return None
+        return comfy_folders(workspace, args[1:], strict=True)[1]
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        return None
+
+
 def choose_comfy(
     root,
     current,
@@ -314,6 +551,8 @@ def choose_comfy(
     revisit,
     stop,
     owns_port,
+    actor=None,
+    launch_args=(),
 ):
     """Return the updated .env snapshot, or False to go back to language."""
 
@@ -340,14 +579,9 @@ def choose_comfy(
         except ChoiceError as error:
             problem = str(error) if configured else None
 
-    def page(lines, options, *, entry=False):
+    def page(title, options, details=(), **style):
         screen = Page(
-            lines,
-            options,
-            tr("host_comfy_keys"),
-            entry=entry,
-            selected=lambda number: tr("host_comfy_selected", number=number),
-            enlarge=tr("host_comfy_enlarge"),
+            [(tr(title), None), *details], options, tr, language, actor=actor, **style
         )
         return run_page(screen, keys, refresh=True)
 
@@ -361,7 +595,7 @@ def choose_comfy(
         worker.start()
         if workspace is not None:
             worker.join(3)
-        return found
+        return found, worker
 
     def installable():
         return not default.is_symlink() and (
@@ -373,18 +607,14 @@ def choose_comfy(
     note = tr(problem) if problem else ""
     while True:
         can_install = installable()
-        found = discover()
+        found, search = discover()
         found.extend(ambiguous)
         ambiguous = []
 
         def options():
             items = [("keep", tr("host_comfy_keep"))] if setup else []
             items.extend(
-                (
-                    pair,
-                    tr("host_comfy_use_running", path=display(pair[0]), port=pair[1]),
-                )
-                for pair in dict.fromkeys(found)
+                (pair, tr("host_comfy_use_running")) for pair in dict.fromkeys(found)
             )
             if picker:
                 items.append(("folder", tr("host_comfy_folder")))
@@ -395,29 +625,43 @@ def choose_comfy(
                 items.append(("check", tr("host_comfy_check")))
             return items
 
-        lines = [tr("host_comfy_title")]
+        details = []
         if setup:
-            lines.append(tr("host_comfy_current", path=display(current), port=port))
+            details += [(tr("host_comfy_current"), None), ((current, port), GRAY)]
         if note:
-            lines.extend(note.splitlines())
-        choice = page(lines, options)
+            details.extend((line, RED) for line in note.splitlines())
+        choice = page(
+            "host_comfy_title",
+            options,
+            details,
+            mood="bad" if note else "smile",
+            search=search,
+        )
         if not choice:
             return False
         if choice == "keep":
             return original, None
         entered = str(current) if choice == "check" else None
+        picker_error = False
         if choice == "folder":
             say(tr("host_comfy_folder_open") + "\n")
             try:
                 entered = picked_path(picker, keys[0])
             except (OSError, UnicodeError):
-                say(tr("host_comfy_folder_failed") + "\n")
+                picker_error = True
                 choice = "path"
             else:
                 if entered is None:
                     continue
         if choice == "path":
-            entered = page([tr("host_comfy_paste")], tuple, entry=True)
+            details = [(tr("host_comfy_folder_failed"), RED)] if picker_error else []
+            entered = page(
+                "host_comfy_paste",
+                tuple,
+                details,
+                entry=True,
+                mood="bad" if picker_error else "smile",
+            )
             if not entered:
                 continue
         selected_port = port
@@ -429,7 +673,8 @@ def choose_comfy(
                 workspace = default
             else:
                 workspace = entered_workspace(entered, literal=choice == "folder")
-                ports = {port for _, port in discover(workspace)}
+                matches, _ = discover(workspace)
+                ports = {port for _, port in matches}
                 target = workspace.resolve()
                 ports.update(
                     found_port
@@ -457,26 +702,50 @@ def choose_comfy(
             ):
                 raise ChoiceError("host_comfy_occupied")
             count, exact = checkpoint_count(workspace)
-            summary = [
-                tr("host_comfy_confirm"),
-                display(workspace),
-                tr(
-                    "host_comfy_version",
-                    version=version_at(workspace) or tr("host_comfy_unknown"),
-                ),
-                tr("host_comfy_count" if exact else "host_comfy_at_least", count=count),
-                tr(
-                    "host_comfy_running" if running else "host_comfy_stopped",
-                    port=selected_port,
-                ),
-                tr("host_comfy_writes"),
-                tr("host_comfy_installs"),
-            ]
             if running:
-                summary.append(tr("host_comfy_args"))
+                output = running_output(workspace, selected_port)
+            else:
+                start, base, folders = launch_folders(workspace, launch_args)
+                output = (
+                    start / folders.output_directory
+                    if folders.output_directory
+                    else base / "output"
+                )
+            models = tr(
+                "host_comfy_count" if exact else "host_comfy_at_least", count=count
+            )
+            version = version_at(workspace) or tr("host_comfy_unknown")
+            summary = [
+                ("", None),
+                ((workspace, selected_port), None),
+                (
+                    [
+                        tr("host_comfy_version_models", version=version, models=models),
+                        tr("host_comfy_version", version=version),
+                        models,
+                    ],
+                    None,
+                ),
+            ]
+            if not running and choice != "new":
+                summary.append((tr("host_comfy_stopped"), GRAY))
+            summary += [
+                ("", None),
+                (tr("host_comfy_writes"), GREEN),
+                (tr("host_comfy_installs"), GREEN),
+            ]
+            if output is not None:
+                summary += [("", None), (tr("host_comfy_output"), None), (output, None)]
+            if running:
+                summary.append((tr("host_comfy_args"), GRAY))
             if setup and moved:
-                summary.append(tr("host_comfy_old_images"))
-            if not page(summary, lambda: [("yes", tr("host_comfy_yes"))]):
+                summary.append((tr("host_comfy_old_images"), GRAY))
+            if not page(
+                "host_comfy_confirm",
+                lambda: [("yes", tr("host_comfy_yes"))],
+                summary,
+                speech="comfy_confirm",
+            ):
                 continue
 
             updates = {}
