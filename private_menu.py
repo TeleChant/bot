@@ -1,5 +1,6 @@
 """Manage the Telegram messages used by private settings."""
 
+import logging
 from http.client import HTTPException
 from urllib.error import HTTPError
 
@@ -57,6 +58,7 @@ class PrivateMenu:
         self.request = request
         self.current = {}
         self.temporary = {}
+        self.keyboards = {}
 
     def send(self, user_id, text, reply_markup=None, *, temporary=False):
         fields = {"chat_id": user_id, "text": text}
@@ -87,7 +89,24 @@ class PrivateMenu:
         if previous is not None and previous not in (current, message_id):
             discard_message(self.api, self.request, user_id, previous, menu=True)
 
+    def show_keyboard(self, user_id, text, markup, closed):
+        self.clean_input(user_id)
+        self.send(user_id, text, markup, temporary=True)
+        self.keyboards[user_id] = closed
+
     def clean_input(self, user_id, *, reply_id=None):
+        if user_id in self.keyboards:
+            closed = self.keyboards[user_id]
+            try:
+                self.send(user_id, closed, {"remove_keyboard": True}, temporary=True)
+            except (OSError, HTTPException) as error:
+                if isinstance(error, HTTPError):
+                    error.close()
+                logging.warning(
+                    "Could not remove the private keyboard (%s)", type(error).__name__
+                )
+            else:
+                del self.keyboards[user_id]
         messages = self.temporary.pop(user_id, [])
         if reply_id is not None:
             messages.append(reply_id)

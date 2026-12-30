@@ -98,6 +98,7 @@ from output_folders import (
 )
 from live import say
 from owner import OwnerRegistration
+from group_join import GroupJoin, join_link, start_reply
 from owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
 from owner_language import language_row, picker
 from private_menu import PrivateMenu, update_menu
@@ -5776,15 +5777,14 @@ class Bot:
             message.get("from", {}).get("id")
         ):
             keyboard.append([self.launch_entry()])
+        reply = start_reply(message)
+        if "reply_parameters" in reply:
+            reply["reply_parameters"]["allow_sending_without_reply"] = True
         sent = telegram_request(
             self.api,
             "sendMessage",
             {
-                **target(message),
-                "reply_parameters": {
-                    "message_id": message["message_id"],
-                    "allow_sending_without_reply": True,
-                },
+                **reply,
                 "text": heading,
                 "reply_markup": {"inline_keyboard": keyboard},
             },
@@ -5806,7 +5806,7 @@ class Bot:
         thread_id = message.get("message_thread_id")
         if not (text or image):
             return
-        reply = reply_target(message)
+        reply = start_reply(message) if command == "/start" else reply_target(message)
         if text and self.handle_filter_input(message, text, reply):
             return
         if command == "/tune":
@@ -6163,6 +6163,7 @@ class PrivatePromptSettings:
         self.languages = registration.languages if registration is not None else None
         self.pending = {}
         self.menu = PrivateMenu(api, telegram_request)
+        self.group_join = None
 
     def send(self, user_id, text, reply_markup=None):
         return self.menu.send(user_id, text, reply_markup)
@@ -6190,9 +6191,16 @@ class PrivatePromptSettings:
             text = f"{tr('owner_language_unsaved')}\n\n{text}"
         self.menu.show(user_id, text, reply_markup, **options)
 
-    def show_picker(self, user_id, language, *, first=False, message_id=None):
+    def show_picker(
+        self, user_id, language, *, first=False, message_id=None, onboarding=False
+    ):
         self.cancel_input(user_id)
         title, rows = picker(language, first=first)
+        if self.group_join and self.is_owner(user_id):
+            tr = partial(translate, language)
+            rows.extend(self.group_join.buttons(tr))
+            if onboarding:
+                title += f"\n\n{tr('group_join_next')}"
         self.show_menu(
             user_id,
             partial(translate, language),
@@ -6204,11 +6212,19 @@ class PrivatePromptSettings:
 
     def registered(self, user_id, language, chosen):
         if chosen:
-            self.show_groups(user_id, language)
+            self.show_groups(user_id, language, onboarding=True)
         else:
-            self.show_picker(user_id, language)
+            self.show_picker(user_id, language, onboarding=True)
 
-    def show_groups(self, user_id, language, *, message_id=None, first=False):
+    def show_groups(
+        self,
+        user_id,
+        language,
+        *,
+        message_id=None,
+        first=False,
+        onboarding=False,
+    ):
         self.cancel_input(user_id)
         keyboard = []
         owner = self.is_owner(user_id)
@@ -6247,6 +6263,11 @@ class PrivatePromptSettings:
             )
             instructions = translate(language, key)
             text = f"{instructions}\n\n{text}" if keyboard else instructions
+        if owner and self.group_join:
+            tr = partial(translate, language)
+            keyboard.extend(self.group_join.buttons(tr))
+            if onboarding:
+                text += f"\n\n{tr('group_join_next')}"
         if self.languages and (owner or linking):
             keyboard.append(language_row(language))
         self.show_menu(
@@ -6359,7 +6380,15 @@ class PrivatePromptSettings:
         if command in ("/start", "/settings") and (
             not addressed or username and username.casefold() == addressed.casefold()
         ):
-            self.show_groups(user_id, language, first=True)
+            had_keyboard = user_id in self.menu.keyboards
+            if had_keyboard:
+                self.menu.clean_input(user_id, reply_id=message["message_id"])
+            self.show_groups(
+                user_id,
+                language,
+                first=not had_keyboard,
+                message_id=self.menu.current.get(user_id) if had_keyboard else None,
+            )
             return
         pending = self.pending.get(user_id)
         if not text or pending is None:
@@ -6435,6 +6464,9 @@ class PrivatePromptSettings:
             )
             tr = partial(translate, language)
             if query:
+                if self.group_join and self.group_join.private_callback(user, query):
+                    self.pending.pop(user_id, None)
+                    return True
                 self.handle_callback(user_id, query, language, tr)
             else:
                 self.handle_message(user_id, message, language, tr)
@@ -6462,18 +6494,22 @@ def handle_update(
         group = groups.get(chat_id)
         if not chat.get("is_forum"):
             if command == "/start":
-                language = DEFAULT_LANGUAGE
-                if group is not None and group.initialized:
-                    language = group.language
-                elif host_setup is not None:
-                    language = host_setup.initial_language(submitter_id(message))
+                if group is None and host_setup is not None:
+                    group = create_group(chat_id)
+                if group is not None and host_setup is not None:
+                    host_setup.prepare_group_language(group, submitter_id(message))
+                hint = (
+                    group.tr("enable_topics")
+                    if group is not None
+                    else translate(DEFAULT_LANGUAGE, "enable_topics")
+                )
                 telegram_request(
                     api,
                     "sendMessage",
                     {
                         **target(message),
                         "reply_parameters": {"message_id": message["message_id"]},
-                        "text": translate(language, "enable_topics"),
+                        "text": hint,
                     },
                 )
             return
@@ -6778,12 +6814,26 @@ def poll_bot(api, idle, workers):
                             "Could not refresh group status (%s)", type(error).__name__
                         )
         except (OSError, HTTPException, RuntimeError, ValueError) as error:
-            logging.error("Could not check ComfyUI or update status: %s", error)
+            logging.error(
+                "Could not check ComfyUI or update status (%s)", type(error).__name__
+            )
         try:
             if not online:
                 profile = telegram_request(api, "getMe", {})["result"]
                 if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
+                group_join = GroupJoin(
+                    api,
+                    telegram_request,
+                    profile["username"],
+                    profile["id"],
+                    groups,
+                    create_group,
+                    host_setup,
+                    menu=private_prompts.menu,
+                    languages=registration.languages,
+                )
+                private_prompts.group_join = group_join
                 queue_commands(command_updates)
                 command_updates.put(("deleteMyCommands", {}))
                 for group in groups.values():
@@ -6797,6 +6847,8 @@ def poll_bot(api, idle, workers):
                 command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
+                if not groups:
+                    say(f'Add Bot to a group\n{join_link(profile["username"])}\n')
                 registration.open(profile["username"])
             poll_timeout = min(
                 (
@@ -6853,7 +6905,8 @@ def poll_bot(api, idle, workers):
                 break
             try:
                 if (
-                    not registration.handle_update(
+                    not group_join.handle_update(update)
+                    and not registration.handle_update(
                         update, on_registered=private_prompts.registered
                     )
                     and not private_prompts.handle_update(update)

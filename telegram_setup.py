@@ -403,8 +403,40 @@ class TelegramSetup:
         )
         return StartRequest(group, message, reply, owner if known else None, **options)
 
+    def prepare_group_language(self, group, user_id):
+        if (
+            not group.initialized
+            and not group.rooms
+            and not group.rooms_file.exists()
+            and (language := self.initial_language(user_id)) is not None
+        ):
+            group.language = language
+
+    def pending(self, chat_id):
+        """Return in-progress starts for this group's main setup panel."""
+        now = time.monotonic()
+        starts = [self.job[0]] if self.job is not None else []
+        starts.extend(self.waiting.values())
+        starts.extend(start for start, _, _ in self.activations.values())
+        starts.extend(restart.start for restart in self.restarting.values())
+        starts.extend(
+            offer.start for offer in self.offers.values() if now < offer.deadline
+        )
+        return [start for start in starts if start.panel == chat_id]
+
+    def installs_elsewhere(self, chat_id):
+        return (
+            self.job is not None
+            and self.job[1]
+            and self.job[0].group.chat_id != chat_id
+        )
+
     def begin(self, group, message, reply, *, resume=False):
         start = self.request_of(group, message, reply)
+        if start.owner is not None and "message_id" in message:
+            for other in self.pending(group.chat_id):
+                if other.owner == start.owner and "message_id" not in other.message:
+                    other.message, other.reply = message, reply
         chat_id = group.chat_id
         if chat_id in self.activations:
             return
@@ -427,29 +459,19 @@ class TelegramSetup:
 
     # Whose turn it is. The host does one thing at a time, and every panel waits once.
 
-    def set_initial_language(self, start):
-        group = start.group
-        if (
-            not group.initialized
-            and (language := self.initial_language(start.owner)) is not None
-            and not group.rooms
-            and not group.rooms_file.exists()
-        ):
-            group.language = language
-
     def ask(self, start):
         """Check the host now, or as soon as it is free."""
         if self.taken(start) or self.follows_restart(start):
             return
         if self.job is None:
-            self.set_initial_language(start)
+            self.prepare_group_language(start.group, start.owner)
             self.check(start)
             return
         running, installs, future = self.job
         if running.panel == start.panel:
             if not installs and self.owns(start) and not self.owns(running):
                 previous = running.group.language
-                self.set_initial_language(start)
+                self.prepare_group_language(start.group, start.owner)
                 self.job = (start, installs, future)  # The owner can use the result.
                 if start.group.language != previous:
                     self.show(start, "setup_checking")
@@ -466,7 +488,7 @@ class TelegramSetup:
         if waiting is not None and not self.owns(start):
             return
         previous = waiting.group.language if waiting is not None else None
-        self.set_initial_language(start)
+        self.prepare_group_language(start.group, start.owner)
         if not start.quiet and (waiting is None or start.group.language != previous):
             self.show(start, "setup_checking")
         self.waiting[start.panel] = start
