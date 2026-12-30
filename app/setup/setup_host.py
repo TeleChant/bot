@@ -51,7 +51,9 @@ from app.comfy.comfy_launch import (
 )
 from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
+    TAGGER_WORKFLOW,
     UPSCALER_PLACEHOLDER,
+    WORKFLOW,
     fill_models,
     find_node,
     get_widget,
@@ -73,8 +75,6 @@ ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have the
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 NODE_NAME = "telechant_wd_tagger"
 NODE_NAMES = (NODE_NAME, "telecomfy_wd_tagger")  # The earlier name stays in use.
-WORKFLOW = "workflow.local.json"
-TAGGER_WORKFLOW = "tagger.local.json"
 HOST_LOCK = Path(gettempdir()) / "telechant-host-setup.lock"
 
 REMOTE = "https://huggingface.co"

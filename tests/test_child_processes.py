@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from tests import guard  # noqa: F401  It is installed on import.
 from app import main as bot
+from app.comfy import state
 from app.paths import PROJECT
 from app.comfy import comfy_launch
 from app.setup import setup_host
@@ -58,8 +59,8 @@ class ChildProcessTest(unittest.TestCase):
                 os.environ,
                 {"TELEGRAM_BOT_TOKEN": "fixture-token", "BOT_TOKEN": "fixture-token"},
             ),
-            patch.object(bot, "COMFY_DIR", root),
-            patch.object(bot, "COMFY_CLI", Path(sys.executable)),
+            patch.object(state, "COMFY_DIR", root),
+            patch.object(state, "COMFY_CLI", Path(sys.executable)),
         ):
             for name, start in starts.items():
                 report.unlink(missing_ok=True)

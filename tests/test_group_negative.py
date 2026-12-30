@@ -10,6 +10,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.workflows import filled_example
 
@@ -42,11 +43,11 @@ class GroupNegativeTest(unittest.TestCase):
         )
         self.tagger_bytes = self.tagger.read_bytes()
 
-        stack.enter_context(patch.object(bot, "WORKFLOW", self.template))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", self.tagger))
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
-        stack.enter_context(patch.object(bot, "OUTPUT", self.root))
-        stack.enter_context(patch.object(bot, "INPUT", self.root))
+        stack.enter_context(patch.object(state, "WORKFLOW", self.template))
+        stack.enter_context(patch.object(state, "TAG_WORKFLOW", self.tagger))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(state, "OUTPUT", self.root))
+        stack.enter_context(patch.object(state, "INPUT", self.root))
         stack.enter_context(patch.object(bot, "comfy_queue", return_value=None))
         stack.enter_context(
             patch.object(

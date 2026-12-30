@@ -13,6 +13,7 @@ import segno
 
 import tests  # noqa: F401  Install the test guard.
 from app import main as bot
+from app.comfy import state
 from app.host import host_screen
 from app.host import mascot
 from app.setup import owner
@@ -165,7 +166,7 @@ class FirstSetupTest(unittest.TestCase):
             environment = {"COMFYUI_DIR": str(workspace)} if named else {}
             with (
                 patch.multiple(
-                    bot,
+                    state,
                     DIRECTORY=root,
                     DATA=data,
                     COMFY_DIR=workspace,

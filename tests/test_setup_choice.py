@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.setup import telegram_setup
 from app.setup.setup_host import (
@@ -239,7 +240,7 @@ class SetupChoiceTest(ChoiceCase):
 
         with (
             patch.object(telegram_setup, "file_lock", return_value=nullcontext()),
-            patch.object(bot, "COMFY_CLI", True),
+            patch.object(state, "COMFY_CLI", True),
         ):
             for choice, offered, now in itertools.product(
                 (0, 1, 2, 3), ("all", "one"), ("base", "one", "all", "nothing")
@@ -364,9 +365,9 @@ class NewOptionTest(unittest.TestCase):
         self.workflow = self.root / "workflow.local.json"
         self.tagger = self.root / "tagger.local.json"
         for patcher in (
-            patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
-            patch.object(bot, "WORKFLOW", self.workflow),
-            patch.object(bot, "TAG_WORKFLOW", self.tagger),
+            patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
+            patch.object(state, "WORKFLOW", self.workflow),
+            patch.object(state, "TAG_WORKFLOW", self.tagger),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

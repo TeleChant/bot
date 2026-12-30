@@ -15,6 +15,7 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.chat import covers
 from app.messaging import telegram_api
@@ -44,6 +45,9 @@ class CoverTest(unittest.TestCase):
             "WORKFLOW": workflow,
             "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.root,
+        }.items():
+            stack.enter_context(patch.object(state, name, value))
+        for name, value in {
             "render": self.render,
             "fetch_render_image": lambda image, progress: (
                 self.root / image["filename"]

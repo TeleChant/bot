@@ -10,6 +10,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.messaging import telegram_api
 
@@ -40,7 +41,7 @@ class UpscaleModelsTest(unittest.TestCase):
         self.workflow.write_text(json.dumps(self.template))
         stack.enter_context(
             patch.multiple(
-                bot,
+                state,
                 WORKFLOW=self.workflow,
                 ROOMS_FILE=self.root / "rooms.json",
                 OUTPUT=self.root,
@@ -203,7 +204,7 @@ class UpscaleModelsTest(unittest.TestCase):
         bot.set_widget(
             bot.find_node(template, "KSampler"), "scheduler", sampling["scheduler"]
         )
-        bot.WORKFLOW.write_text(json.dumps(template))
+        state.WORKFLOW.write_text(json.dumps(template))
         first.save_generation_settings(
             direct=True, cfg=sampling["cfg"], sampler_name=sampling["sampler_name"]
         )

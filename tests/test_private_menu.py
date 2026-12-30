@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
 from app import main as bot
+from app.comfy import state
 from app.translations import translate
 
 API = "https://telegram.test/api"
@@ -67,7 +68,7 @@ class PrivateMenuTest(unittest.TestCase):
         self.telegram = FakeTelegram()
         for patcher in (
             patch.object(bot, "telegram_request", self.telegram),
-            patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+            patch.object(state, "ROOMS_FILE", root / "rooms.json"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

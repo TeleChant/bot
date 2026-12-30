@@ -24,6 +24,7 @@ def listing():
 before = listing()
 from tests import guard  # noqa: E402  It stops every request that is not replaced.
 from app import main as bot  # noqa: E402
+from app.comfy import state  # noqa: E402
 from app.setup import setup_host  # noqa: E402
 from app.setup import telegram_setup  # noqa: E402
 
@@ -143,7 +144,7 @@ def steps():
     yield press("s2")
     yield press("i2")
     yield from wait_for_host()
-    assert bot.WORKFLOW.exists() and bot.TAG_WORKFLOW.exists()
+    assert state.WORKFLOW.exists() and state.TAG_WORKFLOW.exists()
     yield message("/settings")
     group = groups[GROUP]
     assert group.initialized
@@ -152,7 +153,7 @@ def steps():
     group.save_forced_prompts({"positive": "made up", "negative": ""})
     group.topic_sessions.save()
     shared[0].save_forced_prompts({"negative": "nsfw"})
-    bot.save_profile(bot.COMFY_PROFILE, "auto")
+    bot.save_profile(state.COMFY_PROFILE, "auto")
     with patch.object(
         bot,
         "request_json",
@@ -169,11 +170,11 @@ def steps():
         patch.object(bot.subprocess, "Popen"),
         patch.object(bot.subprocess, "DETACHED_PROCESS", 0, create=True),
         patch.object(bot.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, create=True),
-        patch.object(bot, "COMFY_DIRECT_PROCESS", None),
+        patch.object(state, "COMFY_DIRECT_PROCESS", None),
     ):
         bot.ensure_comfy()
     bot.remember_process(os.getpid(), "settings")
-    bot.WORKFLOW.write_bytes(b"broken")
+    state.WORKFLOW.write_bytes(b"broken")
     yield message("/start")
     yield from wait_for_host()
     yield press("w")
@@ -251,7 +252,7 @@ with (
     patch.object(bot, "Bot", keep(bot.Bot, note_group)),
     patch.object(bot, "comfy_queue", return_value=None),
     patch.object(bot, "request_json", side_effect=ConnectionRefusedError),
-    patch.object(bot, "COMFY_CLI", "comfy"),
+    patch.object(state, "COMFY_CLI", "comfy"),
     patch.object(bot.signal, "signal", lambda _, handler: stop.append(handler)),
     patch.object(setup_host, "HOST_LOCK", ROOT.parent / "host.lock"),
     patch.object(telegram_setup, "HOST_LOCK", ROOT.parent / "host.lock"),

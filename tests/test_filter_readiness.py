@@ -12,6 +12,7 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.messaging import telegram_api
 
@@ -35,7 +36,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.executor = Mock()
         stack.enter_context(
             patch.multiple(
-                bot,
+                state,
                 ROOMS_FILE=self.root / "rooms.json",
                 TAG_WORKFLOW=self.tagger,
                 WORKFLOW=ASSETS / "examples/text-to-image-hires.json",

@@ -15,6 +15,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.bot_files import bot_files
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.fake_telegram import form, response, transport
 
@@ -128,7 +129,7 @@ class TelegramTransportTest(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
-                patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+                patch.object(state, "ROOMS_FILE", Path(tmp) / "rooms.json"),
                 bot_files(Path(tmp)),
                 patch.object(bot, "comfy_configured", return_value=False),
                 patch.object(bot, "handle_update", side_effect=dispatch),

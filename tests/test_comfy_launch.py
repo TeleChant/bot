@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.fake_telegram import FakeTransport
 from app.comfy import comfy_launch
@@ -55,9 +56,11 @@ class LaunchTest(unittest.TestCase):
         process.children.return_value = []
         with (
             bot_files(self.root),
-            patch.object(bot, "COMFY_STARTED", self.root / "comfy-process.local.json"),
-            patch.object(bot, "COMFY_DIRECT_PROCESS", None),
-            patch.object(bot, "COMFY_PROFILE", self.profile),
+            patch.object(
+                state, "COMFY_STARTED", self.root / "comfy-process.local.json"
+            ),
+            patch.object(state, "COMFY_DIRECT_PROCESS", None),
+            patch.object(state, "COMFY_PROFILE", self.profile),
             patch.object(bot, "select_launch", return_value=plan),
             patch.object(bot, "comfy_queue", side_effect=[None, None, False, False]),
             patch.object(bot.time, "sleep") as sleep,
@@ -110,8 +113,8 @@ class LaunchTest(unittest.TestCase):
             return {"result": True}
 
         with (
-            patch.object(bot, "ROOMS_FILE", rooms),
-            patch.object(bot, "COMFY_PROFILE", self.profile),
+            patch.object(state, "ROOMS_FILE", rooms),
+            patch.object(state, "COMFY_PROFILE", self.profile),
             patch.object(telegram_api, "_active_transport", FakeTransport(network)),
             patch.object(bot.platform, "system", return_value="Linux"),
             patch.object(bot.Bot, "handle_power") as power,

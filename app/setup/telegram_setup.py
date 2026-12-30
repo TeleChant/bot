@@ -140,9 +140,9 @@ def host_setup(
     root, plan=None, choice=0, authorize=None, progress=None, repairs=None, files=None
 ):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
-    from app.main import COMFY_CLI
+    from app.comfy import state
 
-    if not COMFY_CLI:
+    if not state.COMFY_CLI:
         raise SetupCliUnavailable
     names = chosen_names(choice)
     workspace = os.environ.get("COMFYUI_DIR")

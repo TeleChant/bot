@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 
+WORKFLOW = "workflow.local.json"
+TAGGER_WORKFLOW = "tagger.local.json"
 CHECKPOINT_PLACEHOLDER = "choose-a-checkpoint.safetensors"
 UPSCALER_PLACEHOLDER = "choose-an-upscaler.pth"
 # IDs used by workflows with a direct high-resolution pass.

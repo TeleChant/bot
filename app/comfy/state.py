@@ -1,0 +1,56 @@
+"""Shared runtime state for the bot and its ComfyUI connection."""
+
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from app.comfy.comfy_launch import (
+    DEFAULT_ARGS,
+    DEFAULT_PORT,
+    FOLDERS,
+    ComfyListener,
+    configured_workspace,
+    known_folders,
+    parse_launch_args,
+)
+from app.paths import PROJECT
+from app.storage.data_files import DATA
+from app.workflow.workflow_defaults import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
+
+
+def load_bot_env(path):
+    global EXTERNAL_COMFY
+    EXTERNAL_COMFY = any(key in os.environ for key in ("COMFYUI_DIR", "COMFYUI_PORT"))
+    key = "TELEGRAM_BOT_TOKEN"
+    if not os.environ.get(key, "").strip():
+        os.environ.pop(key, None)
+    load_dotenv(path)
+
+
+DIRECTORY = PROJECT
+load_bot_env(DIRECTORY / ".env")
+
+
+COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
+WORKFLOW = DATA / WORKFLOW_NAME
+TAG_WORKFLOW = DATA / TAGGER_WORKFLOW
+ROOMS_FILE = DATA / "rooms.json"
+CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
+COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
+if not COMFY_CLI.is_file():
+    COMFY_CLI = shutil.which("comfy")
+COMFY_HOST = "127.0.0.1"
+COMFY_PORT = DEFAULT_PORT
+TIMEOUT = 1800
+COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS))
+COMFY_FOLDERS = DATA / FOLDERS
+INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+COMFY_RUNNING = False
+COMFY_PROFILE = DATA / "launch-profile.local.json"
+COMFY_DIRECT_PROCESS = None
+COMFY_STARTED = DATA / "comfy-process.local.json"
+COMFY_PROCESS = None
+COMFY_LISTENER = ComfyListener()

@@ -12,6 +12,7 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.workflows import filled_example
 
@@ -27,16 +28,16 @@ class CancelTest(unittest.TestCase):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         stack.enter_context(
             patch.multiple(
-                bot,
+                state,
                 DATA=root,
                 OUTPUT=root,
                 INPUT=root,
                 ROOMS_FILE=root / "rooms.json",
                 WORKFLOW=filled_example(root),
                 TAG_WORKFLOW=root / "no-tagger.json",
-                start_comfy=Mock(),
             )
         )
+        stack.enter_context(patch.object(bot, "start_comfy", Mock()))
         self.root = root
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
         self.next_id = 100
