@@ -72,7 +72,9 @@ class Changes(Actions):
             not 0 < self.interval <= 1
             or len(pixels) % PICTURE
             or max(pixels) > len(self.inks)
-            or any(color and len(bytes.fromhex(color)) != 3 for color in colors)
+            or any(
+                color is not None and len(bytes.fromhex(color)) != 3 for color in colors
+            )
             or any(
                 type(number) is not int or not 0 <= number < count
                 for pictures in self.clips.values()

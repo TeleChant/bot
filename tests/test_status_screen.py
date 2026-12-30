@@ -818,7 +818,15 @@ class CharacterChangeTest(unittest.TestCase):
 
     def test_changes_cancel_or_skip_at_the_right_time(self):
         old, new, latest = "cat-1", "butler-2", "girl-5"
-        for event in ("retarget", "stop", "resize", "resume", "unavailable", "first"):
+        for event in (
+            "retarget",
+            "stop",
+            "resize",
+            "resume",
+            "unavailable",
+            "empty_color",
+            "first",
+        ):
             with self.subTest(event=event):
                 if event == "first":
                     self.start_screen()
@@ -828,10 +836,24 @@ class CharacterChangeTest(unittest.TestCase):
                     latest_choice = new
                 else:
                     self.switching(old, new)
-                    if event == "unavailable":
-                        with patch.object(
-                            status_screen, "CHANGE", self.path.parent / "missing.xz"
-                        ):
+                    if event in ("unavailable", "empty_color"):
+                        path = self.path.with_name("change.xz")
+                        if event == "empty_color":
+                            with lzma.open(status_screen.CHANGE) as sheet:
+                                header = json.loads(sheet.readline())
+                                pixels = sheet.read()
+                            first_fixed = next(
+                                i
+                                for i, ink in enumerate(header["inks"])
+                                if isinstance(ink, str)
+                            )
+                            header["inks"][first_fixed] = ""
+                            path.write_bytes(
+                                lzma.compress(
+                                    json.dumps(header).encode() + b"\n" + pixels
+                                )
+                            )
+                        with patch.object(status_screen, "CHANGE", path):
                             self.show(new, 10.43)
                         latest_choice = new
                     else:
