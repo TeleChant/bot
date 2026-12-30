@@ -268,9 +268,12 @@ class GroupAccess:
         if self.flight:
             future, opened, reason = self.flight
             self.flight = None
-            self.complete(future.result, opened, reason)
-        # Nobody may be there to close it after the ten minutes.
-        if self.deadline is not None or self.retry and not self.retry[1]:
+            error, _ = self.complete(future.result, opened, reason)
+            if error:
+                self.retry_after(opened, reason, 0)
+        # Nobody may be there to close it after the ten minutes, or to try again.
+        closed = self.choice is not None and not self.choice["open"]
+        if closed and (self.actual or self.deadline or self.retry):
             self.deadline = self.retry = None
             self.change(False, "stopping")
 
