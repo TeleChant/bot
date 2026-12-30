@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.request import urlopen
 from zipfile import is_zipfile
 
+from app.status import status
 from app.storage.files import SetupError, atomic_new
 
 REMOTE = "https://huggingface.co"
@@ -130,12 +131,14 @@ def install_asset(asset, target):
         check_existing(target)
         return
 
+    @status.doing("download", asset.name)
     def download(file):
         digest = hashlib.sha256()
         length = 0
         with urlopen(asset.url, timeout=60) as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 length += len(chunk)
+                status.progress(length, asset.size)
                 if length > asset.size:
                     raise AssetVerificationError(
                         f"Unexpected download size: {asset.name}"

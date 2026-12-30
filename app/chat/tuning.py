@@ -746,7 +746,7 @@ class TunePanels:
                 hidden = draft.source_hidden
             spoiler = hidden or self.group.spoiler_default(draft.route.source)
             self.group.queue_image_reply(
-                reply, workflow, job, spoiler=spoiler, owner=user["id"]
+                reply, workflow, job, spoiler=spoiler, owner=user["id"], detail=True
             )
             return
         if action == "cancel":

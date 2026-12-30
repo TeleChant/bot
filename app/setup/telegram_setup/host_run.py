@@ -20,6 +20,7 @@ from app.setup.setup_host import (
 )
 from app.setup.space import SpaceError
 from app.setup.telegram_setup.texts import chosen_names
+from app.status import status
 from app.storage.files import SetupError
 
 # ComfyUI must not start while an installation changes its files.
@@ -63,7 +64,8 @@ def host_setup(
         except TimeoutError:
             raise HostSetupBusy from None
         if repairs is not None and repairs.chosen is not None:
-            return setup(args, root, progress=progress)
+            with status.doing("fix"):
+                return setup(args, root, progress=progress)
         current = setup(args, root, preview=True)
         if plan is None:
             return current
@@ -75,7 +77,8 @@ def host_setup(
             raise error  # Without this, setup would leave out what does not fit.
         if not authorize():
             raise SetupDenied
-        return setup(args, root, progress=progress)
+        with status.doing("fix"):
+            return setup(args, root, progress=progress)
 
 
 def failure_reason(error):

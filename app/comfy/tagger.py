@@ -12,6 +12,7 @@ from app.comfy.api import ComfyError, request_json, tagger_loaded
 from app.comfy.jobs import run_workflow
 from app.comfy.models import load_workflow
 from app.comfy.process import start_comfy
+from app.status import status
 from app.workflow.workflow_defaults import find_node, get_widget
 
 
@@ -119,6 +120,7 @@ def describe(data, threshold, progress):
             path.unlink(missing_ok=True)
 
 
+@status.doing("notes")
 def tag_image(name, threshold, progress):
     workflow = {
         "1": {"class_type": "LoadImage", "inputs": {"image": name}},

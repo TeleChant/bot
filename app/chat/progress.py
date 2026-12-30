@@ -9,6 +9,7 @@ from app.comfy.api import post_comfy
 from app.comfy.jobs import Cancelled
 from app.messaging.telegram_api import button
 from app.messaging.telegram_api import request as telegram_request
+from app.status import status
 
 
 class Progress:
@@ -144,6 +145,9 @@ class Progress:
             if self.sampling is None or self.sampling[0] != event["node"]:
                 self.sampling = event["node"], now, done
                 self.samplers += 1
+                if self.samplers == 2:
+                    status.detail()
+            status.progress(done, total)
             _, started, first = self.sampling
             filled = 10 * done // total
             title = self.tr("generating" if self.samplers == 1 else "upscaling")

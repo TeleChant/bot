@@ -39,6 +39,7 @@ from app.setup.owner import OwnerRegistration
 from app.setup.startup_checks import next_steps, setup_stage, startup_issues
 from app.setup.telegram_setup import TelegramSetup
 from app.setup.token_screen import check_token_permissions, interactive_terminal
+from app.status import status
 from app.storage.data_files import DataFolderError, prepare_data
 from app.translations import DEFAULT_LANGUAGE, translate
 
@@ -168,9 +169,18 @@ def run_bot():
     api = f"https://api.telegram.org/bot{token}"
     with telegram_transport():
         with ExitStack() as workers:
-            offset = poll_bot(
-                api, idle, workers, actor=actor, language=language, languages=languages
-            )
+            try:
+                offset = poll_bot(
+                    api,
+                    idle,
+                    workers,
+                    actor=actor,
+                    language=language,
+                    languages=languages,
+                )
+            except KeyboardInterrupt:
+                status.stopping()
+                raise
         if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
             telegram_request(
                 api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -277,7 +287,12 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     online = False
     command_worker = None
     stopping = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopping.set())  # 重啟時先做完排隊的工作
+
+    def stop_signal(*_):
+        status.stopping()
+        stopping.set()  # 重啟時先做完排隊的工作
+
+    signal.signal(signal.SIGTERM, stop_signal)
 
     def stop_commands():
         stopping.set()
@@ -317,6 +332,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         try:
             if not online:
                 profile = telegram_request(api, "getMe", {})["result"]
+                status.offline(False)
                 if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
                 group_join = GroupJoin(
@@ -379,11 +395,14 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 },
                 timeout=35,
             )["result"]
+            status.offline(False)
         except HTTPError as error:
             if error.code in (401, 404, 409):
                 raise SystemExit(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
+            if error.code != 429:
+                status.offline(True)
             with error:
                 delay = telegram_error(error)[1] if error.code == 429 else 5
             logging.warning(
@@ -392,6 +411,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             time.sleep(delay)
             continue
         except (OSError, HTTPException, ValueError) as error:
+            status.offline(True)
             logging.warning(
                 "Could not reach Telegram (%s). Retrying shortly.", type(error).__name__
             )
