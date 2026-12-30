@@ -35,12 +35,15 @@ TAG_ERRORS = {
 }
 
 
-def read_choice(path):
+def read_choice(path, bot):
     try:
         if stat.S_ISREG(path.lstat().st_mode):
             value = json.loads(path.read_bytes())
-            if isinstance(value, dict) and all(
-                type(value.get(key)) is bool for key in ("open", "asked")
+            # The choice of another Bot says nothing about this one.
+            if (
+                isinstance(value, dict)
+                and value.get("bot") == bot
+                and all(type(value.get(key)) is bool for key in ("open", "asked"))
             ):
                 return value
     except (OSError, ValueError, RecursionError):
@@ -51,7 +54,8 @@ class GroupAccess:
     def __init__(self, api, request, path, *, submit=None):
         self.api, self.request, self.path = api, request, path
         self.submit = submit
-        self.choice = read_choice(path)
+        self.bot = api.rpartition("/bot")[2].partition(":")[0]  # Its ID in the token.
+        self.choice = read_choice(path, self.bot)
         self.actual = None
         self.deadline = None
         self.retry = None
@@ -70,7 +74,7 @@ class GroupAccess:
 
     def save(self, choice):
         try:
-            write_json(self.path, choice)
+            write_json(self.path, {"bot": self.bot, **choice})
         except OSError:
             logging.warning("Could not save group access choice")
             return False
@@ -265,6 +269,10 @@ class GroupAccess:
             future, opened, reason = self.flight
             self.flight = None
             self.complete(future.result, opened, reason)
+        # Nobody may be there to close it after the ten minutes.
+        if self.deadline is not None or self.retry and not self.retry[1]:
+            self.deadline = self.retry = None
+            self.change(False, "stopping")
 
     def poll_timeout(self):
         if self.flight or self.verification:

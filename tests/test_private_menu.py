@@ -47,6 +47,10 @@ class FakeTelegram:
                 )
             }
         messages = self.messages[chat_id]
+        if method == "deleteMessages":
+            for message_id in fields["message_ids"]:
+                messages.pop(message_id, None)
+            return {"result": True}
         message_id = fields["message_id"]
         if message_id not in messages:
             raise OSError("The message does not exist")

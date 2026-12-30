@@ -20,6 +20,16 @@ def discard_message(api, request, chat_id, message_id, *, menu=False):
         clear_buttons(api, request, fields)
 
 
+def discard_messages(api, request, chat_id, message_ids):
+    """Delete messages with one short request, because the main loop waits for it."""
+    fields = {"chat_id": chat_id, "message_ids": message_ids[-100:]}
+    try:
+        request(api, "deleteMessages", fields, timeout=5)
+    except (OSError, HTTPException) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+
+
 def clear_buttons(api, request, fields):
     try:
         request(

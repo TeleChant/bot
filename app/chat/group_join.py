@@ -499,15 +499,10 @@ class GroupJoin:
         if not message or message["chat"]["type"] not in GROUP_TYPES:
             return False
         actor = message.get("from") or {}
-        if (
-            self.access is not None
-            and not message.get("sender_chat")
-            and human(actor)
-            and self.setup.is_owner(actor["id"])
-            and any(
-                member.get("id") == self.bot_id
-                for member in message.get("new_chat_members", ())
-            )
+        # Whoever added it: the choice of the owner was used, or somebody else came first.
+        if self.access is not None and any(
+            member.get("id") == self.bot_id
+            for member in message.get("new_chat_members", ())
         ):
             self.access.close_window("group joined")
         parts = message.get("text", "").split(maxsplit=1)

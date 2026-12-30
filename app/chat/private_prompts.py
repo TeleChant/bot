@@ -453,11 +453,12 @@ class PrivatePromptSettings:
                 message_id=self.menu.current.get(user_id) if had_keyboard else None,
             )
             if self.is_owner(user_id) and "message_id" in message:
-                discard_message(
-                    self.api, telegram_request, user_id, message["message_id"]
-                )
                 if self.registration is not None:
-                    self.registration.clean_messages(user_id)
+                    self.registration.clean_messages(user_id, message["message_id"])
+                else:
+                    discard_message(
+                        self.api, telegram_request, user_id, message["message_id"]
+                    )
             elif self.registration is not None and self.registration.available:
                 self.registration.track_message(user_id, message.get("message_id"))
             return

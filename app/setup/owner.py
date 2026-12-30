@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 from app.host.host_screen import OwnerScreen
 from app.host.live import say
-from app.messaging.private_menu import discard_message
+from app.messaging.private_menu import discard_messages
 from app.messaging.telegram_api import button
 from app.messaging.topic_sessions import positive_id
 from app.setup.owner_language import OwnerLanguage
@@ -198,10 +198,11 @@ class OwnerRegistration:
         if positive_id(message_id):
             self.registration_messages.setdefault(user_id, []).append(message_id)
 
-    def clean_messages(self, user_id):
-        for tracked in self.registration_messages.get(user_id, ()):
-            discard_message(self.api, self.request, user_id, tracked)
+    def clean_messages(self, user_id, *others):
+        tracked = [*self.registration_messages.get(user_id, ()), *others]
         self.registration_messages.clear()
+        if tracked:
+            discard_messages(self.api, self.request, user_id, tracked)
 
     def handle_update(self, update, *, on_registered=None):
         """Handle private registration input and leave everything else alone."""
@@ -231,7 +232,10 @@ class OwnerRegistration:
             if text is None:
                 return False
             key = self.claim(user_id, text, user_language(sender.get("language_code")))
-            if was_available:
+            # Other words can look like a code. Only what surely was one is removed.
+            if was_available and (
+                key == "owner_registered" or message["text"].startswith("/start")
+            ):
                 self.track_message(user_id, message_id)
         if key == "owner_registered":
             language, chosen = self.registration_reply

@@ -116,6 +116,9 @@ class GroupAccessTest(unittest.TestCase):
             self.chat[fields["message_id"]] = fields
         elif method == "deleteMessage" and fields["chat_id"] == OWNER:
             self.chat.pop(fields["message_id"], None)
+        elif method == "deleteMessages" and fields["chat_id"] == OWNER:
+            for message_id in fields["message_ids"]:
+                self.chat.pop(message_id, None)
         return {"result": True}
 
     def changes(self):
@@ -259,7 +262,8 @@ class GroupAccessTest(unittest.TestCase):
             [method for method, _ in self.calls].index("getMe"),
         )
         self.assertEqual(
-            json.loads(self.choice.read_text()), {"open": False, "asked": False}
+            json.loads(self.choice.read_text()),
+            {"bot": "TEST", "open": False, "asked": False},
         )
         self.assertIn(
             "Group access closed (first setup): failed", "\n".join(logs.output)
@@ -293,7 +297,7 @@ class GroupAccessTest(unittest.TestCase):
                 self.assertEqual(self.choice.read_text(), '{"open": 0, "asked": false}')
 
     def test_owner_adds_a_group_then_closes_on_join_timeout_or_restart(self):
-        self.choice.write_text('{"open": false, "asked": false}')
+        self.choice.write_text('{"bot": "TEST", "open": false, "asked": false}')
         self.open = False
         self.menus()
         self.message("/settings")
@@ -346,7 +350,7 @@ class GroupAccessTest(unittest.TestCase):
         self.assertEqual(self.changes(), [True, True, False, True, False, True, False])
 
     def test_permanent_access_requires_both_owner_confirmations(self):
-        self.choice.write_text('{"open": false, "asked": false}')
+        self.choice.write_text('{"bot": "TEST", "open": false, "asked": false}')
         self.open = False
         self.menus()
         self.message("/start")
@@ -373,7 +377,8 @@ class GroupAccessTest(unittest.TestCase):
         self.assertTrue(self.open)
         self.assertEqual(self.menu_id(), original)
         self.assertEqual(
-            json.loads(self.choice.read_text()), {"open": True, "asked": True}
+            json.loads(self.choice.read_text()),
+            {"bot": "TEST", "open": True, "asked": True},
         )
         self.press(PICK_GROUP)
         self.assertEqual(self.changes(), [True])
@@ -385,6 +390,7 @@ class GroupAccessTest(unittest.TestCase):
         self.failures = [OSError("test outage")]
         self.menus(owner=False)
         self.registration.deadlines = (0, 0)
+        other = self.message_id + 1  # It can be a word, so it is not removed.
         self.message("ABCDEFGH")
         expired = self.fields("sendMessage")[-1]
         self.assertIn("owner:new", str(expired["reply_markup"]))
@@ -399,10 +405,10 @@ class GroupAccessTest(unittest.TestCase):
         self.message(f"/start {self.registration.code}")
         self.access.tick()
         self.assertEqual(self.changes(), [False, False])
-        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertEqual(list(self.chat), [other, self.menu_id()])
         for command in ("/start", "/settings"):
             self.message(command)
-            self.assertEqual(list(self.chat), [self.menu_id()])
+            self.assertEqual(list(self.chat), [other, self.menu_id()])
 
     def test_activation_and_language_change_tag_only_the_bot(self):
         access = main.group_access(API)
