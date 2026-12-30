@@ -65,14 +65,26 @@ class Changes(Actions):
         self.clips = header["clips"]
         self.interval = header["ms"] / 1000
         self.pixels = pixels
-        if not 0 < self.interval < math.inf or len(pixels) % PICTURE:
+        colors = [ink for ink in self.inks if isinstance(ink, str)]
+        colors += [color for look in self.looks.values() for color in look.values()]
+        count = len(pixels) // PICTURE
+        if (
+            not 0 < self.interval <= 1
+            or len(pixels) % PICTURE
+            or max(pixels) > len(self.inks)
+            or any(color and len(bytes.fromhex(color)) != 3 for color in colors)
+            or any(
+                type(number) is not int or not 0 <= number < count
+                for pictures in self.clips.values()
+                for number in pictures
+            )
+            or max(map(len, self.clips.values())) * self.interval > 10
+        ):
             raise ValueError("Invalid character change sheet")
 
     def clip(self, name, **roles):
         pictures = self.clips[name]
-        if not pictures or any(
-            not 0 <= number < len(self.pixels) // PICTURE for number in pictures
-        ):
+        if not pictures:
             raise ValueError("Invalid character change clip")
         looks = {role: self.looks[choice] for role, choice in roles.items()}
         palette = [None]
