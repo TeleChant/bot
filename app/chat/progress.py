@@ -28,6 +28,7 @@ class Progress:
         *,
         spoiler=None,
         owner=None,
+        restored=None,
     ):
         self.defer_final = None
         self.edit_timeout = lambda final: 30
@@ -39,6 +40,8 @@ class Progress:
         self.send_lock = threading.Lock()
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
+        self.saved = restored
+        self.saved_workflow = False
         self.chat_id = reply["chat_id"]
         self.message_id = None
         self.note = ""  # Stays above every later text.
@@ -50,6 +53,9 @@ class Progress:
         self.cancelled = False
         self.process = None
         self.prompt_id = None
+        if restored is not None:
+            self.message_id = restored.data["progress_id"]
+            return
         sent = self.call(
             "sendMessage",
             {
@@ -135,6 +141,8 @@ class Progress:
         with self.send_lock:
             self.sending = False
             self.cancelled = self.cancelled or self.cancel_wanted
+            if self.cancelled and self.saved is not None:
+                self.saved.remove()
 
     def cancel(self):
         with self.send_lock:
@@ -142,6 +150,8 @@ class Progress:
                 self.cancel_wanted = True  # In case it must be sent again.
                 return
             self.cancelled = True
+            if self.saved is not None:
+                self.saved.remove()
         prompt_id, process = self.prompt_id, self.process
         if prompt_id:
             self.stop_prompt(prompt_id)
@@ -178,6 +188,8 @@ class Progress:
         now = time.monotonic()
         if event.get("type") == "queued":
             prompt_id = self.prompt_id = event["prompt_id"]
+            if self.saved is not None:
+                self.saved.save(prompt_id=prompt_id)
             if self.cancelled:  # 取消時還沒拿到工作 ID
                 self.stop_prompt(prompt_id)
             return
@@ -208,6 +220,18 @@ class Progress:
             return
         if now - self.edited >= self.INTERVAL:
             self.show(text)
+
+    def on_workflow(self, workflow):
+        if (
+            self.saved is not None
+            and not self.saved_workflow
+            and self.saved.data["kind"] == "image"
+            and self.saved.data["stage"] == "running"
+        ):
+            from app.chat.saved_jobs import saved_workflow
+
+            self.saved_workflow = True
+            self.saved.save(argument=saved_workflow(workflow), fixed_models=True)
 
     def close(self):
         with self.message_lock:

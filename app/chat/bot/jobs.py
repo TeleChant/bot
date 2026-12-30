@@ -14,9 +14,10 @@ from tempfile import TemporaryFile
 from urllib.error import HTTPError
 
 from app.chat.covers import KEEP_SECONDS, cover_owner
-from app.chat.delivery import PreparedImage, PreparedReply
+from app.chat.delivery import LeaveReply, PreparedImage, PreparedReply
 from app.chat.photos import send_original, send_photo
 from app.chat.progress import Progress
+from app.chat.saved_jobs import preserve_receipts, reusable, stop_previous_prompt
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import add_hires, output_file, place_images
@@ -61,7 +62,7 @@ from app.workflow.upscale import dynamic_upscaler
 class Jobs:
     # 其他房間：生圖
 
-    def prepare_render(self, workflow):
+    def prepare_render(self, workflow, *, forced=None):
         prompt_enabled = self.generation_settings.get("content_filter_enabled", False)
         output_enabled = self.filter_output_enabled()
         if prompt_enabled is False and output_enabled is False:
@@ -81,7 +82,8 @@ class Jobs:
         threshold, outputs, prompts = None, frozenset(), []
         try:
             if prompt_enabled:
-                forced = [text for text in self.forced_layers()["positive"] if text]
+                if forced is None:
+                    forced = [text for text in self.forced_layers()["positive"] if text]
                 prompts = settle_bot_prompts(workflow, forced)
             if output_enabled:
                 _, outputs = positive_prompts(workflow)
@@ -169,6 +171,28 @@ class Jobs:
         waiting = self.idle.pending_render()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
         progress = Progress(self.api, reply, text, self.tr, **submission)
+        if getattr(self, "saved_jobs", None) is not None:
+            kind = "image" if isinstance(argument, dict) else "tags"
+            options = job.keywords if isinstance(job, partial) else {}
+            progress.saved = self.saved_jobs.create(
+                reply,
+                kind,
+                deepcopy(argument),
+                {
+                    key: options[key]
+                    for key in ("detail", "can_upscale")
+                    if key in options
+                },
+                progress,
+                (
+                    [text for text in self.forced_layers()["positive"] if text]
+                    if kind == "image"
+                    else []
+                ),
+            )
+        self.submit_job(reply, job, argument, progress)
+
+    def submit_job(self, reply, job, argument, progress, *, restored=False):
         if self.delivery is None:
             future = self.renderer.submit(job, reply, argument, progress)
             self.idle.jobs.append(future)
@@ -176,13 +200,18 @@ class Jobs:
             progress.defer_final = self.delivery.defer_final
             progress.edit_timeout = self.delivery.edit_timeout
             future = Future()
+            saved = progress.saved
 
             def prepare():
-                if not future.set_running_or_notify_cancel():
+                if not self.delivery.start_render(future, progress):
                     return
                 try:
-                    result = job(reply, argument, progress)
+                    result = self.prepare_job(
+                        reply, job, argument, progress, restored=restored
+                    )
                     if result is None:
+                        if saved is not None:
+                            saved.remove()
                         future.set_result(None)
                     else:
                         self.delivery.add(self, reply, progress, result, future)
@@ -191,11 +220,57 @@ class Jobs:
                         "Could not prepare a reply (%s)", type(error).__name__
                     )
                     future.set_exception(error)
+                finally:
+                    self.delivery.finish_render(future)
 
             self.idle.track(future, self.renderer.submit(prepare))
         self.forget_jobs()
         # Without a progress message there is nothing to press, but the job still ends.
         self.running[progress.message_id or progress] = future, progress
+
+    def prepare_job(self, reply, job, argument, progress, *, restored):
+        saved = progress.saved
+        if saved is None:
+            return job(reply, argument, progress)
+
+        def work():
+            progress.check()
+            data = saved.data
+            previous = saved.result() if restored else None
+            if data["stage"] == "rendered" and reusable(previous):
+                policy = (
+                    job.keywords.get("content_filter")
+                    if isinstance(job, partial)
+                    else None
+                )
+                if policy is not None:
+                    images = [
+                        (
+                            f"{Path(image.path).relative_to(state.OUTPUT).as_posix()} [output]",
+                            image.output_ref,
+                        )
+                        for image in previous.images
+                        if image.message_id is None and image.uncertain_attempts < 2
+                    ]
+                    if notice := self.check_output(images, policy, progress):
+                        return notice
+                return previous
+            if data["interruptions"] >= 2:
+                return self.tr("saved_job_interrupted")
+            old_prompt = data["prompt_id"] if data["stage"] == "running" else None
+            progress.replaying = restored and data["stage"] != "queued"
+            progress.fixed_models = data["fixed_models"]
+            saved.save(stage="running", interruptions=data["interruptions"] + 1)
+            if old_prompt:
+                stop_previous_prompt(old_prompt, progress)
+            saved.save(prompt_id=None)
+            result = job(reply, argument, progress, managed=True)
+            if isinstance(result, PreparedReply):
+                preserve_receipts(result, previous)
+                saved.rendered(result)
+            return result
+
+        return self.finish(work, reply, progress)
 
     def forget_jobs(self):
         """Forget ended jobs, but keep them long enough for a press on its way."""
@@ -252,6 +327,11 @@ class Jobs:
         if future is None or future.done():
             self.edit(message_id, self.tr("finished"), [])
         elif future.cancel():  # 還在排隊
+            if progress.saved is not None:
+                data = progress.saved.data
+                progress.saved.remove()
+                if data["stage"] == "running" and data["prompt_id"]:
+                    self.transfer_file(stop_previous_prompt, data["prompt_id"])
             progress.closed = time.monotonic()  # Skip waiting button updates.
             progress.show(self.tr("cancelled"), final=True)
         else:
@@ -365,36 +445,21 @@ class Jobs:
         can_upscale=False,
         content_filter=None,
         detail=False,
+        managed=False,
     ):
         def work():
             start_comfy(progress)
             painting.enter_context(status.doing("detail" if detail else "paint"))
-            code = place_images(workflow, self.output_folder(reply))
+            folder = self.output_folder(reply)
+            code = (
+                place_images(workflow, folder, fresh=True)
+                if getattr(progress, "replaying", False) is True
+                else place_images(workflow, folder)
+            )
             images = render(workflow, progress)
             if content_filter is not None:
-                for image, output_ref in images:
-                    if (
-                        output_ref is None
-                        or output_ref[0] not in content_filter.outputs
-                    ):
-                        return self.tr("filter_unavailable")
-                    progress.check()
-                    progress.show(self.tr("filter_checking"))
-                    try:
-                        tags = tag_image(
-                            f"{render_image_name(image)} [{image['type']}]",
-                            content_filter.threshold,
-                            progress,
-                        )
-                    except Cancelled:
-                        raise
-                    except Exception as error:
-                        logging.warning(
-                            "Output content check failed (%s)", type(error).__name__
-                        )
-                        return self.tr("filter_unavailable")
-                    if content_filter.matches(tags):
-                        return self.tr("filter_image_blocked")
+                if notice := self.check_output(images, content_filter, progress):
+                    return notice
             result = PreparedReply(can_upscale=can_upscale, total=len(images))
             try:
                 for image, output_ref in images:
@@ -412,7 +477,27 @@ class Jobs:
             return result
 
         with ExitStack() as painting:
-            return self.finish(work, reply, progress)
+            return work() if managed else self.finish(work, reply, progress)
+
+    def check_output(self, images, policy, progress):
+        for name, output_ref in images:
+            if output_ref is None or output_ref[0] not in policy.outputs:
+                return self.tr("filter_unavailable")
+            if isinstance(name, dict):
+                name = f"{render_image_name(name)} [{name['type']}]"
+            progress.check()
+            progress.show(self.tr("filter_checking"))
+            try:
+                tags = tag_image(name, policy.threshold, progress)
+            except Cancelled:
+                raise
+            except Exception as error:
+                logging.warning(
+                    "Output content check failed (%s)", type(error).__name__
+                )
+                return self.tr("filter_unavailable")
+            if policy.matches(tags):
+                return self.tr("filter_image_blocked")
 
     def prepare_image(self, image, output_ref, code, progress):
         content = fetch_render_image(image, progress)
@@ -437,7 +522,12 @@ class Jobs:
                     "Could not confirm the image location (%s)", type(error).__name__
                 )
         if image["type"] == "temp":
-            return PreparedImage(None, output_ref, content=content)
+            return PreparedImage(
+                None,
+                output_ref,
+                digest=hashlib.sha256(content).hexdigest(),
+                content=content,
+            )
         notice = None
         if path is None or not buttons:
             notice = (
@@ -457,12 +547,37 @@ class Jobs:
         except OSError:
             file.close()
             raise
-        return PreparedImage(None, output_ref, file=file, notice=notice)
+        return PreparedImage(
+            None,
+            output_ref,
+            digest=hashlib.sha256(content).hexdigest(),
+            file=file,
+            notice=notice,
+        )
 
     def deliver(
-        self, reply, progress, result, *, connect_limit=None, resend=lambda: True
+        self,
+        reply,
+        progress,
+        result,
+        *,
+        connect_limit=None,
+        resend=lambda: True,
+        proceed=lambda: True,
     ):
+        def checkpoint():
+            if progress.saved is not None:
+                progress.saved.rendered(result)
+
+        def next_send():
+            progress.check()
+            if not proceed():
+                raise LeaveReply
+
         if result.text is not None:
+            next_send()
+            if result.message_id is not None:
+                return
             if result.uncertain_attempts == 2:
                 return self.tr("tag_delivery_uncertain")
             progress.begin_send()
@@ -477,21 +592,26 @@ class Jobs:
                         else {"connect_limit": connect_limit}
                     ),
                 )["result"]["message_id"]
+                checkpoint()
                 if self.delivery is not None:
                     self.delivery.connected()
             except (HTTPException, OSError) as error:
                 if connect_limit is None or not delivery_uncertain(error):
                     raise
                 result.uncertain_attempts = (
-                    result.uncertain_attempts + 1 if resend() else 2
+                    result.uncertain_attempts + 1 if progress.saved or resend() else 2
                 )
+                checkpoint()
                 if result.uncertain_attempts == 2:
                     status.failed("job_failed")
                 raise RequestNotSent("Telegram reply interrupted") from error
             return
         while result.next_image < len(result.images):
-            progress.check()
+            next_send()
             image = result.images[result.next_image]
+            if image.message_id is not None or image.uncertain_attempts == 2:
+                result.next_image += 1
+                continue
             try:
                 content = image.read()
                 message, covered = send_photo(
@@ -519,13 +639,16 @@ class Jobs:
                     raise
                 if connect_limit is not None and delivery_uncertain(error):
                     image.uncertain_attempts = (
-                        image.uncertain_attempts + 1 if resend() else 2
+                        image.uncertain_attempts + 1
+                        if progress.saved or resend()
+                        else 2
                     )
                     if image.uncertain_attempts == 2:
                         image.content = None
                         result.next_image += 1
                         if result.next_image == len(result.images):
                             status.failed("telegram_failed")
+                    checkpoint()
                     raise RequestNotSent("Telegram photo interrupted") from error
                 logging.error(
                     "Telegram photo delivery failed (%s)",
@@ -533,11 +656,22 @@ class Jobs:
                 )
             else:
                 image.message_id = message["message_id"]
+                if (
+                    progress.saved is not None
+                    and message.get("photo")
+                    and message.get("reply_markup")
+                ):
+                    image.telegram_photo = {
+                        "photo": [{"file_id": message["photo"][-1]["file_id"]}],
+                        "reply_markup": message["reply_markup"],
+                        "has_media_spoiler": covered,
+                    }
+                checkpoint()
                 if self.delivery is not None:
                     self.delivery.connected()
                 status.delivered()
                 self.covers.add_photo(self, message, progress.cover, covered)
-                if image.notice and not self.image_buttons_notice:
+                if image.notice and not self.image_buttons_notice and proceed():
                     self.send_image_notice(reply, image.notice)
             finally:
                 content = None
@@ -568,7 +702,7 @@ class Jobs:
         else:
             self.image_buttons_notice = True
 
-    def describe_and_reply(self, reply, request, progress):
+    def describe_and_reply(self, reply, request, progress, *, managed=False):
         def work():
             file_id, threshold = request
             text = describe(download(self.api, file_id), threshold, progress)
@@ -577,7 +711,7 @@ class Jobs:
                 text=f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>"
             )
 
-        return self.finish(work, reply, progress)
+        return work() if managed else self.finish(work, reply, progress)
 
     def finish(self, work, reply, progress, *, delivery=False):
         try:
@@ -612,7 +746,7 @@ class Jobs:
             logging.error("Telegram upload failed (HTTP %s)", error.code)
             progress.show(self.tr("telegram_failed"), final=True)
         except Exception as error:  # 執行緒內的例外不記錄就會消失
-            if delivery and isinstance(error, RequestNotSent):
+            if delivery and isinstance(error, (RequestNotSent, LeaveReply)):
                 raise
             status.failed("job_failed")
             logging.error("Job failed (%s)", type(error).__name__)

@@ -75,7 +75,9 @@ def finished(language, count):
     return translate(language, "host_status_finished", count=count) if count else ""
 
 
-def status_lines(language, snapshot, running, jobs, now, download_names, columns=None):
+def status_lines(
+    language, snapshot, running, jobs, now, download_names, columns=None, *, retained=0
+):
     state = snapshot.state
 
     def tr(key, **values):
@@ -109,6 +111,8 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
         text = tr("offline", time=f"{seconds // 60}:{seconds % 60:02}")
     elif state == "stop":
         shade, text = YELLOW, tr("stop", count=jobs)
+        if retained:
+            text += " · " + tr("stop_retained", count=retained)
         note = tr(
             "stop_telegram"
             if snapshot.reason == "host_status_stop_telegram"
@@ -149,6 +153,7 @@ class View:
     warning: tuple[float, str] | None = None
     name: str | None = None
     message: str = ""
+    retained: int = 0
 
 
 class StatusScreen:
@@ -167,6 +172,7 @@ class StatusScreen:
         self.identity = lambda: (name, language)
         self.source = source
         self.stop_reason = lambda: None
+        self.retained = lambda: 0
         self.character = self.player = self.picture = self.change = None
 
     def drawing(self, shown):
@@ -187,6 +193,7 @@ class StatusScreen:
             *self.counts(snapshot.state),
             run_log.recent_warning(),
             name,
+            retained=self.retained() if snapshot.state == "stop" else 0,
         )
 
     def watch(self):
@@ -198,6 +205,12 @@ class StatusScreen:
             else ""
         )
         key = "host_watch_keys" if self.source else "host_status_keys"
+        if (
+            not self.source
+            and self.view.snapshot
+            and self.view.snapshot.state == "stop"
+        ):
+            key = "host_status_stop_keys"
         self.keys = translate(self.language, key)
         return self.view
 
@@ -302,6 +315,7 @@ class StatusScreen:
             now,
             None if self.source else self.download_names,
             columns,
+            retained=view.retained,
         )
 
     def draw(self, seconds, columns, now, until, frame):

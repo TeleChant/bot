@@ -97,7 +97,7 @@ bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
 bot.bot_name = lambda _: "test_bot"
 bot.telegram_transport = nullcontext
-def poll(api, idle, workers, *, actor=None, language="en", languages=None, access=None, screen=None):
+def poll(api, idle, workers, *, actor=None, language="en", languages=None, access=None, screen=None, stopping=None):
     registration = OwnerRegistration(
         api, lambda *_: None, state.DATA / "owner.local.json",
         next_steps=startup_checks.next_steps, actor=actor, language=language, languages=languages,

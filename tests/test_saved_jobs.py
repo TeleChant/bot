@@ -1,0 +1,673 @@
+"""Restart real polling sessions against fake Telegram and ComfyUI."""
+
+import hashlib
+import io
+import json
+import logging
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import tests
+from PIL import Image
+
+from app import main
+from app.chat import saved_jobs
+from app.chat.bot import jobs as bot_jobs
+from app.chat.delivery import PreparedImage, PreparedReply
+from app.chat.delivery import Delivery
+from app.comfy import api as comfy_api, state
+from app.comfy.idle import IdleTimer
+from app.host.run_log import PrivateFile, run_log
+from app.host.status_file import publish_status
+from app.host.status_screen import StatusScreen
+from app.messaging import telegram_api
+from app.messaging.errors import RequestNotSent
+from app.messaging.telegram_ptb import TransportError
+from app.status import Status
+from app.translations import translate
+
+GROUP, OTHER = -101, -102
+SECRET = "fixture lavender private prompt"
+
+
+def workflow(seed):
+    return {
+        "1": {"class_type": "KSampler", "inputs": {"seed": seed, "positive": ["2", 0]}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": SECRET}},
+        "3": {
+            "class_type": "SaveImage",
+            "inputs": {"filename_prefix": f"sample-{seed}", "images": ["1", 0]},
+        },
+    }
+
+
+def reply(number, group=GROUP, thread=11):
+    return {
+        "chat_id": group,
+        "message_thread_id": thread,
+        "reply_parameters": {"message_id": number},
+    }
+
+
+def error(code, description):
+    return HTTPError(
+        "https://telegram.test",
+        code,
+        "",
+        {},
+        io.BytesIO(json.dumps({"description": description}).encode()),
+    )
+
+
+def wait_for(check):
+    until = time.monotonic() + 8
+    while not check():
+        if time.monotonic() >= until:
+            raise AssertionError("Fixture did not reach the expected state")
+        time.sleep(0.02)
+
+
+class Session:
+    def __init__(self, root):
+        self.root = root
+        self.store = saved_jobs.SavedJobs(root / "jobs")
+        self.output = root / "output"
+        (self.output / "TeleChant").mkdir(parents=True, exist_ok=True)
+        self.idle = IdleTimer(5)
+        self.screen = StatusScreen(data=root, counts=lambda _: (False, 0))
+        self.requests, self.receipts, self.renders, self.interrupts = [], [], [], []
+        self.next_id = 600
+        self.on_poll = lambda fields: []
+        self.on_upload = lambda number, index: None
+        self.on_render = lambda seed: None
+        self.members = {}
+        self.deleted = set()
+        self.deadline = time.monotonic() + 12
+
+    def settings(self, group, **settings):
+        (self.root / f"rooms.{group}.json").write_text(
+            json.dumps(
+                {
+                    "initialized": True,
+                    "language": "en",
+                    "generation_settings": settings,
+                }
+            )
+        )
+
+    def request(self, api, method, fields, timeout=30, **kwargs):
+        self.requests.append((method, fields))
+        if method == "getMe":
+            return {"result": {"username": "fixture_bot", "id": 42}}
+        if method == "getWebhookInfo":
+            return {"result": {"url": ""}}
+        if method == "getUpdates":
+            return {"result": [] if fields.get("limit") else self.on_poll(fields)}
+        if method == "getChat":
+            return {"result": {"title": "Fixture group name"}}
+        if method == "getChatMember":
+            return {"result": {"status": self.members.get(fields["chat_id"], "member")}}
+        if method == "editMessageReplyMarkup" and fields["message_id"] in self.deleted:
+            raise error(400, "message to edit not found")
+        if method == "sendMessage" and fields.get("message_thread_id") == 99:
+            raise error(400, "message thread not found")
+        if method == "sendMessage" and fields.get("parse_mode") == "HTML":
+            self.receipt(fields, "tags")
+        self.next_id += 1
+        return {"result": {"message_id": self.next_id}}
+
+    def receipt(self, fields, index):
+        number = fields["reply_parameters"]["message_id"]
+        self.receipts.append(
+            (
+                number,
+                index,
+                fields["chat_id"],
+                fields["message_thread_id"],
+                fields.get("has_spoiler", False),
+            )
+        )
+        self.mark("receipt", [number, index])
+
+    def upload(self, api, method, fields, kind, filename, content, **kwargs):
+        with Image.open(io.BytesIO(content)) as image:
+            index = round(image.getpixel((0, 0))[0] / 100)
+        self.on_upload(fields["reply_parameters"]["message_id"], index)
+        self.receipt(fields, index)
+        self.next_id += 1
+        return {"result": {"message_id": self.next_id}}
+
+    def mark(self, name, data):
+        with (self.root / f"{name}.jsonl").open("a") as log:
+            print(json.dumps(data), file=log)
+
+    def image(self, path, index):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8), (index * 100, 0, 0)).save(path)
+        return path
+
+    def render(self, graph, progress):
+        seed = graph["1"]["inputs"]["seed"]
+        self.renders.append(seed)
+        self.mark("render", seed)
+        progress.on_workflow(graph)
+        progress.on_event({"type": "queued", "prompt_id": f"prompt-{seed}"})
+        self.on_render(seed)
+        prefix = graph["3"]["inputs"]["filename_prefix"]
+        images = []
+        for index in range(2 if seed == 1 else 1):
+            name = f"{prefix}_{index + 1:05d}_.png"
+            self.image(self.output / name, index)
+            path = Path(name)
+            images.append(
+                (
+                    {
+                        "type": "output",
+                        "subfolder": path.parent.as_posix(),
+                        "filename": path.name,
+                    },
+                    ("3", index, 2 if seed == 1 else 1),
+                )
+            )
+        return images
+
+    def fetch(self, image, progress):
+        return (self.output / image["subfolder"] / image["filename"]).read_bytes()
+
+    def seed(self, number, *, group=GROUP, thread=11, kind="image", **changes):
+        job = self.store.create(
+            reply(number, group, thread),
+            kind,
+            workflow(number) if kind == "image" else ("fake-file", 0.45),
+            {"detail": True, "can_upscale": True} if kind == "image" else {},
+            SimpleNamespace(message_id=number + 100, owner=7, cover=None),
+            [],
+        )
+        job.save(spoiler=False if kind == "image" else None, **changes)
+        return job
+
+    def rendered(self, number, *, missing=False, sent=None, **changes):
+        job = self.seed(number, **changes)
+        path = self.image(self.output / f"saved-{number}.png", 0)
+        with patch.object(state, "OUTPUT", self.output):
+            job.rendered(
+                PreparedReply(
+                    total=1,
+                    images=[
+                        PreparedImage(
+                            str(path),
+                            ("3", 0, 1),
+                            hashlib.sha256(path.read_bytes()).hexdigest(),
+                            message_id=sent,
+                        )
+                    ],
+                )
+            )
+        if missing:
+            path.unlink()
+        return job
+
+    def poll(self, dispatch=None, *, real_signals=False):
+        status = Status()
+        delivery = self.delivery = Delivery(polling=True)
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.multiple(
+                    state,
+                    DATA=self.root,
+                    OUTPUT=self.output,
+                    INPUT=self.root,
+                    ROOMS_FILE=self.root / "rooms.json",
+                )
+            )
+            stack.enter_context(
+                patch.multiple(
+                    main,
+                    status=status,
+                    Delivery=lambda **_: delivery,
+                    telegram_request=self.request,
+                    comfy_configured=lambda: False,
+                    say=lambda *_: None,
+                )
+            )
+            stack.enter_context(patch("app.host.status_screen.status", status))
+            stack.enter_context(patch.object(main.OwnerRegistration, "open"))
+            stack.enter_context(patch("app.chat.delivery.STOP_SECONDS", 0.4))
+            stack.enter_context(patch("app.chat.delivery.RETRY_SECONDS", 0.05))
+            stack.enter_context(
+                patch.object(main, "run_command_updates", lambda *_: None)
+            )
+            stack.enter_context(patch.object(telegram_api, "_active_transport", self))
+            stack.enter_context(
+                patch.multiple(
+                    bot_jobs,
+                    render=self.render,
+                    fetch_render_image=self.fetch,
+                    start_comfy=lambda *_: None,
+                    download=lambda *_: b"fixture",
+                    describe=lambda *args: self.tagged(args),
+                )
+            )
+            stack.enter_context(
+                patch.multiple(
+                    comfy_api,
+                    request_json=lambda *_a, **_kw: {
+                        "queue_running": [[0, "prompt-3"], [1, "foreign-prompt"]],
+                        "queue_pending": [],
+                    },
+                    post_comfy=lambda *args: self.interrupts.append(args),
+                )
+            )
+            if dispatch:
+                stack.enter_context(patch.object(main, "handle_update", dispatch))
+            if not real_signals:
+                handlers = {}
+                stack.enter_context(
+                    patch.object(main.signal, "signal", handlers.__setitem__)
+                )
+                self.stop = lambda: handlers[signal.SIGTERM](signal.SIGTERM, object())
+            stack.enter_context(run_log(self.root / "bot.log"))
+            logger = logging.getLogger()
+            file = PrivateFile(self.root / "bot.log")
+            logger.addHandler(file)
+            stack.callback(file.close)
+            stack.callback(logger.removeHandler, file)
+            stack.enter_context(publish_status(self.root / "status.local", self.screen))
+            with ExitStack() as workers:
+                main.poll_bot(
+                    "https://telegram.test", self.idle, workers, screen=self.screen
+                )
+
+    def tagged(self, args):
+        self.mark("tagged", args[1])
+        return "fake tag"
+
+    def finish(self, fields):
+        if self.delivery.draining.done():
+            self.delivery.draining.result()
+        if time.monotonic() > self.deadline:
+            raise AssertionError("Polling did not finish")
+        if not fields["offset"] and not getattr(self, "polled", False):
+            self.polled = True
+            return []
+        if not self.idle.pending():
+            self.stop()
+        time.sleep(0.01)
+        return []
+
+
+def worker(root):
+    session = Session(root)
+    session.settings(GROUP)
+    session.on_upload = lambda number, index: (
+        None
+        if number == 1 and index == 0
+        else (_ for _ in ()).throw(RequestNotSent("fixture disconnected"))
+    )
+
+    def render(seed):
+        if seed == 3:
+            wait_for(lambda: (root / "release").exists())
+
+    def update(_, groups, *_args):
+        for seed in range(1, 5):
+            group = groups[GROUP]
+            group.queue_image_reply(
+                reply(seed), workflow(seed), group.render_and_reply, owner=7
+            )
+        return True
+
+    def poll(fields):
+        time.sleep(0.01)
+        return [] if fields["offset"] else [{"update_id": 1}]
+
+    session.on_poll = poll
+    session.on_render = render
+    session.poll(update, real_signals=True)
+
+
+class SavedJobsTest(unittest.TestCase):
+    def session(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        session = Session(Path(folder.name).resolve())
+        session.settings(GROUP)
+        session.on_poll = session.finish
+        return session
+
+    def test_real_sigterm_and_sigkill_resume_all_four_states(self):
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            with self.subTest(signum=signum):
+                session = self.session()
+                root = session.root
+                terminal = root / "terminal.log"
+                with (
+                    terminal.open("w") as stream,
+                    subprocess.Popen(
+                        [sys.executable, "-m", "tests.test_saved_jobs", str(root)],
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                    ) as child,
+                ):
+                    try:
+
+                        def ready():
+                            records = [
+                                json.loads(path.read_text())
+                                for path in sorted(session.store.folder.glob("*.json"))
+                            ]
+                            return (
+                                [job["stage"] for job in records]
+                                == ["rendered", "rendered", "running", "queued"]
+                                and records[0]["result"]["images"][0]["message_id"]
+                                is not None
+                                and records[2]["prompt_id"] == "prompt-3"
+                            )
+
+                        wait_for(ready)
+                        child.send_signal(signum)
+                        if signum == signal.SIGTERM:
+                            wait_for(
+                                lambda: '"state": "stop"'
+                                in (root / "status.local").read_text()
+                            )
+                            (root / "release").touch()
+                        self.assertEqual(
+                            child.wait(8), 0 if signum == signal.SIGTERM else -signum
+                        )
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                records = list(session.store.read())
+                self.assertEqual(stat_mode(session.store.folder), 0o700)
+                self.assertTrue(all(stat_mode(item.path) == 0o600 for item in records))
+                self.assertNotIn("Fixture group name", records[0].path.read_text())
+                self.assertIn(SECRET, records[0].path.read_text())
+                self.assertTrue(records[0].result().images[0].message_id)
+                self.assertEqual(
+                    records[2].data["interruptions"], int(signum == signal.SIGKILL)
+                )
+                self.assertEqual(records[2].data["argument"]["1"]["inputs"]["seed"], 3)
+                session.poll()
+                self.assertEqual(
+                    session.renders, [3, 4] if signum == signal.SIGKILL else [4]
+                )
+                self.assertEqual(
+                    session.interrupts,
+                    (
+                        [
+                            ("interrupt", {"prompt_id": "prompt-3"}),
+                        ]
+                        if signum == signal.SIGKILL
+                        else []
+                    ),
+                )
+                self.assertEqual(
+                    [item[:2] for item in session.receipts],
+                    [
+                        (1, 1),
+                        (2, 0),
+                        (3, 0),
+                        (4, 0),
+                    ],
+                )
+                self.assertEqual(list(session.store.folder.iterdir()), [])
+                for filename in ("terminal.log", "bot.log", "status.local"):
+                    self.assertNotIn(SECRET, (root / filename).read_text())
+
+    def test_groups_threads_frozen_options_and_tagging(self):
+        session = self.session()
+        session.settings(OTHER)
+        tuned = workflow(12)
+        tuned["1"]["_meta"] = {"telecomfy_tuned": True}
+        session.seed(12, group=OTHER, thread=31).save(argument=tuned)
+        session.seed(13, thread=41, kind="tags")
+        hires = workflow(14)
+        hires["103"] = {
+            "class_type": "ImageScale",
+            "inputs": {"width": 512, "height": 512},
+        }
+        hires["106"] = {
+            "class_type": "UpscaleModelLoader",
+            "inputs": {"model_name": "fake-upscaler"},
+        }
+        session.seed(14, thread=42).save(argument=hires)
+        graphs = []
+        render = session.render
+
+        def inspect(graph, progress):
+            graphs.append(graph)
+            self.assertTrue(progress.saved.data["options"]["detail"])
+            self.assertTrue(progress.saved.data["options"]["can_upscale"])
+            return render(graph, progress)
+
+        session.render = inspect
+        session.poll()
+        self.assertEqual(session.renders, [12, 14])
+        self.assertEqual(
+            session.receipts,
+            [
+                (12, 0, OTHER, 31, False),
+                (13, "tags", GROUP, 41, False),
+                (14, 0, GROUP, 42, False),
+            ],
+        )
+        self.assertEqual((session.root / "tagged.jsonl").read_text().strip(), "0.45")
+        self.assertEqual(graphs[0]["1"]["_meta"], tuned["1"]["_meta"])
+        self.assertEqual(graphs[1]["106"], hires["106"])
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_callbacks_from_second_batch_run_before_recovered_upload(self):
+        session = self.session()
+        session.rendered(10)
+        job = session.rendered(11)
+        batch = job.result()
+        batch.total += 1
+        batch.images.insert(
+            0,
+            PreparedImage(
+                None,
+                ("3", 1, 2),
+                message_id=901,
+                telegram_photo={
+                    "photo": [{"file_id": "fixture-photo"}],
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "Cover", "callback_data": "cover:on:7"}]
+                        ]
+                    },
+                    "has_media_spoiler": False,
+                },
+            ),
+        )
+        job.rendered(batch)
+        session.deleted.add(111)
+        calls = 0
+
+        def callback(number, action, progress):
+            return {
+                "update_id": number,
+                "callback_query": {
+                    "id": str(number),
+                    "data": action,
+                    "from": {"id": 7},
+                    "message": {
+                        "message_id": progress,
+                        "chat": {
+                            "id": GROUP,
+                            "type": "supergroup",
+                            "is_forum": True,
+                        },
+                    },
+                },
+            }
+
+        def poll(fields):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [{"update_id": i, "fixture": True} for i in range(1, 101)]
+            if calls == 2:
+                self.assertEqual(session.receipts, [])
+                return [callback(101, "cancel:", 110), callback(102, "cover:on:7", 111)]
+            return session.finish(fields)
+
+        dispatch = main.handle_update
+        session.on_poll = poll
+        session.poll(
+            lambda item, *args: False if item.get("fixture") else dispatch(item, *args)
+        )
+        self.assertEqual(session.renders, [])
+        self.assertEqual(session.receipts, [(11, 0, GROUP, 11, True)])
+        self.assertTrue(
+            any(
+                method == "editMessageMedia"
+                and fields["message_id"] == 901
+                and fields["media"]["has_spoiler"]
+                for method, fields in session.requests
+            )
+        )
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_expired_filtered_missing_group_topic_and_twice_interrupted(self):
+        session = self.session()
+        session.settings(
+            GROUP,
+            content_filter_enabled=True,
+            content_filter_terms=["lavender"],
+            content_filter_output_enabled=False,
+        )
+        session.settings(OTHER)
+        session.members[OTHER] = "kicked"
+        session.seed(20, queued_at=time.time() - 24 * 3600 - 1)
+        session.seed(21)
+        session.seed(22, group=OTHER)
+        session.seed(23, group=-103)
+        session.seed(24, interruptions=2, stage="running")
+        session.seed(25, thread=99, kind="tags")
+        session.deleted.add(125)
+        session.poll()
+        reasons = {
+            fields["message_id"]: fields["text"]
+            for method, fields in session.requests
+            if method == "editMessageText"
+        }
+        self.assertEqual(
+            reasons,
+            {
+                120: translate("en", "saved_job_expired"),
+                121: translate("en", "filter_prompt_blocked"),
+                122: translate("en", "saved_job_group"),
+                123: translate("en", "saved_job_group"),
+                124: translate("en", "saved_job_interrupted"),
+                125: translate("en", "saved_job_topic"),
+            },
+        )
+        self.assertEqual(session.renders, [])
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_corrupt_unwritable_and_changed_or_missing_images(self):
+        session = self.session()
+        session.rendered(31, missing=True)
+        session.rendered(32)
+        changed = session.output / "saved-32.png"
+        session.image(changed, 1)
+        before = changed.read_bytes()
+        corrupt = session.seed(33)
+        corrupt.path.write_text(SECRET)
+        session.poll()
+        self.assertEqual(session.renders, [31, 32])
+        self.assertEqual(changed.read_bytes(), before)
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+        fresh = self.session()
+        seen = False
+
+        def update(_, groups, *_args):
+            nonlocal seen
+            if not seen:
+                seen = True
+                group = groups[GROUP]
+                group.queue_image_reply(reply(34), workflow(34), group.render_and_reply)
+            return True
+
+        fresh.on_poll = lambda fields: (
+            fresh.finish(fields) if seen else [{"update_id": 1}]
+        )
+        with patch.object(
+            saved_jobs, "write_json", side_effect=PermissionError(SECRET)
+        ):
+            fresh.poll(update)
+        self.assertEqual(fresh.renders, [34])
+        self.assertEqual(fresh.receipts, [(34, 0, GROUP, 11, False)])
+        self.assertEqual(list(fresh.store.folder.iterdir()), [])
+
+    def test_uncertain_send_during_stop_gets_one_retry_after_restart(self):
+        session = self.session()
+        session.rendered(41)
+        started = threading.Event()
+
+        def upload(*_):
+            started.set()
+            wait_for(lambda: session.delivery.ending)
+            raise TransportError("fixture response lost")
+
+        def poll(fields):
+            if started.is_set():
+                session.stop()
+            return session.finish(fields)
+
+        session.on_poll = poll
+        session.on_upload = upload
+        session.poll()
+        (job,) = session.store.read()
+        self.assertEqual(job.result().images[0].uncertain_attempts, 1)
+        self.assertEqual(job.data["interruptions"], 0)
+        session.on_poll = session.finish
+        session.on_upload = lambda *_: None
+        session.poll()
+        self.assertEqual(session.renders, [])
+        self.assertEqual(session.receipts, [(41, 0, GROUP, 11, False)])
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_temporary_membership_error_keeps_record_and_retries(self):
+        session = self.session()
+        job = session.rendered(51)
+        request = session.request
+        attempts = 0
+
+        def flaky(api, method, fields, *args, **kwargs):
+            nonlocal attempts
+            if method == "getChatMember":
+                attempts += 1
+                self.assertTrue(job.path.is_file())
+                if attempts == 1:
+                    raise RequestNotSent("fixture Telegram temporarily unavailable")
+            return request(api, method, fields, *args, **kwargs)
+
+        session.request = flaky
+        with patch.object(
+            main, "time", SimpleNamespace(sleep=lambda _: time.sleep(0.01))
+        ):
+            session.poll()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(session.receipts, [(51, 0, GROUP, 11, False)])
+        self.assertFalse(job.path.exists())
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
+if __name__ == "__main__":
+    worker(Path(sys.argv[1]))

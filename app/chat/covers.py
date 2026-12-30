@@ -108,6 +108,8 @@ class CoverUpdates:
             self.order += 1
             job = progress.cover
             job.covered, job.order, job.failures = covered, self.order, 0
+            if progress.saved is not None:
+                progress.saved.save(spoiler=covered)
             for photo in job.photos:
                 self.want(photo, covered)
             self.refresh_buttons(group, progress)

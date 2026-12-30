@@ -21,6 +21,7 @@ from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
 from app.chat.private_prompts import PrivatePromptSettings
+from app.chat.saved_jobs import SavedJobs, restore_job
 from app.chat.shared_prompts import SharedPrompts
 from app.chat.updates import handle_update
 from app.comfy import state
@@ -222,6 +223,7 @@ def run_bot(screen=None):
     interrupted = False
     polling = True
     forcing = False
+    stopping = threading.Event()
 
     def finish_polling():
         nonlocal polling
@@ -231,8 +233,9 @@ def run_bot(screen=None):
         nonlocal forcing, interrupted
         if forcing:
             return
-        if number != signal.SIGINT or interrupted:
+        if number != signal.SIGINT or interrupted or status.now().state == "stop":
             forcing = True
+            log_retained_jobs()
             # Executor and transport joins can block on network requests or queued
             # work. Give the terminal and our processes time to close, then exit.
             deadline = time.monotonic() + 3.2
@@ -247,6 +250,7 @@ def run_bot(screen=None):
             finally:
                 os._exit(128 + number)
         interrupted = True
+        stopping.set()
         status.stopping()
         if polling:
             raise KeyboardInterrupt
@@ -262,7 +266,7 @@ def run_bot(screen=None):
             previous = signal.signal(number, terminal_signal)
             handlers.callback(signal.signal, number, previous)
         try:
-            run_bot_session(finish_polling, screen)
+            run_bot_session(finish_polling, screen, stopping=stopping)
         finally:
             if interrupted:
                 close_terminal_comfy()
@@ -270,7 +274,7 @@ def run_bot(screen=None):
             raise KeyboardInterrupt
 
 
-def run_bot_session(finish_polling, screen=None):
+def run_bot_session(finish_polling, screen=None, *, stopping=None):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     access = None
@@ -336,14 +340,10 @@ def run_bot_session(finish_polling, screen=None):
                     languages=languages,
                     access=access,
                     screen=screen,
+                    stopping=stopping,
                 )
             except KeyboardInterrupt:
                 status.stopping()
-                logging.info(
-                    "Shutting down with %s jobs remaining",
-                    idle.pending(),
-                    extra={"notice": True},
-                )
                 raise
             finally:
                 finish_polling()
@@ -359,6 +359,12 @@ def group_access(api):
     )
 
 
+def log_retained_jobs():
+    logging.info(
+        "%s jobs were left for the next start", SavedJobs(state.DATA / "jobs").count()
+    )
+
+
 def poll_bot(
     api,
     idle,
@@ -369,6 +375,7 @@ def poll_bot(
     languages=None,
     access=None,
     screen=None,
+    stopping=None,
 ):
     registration = None
     access = access if access is not None else group_access(api)
@@ -394,6 +401,9 @@ def poll_bot(
 
     graceful = False
     workers.callback(acknowledge_updates)
+    saved_jobs = SavedJobs(state.DATA / "jobs")
+
+    workers.callback(log_retained_jobs)
     # Leaves after the jobs that can still send photos.
     covers = workers.enter_context(CoverUpdates(telegram_request))
     delivery = workers.enter_context(Delivery(polling=True))
@@ -417,6 +427,7 @@ def poll_bot(
             covers=covers,
         )
         group.update_member_tag = access.tag
+        group.saved_jobs = saved_jobs
         return group
 
     if state.ROOMS_FILE.exists():
@@ -468,6 +479,11 @@ def poll_bot(
         jobs = tuple(idle.jobs)
         if (setup_job := host_setup.job) is not None:
             jobs += (setup_job[2],)
+        if state_name == "stop" and delivery.draining_current:
+            current = int(delivery.keep is not None and not delivery.keep.done())
+            return comfy_running(), current + sum(
+                job.running() for job in jobs if job not in idle.rendering
+            )
         # Before the setup is complete, nothing looks whether ComfyUI runs.
         return comfy_running(), sum(
             not job.done()
@@ -518,6 +534,18 @@ def poll_bot(
         initial_language=registration.languages.for_group,
     )
     screen.counts = screen_counts
+
+    def retained():
+        progress = delivery.keep_progress
+        active = int(
+            progress is not None
+            and progress.saved is not None
+            and not delivery.keep.done()
+            and progress.saved.path.is_file()
+        )
+        return max(0, saved_jobs.count() - active)
+
+    screen.retained = retained
     screen.stop_reason = lambda: (
         "host_status_stop_telegram"
         if delivery.ending and delivery.retry_at is not None
@@ -539,8 +567,12 @@ def poll_bot(
         private_prompts.registered(user_id, language, chosen)
 
     online = retrying = False
+    recovering = ()
+    recovered_updates = set()
+    membership = {}
     command_worker = None
-    stopping = threading.Event()
+    stopping = stopping if stopping is not None else threading.Event()
+    delivery.stop_requested = stopping.is_set
 
     class StopPolling(KeyboardInterrupt):
         pass
@@ -549,7 +581,7 @@ def poll_bot(
 
     def stop_signal(_number=None, frame=None):
         status.stopping()
-        stopping.set()  # 重啟時先做完排隊的工作
+        stopping.set()
         if in_poll and frame is not None:
             raise StopPolling
 
@@ -563,11 +595,15 @@ def poll_bot(
         finally:
             in_poll = False
 
+    previous_term = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, stop_signal)
+    workers.callback(signal.signal, signal.SIGTERM, previous_term)
 
     def stop_commands():
         stopping.set()
-        delivery.end_polling()
+        delivery.end_polling(keep_current=True)
+        renderer.shutdown(wait=False, cancel_futures=True)
+        logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
         command_updates.put(None)
         access.finish()  # The remaining images can take long.
         while idle.pending_render():  # Windows cannot interrupt joining a thread.
@@ -598,7 +634,9 @@ def poll_bot(
                         group.refresh_status()
                     except (OSError, HTTPException, ValueError) as error:
                         logging.warning(
-                            "Could not refresh group status (%s)", type(error).__name__
+                            "Could not refresh group status (%s)",
+                            type(error).__name__,
+                            extra={"notice": False},
                         )
         except (OSError, HTTPException, RuntimeError, ValueError) as error:
             logging.error(
@@ -646,9 +684,30 @@ def poll_bot(
                 command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
+                recovering = list(saved_jobs.read())
+                recovered_updates = {saved.data["update_id"] for saved in recovering}
+                if recovering:
+                    with delivery.changed:
+                        delivery.restoring = True
                 if not groups and access.can_show_link():
                     say(f'Add Bot to a group\n{join_link(profile["username"])}\n')
                 registration.open(profile["username"])
+            while recovering:
+                saved = recovering[0]
+                interruptible(
+                    restore_job,
+                    saved,
+                    groups.get(saved.data["reply"]["chat_id"]),
+                    lambda method, fields: telegram_request(
+                        api, method, fields, timeout=5
+                    )["result"],
+                    profile["id"],
+                    membership,
+                    lambda key: translate(
+                        registration.host_language or DEFAULT_LANGUAGE, key
+                    ),
+                )
+                recovering.pop(0)
             poll_timeout = min(
                 (
                     min(
@@ -669,7 +728,7 @@ def poll_bot(
                     "offset": offset,
                     # After an outage, an answer at once shows that it is over.
                     "timeout": min(
-                        0 if retrying else 25,
+                        0 if retrying or delivery.restoring else 25,
                         (
                             2
                             if host_setup.job
@@ -727,6 +786,11 @@ def poll_bot(
         for update in updates:
             if stopping.is_set():
                 break
+            update_id = update["update_id"]
+            if update_id in recovered_updates:
+                offset = update_id + 1
+                continue
+            saved_jobs.update_id = update_id
             try:
                 if (
                     not group_join.handle_update(update)
@@ -760,9 +824,12 @@ def poll_bot(
                 logging.error(
                     "Could not handle Telegram update (%s)", type(error).__name__
                 )
-            offset = update["update_id"] + 1
+            finally:
+                saved_jobs.update_id = None
+            offset = update_id + 1
         # Telegram defaults to a maximum of 100 updates per call.
         if len(updates) < 100 and not stopping.is_set():
+            recovered_updates.clear()
             # Final progress edits use the polling thread so replies can keep sending.
             if edit := delivery.poll_done(outage, poll_started):
                 try:
@@ -770,9 +837,6 @@ def poll_bot(
                 except StopPolling:
                     break
 
-    logging.info(
-        "Shutting down with %s jobs remaining", idle.pending(), extra={"notice": True}
-    )
     graceful = True
     return offset
 

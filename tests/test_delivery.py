@@ -465,12 +465,8 @@ class DeliveryTest(unittest.TestCase):
             [
                 None,
                 (
-                    "Stopping · 3 jobs left",
+                    "Stopping · 1 jobs left · 2 will resume after restart",
                     "Waiting to connect to Telegram, up to 15 more seconds.",
-                ),
-                (
-                    "Stopping · 2 jobs left",
-                    "Finishing the remaining jobs. Please wait.",
                 ),
             ],
         )
@@ -582,8 +578,9 @@ class DeliveryTest(unittest.TestCase):
         self.assertLess(elapsed, 1)
         self.assertTrue(future.done())
         self.assertTrue(
-            any("Shutting down with 1 jobs remaining" in line for line in logs.output)
+            any("Shutting down with 0 jobs remaining" in line for line in logs.output)
         )
+        self.assertTrue(any("1 jobs were left" in line for line in logs.output))
         self.assertEqual(self.sent, [])
         self.assertEqual(len(self.work), 1)
         self.assertTrue((self.output / "1-0.png").is_file())

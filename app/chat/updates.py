@@ -150,6 +150,14 @@ def handle_update(
             if group is None or not group.initialized:
                 return
             group.bot_id = bot_id
+            action = query.get("data", "").partition(":")[0]
+            if (
+                action in ("cancel", "cover")
+                and not message.get("photo")
+                and message["message_id"] in group.running
+            ):
+                group.handle_callback(query)
+                return False
             thread_id = message.get("message_thread_id")
             if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
                 group.handle_callback(query)  # Only shows a notice.

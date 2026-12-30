@@ -249,7 +249,7 @@ class TerminalShutdownTest(TerminalCase):
         self.assertEqual(child.create_time(), float(started))
         return child
 
-    def test_ctrl_c_finishes_running_and_queued_jobs_then_stops_comfy(self):
+    def test_ctrl_c_finishes_only_the_running_job_then_stops_comfy(self):
         self.boot()
         server, cli = self.child("server-pid"), self.child("run-pid-1")
         self.type(b"\x03")
@@ -260,7 +260,7 @@ class TerminalShutdownTest(TerminalCase):
         (self.root / "release").touch()
         self.assertEqual(self.ended(seconds=6), 130)
         self.assertIn("job 1 complete", self.output)
-        self.assertIn("job 2 complete", self.output)
+        self.assertNotIn("job 2 complete", self.output)
         self.assertNotIn("\033[?", self.output)
         self.wait_stopped(server)
         self.wait_stopped(cli)
@@ -272,6 +272,7 @@ class TerminalShutdownTest(TerminalCase):
             server, cli = self.child("server-pid"), self.child(cli_name)
             self.type(b"\x03")
             self.read("Stopping", seconds=2)
+            self.read("Press Ctrl+C again to exit immediately", seconds=2)
             self.assertTrue(self.running(server))
             self.assertTrue(self.running(cli))
             if flags:
@@ -321,5 +322,5 @@ class TerminalShutdownTest(TerminalCase):
             (self.root / "release").touch()
             self.assertEqual(self.ended(seconds=6), exit_code)
             self.assertIn("job 1 complete", self.output)
-            self.assertIn("job 2 complete", self.output)
+            self.assertNotIn("job 2 complete", self.output)
             self.assertTrue(self.running(server))

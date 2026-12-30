@@ -86,6 +86,8 @@ def run_workflow(workflow, progress):
     progress.show(progress.tr("preparing"))
     progress.check()  # Showing the text can take a while.
     check_comfy_workspace()
+    if (on_workflow := getattr(progress, "on_workflow", None)) is not None:
+        on_workflow(workflow)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "workflow.json"
         path.write_text(json.dumps(workflow), encoding="utf-8")
