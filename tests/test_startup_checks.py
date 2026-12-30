@@ -7,11 +7,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
-import bot
-import telegram_setup
-from setup_host import SetupCliUnavailable
+from app import main as bot
+from app.paths import ASSETS
+from app.setup import telegram_setup
+from app.setup.setup_host import SetupCliUnavailable
 
-EXAMPLES = Path(bot.__file__).parent / "examples"
+EXAMPLES = ASSETS / "examples"
 
 
 class StartupCheckTest(unittest.TestCase):

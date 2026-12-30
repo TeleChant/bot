@@ -11,11 +11,11 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
+from app import main as bot
+from app.messaging import telegram_api
 from tests.workflows import filled_example
-import topic_sessions
-from tune_graph import MAX_SEED
+from app.messaging import topic_sessions
+from app.workflow.tune_graph import MAX_SEED
 
 
 def node(kind, **inputs):

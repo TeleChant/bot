@@ -14,30 +14,32 @@ from unittest.mock import patch
 from contextlib import nullcontext
 
 from tests.terminal import TerminalCase, folder
-import bot
+from app import main as bot
+from app.paths import PROJECT
 from dotenv import dotenv_values
-from translations import translate
+from app.translations import translate
 
 PROGRAM = """
-import os, shutil, sys, threading, time
+import os, runpy, shutil, sys, threading, time
 from contextlib import nullcontext
 from pathlib import Path
 import tests
 from tests.guard import allow_port
-import comfy_launch
-import comfy_screen
-import folder_picker
+from app.comfy import comfy_launch
+from app.setup import comfy_screen
+from app.setup import folder_picker
 import psutil
-import bot
-import data_files
-import owner_language
-import token_screen
+from app import main as bot
+from app.paths import PROJECT
+from app.storage import data_files
+from app.setup import owner_language
+from app.setup import token_screen
 if os.environ.get("FAIL_LANGUAGE_SAVE"):
     def fail_language_save(*_):
         raise PermissionError
     owner_language.write_json = fail_language_save
 from types import SimpleNamespace
-from owner import OwnerRegistration
+from app.setup.owner import OwnerRegistration
 if os.environ.get("SPLIT_KEY"):
     select = token_screen.select.select
     def wait_for_escape(*args):
@@ -108,7 +110,8 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None):
         threading.Event().wait()
 bot.poll_bot = poll
 with allow_port(port, pid=int(pid)) if port else nullcontext():
-    bot.cli(sys.argv[2:])
+    sys.argv = [str(PROJECT / "bot.py"), *sys.argv[2:]]
+    runpy.run_path(sys.argv[0], run_name="__main__")
 """
 TOKEN_ENTRY = b"123456789:" + b"x" * 35 + b"\n"
 
@@ -358,7 +361,7 @@ server.serve_forever()
             [sys.executable, str(script)],
             stdout=subprocess.PIPE,
             text=True,
-            env={**os.environ, "PYTHONPATH": os.path.dirname(bot.__file__)},
+            env={**os.environ, "PYTHONPATH": str(PROJECT)},
         )
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait)
@@ -463,7 +466,7 @@ server.serve_forever()
 
 class FirstStartTest(unittest.TestCase):
     def test_existing_owner_groups_or_corrupt_owner_do_not_prompt(self):
-        from first_start import first_start
+        from app.setup.first_start import first_start
 
         for owner, groups in (
             ('{"owner_id":42}', False),
@@ -478,8 +481,8 @@ class FirstStartTest(unittest.TestCase):
                 if groups:
                     (root / "rooms.-100.json").touch()
                 with (
-                    patch("first_start.ask_language") as ask,
-                    patch("first_start.ask_token") as token,
+                    patch("app.setup.first_start.ask_language") as ask,
+                    patch("app.setup.first_start.ask_token") as token,
                 ):
                     first_start(
                         root,
@@ -494,11 +497,11 @@ class FirstStartTest(unittest.TestCase):
                 self.assertFalse(path.with_name("owner-language.local.json").exists())
 
     def test_noninteractive_without_token_exits(self):
-        from first_start import first_start
+        from app.setup.first_start import first_start
 
         root = folder(self)
         with (
-            patch("first_start.ask_language") as ask,
+            patch("app.setup.first_start.ask_language") as ask,
             self.assertRaisesRegex(SystemExit, "Set TELEGRAM_BOT_TOKEN"),
         ):
             first_start(
@@ -513,7 +516,7 @@ class FirstStartTest(unittest.TestCase):
         path = root / "owner.local.json"
         path.write_text("broken")
         with (
-            patch("first_start.ask_token") as token,
+            patch("app.setup.first_start.ask_token") as token,
             self.assertRaisesRegex(SystemExit, "owner record"),
         ):
             first_start(root, path, "", None, interactive=True, select_comfy=None)
@@ -547,14 +550,14 @@ class FirstStartTest(unittest.TestCase):
         self.assertTrue(start.call_args.args[2] == " padded ")
 
     def test_setup_refuses_a_running_bot_and_can_reopen_a_stale_lock(self):
-        from first_start import runtime_lock
+        from app.setup.first_start import runtime_lock
 
         root = folder(self)
         with (
             runtime_lock(root) as held,
             patch.object(bot, "DATA", root),
-            patch("bot.interactive_terminal", return_value=True),
-            patch("first_start.ask_language") as ask,
+            patch("app.main.interactive_terminal", return_value=True),
+            patch("app.setup.first_start.ask_language") as ask,
             patch.object(sys, "stdout", io.StringIO()) as output,
         ):
             self.assertTrue(held)
@@ -565,10 +568,10 @@ class FirstStartTest(unittest.TestCase):
         if os.name != "nt":
             with (
                 patch.object(bot, "DATA", root),
-                patch("bot.interactive_terminal", return_value=True),
+                patch("app.main.interactive_terminal", return_value=True),
                 patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks")),
-                patch("bot.run_bot") as run,
-                patch("bot.setup_language") as setup,
+                patch("app.main.run_bot") as run,
+                patch("app.main.setup_language") as setup,
                 patch.object(sys, "stdout", io.StringIO()) as output,
             ):
                 bot.cli([])
@@ -581,16 +584,19 @@ class FirstStartTest(unittest.TestCase):
             for target, error in (
                 ("fcntl.flock", OSError(errno.EIO, "disk error")),
                 ("pathlib.Path.open", OSError(errno.EACCES, "permission denied")),
-                ("first_start.open_lock_file", OSError(errno.ENOLCK, "no locks")),
+                (
+                    "app.setup.first_start.open_lock_file",
+                    OSError(errno.ENOLCK, "no locks"),
+                ),
                 ("pathlib.Path.mkdir", OSError(errno.ENOTSUP, "unsupported")),
             ):
                 with (
                     self.subTest(target=target),
                     patch.object(bot, "DATA", root),
-                    patch("bot.interactive_terminal", return_value=True),
+                    patch("app.main.interactive_terminal", return_value=True),
                     patch(target, side_effect=error),
-                    patch("bot.run_bot") as run,
-                    patch("bot.setup_language") as setup,
+                    patch("app.main.run_bot") as run,
+                    patch("app.main.setup_language") as setup,
                 ):
                     for args in ([], ["--setup"]):
                         with self.assertRaisesRegex(SystemExit, "lock"):
@@ -598,10 +604,11 @@ class FirstStartTest(unittest.TestCase):
                     run.assert_not_called()
                     setup.assert_not_called()
         script = """
-import subprocess, sys
+import runpy, subprocess, sys
 from pathlib import Path
 import tests
-import bot
+from app import main as bot
+from app.paths import PROJECT
 bot.DATA = Path(sys.argv[1])
 def run():
     child = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()"],
@@ -611,10 +618,11 @@ def run():
 if sys.argv[2] == "setup":
     bot.interactive_terminal = lambda: True
     bot.setup_language = lambda *_: run()
-    bot.cli(["--setup"])
+    sys.argv = [str(PROJECT / "bot.py"), "--setup"]
 else:
     bot.run_bot = run if sys.argv[2] == "hold" else lambda: print("started")
-    bot.main()
+    sys.argv = [str(PROJECT / "bot.py")]
+runpy.run_path(sys.argv[0], run_name="__main__")
 """
         command = [sys.executable, "-c", script, str(root)]
         for mode in ("hold", "setup"):

@@ -11,10 +11,11 @@ from urllib.error import HTTPError
 
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
-import telegram_setup
-from setup_host import (
+from app import main as bot
+from app.paths import ASSETS
+from app.messaging import telegram_api
+from app.setup import telegram_setup
+from app.setup.setup_host import (
     AssetVerificationError,
     EnvironmentsError,
     RepairChangedError,
@@ -70,9 +71,7 @@ class SetupCase(unittest.TestCase):
 
         for patcher in (
             patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
-            patch.object(
-                bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"
-            ),
+            patch.object(bot, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"),
             patch.object(
                 telegram_api, "_active_transport", FakeTransport(self.telegram)
             ),
@@ -432,14 +431,14 @@ class TelegramSetupTest(SetupCase):
         self.assertFalse(shown["reply_markup"]["inline_keyboard"])
 
     def test_worker_failure_categories_do_not_expose_host_details(self):
-        from setup_host import CHECKPOINT, install_asset
+        from app.setup.setup_host import CHECKPOINT, install_asset
         from urllib.error import URLError
 
         self.pending.set()
         target = self.root / "model.safetensors"
         stream = io.BytesIO(b"payload")
         with (
-            patch("setup_host.urlopen", return_value=stream),
+            patch("app.setup.setup_host.urlopen", return_value=stream),
             patch.object(
                 stream,
                 "read",

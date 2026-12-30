@@ -14,7 +14,7 @@ import psutil
 from comfy_cli import constants, utils
 
 from tests.guard import allow_port
-import bot
+from app import main as bot
 
 QUEUE = {"queue_running": [], "queue_pending": []}
 SERVER = """

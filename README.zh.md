@@ -46,7 +46,7 @@ uv run --locked --no-dev bot.py
 
 登記後，在 Bot 私訊按**新增群組**，或使用**把 Bot 加入群組**的連結。在群組開啟話題，並授予 Bot **管理話題**與**刪除訊息**權限。補齊後按**再檢查一次**，或在 General 傳送 `/start`。環境已就緒時直接啟用群組。缺少元件時，Bot 主人在 General 的選裝畫面核對要安裝的套件、模型與需要的空間，勾選**高清放大**或**圖片轉標籤**後按「在主機安裝」。不勾選也能只安裝基礎生圖。安裝在背景執行，Bot 會更新進度，完成後列出結果，沒裝好的項目可以按「重試」。失敗時可再送出 `/start`，已下載完成的項目不會重新下載。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
 
-內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `setup_host.py --upscale` 或 `--tagger` 補裝。TeleChant 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `setup_host.py`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `uv run --locked --no-dev bot.py --install --upscale` 或 `--tagger` 補裝。TeleChant 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `uv run --locked --no-dev bot.py --install`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
 
 預設工作流 `data/workflow.local.json` 不見、讀不出來，或缺少 Bot 需要的節點時，Bot 主人送出 `/start` 就能重建。工作流的模型不見或損壞時，可在同一則訊息改選已安裝的模型，或下載預設模型。原本的檔案會依編號保留，例如 `data/workflow.old-1.local.json`。群組與話題的設定不變，正常的工作流不會被改動。
 
@@ -88,7 +88,7 @@ Bot 啟動時若還沒有主人，會在主機畫面顯示 8 位驗證碼、連�
 
 各群組的 `negative` 話題可設定一般生圖、再生和高清重繪的預設負向提示詞。群組初次設定時採用工作流當時的預設，傳送 `-` 可將群組預設清空。在私訊設定的強制負向提示詞會放在本次生效的負向詞之前。
 
-主機設定會選好 checkpoint 並建立 `data/workflow.local.json`，基礎工作流足以產出第一張圖。首次設定時選配放大模型，也會保留範例的直出高清分支。手動安裝可從[範例工作流](examples/text-to-image-hires.json)開始，自行設定模型名稱。
+主機設定會選好 checkpoint 並建立 `data/workflow.local.json`，基礎工作流足以產出第一張圖。首次設定時選配放大模型，也會保留範例的直出高清分支。手動安裝可從[範例工作流](app/examples/text-to-image-hires.json)開始，自行設定模型名稱。
 
 若要使用其他工作流，請以可編輯的 ComfyUI 工作流 JSON 取代 `data/workflow.local.json`。請沿用範例結構，使用一個主要 KSampler，並以獨立的 CLIP Text Encode 節點提供正向和負向提示詞。工作流提供群組初始設定，在 Telegram 調整的設定各自存於所屬群組。再生及高清重繪沿用原圖的生圖參數，並套用請求群組目前的負向預設及強制詞。
 
@@ -121,20 +121,20 @@ Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標�
 也可以在 TeleChant 專案目錄執行：
 
 ```sh
-uv run --locked --no-dev setup_host.py --tagger
+uv run --locked --no-dev bot.py --install --tagger
 ```
 
 安裝器會讀取 `.env` 的 `COMFYUI_DIR`。未設定時加上 `--workspace /path/to/ComfyUI`。若 ComfyUI 原本在執行，Bot 主人送出 `/start`，照畫面重啟後才會載入新的節點。安裝後輸入 `/settings` 建立 `wd tagger` 話題。
 
-若要使用自備的工作流，請用它取代 `data/tagger.local.json`，再重啟 TeleChant。[範例工作流](examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
+若要使用自備的工作流，請用它取代 `data/tagger.local.json`，再重啟 TeleChant。[範例工作流](app/examples/image-to-text.json)提供 WDTagger 門檻的設定方式。執行中的 ComfyUI 須可使用 WDTagger 與 PreviewAny。
 
 授予 Bot **刪除訊息**的管理員權限後，它會自動刪除傳到 `settings` 話題的照片和圖片檔。Bot 不會另外回覆。
 
 ## 內容過濾
 
-管理員可直接在群組的 `settings` 話題從面板進入「內容過濾」，傳送一般文字可刷新面板。可用[過濾清單範例](examples/content-filter.txt)起步，加入要阻擋的字詞。點「顯示過濾詞」可查看並複製完整清單。清單及圖轉標籤門檻各群組獨立，工作在入列時固定當下的規則。
+管理員可直接在群組的 `settings` 話題從面板進入「內容過濾」，傳送一般文字可刷新面板。可用[過濾清單範例](app/examples/content-filter.txt)起步，加入要阻擋的字詞。點「顯示過濾詞」可查看並複製完整清單。清單及圖轉標籤門檻各群組獨立，工作在入列時固定當下的規則。
 
-「提示詞過濾」會在生圖前檢查生效的正向提示詞。檢查範圍是經由 Bot 進入的內容，包括 Telegram 輸入、微調輸入與強制詞，並以實際送出的文字為準。只保證標準工作流，也就是只有一條出圖路徑、使用本文件支援節點的工作流，包含直出高清，例如[這份範例](examples/text-to-image-hires.json)。自行改過的工作流由主機擁有者負責。需要檢查成品時，請同時啟用產圖後審核。「產圖後審核」會逐張檢查產圖的標籤。先完成圖轉標籤安裝，再點「驗證 WDTagger 並啟用產圖後審核」。Bot 實跑測試成功後才會開啟。若啟用的檢查命中清單或未完成，本次產出的圖片都不會送出。
+「提示詞過濾」會在生圖前檢查生效的正向提示詞。檢查範圍是經由 Bot 進入的內容，包括 Telegram 輸入、微調輸入與強制詞，並以實際送出的文字為準。只保證標準工作流，也就是只有一條出圖路徑、使用本文件支援節點的工作流，包含直出高清，例如[這份範例](app/examples/text-to-image-hires.json)。自行改過的工作流由主機擁有者負責。需要檢查成品時，請同時啟用產圖後審核。「產圖後審核」會逐張檢查產圖的標籤。先完成圖轉標籤安裝，再點「驗證 WDTagger 並啟用產圖後審核」。Bot 實跑測試成功後才會開啟。若啟用的檢查命中清單或未完成，本次產出的圖片都不會送出。
 
 ## 開發
 

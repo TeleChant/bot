@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image, PngImagePlugin
 
 import tests  # noqa: F401  Installs the guard.
-import bot
+from app import main as bot
 
 
 class StoredNamesTest(unittest.TestCase):

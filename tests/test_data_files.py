@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,21 +12,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests.bot_env import without_environment
-import bot
-import data_files
-import setup_host
-from data_files import DataFolderError, prepare_data
-
-ROOT = Path(bot.__file__).resolve().parent
+from app import main as bot
+from app.paths import ASSETS, PROJECT
+from app.storage import data_files
+from app.setup import setup_host
+from app.storage.data_files import DataFolderError, prepare_data
 
 
 def program(folder):
     """Copy the program to a folder of its own."""
     folder.mkdir()
-    for path in ROOT.glob("*.py"):
-        shutil.copy(path, folder)
-    for name in ("locales", "examples", "custom_nodes"):
-        shutil.copytree(ROOT / name, folder / name)
+    shutil.copy(PROJECT / "bot.py", folder)
+    shutil.copytree(
+        ASSETS, folder / "app", ignore=shutil.ignore_patterns("__pycache__")
+    )
     return folder
 
 
@@ -37,7 +37,7 @@ class DataFilesTest(unittest.TestCase):
 
     def test_a_whole_use_writes_only_in_the_folder(self):
         root = program(self.root / "TeleChant")
-        script = Path(__file__).with_name("data_flow.py")
+        script = PROJECT / "tests" / "data_flow.py"
         with without_environment():
             result = subprocess.run(
                 [sys.executable, str(script), str(root)],
@@ -45,6 +45,7 @@ class DataFilesTest(unittest.TestCase):
                 text=True,
                 timeout=120,
                 cwd=self.root,
+                env={**os.environ, "PYTHONPATH": str(PROJECT)},
             )
         self.assertEqual(result.returncode, 0, result.stderr[-3000:])
         found = json.loads(result.stdout.splitlines()[-1])
@@ -119,15 +120,15 @@ class DataFilesTest(unittest.TestCase):
                         bot.main()
                     poll.assert_not_called()
                     with (
-                        patch.object(setup_host, "ROOT", self.root),
+                        patch.object(setup_host, "PROJECT", self.root),
                         patch.object(
                             setup_host, "file_lock", lambda *a, **k: patch.dict({})
                         ),
                         patch.object(setup_host, "setup") as setup,
-                        patch("sys.argv", ["setup_host.py"]),
+                        patch("sys.argv", [str(PROJECT / "bot.py"), "--install"]),
                         self.assertRaisesRegex(SystemExit, "Setup failed"),
                     ):
-                        setup_host.main()
+                        runpy.run_path(sys.argv[0], run_name="__main__")
                     setup.assert_not_called()
                 finally:
                     self.root.chmod(0o700)

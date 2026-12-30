@@ -3,11 +3,17 @@ from urllib.parse import urlsplit
 from unittest.mock import patch
 
 from tests.test_telegram_setup import SetupCase
-import bot
-import telegram_api
-from group_join import GROUP_REQUEST_ID, PICK_GROUP, RECHECK_GROUP, GroupJoin, join_link
-from owner_language import OwnerLanguage
-from translations import translate
+from app import main as bot
+from app.messaging import telegram_api
+from app.chat.group_join import (
+    GROUP_REQUEST_ID,
+    PICK_GROUP,
+    RECHECK_GROUP,
+    GroupJoin,
+    join_link,
+)
+from app.setup.owner_language import OwnerLanguage
+from app.translations import translate
 
 CHAT = -101
 BOT_ID = 42

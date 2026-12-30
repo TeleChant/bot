@@ -5,15 +5,12 @@ Run by test_data_files.py in another process, because the places are fixed on im
 
 import json
 import os
+import runpy
 import sys
 import types
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tests import guard  # noqa: E402  It stops every request that is not replaced.
-
-del sys.path[0]
 ROOT = Path(sys.argv[1])
 sys.path.insert(0, str(ROOT))
 for name in [name for name in os.environ if name.startswith(("COMFY", "TELE"))]:
@@ -25,9 +22,10 @@ def listing():
 
 
 before = listing()
-import bot  # noqa: E402
-import setup_host  # noqa: E402
-import telegram_setup  # noqa: E402
+from tests import guard  # noqa: E402  It stops every request that is not replaced.
+from app import main as bot  # noqa: E402
+from app.setup import setup_host  # noqa: E402
+from app.setup import telegram_setup  # noqa: E402
 
 assert listing() == before, "Importing the program wrote something"
 
@@ -270,7 +268,8 @@ with (
     ),
     patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "made-up"}),
 ):
-    bot.main()
+    sys.argv = [str(ROOT / "bot.py")]
+    runpy.run_path(sys.argv[0], run_name="__main__")
 
 assert not guard.found, guard.found
 print(

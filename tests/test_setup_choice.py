@@ -12,15 +12,16 @@ from queue import SimpleQueue
 from unittest.mock import patch
 
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
-import bot
-import telegram_setup
-from setup_host import (
+from app import main as bot
+from app.paths import ASSETS
+from app.setup import telegram_setup
+from app.setup.setup_host import (
     OptionPlan,
     SetupError,
     SetupPlan,
     SpaceError,
 )
-from workflow_defaults import fill_models, omit_example_hires
+from app.workflow.workflow_defaults import fill_models, omit_example_hires
 
 READY = OptionPlan()
 host_setup = telegram_setup.host_setup  # The tests of the messages replace it.
@@ -334,7 +335,7 @@ class LocaleTest(unittest.TestCase):
         from collections import Counter
         from string import Formatter
 
-        from translations import CATALOGS
+        from app.translations import CATALOGS
 
         def placeholders(text):
             return Counter(
@@ -371,7 +372,7 @@ class NewOptionTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_hires_works_and_stays_off_until_someone_turns_it_on(self):
-        text = (bot.DIRECTORY / "examples/text-to-image-hires.json").read_text()
+        text = (ASSETS / "examples/text-to-image-hires.json").read_text()
         plain, full = json.loads(text), json.loads(text)
         fill_models(plain, checkpoint="a.safetensors")
         omit_example_hires(plain)
@@ -405,15 +406,13 @@ class NewOptionTest(unittest.TestCase):
 
     def test_an_active_group_gets_its_threshold_when_it_tags(self):
         self.workflow.write_text(
-            (bot.DIRECTORY / "examples/text-to-image-hires.json").read_text()
+            (ASSETS / "examples/text-to-image-hires.json").read_text()
         )
         group = bot.Bot("", -101, None, None, SimpleQueue())
         self.assertTrue(group.initialize_generation_settings(activate=True))
         self.assertNotIn("tag_threshold", group.generation_settings)
         self.assertFalse(bot.tag_workflow_configured())
-        self.tagger.write_text(
-            (bot.DIRECTORY / "examples/image-to-text.json").read_text()
-        )
+        self.tagger.write_text((ASSETS / "examples/image-to-text.json").read_text())
         self.assertTrue(bot.tag_workflow_configured())
         self.assertEqual(group.tagging_threshold(), bot.get_threshold())
 

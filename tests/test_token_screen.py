@@ -12,8 +12,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from tests.terminal import TerminalCase, folder
-import bot
-from translations import translate
+from app import main as bot
+from app.translations import translate
 
 SECRET = "MADE_up-secret_0123456789_abcdefghi"
 TOKEN = f"8123456789:{SECRET}"
@@ -22,7 +22,7 @@ PROGRAM = """
 import logging, pathlib, sys, time
 import tests
 logging.basicConfig(level=logging.DEBUG)
-import token_screen
+from app.setup import token_screen
 def fail(*_, **__):
     raise OSError("made up")
 # FAILURE

@@ -9,11 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tests import guard  # noqa: F401  It is installed on import.
-import bot
-import comfy_launch
-import setup_host
+from app import main as bot
+from app.paths import PROJECT
+from app.comfy import comfy_launch
+from app.setup import setup_host
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT
 
 
 class ChildProcessTest(unittest.TestCase):

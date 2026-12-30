@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
+from app import main as bot
+from app.paths import ASSETS
+from app.messaging import telegram_api
 
 
 class UpscaleModelsTest(unittest.TestCase):
@@ -20,7 +21,7 @@ class UpscaleModelsTest(unittest.TestCase):
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.workflow = self.root / "workflow.json"
         self.template = bot.load_workflow(
-            Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
+            ASSETS / "examples" / "text-to-image-hires.json"
         )
         self.template["nodes"] += [
             {

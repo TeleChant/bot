@@ -9,8 +9,8 @@ from unittest.mock import patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
+from app import main as bot
+from app.messaging import telegram_api
 from tests.workflows import filled_example
 
 

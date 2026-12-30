@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 
 
 from tests.test_setup_choice import ChoiceCase, Later
-import bot
-import telegram_setup
-from comfy_launch import LaunchError
+from app import main as bot
+from app.setup import telegram_setup
+from app.comfy.comfy_launch import LaunchError
 from tests.test_telegram_setup import INSTALLED, plan
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)

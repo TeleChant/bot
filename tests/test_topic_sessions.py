@@ -10,10 +10,10 @@ from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
-import bot
-import telegram_api
+from app import main as bot
+from app.messaging import telegram_api
 from tests.workflows import filled_example
-import topic_sessions
+from app.messaging import topic_sessions
 
 QUEUE_JOB = bot.Bot.queue_job
 

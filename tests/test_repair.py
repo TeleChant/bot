@@ -6,14 +6,14 @@ import shutil
 import unittest
 from contextlib import nullcontext
 from copy import deepcopy
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, host_setup
-import bot
-import setup_host
-import telegram_setup
-from workflow_defaults import (
+from app import main as bot
+from app.paths import ASSETS
+from app.setup import setup_host
+from app.setup import telegram_setup
+from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
     fill_models,
     find_node,
@@ -23,7 +23,7 @@ from workflow_defaults import (
     upscale_loaders,
 )
 
-EXAMPLES = Path(bot.__file__).parent / "examples"
+EXAMPLES = ASSETS / "examples"
 DEFAULT = setup_host.CHECKPOINT.name
 DEFAULT_UPSCALER = setup_host.UPSCALER.name
 

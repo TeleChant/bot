@@ -14,8 +14,8 @@ import httpx
 from PIL import Image, PngImagePlugin
 
 from tests.bot_files import bot_files
-import bot
-import telegram_api
+from app import main as bot
+from app.messaging import telegram_api
 from tests.fake_telegram import form, response, transport
 
 API = "https://telegram.test/botTEST"
@@ -133,7 +133,10 @@ class TelegramTransportTest(unittest.TestCase):
                 patch.object(bot, "comfy_configured", return_value=False),
                 patch.object(bot, "handle_update", side_effect=dispatch),
                 patch.object(bot.signal, "signal", register),
-                patch("telegram_ptb.PtbTransport", return_value=transport(api, poll)),
+                patch(
+                    "app.messaging.telegram_ptb.PtbTransport",
+                    return_value=transport(api, poll),
+                ),
                 self.assertLogs(level="INFO"),
             ):
                 bot.main()

@@ -10,9 +10,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
-import bot
-import owner
-from translations import translate
+from app import main as bot
+from app.setup import owner
+from app.translations import translate
 
 API = "https://telegram.test/api"
 ALICE, BOB = 7, 8

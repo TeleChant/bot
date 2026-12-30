@@ -12,11 +12,11 @@ from unittest.mock import Mock, patch
 import segno
 
 import tests  # noqa: F401  Install the test guard.
-import bot
-import host_screen
-import mascot
-import owner
-from translations import translate
+from app import main as bot
+from app.host import host_screen
+from app.host import mascot
+from app.setup import owner
+from app.translations import translate
 
 CODE = "ABCD2345"
 LINK = f"https://t.me/test_bot?start={CODE}"

@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 
 import tests  # noqa: F401  Install the test guard.
-import bot
-from translations import translate
+from app import main as bot
+from app.translations import translate
 
 API = "https://telegram.test/api"
 ALICE, BOB = 7, 8
