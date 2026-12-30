@@ -1,5 +1,6 @@
 """Telegram stand-ins that the tests share."""
 
+from concurrent.futures import Future
 from urllib.parse import parse_qs
 
 import httpx
@@ -36,3 +37,11 @@ class FakeTransport:
 
     def request(self, api, method, fields, timeout):
         return self.handler(f"{api}/{method}", fields, timeout=timeout)
+
+    def submit_request(self, api, method, fields, timeout):
+        future = Future()
+        try:
+            future.set_result(self.request(api, method, fields, timeout))
+        except Exception as error:
+            future.set_exception(error)
+        return future

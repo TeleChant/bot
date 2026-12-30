@@ -134,7 +134,7 @@ class PrivateMenuTest(unittest.TestCase):
         self.tap(menu, f"group:{GROUP}")
         prompt = self.open_input(menu)
         self.say("soft shadows", reply=prompt)
-        self.assertEqual(set(self.telegram.messages[ALICE]), {menu - 1, menu})
+        self.assertEqual(set(self.telegram.messages[ALICE]), {menu})
         text = self.bot_messages()[menu]["text"]
         self.assertIn(self.group.tr("forced_saved"), text)
         self.assertIn("soft shadows", text)

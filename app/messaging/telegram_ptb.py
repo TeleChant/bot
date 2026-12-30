@@ -243,20 +243,26 @@ class PtbTransport:
         finally:
             self.stop_loop()
 
-    def run(self, function, *args):
+    def submit(self, function, *args):
         with self.lock:
             if not self.accepting:
                 raise OSError("Telegram transport is closed")
             future = asyncio.run_coroutine_threadsafe(function(*args), self.loop)
             self.pending.add(future)
+        future.add_done_callback(self.forget)
+        return future
+
+    def forget(self, future):
+        with self.lock:
+            self.pending.discard(future)
+
+    def run(self, function, *args):
+        future = self.submit(function, *args)
         try:
             return future.result()
         except KeyboardInterrupt:
             future.cancel()
             raise
-        finally:
-            with self.lock:
-                self.pending.discard(future)
 
     @staticmethod
     async def exchange(client, url, method, data, timeout):
@@ -307,9 +313,14 @@ class PtbTransport:
             await self.close_client(client)
 
     def request(self, api, method, fields, timeout):
+        return self.run(self.request_result, api, method, fields, timeout)
+
+    def submit_request(self, api, method, fields, timeout):
+        return self.submit(self.request_result, api, method, fields, timeout)
+
+    async def request_result(self, api, method, fields, timeout):
         data = BotAPIData(fields) if fields is not None else None
-        body = self.run(
-            self.exchange_shared,
+        body = await self.exchange_shared(
             "poll" if method == "getUpdates" else "api",
             f"{api}/{method}",
             "POST" if data is not None else "GET",

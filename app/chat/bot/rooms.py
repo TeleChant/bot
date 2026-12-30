@@ -19,6 +19,25 @@ def group_rooms_file(chat_id):
     return state.ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
 
 
+def rooms_initialized(saved):
+    return saved.get(
+        "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(saved.get("rooms", {}))
+    )
+
+
+def has_enabled_groups(path):
+    for file in (path, *path.parent.glob("rooms.-*.json")):
+        if file.exists():
+            try:
+                if rooms_initialized(json.loads(file.read_bytes())):
+                    return True
+            except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+                return (
+                    True  # An unreadable group record could belong to an enabled group.
+                )
+    return False
+
+
 class Rooms:
     def refresh_commands(self):
         queue_commands(self.command_updates, self.language, self.chat_id)

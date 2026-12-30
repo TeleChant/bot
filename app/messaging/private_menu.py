@@ -64,6 +64,13 @@ class PrivateMenu:
     def track_temporary(self, user_id, message_id):
         self.temporary.setdefault(user_id, []).append(message_id)
 
+    def accepts_callback(self, user_id, message_id):
+        # After a restart there is no current menu yet.
+        if self.current.setdefault(user_id, message_id) == message_id:
+            return True
+        discard_message(self.api, self.request, user_id, message_id, menu=True)
+        return False
+
     def send(self, user_id, text, reply_markup=None, *, temporary=False):
         fields = {"chat_id": user_id, "text": text}
         if reply_markup is not None:

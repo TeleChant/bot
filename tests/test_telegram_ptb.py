@@ -298,6 +298,9 @@ class PtbTransportTest(unittest.TestCase):
                 return response({"username": "test_bot", "id": 42})
             if request.url.path.endswith("/getWebhookInfo"):
                 return response({"url": ""})
+            if request.url.path.endswith("/setMySettings"):
+                self.assertEqual(form(request), {"can_join_groups": ["false"]})
+                return response(True)
             self.assertTrue(
                 request.url.path.endswith(("setMyCommands", "deleteMyCommands"))
             )

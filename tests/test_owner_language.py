@@ -22,6 +22,10 @@ from app.translations import LANGUAGES, translate
 class LanguageTelegram(FakeTelegram):
     failed_send = None
 
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
     def __call__(self, api, method, fields, **kwargs):
         if method == "sendMessage" and fields["chat_id"] == self.failed_send:
             self.failed_send = None
@@ -29,6 +33,8 @@ class LanguageTelegram(FakeTelegram):
         if method in ("editMessageText", "editMessageReplyMarkup", "deleteMessage"):
             if fields["message_id"] not in self.messages[fields["chat_id"]]:
                 raise OSError("Message not found")
+        if method == "sendMessage":
+            self.sent.append(fields.copy())
         return super().__call__(api, method, fields, **kwargs)
 
 
@@ -146,10 +152,10 @@ class OwnerLanguageTest(unittest.TestCase):
         self.say("/start")
         self.tap(CALLBACK + "zh-Hans")
         self.say(self.registration.code, client="en")
-        result, _ = self.bot_messages()
-        result = result.copy()
+        result = self.telegram.sent[-2]
         self.assertEqual(result["text"], translate("zh-Hans", "owner_registered"))
         self.assertFalse(result.get("reply_markup", {}).get("inline_keyboard"))
+        self.assertEqual(list(self.telegram.messages[ALICE].values()), [self.menu()])
         self.assertEqual(
             self.buttons()[CALLBACK + "choose"], translate("zh-Hans", "language")
         )
@@ -160,13 +166,13 @@ class OwnerLanguageTest(unittest.TestCase):
         self.restart()
         self.tap(CALLBACK + "choose", message_id=self.menu()["message_id"])
         self.tap(CALLBACK + "en")
-        self.assertEqual(self.bot_messages(), [result, self.menu()])
-        self.assertEqual(self.telegram.messages[ALICE][result["message_id"]], result)
+        self.assertEqual(list(self.telegram.messages[ALICE].values()), [self.menu()])
         self.connect()
         self.say(f"/start {self.registration.code}", client="ja")
         self.assertEqual(
-            self.bot_messages()[0]["text"], translate("ja", "owner_registered")
+            self.telegram.sent[-2]["text"], translate("ja", "owner_registered")
         )
+        self.assertEqual(list(self.telegram.messages[ALICE].values()), [self.menu()])
         self.assertEqual(set(self.buttons()), {CALLBACK + code for code in LANGUAGES})
         self.assertFalse(self.language_path.exists())
         self.tap(CALLBACK + "en")
@@ -177,8 +183,8 @@ class OwnerLanguageTest(unittest.TestCase):
         self.tap(CALLBACK + "ja")
         self.telegram.failed_send = ALICE
         with patch("app.setup.owner_language.write_json", side_effect=PermissionError):
-            with self.assertRaisesRegex(OSError, "Send failed"):
-                self.say(self.registration.code)
+            self.say(self.registration.code)
+        self.assertIn(translate("ja", "owner_language_unsaved"), self.menu()["text"])
         self.say("/start")
         self.assertIn(translate("ja", "owner_language_unsaved"), self.menu()["text"])
 

@@ -6,6 +6,7 @@ from http.client import HTTPException
 from itertools import groupby
 from urllib.error import HTTPError
 
+from app.chat.group_access import CALLBACK as GROUP_ACCESS_CALLBACK
 from app.host import mascot
 from app.host.host_screen import change_character, read_selection
 from app.messaging.private_menu import PrivateMenu, discard_message
@@ -32,6 +33,7 @@ class PrivatePromptSettings:
         self.pending = {}
         self.menu = PrivateMenu(api, telegram_request)
         self.group_join = None
+        self.access_confirmation = {}
 
     def send(self, user_id, text, reply_markup=None):
         return self.menu.send(user_id, text, reply_markup)
@@ -62,6 +64,7 @@ class PrivatePromptSettings:
         )
 
     def show_menu(self, user_id, tr, text, reply_markup=None, **options):
+        self.access_confirmation.pop(user_id, None)
         if self.languages and self.languages.unsaved_for(user_id):
             text = f"{tr('owner_language_unsaved')}\n\n{text}"
         self.menu.show(user_id, text, reply_markup, **options)
@@ -74,6 +77,7 @@ class PrivatePromptSettings:
         if self.group_join and self.is_owner(user_id):
             tr = partial(translate, language)
             rows.extend(self.group_join.buttons(tr))
+            rows.extend(self.group_access_buttons(tr))
             if onboarding:
                 title += f"\n\n{tr('group_join_next')}"
         self.show_menu(
@@ -98,6 +102,7 @@ class PrivatePromptSettings:
         *,
         message_id=None,
         first=False,
+        notice=None,
     ):
         self.cancel_input(user_id)
         keyboard = []
@@ -140,6 +145,7 @@ class PrivatePromptSettings:
             text = f"{instructions}\n\n{text}" if keyboard else instructions
         if owner and self.group_join:
             keyboard.extend(self.group_join.buttons(tr))
+            keyboard.extend(self.group_access_buttons(tr))
             if not has_manageable_group:
                 text = tr("group_join_next")
         if self.languages and (owner or linking):
@@ -152,7 +158,7 @@ class PrivatePromptSettings:
         self.show_menu(
             user_id,
             tr,
-            text,
+            f"{notice}\n\n{text}" if notice else text,
             {"inline_keyboard": keyboard},
             message_id=message_id,
             replace_old=bool(self.languages and (owner or linking)),
@@ -260,9 +266,7 @@ class PrivatePromptSettings:
             raise
 
     def handle_character_callback(self, user_id, message_id, action, language, tr):
-        # Without a current menu, this one can still be used after a restart.
-        if self.menu.current.setdefault(user_id, message_id) != message_id:
-            discard_message(self.api, telegram_request, user_id, message_id, menu=True)
+        if not self.menu.accepts_callback(user_id, message_id):
             return
         if not self.can_choose_character(user_id):
             self.show_groups(user_id, language, message_id=message_id)
@@ -288,18 +292,96 @@ class PrivatePromptSettings:
             )
         self.show_character_picker(user_id, tr, message_id=message_id, notice=notice)
 
+    def group_access_buttons(self, tr):
+        access = self.group_join.access
+        if access is None:
+            return []
+        status = {True: "open", False: "closed", None: "unknown"}[access.preferred]
+        return [
+            [button(tr(f"group_access_{status}"), GROUP_ACCESS_CALLBACK + "toggle")]
+        ]
+
+    def handle_access_callback(self, user_id, message_id, action, language, tr):
+        if not self.menu.accepts_callback(user_id, message_id):
+            return
+        if not self.is_owner(user_id):
+            self.show_groups(user_id, language, message_id=message_id)
+            return
+        access = self.group_join.access if self.group_join else None
+        if access is None:
+            return
+        stage = self.access_confirmation.pop(user_id, None)
+        if action == "toggle" and access.preferred is not True:
+            key, options, next_stage = "ask", ("No", "Hell no", "Yes"), "yes"
+        elif action == "yes" and stage == (message_id, "yes"):
+            key, options, next_stage = (
+                "sure",
+                ("Absolutely sure", "No", "Definitely No"),
+                "sure",
+            )
+        else:
+            error = None
+            if action == "toggle":
+                error = access.choose(False)
+            elif action == "sure" and stage == (message_id, "sure"):
+                error = access.choose(True)
+            notice = tr(f"group_access_{error[0]}", **error[1]) if error else None
+            self.show_groups(user_id, language, message_id=message_id, notice=notice)
+            return
+        self.cancel_input(user_id)
+        self.show_menu(
+            user_id,
+            tr,
+            tr(f"group_access_{key}"),
+            {
+                "inline_keyboard": [
+                    [
+                        button(
+                            label,
+                            GROUP_ACCESS_CALLBACK
+                            + (
+                                next_stage
+                                if label in ("Yes", "Absolutely sure")
+                                else "cancel"
+                            ),
+                        )
+                        for label in options
+                    ]
+                ]
+            },
+            message_id=message_id,
+            replace_old=True,
+        )
+        self.access_confirmation[user_id] = self.menu.current[user_id], next_stage
+
     def handle_callback(self, user_id, query, language, tr):
         data = query.get("data", "")
-        if not data.startswith(("force:", OWNER_LANGUAGE_CALLBACK, CHARACTER_CALLBACK)):
+        if not data.startswith(
+            (
+                "force:",
+                OWNER_LANGUAGE_CALLBACK,
+                CHARACTER_CALLBACK,
+                GROUP_ACCESS_CALLBACK,
+            )
+        ):
             return
         message_id = query["message"]["message_id"]
         try:
             telegram_request(
                 self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
             )
-        except OSError as error:
+        except (OSError, HTTPException) as error:
             if isinstance(error, HTTPError):
                 error.close()
+        if data.startswith(GROUP_ACCESS_CALLBACK):
+            self.handle_access_callback(
+                user_id,
+                message_id,
+                data.removeprefix(GROUP_ACCESS_CALLBACK),
+                language,
+                tr,
+            )
+            return
         if data.startswith(CHARACTER_CALLBACK):
             self.handle_character_callback(
                 user_id, message_id, data.removeprefix(CHARACTER_CALLBACK), language, tr
@@ -364,14 +446,20 @@ class PrivatePromptSettings:
             not addressed or username and username.casefold() == addressed.casefold()
         ):
             had_keyboard = user_id in self.menu.keyboards
-            if had_keyboard:
-                self.menu.clean_input(user_id, reply_id=message["message_id"])
             self.show_groups(
                 user_id,
                 language,
                 first=not had_keyboard,
                 message_id=self.menu.current.get(user_id) if had_keyboard else None,
             )
+            if self.is_owner(user_id) and "message_id" in message:
+                discard_message(
+                    self.api, telegram_request, user_id, message["message_id"]
+                )
+                if self.registration is not None:
+                    self.registration.clean_messages(user_id)
+            elif self.registration is not None and self.registration.available:
+                self.registration.track_message(user_id, message.get("message_id"))
             return
         pending = self.pending.get(user_id)
         if not text or pending is None:
@@ -449,6 +537,7 @@ class PrivatePromptSettings:
             if query:
                 if self.group_join and self.group_join.private_callback(user, query):
                     self.pending.pop(user_id, None)
+                    self.access_confirmation.pop(user_id, None)
                     return True
                 self.handle_callback(user_id, query, language, tr)
             else:
