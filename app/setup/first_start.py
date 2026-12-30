@@ -1,13 +1,15 @@
 """Select the host language, resume onboarding, and guard explicit setup."""
 
 import errno
+import math
 import os
 from contextlib import contextmanager
 
 from app.paths import action_hint, command
 from app.storage.data_files import DataFolderError
-from app.host.host_screen import VIOLET, YELLOW, color, current_actor, fits
-from app.host.live import beside, say, width
+from app.host import setup_layout as layout
+from app.host.host_screen import current_actor
+from app.host.live import Timed, say, text_page
 from app.setup.owner import OWNER_RECORD_ERRORS, read_owner
 from app.setup.owner_language import OwnerLanguage
 from app.setup.token_screen import (
@@ -119,7 +121,7 @@ def runtime_lock(data):
 
 class LanguageScreen(MenuSelection):
     def __init__(self, actor, language=None):
-        self.actor = actor
+        self.portrait = layout.Portrait(actor)
         preferred = system_language()
         self.codes = (preferred, *(code for code in LANGUAGES if code != preferred))
         super().__init__(self.codes.index(language or preferred))
@@ -128,8 +130,21 @@ class LanguageScreen(MenuSelection):
     def language(self):
         return self.codes[self.index]
 
-    def options(self, names=LANGUAGES):
-        return [f"{number}. {names[code]}" for number, code in enumerate(self.codes, 1)]
+    def labels(self):
+        return [
+            (
+                translate(self.language, "host_setup_simplified")
+                if code == "zh-Hans"
+                else LANGUAGES[code]
+            )
+            for code in self.codes
+        ]
+
+    def options(self, names=None):
+        labels = (
+            self.labels() if names is None else [names[code] for code in self.codes]
+        )
+        return [f"{number}. {label}" for number, label in enumerate(labels, 1)]
 
     @property
     def plain(self):
@@ -149,35 +164,52 @@ class LanguageScreen(MenuSelection):
         }
         fallback = "\n".join(
             [
-                "Choose a language",
+                translate("en", "host_language_title"),
                 *self.options(english),
-                "Type 1-4 and press Enter.",
+                translate("en", "host_language_plain").replace("–", "-"),
                 "",
             ]
         )
         return readable(localized, fallback)
 
-    def frame(self, seconds, columns, rows):
+    def watch(self):
+        return self.index, self.portrait.leaving
+
+    def __call__(self, seconds, columns, rows):
         language = self.language
-        words = [
-            color(translate(language, "host_language_title"), YELLOW),
-            "",
-            *(
-                color("> " + option, VIOLET) if index == self.index else "  " + option
-                for index, option in enumerate(self.options())
-            ),
-        ]
-        keys = translate(language, "host_language_keys")
-        if self.actor:
-            speech = color(self.actor.says(language, "language"), VIOLET)
-            for short in (False, True):
-                picture = self.actor.block("smile", seconds, short=short)
-                side = [speech, "", *words]
-                drawn = [*beside(picture, (side, max(map(width, side))), gap=1), keys]
-                if fits(drawn, columns, rows):
-                    return drawn
-        compact = [*words, "", keys]
-        return compact if fits(compact, columns, rows) else None
+        title = translate(language, "host_language_title")
+        pairs = (
+            ("↑↓ / 1–4", translate(language, "host_setup_select")),
+            ("Enter", translate(language, "host_setup_confirm")),
+        )
+        if columns < layout.COLUMNS or rows < layout.ROWS:
+            self.portrait.small()
+            footer = "   ".join(f"{key} {label}" for key, label in pairs)
+            shown = layout.visible_options(
+                len(self.codes),
+                self.index,
+                rows - len(text_page((title, footer), columns, rows)),
+            )
+            options = self.options()
+            lines = layout.compact_page(
+                (
+                    title,
+                    *(("> " if i == self.index else "  ") + options[i] for i in shown),
+                    footer,
+                ),
+                columns,
+                rows,
+            )
+            return Timed(lines, math.inf)
+        pixels = {}
+        runs = [(38, 6, title, layout.ACCENT)]
+        layout.header(pixels, runs, 38, 3, 1, "TeleChant")
+        for index, label in enumerate(self.labels()):
+            layout.option(
+                pixels, runs, 9 + index * 2, index + 1, label, index == self.index, 5
+            )
+        layout.hints(runs, 38, 19, pairs)
+        return self.portrait.draw("welcome", seconds, 5, 38, pixels, runs)
 
     def handle(self, keys, live, drop):
         return self.choose(keys, self.codes, back=False)
