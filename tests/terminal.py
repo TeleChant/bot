@@ -39,10 +39,20 @@ def usual():
 note = os.fdopen(int(sys.argv[1]), "w", buffering=1)
 before = termios.tcgetattr(0)
 program = subprocess.Popen(sys.argv[2:], preexec_fn=usual)
+def hangup(*_):
+    # Where the tty hangs up its session leader, relay it as a shell would.
+    try:
+        program.send_signal(signal.SIGHUP)
+    except ProcessLookupError:
+        pass
+signal.signal(signal.SIGHUP, hangup)
 print(program.pid, file=note)
 code = program.wait()
-os.tcsetpgrp(0, os.getpid())
-same = termios.tcgetattr(0) == before
+try:
+    os.tcsetpgrp(0, os.getpid())
+    same = termios.tcgetattr(0) == before
+except (OSError, termios.error):
+    same = "closed"
 print("ended", code, same, file=note)
 signal.pause()
 """
@@ -59,7 +69,8 @@ class TerminalCase(unittest.TestCase):
         folder=None,
     ):
         self.main, side = pty.openpty()
-        self.addCleanup(os.close, self.main)
+        self.master = os.fdopen(self.main, "rb", buffering=0)
+        self.addCleanup(self.master.close)
         self.resize(columns, lines)
         self.output, self.told = "", b""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -99,6 +110,10 @@ class TerminalCase(unittest.TestCase):
         size = struct.pack("HHHH", lines, columns, 0, 0)
         fcntl.ioctl(self.main, termios.TIOCSWINSZ, size)
 
+    def hangup(self):
+        self.master.close()
+        self.main = None
+
     def type(self, data):
         os.write(self.main, data)
 
@@ -108,7 +123,8 @@ class TerminalCase(unittest.TestCase):
         while b"\n" not in self.told:
             if time.monotonic() > end:
                 self.fail(f"Nothing happened. The output is {self.output[-400:]!r}")
-            for ready in select.select([self.main, self.note], [], [], 0.1)[0]:
+            watching = [self.note] if self.main is None else [self.main, self.note]
+            for ready in select.select(watching, [], [], 0.1)[0]:
                 data = os.read(ready, 65536)
                 if ready == self.note:
                     self.told += data
@@ -126,9 +142,9 @@ class TerminalCase(unittest.TestCase):
         if until and until not in self.output:
             self.fail(f"{until!r} did not appear in {self.output[-400:]!r}")
 
-    def ended(self):
+    def ended(self, seconds=30):
         """Wait for the end, check the terminal, and return the exit code."""
-        word, code, same = self.tell().split()
+        word, code, same = self.tell(seconds).split()
         self.pid = None
         self.assertEqual((word, same), ("ended", "True"))
         self.read()

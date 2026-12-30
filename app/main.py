@@ -26,14 +26,17 @@ from app.comfy.comfy_launch import DEFAULT_PORT, configured_port
 from app.comfy.folders import apply_setup_config, comfy_configured, use_comfy_folders
 from app.comfy.idle import IdleTimer
 from app.comfy.process import (
+    abort_comfy_cli,
     active_process_record,
+    comfy_queue,
     own_comfy,
     restart_blocker,
     restart_comfy,
     stop_comfy,
+    stop_owned_comfy,
 )
 from app.host.host_screen import NEEDED
-from app.host.live import can_draw, say
+from app.host.live import Live, can_draw, say
 from app.host.run_log import run_log
 from app.host.status_screen import StatusScreen
 from app.messaging.telegram_api import telegram_error, telegram_transport
@@ -136,7 +139,95 @@ def select_host_comfy(
     return selection
 
 
+def close_terminal_comfy(*, force=False):
+    """Give terminal shutdown a fixed time to verify and stop its ComfyUI."""
+
+    def close():
+        launching = abort_comfy_cli() if force else False
+        if (saved := own_comfy(remember=False)) is not None:
+            # Somebody can use its web page.
+            if not force and (busy := comfy_queue()) is not False:
+                logging.warning(
+                    "ComfyUI stays open, because it still has other jobs"
+                    if busy
+                    else "ComfyUI stays open, because it does not tell about its jobs"
+                )
+                return
+            try:
+                if stop_owned_comfy(saved, timeout=1.5, log_failure=logging.warning):
+                    return
+            except ComfyError:
+                return  # The stop failure has already been logged.
+        elif not launching and active_process_record() is None:
+            return
+        logging.warning("Could not verify the Bot's ComfyUI process for shutdown")
+
+    worker = threading.Thread(target=close, daemon=True)
+    worker.start()
+    worker.join(3)
+    if worker.is_alive():
+        warning = threading.Thread(
+            target=logging.warning,
+            args=("Timed out checking or stopping the Bot's ComfyUI",),
+            daemon=True,
+        )
+        warning.start()
+        warning.join(0.1)
+
+
 def run_bot():
+    interrupted = False
+    polling = True
+    forcing = False
+
+    def finish_polling():
+        nonlocal polling
+        polling = False
+
+    def terminal_signal(number, _frame):
+        nonlocal forcing, interrupted
+        if forcing:
+            return
+        if number != signal.SIGINT or interrupted:
+            forcing = True
+            # Executor and transport joins can block on network requests or queued
+            # work. Give the terminal and our processes time to close, then exit.
+            deadline = time.monotonic() + 3.2
+            screen = None
+            if isinstance(sys.stdout, Live):
+                screen = threading.Thread(target=sys.stdout.close, daemon=True)
+                screen.start()
+            try:
+                close_terminal_comfy(force=True)
+                if screen is not None:
+                    screen.join(max(0, deadline - time.monotonic()))
+            finally:
+                os._exit(128 + number)
+        interrupted = True
+        status.stopping()
+        if polling:
+            raise KeyboardInterrupt
+
+    with ExitStack() as handlers:
+        signals = [signal.SIGINT]
+        if (
+            hasattr(signal, "SIGHUP")
+            and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN
+        ):
+            signals.append(signal.SIGHUP)
+        for number in signals:
+            previous = signal.signal(number, terminal_signal)
+            handlers.callback(signal.signal, number, previous)
+        try:
+            run_bot_session(finish_polling)
+        finally:
+            if interrupted:
+                close_terminal_comfy()
+        if interrupted:
+            raise KeyboardInterrupt
+
+
+def run_bot_session(finish_polling):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     token, actor, language, languages = first_start(
@@ -186,7 +277,10 @@ def run_bot():
                 )
             except KeyboardInterrupt:
                 status.stopping()
+                logging.info("Shutting down with %s jobs remaining", idle.pending())
                 raise
+            finally:
+                finish_polling()
         if offset:  # 告訴 Telegram 這些更新已處理，下次啟動才不會重複
             telegram_request(
                 api, "getUpdates", {"offset": offset, "timeout": 0, "limit": 1}
@@ -334,6 +428,8 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     def stop_commands():
         stopping.set()
         command_updates.put(None)
+        while idle.pending():  # Windows cannot interrupt joining a thread.
+            time.sleep(0.2)
         if command_worker is not None:
             command_worker.join()
 

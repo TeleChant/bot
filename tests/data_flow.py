@@ -276,7 +276,13 @@ with (
     patch.object(bot_panels, "comfy_queue", return_value=None),
     patch_comfy_requests(side_effect=ConnectionRefusedError),
     patch.object(state, "COMFY_CLI", "comfy"),
-    patch.object(signal, "signal", lambda _, handler: stop.append(handler)),
+    patch.object(
+        signal,
+        "signal",
+        lambda number, handler: (
+            stop.append(handler) if number == signal.SIGTERM else None
+        ),
+    ),
     patch_users(
         (setup_host, host_run, restarts), "HOST_LOCK", ROOT.parent / "host.lock"
     ),

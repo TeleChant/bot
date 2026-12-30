@@ -214,6 +214,11 @@ class PtbTransport:
             logging.warning("Could not close a connection (%s)", type(error).__name__)
 
     async def close_clients(self):
+        # An interrupted synchronous caller can cancel its future before the
+        # loop has finished unwinding the request and closing its connection.
+        await asyncio.gather(
+            *(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True
+        )
         try:
             await self.poll.shutdown()
         finally:
@@ -246,6 +251,9 @@ class PtbTransport:
             self.pending.add(future)
         try:
             return future.result()
+        except KeyboardInterrupt:
+            future.cancel()
+            raise
         finally:
             with self.lock:
                 self.pending.discard(future)

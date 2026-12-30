@@ -3,6 +3,7 @@
 import html
 import logging
 import time
+from contextlib import ExitStack
 from copy import deepcopy
 from functools import partial
 from http.client import HTTPException
@@ -339,6 +340,7 @@ class Jobs:
     ):
         def work():
             start_comfy(progress)
+            painting.enter_context(status.doing("detail" if detail else "paint"))
             code = place_images(workflow, self.output_folder(reply))
             images = render(workflow, progress)
             if content_filter is not None:
@@ -455,7 +457,7 @@ class Jobs:
                 status.failed("telegram_failed")
                 return self.tr("telegram_partial", sent=sent, total=len(images))
 
-        with status.doing("detail" if detail else "paint"):
+        with ExitStack() as painting:
             self.finish(work, reply, progress)
 
     def describe_and_reply(self, reply, request, progress):

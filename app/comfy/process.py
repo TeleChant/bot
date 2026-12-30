@@ -3,11 +3,13 @@
 import json
 import logging
 import os
+import signal
 import socket
 import subprocess
 import threading
 import time
 from configparser import Error as ConfigParserError
+from contextlib import suppress
 from http.client import HTTPException
 from pathlib import Path
 
@@ -33,6 +35,32 @@ from app.comfy.comfy_launch import (
 from app.comfy.folders import use_comfy_folders
 from app.status import status
 
+_cli_lock = threading.Lock()
+_cli_processes = set()
+_cli_stopping = False
+
+
+def abort_comfy_cli():
+    """End CLI calls started by this Bot and prevent new ones during forced exit."""
+    global _cli_stopping
+    with _cli_lock:
+        _cli_stopping = True
+        processes = tuple(_cli_processes)
+    for process in processes:
+        try:
+            if os.name == "nt":
+                process.kill()
+            else:
+                # The launch command may have started ComfyUI before reporting its PID.
+                os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            logging.warning("Could not stop comfy CLI (%s)", type(error).__name__)
+    return os.name == "nt" and any(
+        "--background" in process.args for process in processes
+    )
+
 
 def comfy(*args, timeout=120, progress=None, environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
@@ -47,33 +75,53 @@ def comfy(*args, timeout=120, progress=None, environment=None):
     env["PATH"] = os.pathsep.join(
         (str(Path(state.COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
-    with subprocess.Popen(
-        [state.COMFY_CLI, "--skip-prompt", "--here", *args],
-        cwd=state.COMFY_DIR,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        env=child_environment(env),
-    ) as process:
-        timer = threading.Timer(timeout, process.kill)
-        timer.start()
-        if progress:
-            progress.process = process
-        for line in process.stdout:
-            last = line
-            if progress:
-                progress.on_event(json.loads(line))
-        process.wait()
-        expired = timer.finished.is_set()
-        timer.cancel()
-        if expired:
-            logging.error("comfy CLI timed out: %s", args[:2])
-            raise ComfyError("cli_timeout")
-        if not last:
-            logging.error(
-                "comfy CLI returned no output (exit code %s)", process.returncode
-            )
+    group = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    with _cli_lock:
+        if _cli_stopping:
             raise ComfyError("cli_failed")
+        process = subprocess.Popen(
+            [state.COMFY_CLI, "--skip-prompt", "--here", *args],
+            cwd=state.COMFY_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=child_environment(env),
+            **group,
+        )
+        _cli_processes.add(process)
+    timer = threading.Timer(timeout, process.kill)
+    timer.daemon = True
+    try:
+        with process:
+            timer.start()
+            if progress:
+                progress.process = process
+            try:
+                for line in process.stdout:
+                    last = line
+                    if progress:
+                        progress.on_event(json.loads(line))
+                process.wait()
+                expired = timer.finished.is_set()
+            except BaseException:
+                with suppress(OSError):
+                    process.kill()
+                raise
+    finally:
+        timer.cancel()
+        with _cli_lock:
+            _cli_processes.discard(process)
+    if expired:
+        logging.error("comfy CLI timed out: %s", args[:2])
+        raise ComfyError("cli_timeout")
+    if not last:
+        logging.error("comfy CLI returned no output (exit code %s)", process.returncode)
+        raise ComfyError("cli_failed")
     return json.loads(last)
 
 
@@ -226,7 +274,7 @@ def stop_comfy(busy=False, *, require_idle=False):
     logging.info("Stopped ComfyUI")
 
 
-def stop_owned_comfy(saved):
+def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
     """Stop the listening process and its launchers, then wait for their exit."""
     pid = saved["pid"]
     targets = answering_processes(pid)
@@ -246,14 +294,14 @@ def stop_owned_comfy(saved):
                 pass
         if not signalled:
             return False
-        _, alive = psutil.wait_procs(targets, timeout=10)
+        _, alive = psutil.wait_procs(targets, timeout=timeout)
         if alive or (
             process_started(pid) == saved["started"] and answering_processes(pid)
         ):
-            logging.error("ComfyUI did not stop in time")
+            log_failure("ComfyUI did not stop in time")
             raise ComfyError("stop_failed")
     except (psutil.Error, OSError) as error:
-        logging.error("ComfyUI failed to stop (%s)", type(error).__name__)
+        log_failure("ComfyUI failed to stop (%s)", type(error).__name__)
         raise ComfyError("stop_failed") from None
     try:
         forget_background(pid)
@@ -497,6 +545,9 @@ def start_comfy(progress):
     """Start ComfyUI if needed. Only then are its folders certain."""
     progress.check()
     if comfy_queue() is None:
-        progress.show(progress.tr("booting"))
-    ensure_comfy()
+        with status.doing("start"):
+            progress.show(progress.tr("booting"))
+            ensure_comfy()
+    else:
+        ensure_comfy()
     progress.check()
