@@ -2,8 +2,8 @@
 
 from unittest.mock import patch
 
-from app import main as bot
+from app.comfy import state
 
 
 def bot_files(folder):
-    return patch.multiple(bot, DIRECTORY=folder, DATA=folder)
+    return patch.multiple(state, DIRECTORY=folder, DATA=folder)

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
 from app import main as bot
+from app.comfy import state
 from app.translations import translate
 
 API = "https://telegram.test/api"
@@ -20,7 +21,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.path = self.root / "forced-prompts.local.json"
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
         self.sent, self.owner, self.next_id = [], OWNER, 50
         stack.enter_context(
             patch.object(bot, "telegram_request", side_effect=self.telegram)

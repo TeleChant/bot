@@ -11,6 +11,7 @@ from unittest.mock import patch
 from tests.test_private_menu import ALICE, API, BOB, GROUP, FakeTelegram
 
 from app import main as bot
+from app.comfy import state
 from app.setup import owner
 from app.setup.owner_language import CALLBACK, FILE
 from app.translations import LANGUAGES, translate
@@ -47,7 +48,7 @@ class OwnerLanguageTest(unittest.TestCase):
             self.owner_path.write_text(json.dumps({"owner_id": ALICE}))
         elif not available:
             self.owner_path.write_text("{")
-        with patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"):
+        with patch.object(state, "ROOMS_FILE", self.root / "rooms.json"):
             self.group = bot.Bot(API, GROUP, None, None, None)
         self.group.initialized = True
         self.group.language = "ja"

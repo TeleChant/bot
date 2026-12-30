@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.workflows import filled_example
 
@@ -27,10 +28,10 @@ class TopicSettingsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.workflow = filled_example(self.root)
-        stack.enter_context(patch.object(bot, "WORKFLOW", self.workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
-        stack.enter_context(patch.object(bot, "OUTPUT", self.root))
+        stack.enter_context(patch.object(state, "WORKFLOW", self.workflow))
+        stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(state, "OUTPUT", self.root))
         stack.enter_context(
             patch.object(
                 bot, "checkpoints", return_value={"choice": "topic.safetensors"}

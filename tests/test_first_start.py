@@ -15,6 +15,7 @@ from contextlib import nullcontext
 
 from tests.terminal import TerminalCase, folder
 from app import main as bot
+from app.comfy import state
 from app.paths import PROJECT
 from dotenv import dotenv_values
 from app.translations import translate
@@ -30,6 +31,7 @@ from app.setup import comfy_screen
 from app.setup import folder_picker
 import psutil
 from app import main as bot
+from app.comfy import state
 from app.paths import PROJECT
 from app.storage import data_files
 from app.setup import owner_language
@@ -65,17 +67,17 @@ if os.environ.get("LINK_ERROR"):
     os.link = fail_link
 if os.environ.get("NO_POSIX_MODES"):
     data_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
-bot.DIRECTORY = root
-bot.load_bot_env(root / ".env")
-bot.DATA = root / "data"
-bot.ROOMS_FILE = bot.DATA / "rooms.json"
-bot.COMFY_STARTED = bot.DATA / "comfy-process.local.json"
-bot.COMFY_FOLDERS = bot.DATA / comfy_launch.FOLDERS
+state.DIRECTORY = root
+state.load_bot_env(root / ".env")
+state.DATA = root / "data"
+state.ROOMS_FILE = state.DATA / "rooms.json"
+state.COMFY_STARTED = state.DATA / "comfy-process.local.json"
+state.COMFY_FOLDERS = state.DATA / comfy_launch.FOLDERS
 default = root / "ComfyUI"
 if not os.environ.get("CHOOSE_COMFY"):
     default.mkdir(exist_ok=True)
     (default / "main.py").touch()
-bot.COMFY_DIR = comfy_launch.configured_workspace(root, os.environ.get("COMFYUI_DIR"))
+state.COMFY_DIR = comfy_launch.configured_workspace(root, os.environ.get("COMFYUI_DIR"))
 pid = os.environ.get("FAKE_PID")
 port = os.environ.get("FAKE_PORT")
 comfy_launch.psutil.process_iter = lambda: [psutil.Process(int(pid))] if pid else []
@@ -88,7 +90,7 @@ bot.bot_name = lambda _: "test_bot"
 bot.telegram_transport = nullcontext
 def poll(api, idle, workers, *, actor=None, language="en", languages=None):
     registration = OwnerRegistration(
-        api, lambda *_: None, bot.DATA / "owner.local.json",
+        api, lambda *_: None, state.DATA / "owner.local.json",
         next_steps=bot.next_steps, actor=actor, language=language, languages=languages,
     )
     workers.callback(registration.screen.close)
@@ -531,7 +533,7 @@ class FirstStartTest(unittest.TestCase):
             with patch.dict(
                 os.environ, {"TELEGRAM_BOT_TOKEN": external, "OTHER": " "}, clear=True
             ):
-                bot.load_bot_env(env)
+                state.load_bot_env(env)
                 self.assertTrue(os.environ["TELEGRAM_BOT_TOKEN"] == expected)
                 self.assertEqual(os.environ["OTHER"], " ")
 
@@ -555,7 +557,7 @@ class FirstStartTest(unittest.TestCase):
         root = folder(self)
         with (
             runtime_lock(root) as held,
-            patch.object(bot, "DATA", root),
+            patch.object(state, "DATA", root),
             patch("app.main.interactive_terminal", return_value=True),
             patch("app.setup.first_start.ask_language") as ask,
             patch.object(sys, "stdout", io.StringIO()) as output,
@@ -567,7 +569,7 @@ class FirstStartTest(unittest.TestCase):
         ask.assert_not_called()
         if os.name != "nt":
             with (
-                patch.object(bot, "DATA", root),
+                patch.object(state, "DATA", root),
                 patch("app.main.interactive_terminal", return_value=True),
                 patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks")),
                 patch("app.main.run_bot") as run,
@@ -578,7 +580,7 @@ class FirstStartTest(unittest.TestCase):
                 bot.cli(["--setup"])
                 run.assert_called_once_with()
                 setup.assert_called_once_with(
-                    root / "owner.local.json", bot.DIRECTORY, bot.select_host_comfy
+                    root / "owner.local.json", state.DIRECTORY, bot.select_host_comfy
                 )
                 self.assertEqual(output.getvalue().count("unsupported"), 2)
             for target, error in (
@@ -592,7 +594,7 @@ class FirstStartTest(unittest.TestCase):
             ):
                 with (
                     self.subTest(target=target),
-                    patch.object(bot, "DATA", root),
+                    patch.object(state, "DATA", root),
                     patch("app.main.interactive_terminal", return_value=True),
                     patch(target, side_effect=error),
                     patch("app.main.run_bot") as run,
@@ -608,8 +610,9 @@ import runpy, subprocess, sys
 from pathlib import Path
 import tests
 from app import main as bot
+from app.comfy import state
 from app.paths import PROJECT
-bot.DATA = Path(sys.argv[1])
+state.DATA = Path(sys.argv[1])
 def run():
     child = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()"],
                              stdout=subprocess.DEVNULL, close_fds=False)

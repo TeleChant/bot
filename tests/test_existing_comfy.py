@@ -15,6 +15,7 @@ from comfy_cli import constants, utils
 
 from tests.guard import allow_port
 from app import main as bot
+from app.comfy import state
 
 QUEUE = {"queue_running": [], "queue_pending": []}
 SERVER = """
@@ -48,7 +49,7 @@ class ExistingComfyTest(unittest.TestCase):
         (self.workspace / "main.py").touch()
         self.record = self.root / "comfy-process.local.json"
         settings = patch.multiple(
-            bot,
+            state,
             COMFY_DIR=self.workspace,
             COMFY_FOLDERS=self.root / "comfy-folders.local.json",
             INPUT=self.root / "input",
@@ -82,7 +83,7 @@ class ExistingComfyTest(unittest.TestCase):
                 self.assertNotEqual(port, "8188")
                 with (
                     allow_port(port, pid=process.pid),
-                    patch.object(bot, "COMFY_PORT", port),
+                    patch.object(state, "COMFY_PORT", port),
                 ):
                     yield process, port
             finally:
@@ -140,7 +141,9 @@ class ExistingComfyTest(unittest.TestCase):
             ):
                 if owned:
                     bot.remember_process(server.pid, "same")
-                    bot.COMFY_PROCESS = None  # Read the saved record on the next start.
+                    state.COMFY_PROCESS = (
+                        None  # Read the saved record on the next start.
+                    )
                     self.assertEqual(
                         json.loads(self.record.read_text())["pid"], server.pid
                     )
@@ -168,24 +171,24 @@ class ExistingComfyTest(unittest.TestCase):
             }
         }
         with (
-            patch.object(bot, "COMFY_ARGS", ["--cpu"]),
-            patch.object(bot, "COMFY_LISTENER"),
+            patch.object(state, "COMFY_ARGS", ["--cpu"]),
+            patch.object(state, "COMFY_LISTENER"),
             patch.object(
                 bot,
                 "request_json",
                 side_effect=[stats, OSError("offline"), OSError("offline")],
             ),
         ):
-            bot.COMFY_LISTENER.main.return_value = None
+            state.COMFY_LISTENER.main.return_value = None
             bot.use_comfy_folders()
-            self.assertEqual((bot.INPUT, bot.OUTPUT), reported)
-            bot.INPUT = bot.OUTPUT = None
+            self.assertEqual((state.INPUT, state.OUTPUT), reported)
+            state.INPUT = state.OUTPUT = None
             bot.use_comfy_folders()
-            self.assertEqual((bot.INPUT, bot.OUTPUT), reported)
-            with patch.object(bot, "COMFY_ARGS", ["--cpu", "--port", "9000"]):
+            self.assertEqual((state.INPUT, state.OUTPUT), reported)
+            with patch.object(state, "COMFY_ARGS", ["--cpu", "--port", "9000"]):
                 bot.use_comfy_folders()
             self.assertEqual(
-                (bot.INPUT, bot.OUTPUT),
+                (state.INPUT, state.OUTPUT),
                 (self.workspace / "input", self.workspace / "output"),
             )
 

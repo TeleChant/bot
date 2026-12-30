@@ -17,6 +17,7 @@ import httpx
 
 from tests.bot_files import bot_files
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.messaging import telegram_api
 from tests.fake_telegram import form, response, transport
@@ -314,7 +315,7 @@ class PtbTransportTest(unittest.TestCase):
                 os.environ,
                 {"TELEGRAM_BOT_TOKEN": "TEST"},
             ),
-            patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+            patch.object(state, "ROOMS_FILE", Path(tmp) / "rooms.json"),
             bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
@@ -406,7 +407,7 @@ class PtbTransportTest(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as tmp,
-            patch.object(bot, "ROOMS_FILE", Path(tmp) / "rooms.json"),
+            patch.object(state, "ROOMS_FILE", Path(tmp) / "rooms.json"),
             bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
@@ -541,10 +542,10 @@ class PtbTransportTest(unittest.TestCase):
                     os.environ,
                     {"TELEGRAM_BOT_TOKEN": "TEST"},
                 ),
-                patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+                patch.object(state, "ROOMS_FILE", root / "rooms.json"),
                 bot_files(root),
                 patch.object(
-                    bot,
+                    state,
                     "WORKFLOW",
                     ASSETS / "examples" / "text-to-image-hires.json",
                 ),

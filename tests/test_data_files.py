@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from tests.bot_env import without_environment
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS, PROJECT
 from app.storage import data_files
 from app.setup import setup_host
@@ -113,7 +114,7 @@ class DataFilesTest(unittest.TestCase):
                         prepare_data(place)
                     self.assertNotIn(str(self.root), str(raised.exception))
                     with (
-                        patch.object(bot, "DATA", place),
+                        patch.object(state, "DATA", place),
                         patch.object(bot, "poll_bot") as poll,
                         self.assertRaisesRegex(SystemExit, "Correct it"),
                     ):

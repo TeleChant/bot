@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.workflows import filled_example
 from app.messaging import topic_sessions
@@ -29,9 +30,9 @@ class TemporaryTopicTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         work = filled_example(self.root)
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
-        stack.enter_context(patch.object(bot, "WORKFLOW", work))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(state, "WORKFLOW", work))
+        stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))
         self.clock = stack.enter_context(
             patch.object(topic_sessions.time, "time", return_value=5000)
         )
@@ -443,7 +444,7 @@ class TemporaryTopicTest(unittest.TestCase):
         }
         group.transfers = Mock(submit=lambda send, *args: send(*args))
         with (
-            patch.multiple(bot, DATA=self.root, OUTPUT=self.root),
+            patch.multiple(state, DATA=self.root, OUTPUT=self.root),
             patch.object(bot, "upload") as upload,
         ):
             for entry in buttons:

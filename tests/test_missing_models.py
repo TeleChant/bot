@@ -10,6 +10,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.messaging import telegram_api
 from app.workflow.workflow_defaults import omit_example_hires
@@ -37,7 +38,7 @@ class MissingModelsTest(unittest.TestCase):
         self.texts = []
         stack.enter_context(
             patch.multiple(
-                bot,
+                state,
                 WORKFLOW=self.workflow,
                 ROOMS_FILE=root / "rooms.json",
                 OUTPUT=root,
@@ -239,7 +240,7 @@ class MissingModelsTest(unittest.TestCase):
             ),
             "12": node("SaveImage", images=["102", 0], filename_prefix="x"),
         }
-        path = bot.OUTPUT / "image.png"
+        path = state.OUTPUT / "image.png"
         meta = PngImagePlugin.PngInfo()
         meta.add_text("prompt", json.dumps(graph))
         Image.new("RGB", (8, 8)).save(path, pnginfo=meta)

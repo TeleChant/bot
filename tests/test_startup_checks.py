@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.setup import telegram_setup
 from app.setup.setup_host import SetupCliUnavailable
@@ -25,7 +26,7 @@ class StartupCheckTest(unittest.TestCase):
         self.tag_workflow = self.root / "tagger.json"
         stack.enter_context(
             patch.multiple(
-                bot,
+                state,
                 DIRECTORY=self.root,
                 DATA=self.root,
                 COMFY_DIR=self.workspace,
@@ -57,7 +58,7 @@ class StartupCheckTest(unittest.TestCase):
             return {"result": True}
 
         with (
-            patch.object(bot, "COMFY_CLI", None),
+            patch.object(state, "COMFY_CLI", None),
             patch.object(bot, "telegram_request", side_effect=request) as telegram,
             patch.object(bot, "request_json") as comfy_api,
             patch.object(bot.signal, "signal", register),

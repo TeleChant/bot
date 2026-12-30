@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
 from app import main as bot
+from app.comfy import state
 from app.setup import owner
 from app.translations import translate
 
@@ -256,7 +257,7 @@ class OwnerRegistrationTest(unittest.TestCase):
         with (
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
             bot_files(root),
-            patch.object(bot, "ROOMS_FILE", root / "rooms.json"),
+            patch.object(state, "ROOMS_FILE", root / "rooms.json"),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "startup_issues", return_value=[]),
             patch.object(bot, "telegram_request", side_effect=telegram),

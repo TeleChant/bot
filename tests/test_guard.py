@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from tests import guard
 from app import main as bot
+from app.comfy import state
 from app.paths import PROJECT
 
 
@@ -70,7 +71,7 @@ class GuardTest(unittest.TestCase):
                 lambda: other.replace(data / "rooms.json"),
                 lambda: (data / "link").symlink_to(other),
                 lambda: tempfile.NamedTemporaryFile(dir=data),
-                lambda: bot.save_profile(bot.COMFY_PROFILE, "auto"),
+                lambda: bot.save_profile(state.COMFY_PROFILE, "auto"),
             ):
                 self.blocked(action)
         self.assertEqual(data.exists(), there)

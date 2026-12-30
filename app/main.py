@@ -7,7 +7,6 @@ import os
 import platform
 import random
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -33,17 +32,12 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 from zlib import crc32
 
-from dotenv import load_dotenv
 from PIL import Image
 import psutil
 
-from app.paths import PROJECT
 from app.comfy.comfy_launch import (
-    DEFAULT_ARGS,
     DEFAULT_PORT,
-    FOLDERS,
     PROFILE_LABELS,
-    ComfyListener,
     LaunchError,
     child_environment,
     comfy_folders,
@@ -115,8 +109,7 @@ from app.chat.group_join import GroupJoin, join_link, start_reply
 from app.setup.owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
 from app.setup.owner_language import language_row, picker
 from app.messaging.private_menu import PrivateMenu, update_menu
-from app.storage.data_files import DATA, DataFolderError, prepare_data
-from app.setup.setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
+from app.storage.data_files import DataFolderError, prepare_data
 from app.setup.setup_host import install_marker, missing_file
 from app.setup.telegram_setup import TelegramSetup
 from app.workflow.content_filter import ContentFilter, normalize_term, parse_terms
@@ -149,42 +142,9 @@ from app.workflow.tune_graph import (
     link as graph_link,
     parse_input,
 )
+from app.comfy import state
 
-
-def load_bot_env(path):
-    global EXTERNAL_COMFY
-    EXTERNAL_COMFY = any(key in os.environ for key in ("COMFYUI_DIR", "COMFYUI_PORT"))
-    key = "TELEGRAM_BOT_TOKEN"
-    if not os.environ.get(key, "").strip():
-        os.environ.pop(key, None)
-    load_dotenv(path)
-
-
-DIRECTORY = PROJECT
-load_bot_env(DIRECTORY / ".env")
-
-
-COMFY_DIR = configured_workspace(DIRECTORY, os.environ.get("COMFYUI_DIR"))
-WORKFLOW = DATA / WORKFLOW_NAME
-TAG_WORKFLOW = DATA / TAGGER_WORKFLOW
-ROOMS_FILE = DATA / "rooms.json"
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
-CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
-COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
-if not COMFY_CLI.is_file():
-    COMFY_CLI = shutil.which("comfy")
-COMFY_HOST = "127.0.0.1"
-COMFY_PORT = DEFAULT_PORT
-TIMEOUT = 1800
-COMFY_ARGS = parse_launch_args(os.environ.get("COMFY_LAUNCH_ARGS", DEFAULT_ARGS))
-COMFY_FOLDERS = DATA / FOLDERS
-INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT)
-COMFY_RUNNING = False
-COMFY_PROFILE = DATA / "launch-profile.local.json"
-COMFY_DIRECT_PROCESS = None
-COMFY_STARTED = DATA / "comfy-process.local.json"
-COMFY_PROCESS = None
-COMFY_LISTENER = ComfyListener()
 
 NUMBERS = {  # 名稱：(節點, 欄位, 型別, 下限, 上限, 建議)
     "Steps": ("KSampler", "steps", int, 1, 150, "20–40"),
@@ -263,15 +223,17 @@ TUNE_SOURCE_PROMPTS = ("source:positive", "source:negative")
 
 
 def comfy_configured():
-    return COMFY_CLI and (COMFY_DIR / "main.py").is_file() and WORKFLOW.is_file()
+    return (
+        state.COMFY_CLI
+        and (state.COMFY_DIR / "main.py").is_file()
+        and state.WORKFLOW.is_file()
+    )
 
 
 def apply_setup_config(values, idle):
-    global COMFY_DIR, COMFY_ARGS, COMFY_PORT, CHECKPOINTS, INPUT, OUTPUT
-
-    workspace, args, port = COMFY_DIR, COMFY_ARGS, COMFY_PORT
+    workspace, args, port = state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT
     if "COMFYUI_DIR" in values:
-        workspace = configured_workspace(DIRECTORY, str(values["COMFYUI_DIR"]))
+        workspace = configured_workspace(state.DIRECTORY, str(values["COMFYUI_DIR"]))
     if "COMFY_LAUNCH_ARGS" in values:
         args = parse_launch_args(values["COMFY_LAUNCH_ARGS"])
     if "COMFYUI_PORT" in values:
@@ -279,14 +241,16 @@ def apply_setup_config(values, idle):
     updated = workspace, args, port
     if (
         idle is not None
-        and updated != (COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+        and updated != (state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT)
         and idle.pending()
     ):
         return False
-    COMFY_DIR, COMFY_ARGS, COMFY_PORT = updated
-    CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
+    state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT = updated
+    state.CHECKPOINTS = state.COMFY_DIR / "models" / "checkpoints"
     if idle is None:
-        INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+        state.INPUT, state.OUTPUT = known_folders(
+            state.COMFY_FOLDERS, state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT
+        )
     else:
         use_comfy_folders()
     os.environ.update({key: str(value) for key, value in values.items()})
@@ -295,23 +259,35 @@ def apply_setup_config(values, idle):
 
 def use_comfy_folders():
     """Use the folders of the running ComfyUI. The Bot may not have started it."""
-    global INPUT, OUTPUT
-    known = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+    known = known_folders(
+        state.COMFY_FOLDERS, state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT
+    )
     try:
-        info = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/system_stats", timeout=2)
-        if same_workspace(COMFY_DIR, COMFY_LISTENER.main(COMFY_PORT)) is False:
-            INPUT, OUTPUT = known
+        info = request_json(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/system_stats", timeout=2
+        )
+        if (
+            same_workspace(state.COMFY_DIR, state.COMFY_LISTENER.main(state.COMFY_PORT))
+            is False
+        ):
+            state.INPUT, state.OUTPUT = known
             return
         args = info["system"]["argv"]
         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
             raise ValueError("Unexpected launch arguments")
-        folders = comfy_folders(COMFY_DIR, args[1:])
+        folders = comfy_folders(state.COMFY_DIR, args[1:])
     except (HTTPException, OSError, KeyError, TypeError, ValueError):
         folders = known
-    INPUT, OUTPUT = folders
+    state.INPUT, state.OUTPUT = folders
     if folders != known:
         try:
-            remember_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, folders, COMFY_PORT)
+            remember_folders(
+                state.COMFY_FOLDERS,
+                state.COMFY_DIR,
+                state.COMFY_ARGS,
+                folders,
+                state.COMFY_PORT,
+            )
         except OSError as error:
             logging.warning(
                 "Could not save the ComfyUI folders (%s)", type(error).__name__
@@ -319,7 +295,7 @@ def use_comfy_folders():
 
 
 def load_workflow(path=None):
-    return json.loads((path or WORKFLOW).read_text(encoding="utf-8"))
+    return json.loads((path or state.WORKFLOW).read_text(encoding="utf-8"))
 
 
 def hires_node(workflow, node_id):
@@ -549,7 +525,7 @@ class ComfyError(RuntimeError):
 
 def comfy(*args, timeout=120, progress=None, environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
-    if not COMFY_CLI:
+    if not state.COMFY_CLI:
         raise ComfyError("cli_failed")
     last = ""
     env = (
@@ -558,11 +534,11 @@ def comfy(*args, timeout=120, progress=None, environment=None):
         else child_environment(os.environ)
     )
     env["PATH"] = os.pathsep.join(
-        (str(Path(COMFY_CLI).parent), env.get("PATH", os.defpath))
+        (str(Path(state.COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
     with subprocess.Popen(
-        [COMFY_CLI, "--skip-prompt", "--here", *args],
-        cwd=COMFY_DIR,
+        [state.COMFY_CLI, "--skip-prompt", "--here", *args],
+        cwd=state.COMFY_DIR,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -592,22 +568,23 @@ def comfy(*args, timeout=120, progress=None, environment=None):
 
 def comfy_queue():
     """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
-    global COMFY_RUNNING
     try:
-        queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
+        queue = request_json(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
+        )
         busy = queue_busy(queue)
     except (HTTPException, OSError, KeyError, TypeError, ValueError):
-        COMFY_RUNNING = False
+        state.COMFY_RUNNING = False
         return None
-    if not COMFY_RUNNING:
-        COMFY_RUNNING = True
+    if not state.COMFY_RUNNING:
+        state.COMFY_RUNNING = True
         use_comfy_folders()
     return busy
 
 
 def post_comfy(path, fields):
     request = Request(
-        f"http://{COMFY_HOST}:{COMFY_PORT}/{path}",
+        f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/{path}",
         json.dumps(fields).encode(),
         {"Content-Type": "application/json"},
     )
@@ -618,20 +595,22 @@ def post_comfy(path, fields):
 
 
 def ensure_comfy():
-    global COMFY_DIRECT_PROCESS
     if comfy_queue() is not None:
         check_ready_comfy()
         use_comfy_folders()
         return
     if (running := active_process_record()) is not None:
-        if str(running.get("port", DEFAULT_PORT)) != COMFY_PORT:
+        if str(running.get("port", DEFAULT_PORT)) != state.COMFY_PORT:
             raise ComfyError("comfy_already_started")
         wait_for_comfy()
         use_comfy_folders()
         return
     try:
         plan = select_launch(
-            COMFY_DIR, load_profile(COMFY_PROFILE), COMFY_ARGS, COMFY_PORT
+            state.COMFY_DIR,
+            load_profile(state.COMFY_PROFILE),
+            state.COMFY_ARGS,
+            state.COMFY_PORT,
         )
     except LaunchError as error:
         raise ComfyError(str(error)) from None
@@ -658,7 +637,7 @@ def ensure_comfy():
     else:
         cwd, command = plan.direct_command()
         try:
-            with (DATA / "comfyui-launch.log").open("ab") as log:
+            with (state.DATA / "comfyui-launch.log").open("ab") as log:
                 process = subprocess.Popen(
                     command,
                     cwd=cwd,
@@ -671,7 +650,7 @@ def ensure_comfy():
                 )
         except OSError:
             raise ComfyError("boot_failed") from None
-        COMFY_DIRECT_PROCESS = process
+        state.COMFY_DIRECT_PROCESS = process
         pid = process.pid
     if pid is not None:
         remember_process(pid, settings)
@@ -695,26 +674,30 @@ def wait_for_comfy(process=None):
 
 def check_ready_comfy():
     check_comfy_workspace()
-    if COMFY_PROCESS is not None:
-        path, saved, unwritten = COMFY_PROCESS
-        if unwritten and path == COMFY_STARTED and saved["port"] == COMFY_PORT:
+    if state.COMFY_PROCESS is not None:
+        path, saved, unwritten = state.COMFY_PROCESS
+        if (
+            unwritten
+            and path == state.COMFY_STARTED
+            and saved["port"] == state.COMFY_PORT
+        ):
             own_comfy()
 
 
 def check_comfy_workspace():
-    script = COMFY_LISTENER.main(COMFY_PORT)
-    if same_workspace(COMFY_DIR, script) is False:
+    script = state.COMFY_LISTENER.main(state.COMFY_PORT)
+    if same_workspace(state.COMFY_DIR, script) is False:
         logging.warning(
             "ComfyUI on port %s uses %s. Expected %s.",
-            COMFY_PORT,
+            state.COMFY_PORT,
             script,
-            COMFY_DIR / "main.py",
+            state.COMFY_DIR / "main.py",
         )
         raise ComfyError("comfy_other_workspace")
 
 
 def stop_direct_comfy(process=None):
-    process = COMFY_DIRECT_PROCESS if process is None else process
+    process = state.COMFY_DIRECT_PROCESS if process is None else process
     if process is None or process.poll() is not None:
         return False
     process.terminate()
@@ -731,7 +714,7 @@ def stop_comfy(busy=False, *, require_idle=False):
     if (saved := own_comfy()) is None:
         raise ComfyError("stop_external")
     if not busy:
-        busy = local_work_count(COMFY_PORT) if require_idle else comfy_queue()
+        busy = local_work_count(state.COMFY_PORT) if require_idle else comfy_queue()
     if busy:
         raise ComfyError("stop_busy")
     if busy is None:
@@ -792,16 +775,21 @@ def process_started(pid):
 
 
 def comfy_settings():
-    return launch_fingerprint(COMFY_DIR, COMFY_PROFILE, COMFY_ARGS, COMFY_PORT)
+    return launch_fingerprint(
+        state.COMFY_DIR, state.COMFY_PROFILE, state.COMFY_ARGS, state.COMFY_PORT
+    )
 
 
 def active_process_record():
     """Load a launch record that still refers to a live process."""
     try:
-        if COMFY_PROCESS is not None and COMFY_PROCESS[0] == COMFY_STARTED:
-            saved = COMFY_PROCESS[1]
+        if (
+            state.COMFY_PROCESS is not None
+            and state.COMFY_PROCESS[0] == state.COMFY_STARTED
+        ):
+            saved = state.COMFY_PROCESS[1]
         else:
-            saved = json.loads(COMFY_STARTED.read_text(encoding="utf-8"))
+            saved = json.loads(state.COMFY_STARTED.read_text(encoding="utf-8"))
         pid, started = saved["pid"], saved["started"]
         if type(pid) is not int or pid <= 0 or started is None:
             return None
@@ -815,36 +803,39 @@ def active_process_record():
 
 def remember_process(pid, settings):
     """Record the process before waiting for the ComfyUI API."""
-    global COMFY_PROCESS
     if (started := process_started(pid)) is None:
         return
-    saved = {"pid": pid, "started": started, "settings": settings, "port": COMFY_PORT}
+    saved = {
+        "pid": pid,
+        "started": started,
+        "settings": settings,
+        "port": state.COMFY_PORT,
+    }
     previous = active_process_record()
     if previous is not None and any(
         previous.get(key) != saved[key] for key in ("pid", "started", "port")
     ):
         return
-    COMFY_PROCESS = COMFY_STARTED, saved, True
+    state.COMFY_PROCESS = state.COMFY_STARTED, saved, True
     save_process_record(saved)
 
 
 def save_process_record(saved):
-    global COMFY_PROCESS
-    unwritten = COMFY_STARTED, saved, True
-    if COMFY_PROCESS != unwritten:
+    unwritten = state.COMFY_STARTED, saved, True
+    if state.COMFY_PROCESS != unwritten:
         return
     try:
-        write_json(COMFY_STARTED, saved)
+        write_json(state.COMFY_STARTED, saved)
     except OSError as error:
         logging.warning("Could not save the ComfyUI process (%s)", type(error).__name__)
     else:
-        if COMFY_PROCESS == unwritten:
-            COMFY_PROCESS = COMFY_STARTED, saved, False
+        if state.COMFY_PROCESS == unwritten:
+            state.COMFY_PROCESS = state.COMFY_STARTED, saved, False
 
 
-def answering_processes(pid, address=COMFY_HOST):
+def answering_processes(pid, address=state.COMFY_HOST):
     """Find the listener accepting this connection and its launchers up to pid."""
-    port = int(COMFY_PORT)
+    port = int(state.COMFY_PORT)
     try:
         with socket.create_connection((address, port), timeout=5) as link:
             client = link.getsockname()[:2]
@@ -879,7 +870,7 @@ def answering_processes(pid, address=COMFY_HOST):
     return []
 
 
-def answers_from(pid, address=COMFY_HOST):
+def answers_from(pid, address=state.COMFY_HOST):
     """Return whether this process or one of its children answers at the address."""
     return bool(answering_processes(pid, address))
 
@@ -887,7 +878,10 @@ def answers_from(pid, address=COMFY_HOST):
 def own_comfy(*, remember=True):
     """Return the record of the ComfyUI in use if the Bot itself started it."""
     saved = active_process_record()
-    if saved is not None and str(saved.get("port", COMFY_PORT)) == COMFY_PORT:
+    if (
+        saved is not None
+        and str(saved.get("port", state.COMFY_PORT)) == state.COMFY_PORT
+    ):
         pid, started = saved["pid"], saved["started"]
         if answers_from(pid) and process_started(pid) == started:
             if remember:
@@ -898,7 +892,7 @@ def own_comfy(*, remember=True):
 
 def can_listen_again(pid):
     """Return whether nothing keeps a new ComfyUI from the addresses of this one."""
-    port, named = int(COMFY_PORT), listen_addresses(COMFY_ARGS)
+    port, named = int(state.COMFY_PORT), listen_addresses(state.COMFY_ARGS)
     for name in ("localhost", *named):
         try:
             found = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
@@ -930,7 +924,9 @@ def restart_blocker(saved=None):
 def engine_state():
     """Return idle, busy, off or unknown. A slow answer does not mean off."""
     try:
-        queue = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/queue", timeout=5)
+        queue = request_json(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
+        )
         return "busy" if queue_busy(queue) else "idle"
     except OSError as error:
         reason = getattr(error, "reason", error)
@@ -946,8 +942,8 @@ def restart_comfy(allowed, commit):
     what restart_blocker says, denied, or ready. Everyone can give up until
     commit, which returns whether somebody with the rights still waits.
     """
-    if (state := engine_state()) != "idle":
-        return "ready" if state == "off" else state
+    if (engine_status := engine_state()) != "idle":
+        return "ready" if engine_status == "off" else engine_status
     if loaded := tagger_loaded():
         return "ready"
     if loaded is None:
@@ -955,7 +951,12 @@ def restart_comfy(allowed, commit):
     if blocker := restart_blocker():
         return blocker
     try:  # The installation may have broken a package.
-        select_launch(COMFY_DIR, load_profile(COMFY_PROFILE), COMFY_ARGS, COMFY_PORT)
+        select_launch(
+            state.COMFY_DIR,
+            load_profile(state.COMFY_PROFILE),
+            state.COMFY_ARGS,
+            state.COMFY_PORT,
+        )
     except LaunchError as error:
         raise ComfyError(str(error)) from None
     if not (right := allowed()):
@@ -965,8 +966,8 @@ def restart_comfy(allowed, commit):
     if blocker := restart_blocker(saved):
         return blocker
     # Nothing slow may come between this and the stop.
-    if (state := engine_state()) != "idle":
-        return "ready" if state == "off" else state
+    if (engine_status := engine_state()) != "idle":
+        return "ready" if engine_status == "off" else engine_status
     if not commit():
         return "unknown"
     logging.info("Restarting ComfyUI")
@@ -1008,7 +1009,7 @@ class IdleTimer:
     def shows_stop_time(self):
         if self.deadline is None or (saved := active_process_record()) is None:
             return False
-        return str(saved.get("port", DEFAULT_PORT)) == COMFY_PORT
+        return str(saved.get("port", DEFAULT_PORT)) == state.COMFY_PORT
 
     def check(self):
         if self.deadline is None:
@@ -1033,10 +1034,13 @@ class IdleTimer:
 
     @staticmethod
     def process_record():
-        if COMFY_PROCESS is not None and COMFY_PROCESS[0] == COMFY_STARTED:
-            return COMFY_PROCESS[:2]
+        if (
+            state.COMFY_PROCESS is not None
+            and state.COMFY_PROCESS[0] == state.COMFY_STARTED
+        ):
+            return state.COMFY_PROCESS[:2]
         try:
-            record = COMFY_STARTED.stat()
+            record = state.COMFY_STARTED.stat()
         except OSError:
             return None
         return record.st_ino, record.st_mtime_ns, record.st_size
@@ -1054,7 +1058,7 @@ def watch_history(progress, stop, finished):
             continue
         try:
             history = request_json(
-                f"http://{COMFY_HOST}:{COMFY_PORT}/history/{progress.prompt_id}",
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{progress.prompt_id}",
                 timeout=5,
             )
         except (OSError, ValueError):
@@ -1228,12 +1232,12 @@ def run_workflow(workflow, progress):
                 "--where",
                 "local",
                 "--host",
-                COMFY_HOST,
+                state.COMFY_HOST,
                 "--port",
-                COMFY_PORT,
+                state.COMFY_PORT,
                 "--timeout",
-                str(TIMEOUT),
-                timeout=TIMEOUT,
+                str(state.TIMEOUT),
+                timeout=state.TIMEOUT,
                 progress=progress,
             )
         except (RuntimeError, ValueError):
@@ -1255,7 +1259,7 @@ def run_workflow(workflow, progress):
         if upscale_names(workflow) and prompt_id:
             try:
                 history = request_json(
-                    f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}",
+                    f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}",
                     timeout=5,
                 )
                 status = history[prompt_id]["status"]
@@ -1296,7 +1300,8 @@ def render(workflow, progress):
 
         def history(timeout, _deadline):
             return request_json(
-                f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}", timeout=timeout
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}",
+                timeout=timeout,
             )[prompt_id]
 
         result = history_result(prompt_id, retry_image_request(history, progress))
@@ -1310,7 +1315,8 @@ def fetch_render_image(image, progress):
 
     def download_image(timeout, deadline):
         with urlopen(
-            f"http://{COMFY_HOST}:{COMFY_PORT}/view?{query}", timeout=timeout
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/view?{query}",
+            timeout=timeout,
         ) as response:
             length = response.headers.get("Content-Length")
             data = io.BytesIO()
@@ -1339,7 +1345,7 @@ def matching_render_path(image, content):
     if image["type"] != "output":
         return None
     try:
-        path = safe_path(OUTPUT, render_image_name(image))
+        path = safe_path(state.OUTPUT, render_image_name(image))
         if path is not None and path.is_file() and path.stat().st_size == len(content):
             with path.open("rb") as file:
                 view = memoryview(content)
@@ -1354,7 +1360,9 @@ def matching_render_path(image, content):
 
 
 def get_threshold():
-    return get_widget(find_node(load_workflow(TAG_WORKFLOW), "WDTagger"), "threshold")
+    return get_widget(
+        find_node(load_workflow(state.TAG_WORKFLOW), "WDTagger"), "threshold"
+    )
 
 
 def tag_workflow_configured():
@@ -1380,7 +1388,8 @@ def tagger_readiness():
     try:
         for name in ("WDTagger", "PreviewAny"):
             if not request_json(
-                f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/{name}", timeout=2
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/{name}",
+                timeout=2,
             ).get(name):
                 return "filter_tagger_unavailable"
     except (HTTPException, OSError, AttributeError, TypeError, ValueError):
@@ -1416,7 +1425,9 @@ def workspace_gone():
 
     Setup also saves the default folder there, so this was probably in use before.
     """
-    return names_workspace(os.environ.get("COMFYUI_DIR")) and not COMFY_DIR.is_dir()
+    return (
+        names_workspace(os.environ.get("COMFYUI_DIR")) and not state.COMFY_DIR.is_dir()
+    )
 
 
 def setup_stage():
@@ -1427,19 +1438,19 @@ def setup_stage():
     try:
         groups = [
             json.loads(path.read_text(encoding="utf-8"))
-            for path in ROOMS_FILE.parent.glob("rooms*.json")
+            for path in state.ROOMS_FILE.parent.glob("rooms*.json")
         ]
         if any(group.get("initialized", True) is not False for group in groups):
             return None
-        owner_file = DATA / "owner.local.json"
+        owner_file = state.DATA / "owner.local.json"
         if owner_file.is_symlink() or owner_file.exists():
             if not positive_id(json.loads(owner_file.read_bytes())["owner_id"]):
                 return None
-        if install_marker(COMFY_DIR).exists():
+        if install_marker(state.COMFY_DIR).exists():
             return "unfinished"
-        if (COMFY_DIR / "main.py").is_file():
+        if (state.COMFY_DIR / "main.py").is_file():
             return "new"
-        return None if workspace_gone() or COMFY_DIR.exists() else "new"
+        return None if workspace_gone() or state.COMFY_DIR.exists() else "new"
     except (OSError, AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
 
@@ -1449,9 +1460,9 @@ def next_steps(language=DEFAULT_LANGUAGE):
     if (stage := setup_stage()) is None:
         return []
     keys = []
-    if not (DATA / "owner.local.json").exists():
+    if not (state.DATA / "owner.local.json").exists():
         keys.append("register")
-    if not any(ROOMS_FILE.parent.glob("rooms*.json")):
+    if not any(state.ROOMS_FILE.parent.glob("rooms*.json")):
         keys.append("group")
     keys.append("continue" if stage == "unfinished" else "start")
     steps = [translate(language, f"host_step_{key}") for key in keys]
@@ -1462,8 +1473,8 @@ def next_steps(language=DEFAULT_LANGUAGE):
 def startup_issues(stage=None):
     """Return the problems of the host. A first setup lacks some parts as expected."""
     required, optional = [], []
-    installed = (COMFY_DIR / "main.py").is_file()
-    if not COMFY_CLI:
+    installed = (state.COMFY_DIR / "main.py").is_file()
+    if not state.COMFY_CLI:
         required.append(
             "comfy-cli executable missing. Run uv sync --locked in TeleChant and start from that environment."
         )
@@ -1473,7 +1484,7 @@ def startup_issues(stage=None):
         )
     if installed and stage != "unfinished":
         try:
-            interpreter(COMFY_DIR, platform.system(), os.environ)
+            interpreter(state.COMFY_DIR, platform.system(), os.environ)
         except LaunchError:
             required.append(
                 "ComfyUI Python is unavailable. Restore its .venv or Windows Portable Python."
@@ -1488,16 +1499,16 @@ def startup_issues(stage=None):
             raise TypeError("Expected a canvas workflow")
     except (OSError, KeyError, TypeError, ValueError):
         workflow = None
-        if stage is None or not missing_file(WORKFLOW):
+        if stage is None or not missing_file(state.WORKFLOW):
             required.append(
                 "Generation workflow is missing or unreadable. Restore workflow.local.json, or use /start to prepare the default."
             )
 
     catalog = None
-    if installed and (workflow is not None or TAG_WORKFLOW.is_file()):
+    if installed and (workflow is not None or state.TAG_WORKFLOW.is_file()):
         try:
             info = request_json(
-                f"http://{COMFY_HOST}:{COMFY_PORT}/object_info", timeout=2
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info", timeout=2
             )
             if isinstance(info, dict) and info:
                 catalog = info
@@ -1509,7 +1520,7 @@ def startup_issues(stage=None):
         and stage is None
         and not any(
             path.is_file() and path.suffix.lower() in (".safetensors", ".ckpt")
-            for path in CHECKPOINTS.rglob("*")
+            for path in state.CHECKPOINTS.rglob("*")
         )
     ):
         required.append(
@@ -1536,7 +1547,7 @@ def startup_issues(stage=None):
                 required.append(
                     f"Generation checkpoint {checkpoint!r} is unavailable. Install it in a configured ComfyUI checkpoint folder or select an installed model."
                 )
-            elif known is None and not (CHECKPOINTS / checkpoint).is_file():
+            elif known is None and not (state.CHECKPOINTS / checkpoint).is_file():
                 required.append(
                     f"Generation checkpoint {checkpoint!r} could not be verified. Check the configured checkpoint folders, including extra_model_paths.yaml, then start ComfyUI to verify."
                 )
@@ -1626,7 +1637,7 @@ def startup_issues(stage=None):
                     "Workflow node registration could not be checked. Verify the canvas in ComfyUI and check the comfy-cli installation."
                 )
 
-    if stage is not None and missing_file(TAG_WORKFLOW):
+    if stage is not None and missing_file(state.TAG_WORKFLOW):
         pass  # Nobody chose it yet.
     elif not tag_workflow_configured():
         optional.append(
@@ -1638,7 +1649,7 @@ def startup_issues(stage=None):
         )
     else:
         try:
-            node_types = startup_node_types(load_workflow(TAG_WORKFLOW), catalog)
+            node_types = startup_node_types(load_workflow(state.TAG_WORKFLOW), catalog)
             missing = (node_types | {"WDTagger", "PreviewAny"}) - catalog.keys()
             if missing:
                 names = ", ".join(repr(name) for name in sorted(missing))
@@ -1696,7 +1707,7 @@ def describe(data, threshold, progress):
     try:
         # ComfyUI opens the image in another process, including on Windows.
         with tempfile.NamedTemporaryFile(
-            dir=INPUT, prefix="telegram-", suffix=".png", delete=False
+            dir=state.INPUT, prefix="telegram-", suffix=".png", delete=False
         ) as file:
             path = Path(file.name)
             file.write(data)
@@ -1710,7 +1721,8 @@ def tagger_loaded():
     """Return whether the running ComfyUI has the WDTagger, or None if it cannot tell."""
     try:
         info = request_json(
-            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/WDTagger", timeout=5
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/WDTagger",
+            timeout=5,
         )
     except (HTTPException, OSError, ValueError):
         return None
@@ -1735,7 +1747,9 @@ def tag_image(name, threshold, progress):
             raise ComfyError("tagger_not_loaded") from None
         raise
     prompt_id = result["prompt_id"]
-    history = request_json(f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}")
+    history = request_json(
+        f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}"
+    )
     try:
         record = history[prompt_id]
         status = record["status"]
@@ -2122,7 +2136,9 @@ def add_hires(graph, path, model=None):
         source = str(max(int(key) for key in (*graph, "108") if key.isdecimal()) + 1)
         graph[source] = {
             "class_type": "LoadImage",
-            "inputs": {"image": f"{path.relative_to(OUTPUT).as_posix()} [output]"},
+            "inputs": {
+                "image": f"{path.relative_to(state.OUTPUT).as_posix()} [output]"
+            },
         }
         selected = [source, 0]
     else:
@@ -2270,7 +2286,7 @@ def send_photo(
 
 def output_location():
     try:
-        return location_code(OUTPUT, DATA / LOCATION_RECORD)
+        return location_code(state.OUTPUT, state.DATA / LOCATION_RECORD)
     except (OSError, ValueError) as error:
         logging.warning("Could not read the image location (%s)", type(error).__name__)
         return None
@@ -2281,7 +2297,7 @@ def output_file(name, *, topic=None, strict=False, workflow_source=False):
         Path(name).is_relative_to(root) for root in (OUTPUT_ROOT, EARLIER_OUTPUT_ROOT)
     ):
         try:
-            OUTPUT.stat()
+            state.OUTPUT.stat()
         except FileNotFoundError:
             return None
         except OSError:
@@ -2295,24 +2311,24 @@ def output_file(name, *, topic=None, strict=False, workflow_source=False):
                 )
             return None
     if topic is not None:
-        return find_image(OUTPUT, *topic, name)
+        return find_image(state.OUTPUT, *topic, name)
     name = current_path(name)
     place = split_output(name)
     try:
-        path = safe_path(OUTPUT, name)
-        if path is None or path == OUTPUT / OUTPUT_ROOT / LOCATION_FILE:
+        path = safe_path(state.OUTPUT, name)
+        if path is None or path == state.OUTPUT / OUTPUT_ROOT / LOCATION_FILE:
             return None
         if path.is_file():
             return path
         # The host can rename a folder, as long as its number stays. If the folder is
         # still there, the image was deleted, and another folder's image would be a
         # different one.
-        folder = OUTPUT.joinpath(*path.relative_to(OUTPUT).parts[:3])
+        folder = state.OUTPUT.joinpath(*path.relative_to(state.OUTPUT).parts[:3])
         if place is None or folder.is_dir():
             return None
     except OSError:
         return None
-    return find_image(OUTPUT, *place)
+    return find_image(state.OUTPUT, *place)
 
 
 def image_button_name(path):
@@ -2320,7 +2336,7 @@ def image_button_name(path):
 
     "@" stands for the folder of the topic that the photo was sent to.
     """
-    name = path.relative_to(OUTPUT).as_posix()
+    name = path.relative_to(state.OUTPUT).as_posix()
     place = split_output(name)
     return f"@{place[2]}" if place else name
 
@@ -2334,7 +2350,7 @@ def place_images(workflow, folder):
         parent, _, name = place_prefix(prefix, folder).rpartition("/")
         name = PREFIX_CODE.sub("", name) or "ComfyUI"
         placed = f"{parent}/{name}" + (f"~~{code}" if code else "")
-        if has_links(OUTPUT, placed):
+        if has_links(state.OUTPUT, placed):
             raise ComfyError("output_link")
         return placed
 
@@ -2356,14 +2372,14 @@ def place_images(workflow, folder):
             name = image.removesuffix(" [output]")
             if (path := output_file(name, strict=True, workflow_source=True)) is None:
                 raise ComfyError("image_missing")
-            inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
+            inputs["image"] = f"{path.relative_to(state.OUTPUT).as_posix()} [output]"
     return code
 
 
 def send_original(api, reply, path):
     # sendPhoto 會壓縮，用 sendDocument 傳原尺寸檔案（上限 50 MB）
-    inside = path.is_relative_to(OUTPUT)
-    place = split_output(path.relative_to(OUTPUT).as_posix()) if inside else None
+    inside = path.is_relative_to(state.OUTPUT)
+    place = split_output(path.relative_to(state.OUTPUT).as_posix()) if inside else None
     # Topics number their images separately, so tell their downloads apart.
     name = IMAGE_CODE.sub("", path.name)
     if place:
@@ -2535,7 +2551,7 @@ class Progress:
 def online_checkpoints():
     try:
         info = request_json(
-            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/CheckpointLoaderSimple",
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/CheckpointLoaderSimple",
             timeout=5,
         )
         names = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
@@ -2553,8 +2569,8 @@ def checkpoints():
     names = online_checkpoints()
     if names is None:
         names = sorted(
-            str(path.relative_to(CHECKPOINTS))
-            for path in CHECKPOINTS.rglob("*")
+            str(path.relative_to(state.CHECKPOINTS))
+            for path in state.CHECKPOINTS.rglob("*")
             if path.suffix in (".safetensors", ".ckpt")
             and not path.name.startswith(".")
         )
@@ -2572,7 +2588,7 @@ def checkpoints():
 def online_upscalers():
     try:
         info = request_json(
-            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/UpscaleModelLoader",
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/UpscaleModelLoader",
             timeout=5,
         )
         entry = info["UpscaleModelLoader"]["input"]["required"]["model_name"]
@@ -2598,7 +2614,8 @@ def all_samplers():
     """常用的排前面，其餘照 ComfyUI 的順序；ComfyUI 沒開時只有常用的。"""
     try:
         info = request_json(
-            f"http://{COMFY_HOST}:{COMFY_PORT}/object_info/KSampler", timeout=5
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/KSampler",
+            timeout=5,
         )
         names = info["KSampler"]["input"]["required"]["sampler_name"][0]
     except (OSError, KeyError, ValueError):
@@ -2719,7 +2736,7 @@ def settings_view(tr, workflow, page="main"):
 
 
 def group_rooms_file(chat_id):
-    return ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
+    return state.ROOMS_FILE.with_name(f"rooms.{chat_id}.json")
 
 
 def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
@@ -3111,7 +3128,7 @@ class TunePanels:
         if path is None:
             self.send(reply, "image_missing")
             return
-        name = path.relative_to(OUTPUT).as_posix()
+        name = path.relative_to(state.OUTPUT).as_posix()
 
         try:
             graph, base, _ = load_graph_with_base(path)
@@ -3743,11 +3760,11 @@ class SharedPrompts:
         for side, default in self.DEFAULTS.items():
             saved = self.forced_prompts.get(side)
             if saved is None:
-                state = tr("forced_state_default") + " "
-                state += default or tr("none")
+                status_text = tr("forced_state_default") + " "
+                status_text += default or tr("none")
             else:
-                state = tr(f"forced_state_{'custom' if saved else 'cleared'}")
-            lines.append(f"{tr(f'forced_{side}')}: {state}")
+                status_text = tr(f"forced_state_{'custom' if saved else 'cleared'}")
+            lines.append(f"{tr(f'forced_{side}')}: {status_text}")
         return "\n".join(lines)
 
     def save_forced_prompts(self, prompts):
@@ -3824,7 +3841,7 @@ class Bot:
         self.topic_sessions = TopicSessions(
             api,
             chat_id,
-            ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
+            state.ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
             telegram_request,
             self.tr,
         )
@@ -4109,7 +4126,7 @@ class Bot:
                     )
                 if negative is None:
                     negative = self.get_default_negative(workflow)
-            if TAG_WORKFLOW.is_file() and "tag_threshold" not in settings:
+            if state.TAG_WORKFLOW.is_file() and "tag_threshold" not in settings:
                 try:
                     settings["tag_threshold"] = get_threshold()
                 except (OSError, KeyError, IndexError, TypeError, ValueError) as error:
@@ -5426,7 +5443,7 @@ class Bot:
 
     def launch_view(self, error=None):
         try:
-            selected = load_profile(COMFY_PROFILE)
+            selected = load_profile(state.COMFY_PROFILE)
         except LaunchError as problem:
             selected = None
             error = error or str(problem)
@@ -5461,7 +5478,7 @@ class Bot:
         error = None
         if value in host_profiles(platform.system(), platform.machine()):
             try:
-                save_profile(COMFY_PROFILE, value)
+                save_profile(state.COMFY_PROFILE, value)
             except OSError:
                 error = "launch_save_failed"
         elif value != "menu":
@@ -5521,7 +5538,7 @@ class Bot:
                 prompts = settle_bot_prompts(workflow, forced)
             if output_enabled:
                 _, outputs = positive_prompts(workflow)
-                if not TAG_WORKFLOW.is_file():
+                if not state.TAG_WORKFLOW.is_file():
                     raise ComfyError("filter_unavailable")
                 threshold = self.tagging_threshold()
                 if type(threshold) not in (int, float) or not 0.05 <= threshold <= 1:
@@ -5709,7 +5726,9 @@ class Bot:
             return self.topic_names.get(thread_id) or self.tr("output_topic")
 
         try:
-            return topic_folder(OUTPUT, self.chat_id, thread_id, group_name, topic_name)
+            return topic_folder(
+                state.OUTPUT, self.chat_id, thread_id, group_name, topic_name
+            )
         except OSError:
             raise ComfyError("output_link") from None
 
@@ -5851,17 +5870,17 @@ class Bot:
                 path = matching_render_path(image, content)
                 can_attach = code is not None
                 if path is not None and can_attach:
-                    output = OUTPUT
+                    output = state.OUTPUT
                     tagged = IMAGE_CODE.search(path.name)
                     try:
                         can_attach = (
                             path.is_relative_to(output)
                             and write_location(
                                 output,
-                                DATA / LOCATION_RECORD,
+                                state.DATA / LOCATION_RECORD,
                                 tagged[1] if tagged else "",
                             )
-                            and OUTPUT == output
+                            and state.OUTPUT == output
                         )
                     except (OSError, ValueError) as error:
                         can_attach = False
@@ -6869,21 +6888,20 @@ BOT_BUSY = "The Bot is already running or --setup is in progress."
 
 
 def main():
-    global COMFY_PORT
     try:
-        COMFY_PORT = configured_port(os.environ.get("COMFYUI_PORT"))
+        state.COMFY_PORT = configured_port(os.environ.get("COMFYUI_PORT"))
     except ValueError as error:
         raise SystemExit(str(error)) from None
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     try:
-        with runtime_lock(DATA) as locked:
+        with runtime_lock(state.DATA) as locked:
             if locked is False:
                 raise SystemExit(BOT_BUSY)
             if locked is None:
                 say("File locking is unsupported in data/. Starting the Bot anyway.\n")
-            prepare_data(DATA)
+            prepare_data(state.DATA)
             run_bot()
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
@@ -6892,8 +6910,7 @@ def main():
 def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
     from app.setup.comfy_screen import ChoiceError, choose_comfy
 
-    global COMFY_PORT
-    port = COMFY_PORT
+    port = state.COMFY_PORT
     if setup:
         try:
             port = configured_port(os.environ.get("COMFYUI_PORT"))
@@ -6912,16 +6929,16 @@ def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
                 else "host_comfy_stop_uncertain"
             ) from None
 
-    COMFY_PORT = port
+    state.COMFY_PORT = port
     selection = choose_comfy(
-        DIRECTORY,
-        COMFY_DIR,
+        state.DIRECTORY,
+        state.COMFY_DIR,
         port,
         language,
         keys,
         original,
         setup=setup,
-        external=EXTERNAL_COMFY,
+        external=state.EXTERNAL_COMFY,
         revisit=revisit,
         stop=stop,
         owns_port=lambda: own_comfy(remember=False) is not None,
@@ -6935,15 +6952,15 @@ def run_bot():
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     token, actor, language, languages = first_start(
-        DIRECTORY,
-        DATA / "owner.local.json",
+        state.DIRECTORY,
+        state.DATA / "owner.local.json",
         configured_token if configured_token.strip() else "",
         bot_name,
         interactive=interactive,
         select_comfy=select_host_comfy,
     )
     host_language = language or DEFAULT_LANGUAGE
-    check_token_permissions(DIRECTORY, host_language, interactive)
+    check_token_permissions(state.DIRECTORY, host_language, interactive)
     if interactive:
         say(translate(host_language, "host_setup_hint") + "\n")
     if comfy_configured():
@@ -6988,7 +7005,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         ThreadPoolExecutor(4, thread_name_prefix="telegram-file")
     )
     command_updates = SimpleQueue()
-    shared_prompts = SharedPrompts(DATA / "forced-prompts.local.json")
+    shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
 
     def create_group(chat_id):
         return Bot(
@@ -7002,16 +7019,18 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             covers=covers,
         )
 
-    if ROOMS_FILE.exists():
-        chat_id = json.loads(ROOMS_FILE.read_text(encoding="utf-8")).get("chat_id")
+    if state.ROOMS_FILE.exists():
+        chat_id = json.loads(state.ROOMS_FILE.read_text(encoding="utf-8")).get(
+            "chat_id"
+        )
         if (
             isinstance(chat_id, int)
             and chat_id < 0
             and not group_rooms_file(chat_id).exists()
         ):
-            ROOMS_FILE.rename(group_rooms_file(chat_id))
+            state.ROOMS_FILE.rename(group_rooms_file(chat_id))
     groups = {}
-    for path in ROOMS_FILE.parent.glob("rooms.-*.json"):
+    for path in state.ROOMS_FILE.parent.glob("rooms.-*.json"):
         chat_id = int(path.stem.removeprefix("rooms."))
         group = groups[chat_id] = create_group(chat_id)
         if group.initialized and comfy_configured():
@@ -7047,7 +7066,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     registration = OwnerRegistration(
         api,
         telegram_request,
-        DATA / "owner.local.json",
+        state.DATA / "owner.local.json",
         next_steps=next_steps,
         actor=actor,
         language=language,
@@ -7059,14 +7078,14 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         telegram_request,
         activate,
         apply_setup_config,
-        DIRECTORY,
+        state.DIRECTORY,
         idle,
         registration.is_owner,
         has_owner=lambda: registration.owner is not None,
         tagger_waits=lambda: tagger_loaded() is False,
         restart=restart,
         restart_blocker=restart_blocker,
-        files=DATA,
+        files=state.DATA,
         initial_language=registration.languages.for_group,
     )
     workers.enter_context(host_setup.executor)
@@ -7256,12 +7275,14 @@ def cli(argv=None):
     if not interactive_terminal():
         raise SystemExit("Run --setup in a foreground terminal.")
     try:
-        with runtime_lock(DATA) as locked:
+        with runtime_lock(state.DATA) as locked:
             if locked is False:
                 say(BOT_BUSY + "\n")
                 raise SystemExit(1)
             if locked is None:
                 say("File locking is unsupported in data/. Continuing setup anyway.\n")
-            setup_language(DATA / "owner.local.json", DIRECTORY, select_host_comfy)
+            setup_language(
+                state.DATA / "owner.local.json", state.DIRECTORY, select_host_comfy
+            )
     except DataFolderError as error:
         raise SystemExit(str(error)) from None

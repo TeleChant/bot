@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, host_setup
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.setup import setup_host
 from app.setup import telegram_setup
@@ -140,10 +141,10 @@ class RepairCase(ChoiceCase):
         self.broken_download = None
         for patcher in (
             patch.dict(os.environ, {"COMFYUI_DIR": str(self.workspace)}),
-            patch.object(bot, "COMFY_CLI", "comfy"),
-            patch.object(bot, "COMFY_DIR", self.workspace),
-            patch.object(bot, "WORKFLOW", self.workflow),
-            patch.object(bot, "TAG_WORKFLOW", self.tagger),
+            patch.object(state, "COMFY_CLI", "comfy"),
+            patch.object(state, "COMFY_DIR", self.workspace),
+            patch.object(state, "WORKFLOW", self.workflow),
+            patch.object(state, "TAG_WORKFLOW", self.tagger),
             patch.object(telegram_setup, "host_setup", host_setup),
             patch.object(telegram_setup, "file_lock", lambda *a, **k: nullcontext()),
             patch.object(setup_host, "inspect_workspace", self.inspect),

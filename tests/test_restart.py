@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, Later
 from app import main as bot
+from app.comfy import state
 from app.setup import telegram_setup
 from app.comfy.comfy_launch import LaunchError
 from tests.test_telegram_setup import INSTALLED, plan
@@ -300,9 +301,9 @@ class EngineTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.record = Path(directory.name) / "process.json"
         for patcher in (
-            patch.object(bot, "COMFY_STARTED", self.record),
-            patch.object(bot, "COMFY_PROCESS", None),
-            patch.object(bot, "COMFY_DIRECT_PROCESS", None),
+            patch.object(state, "COMFY_STARTED", self.record),
+            patch.object(state, "COMFY_PROCESS", None),
+            patch.object(state, "COMFY_DIRECT_PROCESS", None),
             patch.object(bot.time, "sleep", lambda seconds: None),
         ):
             patcher.start()
@@ -327,7 +328,7 @@ class EngineTest(unittest.TestCase):
                 saved = bot.own_comfy()
                 self.assertEqual(saved and saved["pid"], 11 if expected else None)
                 cli.assert_not_called()
-        bot.COMFY_PROCESS = None
+        state.COMFY_PROCESS = None
         for text in ("", "[]", "{}", '{"pid": 11}', '{"pid": 11, "started": null}'):
             self.record.write_text(text)
             with (
@@ -349,7 +350,7 @@ class EngineTest(unittest.TestCase):
             ({"ok": False, "error": {"code": "server_already_running"}}, False),
         ):
             self.record.unlink(missing_ok=True)
-            bot.COMFY_PROCESS = None
+            state.COMFY_PROCESS = None
             with (
                 self.subTest(envelope=envelope),
                 patch.object(bot, "comfy_queue", side_effect=[None, False]),
@@ -371,7 +372,7 @@ class EngineTest(unittest.TestCase):
                             "pid": 11,
                             "started": 5.0,
                             "settings": "same",
-                            "port": bot.COMFY_PORT,
+                            "port": state.COMFY_PORT,
                         },
                     )
 

@@ -12,6 +12,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.chat import covers
 from app.messaging import telegram_api
 from tests.workflows import filled_example
@@ -35,7 +36,7 @@ class SpoilerTest(unittest.TestCase):
             "ROOMS_FILE": self.root / "rooms.json",
             "OUTPUT": self.root,
         }.items():
-            stack.enter_context(patch.object(bot, name, value))
+            stack.enter_context(patch.object(state, name, value))
         self.sent = []
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)

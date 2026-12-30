@@ -12,6 +12,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.messaging import telegram_api
 from tests.workflows import filled_example
 from app.messaging import topic_sessions
@@ -61,10 +62,10 @@ class TuningTest(unittest.TestCase):
         stack.enter_context(patch.object(bot, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         workflow = filled_example(self.root)
-        stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"))
-        stack.enter_context(patch.object(bot, "OUTPUT", self.root))
+        stack.enter_context(patch.object(state, "WORKFLOW", workflow))
+        stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
+        stack.enter_context(patch.object(state, "OUTPUT", self.root))
         stack.enter_context(
             patch.object(
                 bot, "checkpoints", return_value={"ab123456": "preferred.safetensors"}
@@ -404,7 +405,7 @@ class TuningTest(unittest.TestCase):
             message = self.message(chat, self.topic, 301, self.alice)
             self.update(message={**message, "text": text})
 
-        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+        with patch.object(state, "TAG_WORKFLOW", tag_workflow):
             generate("(BLOCKED_subject:1.2)")
             self.jobs.assert_not_called()
             self.assertEqual(
@@ -496,7 +497,7 @@ class TuningTest(unittest.TestCase):
         source = self.source("filter-source.png")
         tag_workflow = self.root / "tag-workflow.json"
         tag_workflow.touch()
-        with (patch.object(bot, "TAG_WORKFLOW", tag_workflow),):
+        with (patch.object(state, "TAG_WORKFLOW", tag_workflow),):
             for action in ("again", "again4", "hires"):
                 before = len(self.deliveries)
                 group.handle_image(action, source, self.root / "filter-source.png")
@@ -527,7 +528,7 @@ class TuningTest(unittest.TestCase):
             group.prepare_render(workflow)
         tag_workflow = self.root / "tag-workflow.json"
         tag_workflow.touch()
-        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+        with patch.object(state, "TAG_WORKFLOW", tag_workflow):
             workflow["11"]["class_type"] = "UnknownImageNode"
             with self.assertRaisesRegex(bot.ComfyError, "^filter_unavailable$"):
                 group.prepare_render(workflow)
@@ -554,7 +555,7 @@ class TuningTest(unittest.TestCase):
         clean = graph(count=3)
         tag_workflow = self.root / "tag-workflow.json"
         tag_workflow.touch()
-        with patch.object(bot, "TAG_WORKFLOW", tag_workflow):
+        with patch.object(state, "TAG_WORKFLOW", tag_workflow):
             job = group.prepare_render(clean)
         paths = []
         for index in range(3):

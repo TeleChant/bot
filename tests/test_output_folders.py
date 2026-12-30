@@ -16,6 +16,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.storage import output_folders
 from app.messaging import telegram_api
@@ -55,6 +56,9 @@ class OutputFolderTest(unittest.TestCase):
             "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.output,
             "DATA": data,
+        }.items():
+            stack.enter_context(patch.object(state, name, value))
+        for name, value in {
             "render": self.render,
             "fetch_render_image": self.fetch_render_image,
             "upload": self.upload,
@@ -236,7 +240,7 @@ class OutputFolderTest(unittest.TestCase):
                 for entry in row:
                     self.assertLessEqual(len(entry["callback_data"].encode()), 64)
         # The host's workflow file is only read.
-        saved = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+        saved = json.loads(state.WORKFLOW.read_text(encoding="utf-8"))
         node = next(n for n in saved["nodes"] if n["type"] == "SaveImage")
         self.assertEqual(node["widgets_values"], ["TeleChant"])
 
@@ -483,7 +487,7 @@ class OutputFolderTest(unittest.TestCase):
         return (self.example / "text-to-image-hires.json").read_text(encoding="utf-8")
 
     def select_output(self, path):
-        self.output = bot.OUTPUT = path
+        self.output = state.OUTPUT = path
 
     @property
     def marker(self):
@@ -491,7 +495,7 @@ class OutputFolderTest(unittest.TestCase):
 
     @property
     def location_record(self):
-        return bot.DATA / output_folders.LOCATION_RECORD
+        return state.DATA / output_folders.LOCATION_RECORD
 
     def test_unmarked_same_name_is_refused_after_restart_and_switching_back_works(self):
         first = self.prompt()
@@ -548,9 +552,9 @@ class OutputFolderTest(unittest.TestCase):
         copy.rename(moved)
         self.select_output(moved)
         self.marker.write_bytes(b"\xef\xbb\xbf\r\nEdited note\r\n")
-        fresh_data = bot.DATA.with_name("fresh data")
+        fresh_data = state.DATA.with_name("fresh data")
         fresh_data.mkdir()
-        with patch.object(bot, "DATA", fresh_data):
+        with patch.object(state, "DATA", fresh_data):
             self.assertEqual(self.press(photo, "original"), [])
             self.assertFalse(self.location_record.exists())
             self.prompt()

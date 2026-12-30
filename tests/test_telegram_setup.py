@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
+from app.comfy import state
 from app.paths import ASSETS
 from app.messaging import telegram_api
 from app.setup import telegram_setup
@@ -70,8 +71,10 @@ class SetupCase(unittest.TestCase):
         self.ready_plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
 
         for patcher in (
-            patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
-            patch.object(bot, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"),
+            patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
+            patch.object(
+                state, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"
+            ),
             patch.object(
                 telegram_api, "_active_transport", FakeTransport(self.telegram)
             ),
