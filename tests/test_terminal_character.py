@@ -177,6 +177,43 @@ with (
         self.tap("girl-3", message_id=owner_menu)
         self.assertFalse(self.path.exists())
 
+    def test_owner_character_notices_keep_the_selected_button(self):
+        self.connect()
+        for language, butler, cat in (
+            (
+                "en",
+                "Menswear????? …Just for today, okay?",
+                "A mascot suit… It's so hot in here.",
+            ),
+            (
+                "ja",
+                "男装ですか？？？？？……今日だけですからね。",
+                "着ぐるみ……中、すごく暑いです。",
+            ),
+            ("zh-Hant", "男裝嗎？？？？？……只有今天喔。", "布偶裝……裡面好熱喔。"),
+            ("zh-Hans", "男装吗？？？？？……只有今天哦。", "玩偶服……里面好热哦。"),
+        ):
+            self.assertTrue(self.settings.languages.choose(ALICE, language))
+            menu_id = self.open_picker()
+            for choice, text in (
+                ("cat-4", cat),
+                ("butler-2", butler),
+                ("girl-3", translate(language, "terminal_character_changed")),
+                ("random", translate(language, "terminal_character_next_random")),
+            ):
+                with self.subTest(language=language, choice=choice):
+                    self.tap(choice, message_id=menu_id)
+                    menu = self.menu()
+                    self.assertEqual(menu["message_id"], menu_id)
+                    self.assertEqual(menu["text"].split("\n\n", 1)[0], text)
+                    selected = [
+                        button["callback_data"]
+                        for row in menu["reply_markup"]["inline_keyboard"]
+                        for button in row
+                        if button["text"].startswith("✅ ")
+                    ]
+                    self.assertEqual(selected, [CALLBACK + choice])
+
     def test_bad_settings_still_start_with_a_random_character(self):
         self.path.write_bytes(b"{")
         with patch(

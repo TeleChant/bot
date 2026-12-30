@@ -302,6 +302,8 @@
   "terminal_character_girl": "女生",
   "terminal_character_cat": "貓",
   "terminal_character_butler": "執事",
+  "terminal_character_changed_butler": "男裝嗎？？？？？……只有今天喔。",
+  "terminal_character_changed_cat": "布偶裝……裡面好熱喔。",
   "terminal_character_random": "隨機",
   "terminal_character_changed": "已更換終端機角色。",
   "terminal_character_next_random": "下次啟動起會隨機選擇角色，這次執行仍使用目前的角色。",

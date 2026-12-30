@@ -208,7 +208,7 @@ class PrivatePromptSettings:
             ranges.append(f"{span} {tr(f'terminal_character_{kind}')}")
         text = tr("terminal_character_pick", ranges=", ".join(ranges))
         if notice:
-            text = f"{tr(notice)}\n\n{text}"
+            text = f"{notice}\n\n{text}"
         keyboard = rows(
             [
                 button(
@@ -277,19 +277,23 @@ class PrivatePromptSettings:
         if action == "back":
             self.show_groups(user_id, language, message_id=message_id)
             return
-        random = action == "random"
-        if not random and mascot.character_by_id(action) is None:
+        character = mascot.character_by_id(action)
+        if character is None and action != "random":
             return
         try:
-            change_character(None if random else action, self.registration.path.parent)
-        except OSError:
-            notice = "terminal_character_unsaved"
-        else:
-            notice = (
-                "terminal_character_next_random"
-                if random
-                else "terminal_character_changed"
+            change_character(
+                character.id if character else None, self.registration.path.parent
             )
+        except OSError:
+            notice = tr("terminal_character_unsaved")
+        else:
+            if character is None:
+                notice = tr("terminal_character_next_random")
+            else:
+                try:
+                    notice = tr(f"terminal_character_changed_{character.kind}")
+                except KeyError:
+                    notice = tr("terminal_character_changed")
         self.show_character_picker(user_id, tr, message_id=message_id, notice=notice)
 
     def group_access_buttons(self, tr):

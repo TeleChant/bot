@@ -57,6 +57,63 @@ class Actions:
         self.standing = next(iter(self.states.values()))["in"].rows[0][0]
 
 
+class Changes(Actions):
+    def __init__(self, header, pixels):
+        self.inks = header["inks"]
+        self.looks = header["looks"]
+        self.patterns = header["patterns"]
+        self.clips = header["clips"]
+        self.interval = header["ms"] / 1000
+        self.pixels = pixels
+        colors = [ink for ink in self.inks if isinstance(ink, str)]
+        colors += [color for look in self.looks.values() for color in look.values()]
+        count = len(pixels) // PICTURE
+        if (
+            not 0 < self.interval <= 1
+            or len(pixels) % PICTURE
+            or max(pixels) > len(self.inks)
+            or any(
+                color is not None and len(bytes.fromhex(color)) != 3 for color in colors
+            )
+            or any(
+                type(number) is not int or not 0 <= number < count
+                for pictures in self.clips.values()
+                for number in pictures
+            )
+            or max(map(len, self.clips.values())) * self.interval > 10
+        ):
+            raise ValueError("Invalid character change sheet")
+
+    def clip(self, name, **roles):
+        pictures = self.clips[name]
+        if not pictures:
+            raise ValueError("Invalid character change clip")
+        looks = {role: self.looks[choice] for role, choice in roles.items()}
+        palette = [None]
+        for ink in self.inks:
+            if isinstance(ink, str):
+                color = ink
+            else:
+                group, key = ink
+                color = looks[group][key] if group in looks else None
+            palette.append(tuple(bytes.fromhex(color)) if color is not None else None)
+        return pictures, palette
+
+    def between(self, old, new):
+        if old.kind == new.kind:
+            yield self.clip("girl_dye", old=old.id, new=new.id)
+            return
+        girl = next(
+            (actor.id for actor in (old, new) if actor.kind == "girl"), "girl-3"
+        )
+        for actor, direction in ((old, "off"), (new, "on")):
+            if actor.kind != "girl":
+                name = f"{actor.kind}_{direction}"
+                if actor.kind == "cat":
+                    name += "." + self.patterns[actor.id]
+                yield self.clip(name, girl=girl, **{actor.kind: actor.id})
+
+
 class Playback:
     def __init__(self, actions, choose=random.choice):
         self.actions, self.choose = actions, choose
@@ -80,7 +137,7 @@ class Playback:
         matches = self.state == target or (
             target == "idle" and self.state in self.actions.idles
         )
-        resume = self.last is None or now - max(self.last, self.until) > RESUME_GAP
+        resume = self.interrupted(now)
         self.last = now
         if resume or (target == "stop" and not matches) or self.state is None:
             if leave:
@@ -146,6 +203,9 @@ class Playback:
             until = self.began + next_step * segment.interval
         self.until = until
         return Frame(self.state, self.segment, index, row[index], until)
+
+    def interrupted(self, now):
+        return self.last is None or now - max(self.last, self.until) > RESUME_GAP
 
     def still(self, target):
         self.until = math.inf
