@@ -7,6 +7,7 @@ import os
 import platform
 import shlex
 import subprocess
+import time
 from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -164,24 +165,76 @@ def same_workspace(workspace, script):
     return None
 
 
+def local_json(port, endpoint, timeout):
+    connection = HTTPConnection(LOCAL_HOST, int(port), timeout=timeout)
+    try:
+        connection.request("GET", endpoint)
+        with connection.getresponse() as response:
+            if response.status == 200:
+                return json.load(response)
+    except (HTTPException, OSError, ValueError):
+        pass
+    finally:
+        connection.close()
+
+
+def local_work_count(port, timeout=5):
+    """Return the number of jobs, or None without a valid response."""
+    try:
+        count = local_json(port, "/prompt", timeout)["exec_info"]["queue_remaining"]
+    except (KeyError, TypeError):
+        return None
+    return count if type(count) is int and count >= 0 else None
+
+
 def running_workspace(workspace, port):
     """Confirm both the running ComfyUI API and its workspace for host setup."""
+    listener = ComfyListener()
+    return (
+        same_workspace(workspace, listener.main(port)) is True
+        and local_work_count(port, 2) is not None
+        and same_workspace(workspace, listener.main(port)) is True
+    )
+
+
+def running_workspaces(deadline, found, workspace=None):
+    """Report each verified local listener before the host's discovery deadline."""
     try:
-        listener = ComfyListener()
-        if same_workspace(workspace, listener.main(port)) is not True:
-            return False
-        connection = HTTPConnection(LOCAL_HOST, int(port), timeout=2)
-        try:
-            connection.request("GET", "/queue")
-            with connection.getresponse() as response:
-                if response.status != 200:
-                    return False
-                queue_busy(json.load(response))
-        finally:
-            connection.close()
-    except (HTTPException, OSError, KeyError, TypeError, ValueError, RuntimeError):
-        return False
-    return same_workspace(workspace, listener.main(port)) is True
+        username = psutil.Process().username()
+        for process in psutil.process_iter():
+            if time.monotonic() >= deadline:
+                break
+            try:
+                if (
+                    process.username() != username
+                    or (script := process_main(process)) is None
+                    or workspace is not None
+                    and same_workspace(workspace, script) is not True
+                ):
+                    continue
+                ports = {
+                    address.laddr.port
+                    for address in process.net_connections(kind="tcp")
+                    if address.laddr and listens_locally(address, address.laddr.port)
+                }
+                for port in sorted(ports):
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return
+                    if (
+                        local_work_count(port, min(left, 1.5)) is not None
+                        and process.is_running()
+                        and any(
+                            listens_locally(connection, port)
+                            for connection in process.net_connections(kind="tcp")
+                        )
+                        and time.monotonic() < deadline
+                    ):
+                        found.append((workspace or script.parent, str(port)))
+            except (psutil.Error, OSError, ValueError, RuntimeError):
+                continue
+    except (psutil.Error, OSError):
+        pass
 
 
 def forget_background(pid):

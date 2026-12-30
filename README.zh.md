@@ -30,13 +30,15 @@ cd bot
 uv run --locked --no-dev bot.py
 ```
 
-在下載的資料夾內，用終端機執行 `uv run --locked --no-dev bot.py`。第一次啟動時，先選語言，再貼上 BotFather 給的 token 並按 Enter。Bot 確認有效後會存進 `.env`。接著掃描 QR code，在 Telegram 按 **Start** 登記為 Bot 主人。如果已在 Telegram 選過語言，就優先使用那裡的選擇，否則沿用主機選的語言。
+在下載的資料夾內，用終端機執行 `uv run --locked --no-dev bot.py`。第一次啟動時，先選語言，依提示選擇 ComfyUI，再貼上 BotFather 給的 token 並按 Enter。Bot 確認有效後會存進 `.env`。接著掃描 QR code，在 Telegram 按 **Start** 登記為 Bot 主人。如果已在 Telegram 選過語言，就優先使用那裡的選擇，否則沿用主機選的語言。
 
-用方向鍵或數字 1–4 選擇語言，再按 Enter 確定。輸入 token 時可按 Esc 回到語言頁。Windows 原生主控台使用文字版，請輸入語言編號，再依提示貼上 token。無法掃碼時，可以開啟登記連結，或私訊 Bot 輸入驗證碼。
+用方向鍵或數字 1–4 選擇語言，再按 Enter 確定。輸入 token 時可按 Esc 回到上一頁。Windows 原生主控台使用文字版，請依提示輸入編號及貼上 token。無法掃碼時，可以開啟登記連結，或私訊 Bot 輸入驗證碼。
 
-日後要更改語言，請停止 Bot，執行 `uv run --locked --no-dev bot.py --setup`，選完後照常啟動。要在沒有終端機的環境執行，請先將 `.env.example` 複製成 `.env`，並填入 `TELEGRAM_BOT_TOKEN`，或直接設定同名的環境變數。
+日後要更改語言或 ComfyUI，請停止 Bot，執行 `uv run --locked --no-dev bot.py --setup`，選完後照常啟動。要在沒有終端機的環境執行，請先將 `.env.example` 複製成 `.env`，並填入 `TELEGRAM_BOT_TOKEN`，或直接設定同名的環境變數。
 
-如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
+可以選擇正在執行的 ComfyUI、貼上或拖放資料夾路徑，或選擇在 TeleChant 的 `ComfyUI/` 安裝新的。確認位置與連接埠後才會儲存。設定時不會詢問 token。如果 `COMFYUI_DIR` 或 `COMFYUI_PORT` 由外部環境變數指定，請從該處更改。
+
+也可以手動設定 `COMFYUI_DIR`，沿用既有 ComfyUI 或 Windows Portable。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
 
 重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
 

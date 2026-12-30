@@ -58,6 +58,7 @@ from comfy_launch import (
     listen_addresses,
     load_profile,
     parse_launch_args,
+    local_work_count,
     queue_busy,
     remember_folders,
     save_profile,
@@ -151,6 +152,8 @@ from tune_graph import (
 
 
 def load_bot_env(path):
+    global EXTERNAL_COMFY
+    EXTERNAL_COMFY = any(key in os.environ for key in ("COMFYUI_DIR", "COMFYUI_PORT"))
     key = "TELEGRAM_BOT_TOKEN"
     if not os.environ.get(key, "").strip():
         os.environ.pop(key, None)
@@ -264,21 +267,28 @@ def comfy_configured():
 
 
 def apply_setup_config(values, idle):
-    global COMFY_DIR, COMFY_ARGS, CHECKPOINTS
+    global COMFY_DIR, COMFY_ARGS, COMFY_PORT, CHECKPOINTS, INPUT, OUTPUT
 
-    updated = (
-        configured_workspace(DIRECTORY, str(values["COMFYUI_DIR"])),
-        (
-            parse_launch_args(values["COMFY_LAUNCH_ARGS"])
-            if "COMFY_LAUNCH_ARGS" in values
-            else COMFY_ARGS
-        ),
-    )
-    if updated != (COMFY_DIR, COMFY_ARGS) and idle.pending():
+    workspace, args, port = COMFY_DIR, COMFY_ARGS, COMFY_PORT
+    if "COMFYUI_DIR" in values:
+        workspace = configured_workspace(DIRECTORY, str(values["COMFYUI_DIR"]))
+    if "COMFY_LAUNCH_ARGS" in values:
+        args = parse_launch_args(values["COMFY_LAUNCH_ARGS"])
+    if "COMFYUI_PORT" in values:
+        port = configured_port(values["COMFYUI_PORT"])
+    updated = workspace, args, port
+    if (
+        idle is not None
+        and updated != (COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+        and idle.pending()
+    ):
         return False
-    COMFY_DIR, COMFY_ARGS = updated
+    COMFY_DIR, COMFY_ARGS, COMFY_PORT = updated
     CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
-    use_comfy_folders()
+    if idle is None:
+        INPUT, OUTPUT = known_folders(COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT)
+    else:
+        use_comfy_folders()
     os.environ.update({key: str(value) for key, value in values.items()})
     return True
 
@@ -716,13 +726,17 @@ def stop_direct_comfy(process=None):
     return True
 
 
-def stop_comfy(busy=False):
+def stop_comfy(busy=False, *, require_idle=False):
     """Stop the ComfyUI started by the Bot when the user presses shutdown."""
     if (saved := own_comfy()) is None:
         raise ComfyError("stop_external")
-    if busy or (busy := comfy_queue()):
+    if not busy:
+        busy = local_work_count(COMFY_PORT) if require_idle else comfy_queue()
+    if busy:
         raise ComfyError("stop_busy")
     if busy is None:
+        if require_idle:
+            raise ComfyError("stop_failed")
         return
     if not stop_owned_comfy(saved):
         raise ComfyError("stop_external")
@@ -870,13 +884,14 @@ def answers_from(pid, address=COMFY_HOST):
     return bool(answering_processes(pid, address))
 
 
-def own_comfy():
+def own_comfy(*, remember=True):
     """Return the record of the ComfyUI in use if the Bot itself started it."""
     saved = active_process_record()
     if saved is not None and str(saved.get("port", COMFY_PORT)) == COMFY_PORT:
         pid, started = saved["pid"], saved["started"]
         if answers_from(pid) and process_started(pid) == started:
-            save_process_record(saved)
+            if remember:
+                save_process_record(saved)
             return saved
     return None
 
@@ -6874,6 +6889,48 @@ def main():
         raise SystemExit(str(error)) from None
 
 
+def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
+    from comfy_screen import ChoiceError, choose_comfy
+
+    global COMFY_PORT
+    port = COMFY_PORT
+    if setup:
+        try:
+            port = configured_port(os.environ.get("COMFYUI_PORT"))
+        except ValueError:
+            port = DEFAULT_PORT
+
+    def stop():
+        if active_process_record() is None:
+            return
+        try:
+            stop_comfy(require_idle=True)
+        except ComfyError as error:
+            raise ChoiceError(
+                "stop_busy"
+                if str(error) == "stop_busy"
+                else "host_comfy_stop_uncertain"
+            ) from None
+
+    COMFY_PORT = port
+    selection = choose_comfy(
+        DIRECTORY,
+        COMFY_DIR,
+        port,
+        language,
+        keys,
+        original,
+        setup=setup,
+        external=EXTERNAL_COMFY,
+        revisit=revisit,
+        stop=stop,
+        owns_port=lambda: own_comfy(remember=False) is not None,
+    )
+    if selection is not False and selection[1]:
+        apply_setup_config(selection[1], None)
+    return selection
+
+
 def run_bot():
     interactive = interactive_terminal()
     used_before = (DATA / DONE).exists()  # The next step creates it.
@@ -6886,6 +6943,7 @@ def run_bot():
         configured_token if configured_token.strip() else "",
         bot_name,
         interactive=interactive,
+        select_comfy=select_host_comfy,
     )
     host_language = language or DEFAULT_LANGUAGE
     check_token_permissions(DIRECTORY, host_language, interactive)
@@ -7192,7 +7250,9 @@ class BotArguments(argparse.ArgumentParser):
 
 def cli(argv=None):
     parser = BotArguments(description="Run TeleChant.", allow_abbrev=False)
-    parser.add_argument("--setup", action="store_true", help="change the host language")
+    parser.add_argument(
+        "--setup", action="store_true", help="choose the host language and ComfyUI"
+    )
     if not parser.parse_args(argv).setup:
         try:
             main()
@@ -7208,7 +7268,7 @@ def cli(argv=None):
                 raise SystemExit(1)
             if locked is None:
                 say("File locking is unsupported in data/. Continuing setup anyway.\n")
-            setup_language(DATA / "owner.local.json")
+            setup_language(DATA / "owner.local.json", DIRECTORY, select_host_comfy)
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
 
