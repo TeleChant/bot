@@ -19,6 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
+from queue import Empty, SimpleQueue
 
 FRAME = 0.125
 POLL = 0.2
@@ -234,6 +235,29 @@ class Timed:
     until: float  # In the same elapsed seconds passed to the frame.
 
 
+class Wake:
+    def __init__(self):
+        # A signal can interrupt Event.set() and leave its lock held.
+        self.queue = SimpleQueue()
+
+    def set(self):
+        if self.queue.empty():
+            self.queue.put(None)
+
+    def clear(self):
+        with suppress(Empty):
+            while True:
+                self.queue.get_nowait()
+
+    def wait(self, timeout):
+        try:
+            self.queue.get(timeout=timeout)
+        except Empty:
+            return False
+        self.set()
+        return True
+
+
 class Live:
     """Show the lines of `frame(seconds, columns, lines)`.
 
@@ -253,7 +277,7 @@ class Live:
         self.failed = self.resumed = self.alternate = self.partial = False
         self.drawing = False  # Whether the lines are shown now, and not the text.
         self.on_drawing = None
-        self.wake, self.closing = threading.Event(), threading.Event()
+        self.wake, self.closing = Wake(), False
         self.suspending, self.suspended = False, threading.Event()
         self.stop_handler = None
         self.quits = False
@@ -352,7 +376,7 @@ class Live:
 
     def close(self):
         """Remove the drawing, and give the terminal back."""
-        self.closing.set()
+        self.closing = True
         self.resume_output()
         self.wake.set()
         if self.thread.ident is not None:
@@ -421,7 +445,7 @@ class Live:
     def pause(self):
         self.leave()
         self.suspended.set()
-        while self.suspending and not self.closing.is_set():
+        while self.suspending and not self.closing:
             self.wake.wait(POLL)
             self.wake.clear()
         self.suspended.clear()
@@ -434,7 +458,7 @@ class Live:
                 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
             while True:
                 self.wake.clear()
-                if self.suspending and not self.closing.is_set():
+                if self.suspending and not self.closing:
                     self.pause()
                     continue
                 request = self.view
@@ -443,7 +467,7 @@ class Live:
                     began, told = time.monotonic(), False
                     self.reset_frame()
                 frame, plain, limit, following = view
-                closing = self.closing.is_set()
+                closing = self.closing
                 if closing and limit is None and not self.alternate:
                     break
                 seconds = time.monotonic() - began
@@ -541,7 +565,7 @@ class Live:
         """Print what waits, then the text, then change the drawing to these lines."""
         # A signal handler can be waiting for us while interrupting a write().
         while not self.lock.acquire(timeout=FRAME):
-            if self.closing.is_set():
+            if self.closing:
                 self.leave()
                 return
             if self.suspending:
@@ -598,7 +622,7 @@ class Live:
             try:
                 data = data[os.write(self.fd, data) :]
             except BlockingIOError:
-                if self.closing.is_set() or self.suspending:
+                if self.closing or self.suspending:
                     if deadline is None:
                         # Ctrl+S can otherwise prevent even the restore sequence.
                         release_output(self.fd)

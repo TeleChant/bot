@@ -61,6 +61,29 @@ class DrawingTest(TerminalCase):
                 self.assertIn(message, history)
                 self.assertNotIn("SECRET", history)
 
+        self.run_code("""
+            def interrupt(*_):
+                raise SystemExit(129)
+
+            def hangup():
+                drawing.resume_output = resume_output
+                os.kill(os.getpid(), signal.SIGHUP)
+
+            signal.signal(signal.SIGHUP, interrupt)
+            resume_output = drawing.resume_output
+            time.sleep(0.4)
+            drawing.resume_output = hangup
+            try:
+                drawing.close()
+            except SystemExit as error:
+                assert error.code == 129
+            else:
+                raise AssertionError("close was not interrupted")
+            drawing.close()
+            """)
+        self.read("SECRET code")
+        self.assertEqual(self.ended(seconds=5), 0)
+
     def test_resize_and_suspend_keep_one_screen_and_preserve_history(self):
         page = """
 drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()
