@@ -200,7 +200,9 @@ class GroupJoinTest(SetupCase):
             )
             answer = self.methods("answerCallbackQuery")[-1]
             self.assertTrue(answer["show_alert"])
-            self.assertEqual(answer["text"], translate("en", "group_join_migrated"))
+            self.assertEqual(
+                answer["text"], translate("zh-Hant", "group_join_migrated")
+            )
         self.assertEqual(len(self.methods("sendMessage")), before)
         self.assertFalse(self.methods("editMessageText"))
 

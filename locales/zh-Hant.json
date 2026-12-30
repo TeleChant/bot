@@ -118,7 +118,7 @@
   "off": "關",
   "group_join_choose": "新增群組",
   "group_join_link": "把 Bot 加入群組",
-  "group_join_picker": "請點下方的「新增群組」。Telegram 的清單裡可能有「建立新群組」。清單是空的，或沒有適合的群組時，請用這個連結加入：{link} 如果已選好群組，加入 Bot 後請回這裡按「再檢查一次」。也可以在群組傳送 /start。",
+  "group_join_picker": "請點下方的「新增群組」。Telegram 的清單裡可能有「建立新群組」。清單是空的，或沒有適合的群組時，請用這個連結加入：\n{link}\n如果已選好群組，加入 Bot 後請回這裡按「再檢查一次」。也可以在群組傳送 /start。",
   "group_join_keyboard_closed": "已收起群組選擇鍵盤。",
   "group_join_add_selected": "請用連結把 Bot 加入剛才選的群組，再回這裡按「再檢查一次」，或在群組傳送 /start。",
   "group_join_check": "再檢查一次",

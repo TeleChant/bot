@@ -118,7 +118,7 @@
   "off": "Off",
   "group_join_choose": "Add group",
   "group_join_link": "Add Bot to a group",
-  "group_join_picker": "Tap Add group below. Telegram may show Create New Group. If the list is empty or has no suitable group, use this link instead: {link} If you selected a group, return to this chat after adding the Bot and tap Check again. You can also send /start in the group.",
+  "group_join_picker": "Tap Add group below. Telegram may show Create New Group. If the list is empty or has no suitable group, use this link instead:\n{link}\nIf you selected a group, return to this chat after adding the Bot and tap Check again. You can also send /start in the group.",
   "group_join_keyboard_closed": "Group keyboard closed.",
   "group_join_add_selected": "Use the link to add the Bot to the group you picked. Then tap Check again here or send /start in the group.",
   "group_join_check": "Check again",

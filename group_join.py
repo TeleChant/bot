@@ -185,14 +185,18 @@ class GroupJoin:
             self.setup.begin(group, message, start_reply(message))
         return JoinResult("started", chat_id=chat_id)
 
-    def group_result(self, actor, result, *, message_id=None, language=None):
-        chat_id = result.chat_id
-        group = self.groups.get(chat_id) or self.create(chat_id)
+    def group_language(self, group, actor, language):
         if language is None or group.has_saved_language:
             self.setup.prepare_group_language(
                 group, actor.get("id") if human(actor) else None
             )
-            language = group.language
+            return group.language
+        return language
+
+    def group_result(self, actor, result, *, message_id=None, language=None):
+        chat_id = result.chat_id
+        group = self.groups.get(chat_id) or self.create(chat_id)
+        language = self.group_language(group, actor, language)
         tr = partial(translate, language)
         text = (
             "\n".join(
@@ -408,10 +412,8 @@ class GroupJoin:
                 result = self.start(result, actor)
             if feedback:
                 group = self.groups.get(result.chat_id) or self.create(result.chat_id)
-                fields["text"] = (
-                    group.tr(feedback)
-                    if group.has_saved_language or language is None
-                    else translate(language, feedback)
+                fields["text"] = translate(
+                    self.group_language(group, actor, language), feedback
                 )
             try:
                 self.request(self.api, "answerCallbackQuery", fields, timeout=5)
