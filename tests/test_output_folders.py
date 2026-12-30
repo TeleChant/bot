@@ -531,9 +531,10 @@ class OutputFolderTest(unittest.TestCase):
         used = []
         real = bot.load_graph_with_base
 
-        def load(path):
-            used.append(path.relative_to(self.output).as_posix())
-            return real(path)
+        def load(source):
+            if isinstance(source, Path):
+                used.append(source.relative_to(self.output).as_posix())
+            return real(source)
 
         with patch.object(bot, "load_graph_with_base", load):
             for photo, name in (
@@ -541,9 +542,17 @@ class OutputFolderTest(unittest.TestCase):
                 (new, "TeleChant/畫圖群 (1234567890)/貓咪 (33)/TeleChant_00001_.png"),
             ):
                 for action in ("again", "hires"):
-                    used.clear()
-                    self.assertEqual(self.press(photo, action), [])
-                    self.assertEqual(used[0], name)
+                    with self.subTest(name=name, action=action):
+                        used.clear()
+                        count = len(self.photos)
+                        with self.assertNoLogs(level="ERROR"):
+                            self.assertEqual(self.press(photo, action), [])
+                        self.assertEqual(used, [name])
+                        self.assertEqual(len(self.photos), count + 1)
+                        self.assertNotIn(
+                            self.groups[GROUP].tr("job_failed"),
+                            [fields.get("text") for _, fields in self.sent],
+                        )
         self.press(old, "original")
         self.assertEqual(self.files[-1][0], "TeleChant_00001_.png")
         # Images made from an old one go to the topic's folder.

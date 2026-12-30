@@ -108,7 +108,7 @@ Bot は括弧内の番号でフォルダーを探します。前の名前は変�
 
 ComfyUI で直接生成した画像は、元の場所に残ります。
 
-画像を移動するときは、`TeleChant-Location.txt` を含む `TeleChant/` フォルダー全体を移動してください。別のドライブにコピーした後も画像ボタンは使えます。両方のフォルダーで画像を生成すると、同じファイル名で内容の異なる画像ができることがあります。更新後、Bot が生成画像を初めてディスク上で確認すると、`output/TeleChant/TeleChant-Location.txt` と `data/image-location.local.json` の小さなファイルが作成されます。
+画像を移動するときは、`TeleChant-Location.txt` を含む `TeleChant/` フォルダー全体を移動してください。別のドライブにコピーした後も画像ボタンは使えます。両方のフォルダーで画像を生成すると、同じファイル名で内容の異なる画像ができることがあります。更新後、テレチャントが生成画像を初めてディスク上で確認すると、`output/TeleChant/TeleChant-Location.txt` と `data/image-location.local.json` の小さなファイルが作成されます。
 
 ### 画像からテキスト
 
