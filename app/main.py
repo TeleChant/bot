@@ -327,7 +327,7 @@ def poll_bot(
 ):
     registration = None
     access = access if access is not None else group_access(api)
-    workers.callback(access.finish)
+    workers.callback(access.finish, last=True)
 
     def close_screen():
         if registration is not None:
@@ -474,6 +474,7 @@ def poll_bot(
     def stop_commands():
         stopping.set()
         command_updates.put(None)
+        access.finish()  # The remaining images can take long.
         while idle.pending():  # Windows cannot interrupt joining a thread.
             time.sleep(0.2)
         if command_worker is not None:

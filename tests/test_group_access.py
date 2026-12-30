@@ -4,6 +4,7 @@ import os
 import signal
 import tempfile
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from queue import SimpleQueue
@@ -58,7 +59,9 @@ class GroupAccessTest(unittest.TestCase):
         )
         self.stack.enter_context(
             patch.object(
-                group_access, "time", SimpleNamespace(monotonic=lambda: self.clock)
+                group_access,
+                "time",
+                SimpleNamespace(monotonic=lambda: self.clock, sleep=self.sleep),
             )
         )
         self.stack.enter_context(
@@ -68,6 +71,9 @@ class GroupAccessTest(unittest.TestCase):
         )
         self.stack.enter_context(patch.object(main, "telegram_transport", nullcontext))
         self.host = self.stack.enter_context(redirect_stdout(io.StringIO()))
+
+    def sleep(self, seconds):
+        self.clock += seconds
 
     def telegram(self, url, fields, **kwargs):
         method = url.rsplit("/", 1)[-1]
@@ -348,6 +354,67 @@ class GroupAccessTest(unittest.TestCase):
         self.poll(stop_after=4)
         self.assertFalse(self.open)
         self.assertEqual(self.changes(), [True, True, False, True, False, True, False])
+
+    def test_shutdown_closes_group_access_before_images_finish_and_retries(self):
+        self.owner_file.write_text(json.dumps({"owner_id": OWNER}))
+        self.choice.write_text('{"bot": "TEST", "open": false, "asked": false}')
+        self.open = False
+        idle = IdleTimer(10)
+        image = Future()
+        image.set_running_or_notify_cancel()
+        idle.jobs.append(image)
+        at_image_completion = []
+
+        def finish_image(_delay):
+            at_image_completion.extend(self.changes())
+            image.set_result(None)
+
+        def stop():
+            self.assertTrue(self.open)
+            self.failures = [HTTPError(API, 500, "test outage", {}, io.BytesIO())]
+            register.call_args.args[1]()
+            return []
+
+        updates = iter(
+            [
+                [
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 1,
+                            "chat": {"id": OWNER, "type": "private"},
+                            "from": {"id": OWNER},
+                            "text": "/settings",
+                        },
+                    }
+                ],
+                [
+                    {
+                        "update_id": 2,
+                        "callback_query": {
+                            "id": "pick",
+                            "from": {"id": OWNER},
+                            "data": PICK_GROUP,
+                            "message": {
+                                "chat": {"id": OWNER, "type": "private"},
+                                "message_id": 101,
+                            },
+                        },
+                    }
+                ],
+            ]
+        )
+        self.probe = lambda: next(updates, None) or stop()
+        with (
+            patch.object(main.signal, "signal") as register,
+            patch.object(main, "comfy_configured", return_value=False),
+            patch.object(main, "time", SimpleNamespace(sleep=finish_image)),
+            ExitStack() as workers,
+        ):
+            main.poll_bot(API, idle, workers)
+        self.assertEqual(at_image_completion, [True, False])
+        self.assertEqual(self.changes(), [True, False, False])
+        self.assertFalse(self.open)
 
     def test_permanent_access_requires_both_owner_confirmations(self):
         self.choice.write_text('{"bot": "TEST", "open": false, "asked": false}')

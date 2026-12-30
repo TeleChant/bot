@@ -16,6 +16,7 @@ FILE = "group-access.local.json"
 CALLBACK = "group-access:"
 WINDOW = 10 * 60
 RETRY = 30
+FINAL_SECONDS = 3  # No new try after this. One takes at most 5 seconds.
 PROFILE_SETTLE = 2
 REQUEST_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
 # Telegram descriptions are free-form. Only log known, identifier-free messages.
@@ -264,7 +265,11 @@ class GroupAccess:
             if self.unsaved:
                 self.retry_after(opened, reason, RETRY)
 
-    def finish(self):
+    def finish(self, *, last=False):
+        """Close what is only open for a while. The last time also tries again.
+
+        Together with the first time, this ends within 15 seconds.
+        """
         if self.flight:
             future, opened, reason = self.flight
             self.flight = None
@@ -275,7 +280,12 @@ class GroupAccess:
         closed = self.choice is not None and not self.choice["open"]
         if closed and (self.actual or self.deadline or self.retry):
             self.deadline = self.retry = None
-            self.change(False, "stopping")
+            began = time.monotonic()
+            while self.change(False, "stopping")[0]:
+                self.retry_after(False, "stopping", 0)
+                if not last or time.monotonic() - began > FINAL_SECONDS:
+                    break
+                time.sleep(1)
 
     def poll_timeout(self):
         if self.flight or self.verification:
