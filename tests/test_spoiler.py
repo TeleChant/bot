@@ -208,7 +208,9 @@ class SpoilerTest(unittest.TestCase):
         for number in range(3):
             path = self.root / f"{number}.png"
             Image.new("RGB", (8, 8)).save(path)
-            paths.append((path, None))
+            paths.append(
+                ({"filename": path.name, "subfolder": "", "type": "output"}, None)
+            )
         progress = Mock(cover=bot.JobState(False), message_id=1, owner=7)
         uploads = []
 
@@ -221,10 +223,17 @@ class SpoilerTest(unittest.TestCase):
         reply = {"chat_id": GROUP, "reply_parameters": {"message_id": 7}}
         with (
             patch.object(bot, "render", return_value=paths),
+            patch.object(
+                bot,
+                "fetch_render_image",
+                side_effect=lambda image, _: (
+                    self.root / image["filename"]
+                ).read_bytes(),
+            ),
             patch.object(bot, "upload", upload),
         ):
             self.groups[GROUP].render_and_reply(reply, {}, progress)
-            bot.send_original(API, reply, paths[0][0])
+            bot.send_original(API, reply, self.root / "0.png")
         self.assertEqual(
             uploads,
             [
@@ -254,7 +263,14 @@ class SpoilerTest(unittest.TestCase):
         with (
             client,
             patch.object(bot.Bot, "queue_job", self.queue_job),
-            patch.object(bot, "render", return_value=[(path, None)]),
+            patch.object(
+                bot,
+                "render",
+                return_value=[
+                    ({"filename": path.name, "subfolder": "", "type": "output"}, None)
+                ],
+            ),
+            patch.object(bot, "fetch_render_image", return_value=path.read_bytes()),
             patch.object(telegram_api, "_active_transport", client),
         ):
             for hidden in (True, False):

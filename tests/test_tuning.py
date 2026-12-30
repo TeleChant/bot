@@ -1,9 +1,15 @@
 import io
 import json
+import os
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import repeat
+from urllib.parse import parse_qs, urlsplit
 from queue import SimpleQueue
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
@@ -15,9 +21,14 @@ import bot
 import covers as covers_module
 import telegram_api
 from tests.fake_telegram import FakeTransport
+from tests.guard import allow_port
 from tests.workflows import filled_example
 import topic_sessions
 from tune_graph import MAX_SEED
+
+REAL_REQUEST_JSON = bot.request_json
+REAL_MONOTONIC = time.monotonic
+REAL_SLEEP = time.sleep
 
 
 def node(kind, **inputs):
@@ -550,7 +561,12 @@ class TuningTest(unittest.TestCase):
                 for node in workflow["nodes"]
                 if node["type"] == "SaveImage"
             )
-            paths.append((path, (output, index, 2)))
+            paths.append(
+                (
+                    {"filename": path.name, "subfolder": "", "type": "output"},
+                    (output, index, 2),
+                )
+            )
         for responses, notice in (
             (["fine", "blocked_subject"], "filter_image_blocked"),
             (["fine", OSError("tagging failed")], "filter_unavailable"),
@@ -560,6 +576,10 @@ class TuningTest(unittest.TestCase):
                 progress = Mock(cover=bot.JobState(False))
                 with (
                     patch.object(bot, "render", return_value=paths),
+                    patch.object(bot, "fetch_render_image", return_value=b"image"),
+                    patch.object(
+                        bot, "matching_render_path", return_value=self.root / "test.png"
+                    ),
                     patch.object(bot, "tag_image", side_effect=responses) as tag,
                     patch.object(bot, "send_photo") as upload,
                 ):
@@ -1127,7 +1147,12 @@ class TuningTest(unittest.TestCase):
         for index in range(3):
             path = self.root / f"test-{index}.png"
             path.touch()
-            paths.append((path, ("12", index, 3)))
+            paths.append(
+                (
+                    {"filename": path.name, "subfolder": "", "type": "output"},
+                    ("12", index, 3),
+                )
+            )
         success = {"status_str": "success", "completed": True}
         for name, status, texts, uploads in (
             (
@@ -1156,6 +1181,10 @@ class TuningTest(unittest.TestCase):
                 ]
                 with (
                     patch.object(bot, "render", return_value=paths),
+                    patch.object(bot, "fetch_render_image", return_value=b"image"),
+                    patch.object(
+                        bot, "matching_render_path", return_value=self.root / "test.png"
+                    ),
                     patch.object(
                         bot,
                         "run_workflow",
@@ -1496,7 +1525,8 @@ class TuningTest(unittest.TestCase):
                 "outputs": {"12": {"images": image_list}},
             },
         )
-        ref = history["output_refs"][str(self.root / "right.png")]
+        image, ref = history["images"][2]
+        self.assertEqual(image["filename"], "right.png")
         self.assertEqual(ref, ("12", 2, 5))
         self.button(self.source("right.png", ref=ref), "tune:12:2:5")
         panel = self.panels[-1]["message_id"]
@@ -1507,6 +1537,487 @@ class TuningTest(unittest.TestCase):
         self.assertEqual(bot.graph_nodes(workflow, "KSampler"), ["26"])
         self.assertEqual(workflow["30"]["inputs"]["batch_size"], 1)
         self.assertNotIn("55", workflow)
+
+    def test_generated_photos_come_from_view_and_only_matching_files_get_buttons(self):
+        with self.subTest(case="size_limit"):
+            self.assertEqual(bot.MAX_RENDER_IMAGE_BYTES, 512 * 1024**2)
+        group = self.groups[self.chat]
+        reply = {
+            "chat_id": self.chat,
+            "message_thread_id": self.topic,
+            "reply_parameters": {"message_id": self.source_id},
+        }
+        name, subfolder = "鳥 pic.png", "西 區\\子"
+        for platform_name, folder in (("posix", subfolder), ("nt", "西 區/子")):
+            with (
+                self.subTest(platform=platform_name),
+                patch.object(bot, "os", Mock(name=platform_name)),
+            ):
+                bot.os.name = platform_name
+                self.assertEqual(
+                    bot.render_image_name({"subfolder": subfolder, "filename": name}),
+                    f"{folder}/{name}",
+                )
+        folder = subfolder.replace("\\", "/") if os.name == "nt" else subfolder
+        record = {"filename": name, "subfolder": subfolder, "type": "output"}
+        ref = {
+            "status": {"status_str": "success"},
+            "outputs": {"12": {"images": [record]}},
+        }
+        picture = io.BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(graph()))
+        Image.new("RGB", (8, 8), "blue").save(picture, "PNG", pnginfo=metadata)
+        raw = picture.getvalue()
+        local = self.root / "rel" / folder / name
+        local.parent.mkdir(parents=True)
+        requests, responses = [], {}
+
+        process = Mock()
+
+        def complete_workflow(*args, progress, **kwargs):
+            workflow = json.loads(args[2].read_text(encoding="utf-8"))
+            prompt_id = (
+                "tag"
+                if "WDTagger" in {node["class_type"] for node in workflow.values()}
+                else "job"
+            )
+            progress.prompt_id, progress.process = prompt_id, process
+            return {
+                "ok": True,
+                "data": {"prompt_id": prompt_id, "outputs": [str(local)]},
+            }
+
+        class Comfy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urlsplit(self.path)
+                requests.append((url.path, parse_qs(url.query)))
+                scripted = responses.get(url.path)
+                code, data, *length = (
+                    next(scripted, (200, None)) if scripted else (200, None)
+                )
+                if data is None:
+                    if url.path == "/history/job":
+                        data = json.dumps({"job": ref}).encode()
+                    elif url.path == "/view":
+                        data = raw
+                    else:
+                        data = b'{"system":{"argv":["main.py","--output-directory","rel"]}}'
+                self.send_response(code)
+                if length:
+                    self.send_header("Content-Length", str(length[0]))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Comfy) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                old = io.BytesIO()
+                Image.new("RGB", (8, 8), "red").save(old, "PNG")
+                local.write_bytes(old.getvalue().ljust(len(raw), b"\0"))
+                with ExitStack() as server_patches:
+                    server_patches.enter_context(allow_port(server.server_port))
+                    server_patches.enter_context(
+                        patch.multiple(
+                            bot,
+                            COMFY_PORT=str(server.server_port),
+                            COMFY_DIR=self.root,
+                            INPUT=self.root / "input",
+                            known_folders=Mock(
+                                return_value=(self.root / "input", self.root)
+                            ),
+                            remember_folders=Mock(),
+                            request_json=REAL_REQUEST_JSON,
+                            use_available_models=Mock(),
+                            check_comfy_workspace=Mock(),
+                        )
+                    )
+                    notice = server_patches.enter_context(
+                        patch.object(
+                            bot,
+                            "telegram_request",
+                            side_effect=[OSError("offline"), {"result": {}}],
+                        )
+                    )
+                    server_patches.enter_context(patch.object(bot, "post_comfy"))
+                    server_patches.enter_context(
+                        patch.object(group, "output_folder", return_value="")
+                    )
+                    cli = server_patches.enter_context(
+                        patch.object(bot, "comfy", side_effect=complete_workflow)
+                    )
+                    upload = server_patches.enter_context(
+                        patch.object(
+                            bot,
+                            "upload",
+                            return_value={"result": {"message_id": 1}},
+                        )
+                    )
+                    bot.use_comfy_folders()
+                    for matching in (False, False, True):
+                        if matching:
+                            local.write_bytes(raw)
+                        group.render_and_reply(
+                            reply, {}, Mock(cover=bot.JobState(False))
+                        )
+                        args = upload.call_args.args
+                        with Image.open(io.BytesIO(args[-1])) as photo:
+                            red, _, blue = photo.getpixel((0, 0))
+                            self.assertGreater(blue, red)
+                        buttons = args[2]()["reply_markup"]["inline_keyboard"]
+                        actions = {
+                            b["callback_data"].split(":")[0]
+                            for row in buttons
+                            for b in row
+                        }
+                        self.assertEqual("original" in actions, matching)
+                        self.assertEqual("again" in actions, matching)
+                        self.assertEqual("tune" in actions, matching)
+                        self.assertIn("cover", actions)
+                    with self.subTest(case="retry_notice"):
+                        self.assertEqual(notice.call_count, 2)
+                    self.assertEqual(
+                        requests.count(("/view", {k: [v] for k, v in record.items()})),
+                        3,
+                    )
+                    # The history and original image can each become available after a retry.
+                    with (
+                        patch.object(bot.time, "monotonic", REAL_MONOTONIC),
+                        patch.object(bot, "IMAGE_FETCH_SECONDS", 0.12),
+                        patch.object(
+                            bot.time,
+                            "sleep",
+                            lambda delay: REAL_SLEEP(min(delay, 0.01)),
+                        ),
+                    ):
+                        for case in (
+                            "retry",
+                            "truncated",
+                            "partial",
+                            "missing",
+                            "missing_history",
+                            "cancel",
+                            "cancel_filtered",
+                            "cancel_during_cleanup",
+                            "cli_failure",
+                            "watcher_result",
+                            "preview",
+                            "mixed",
+                            "mixed_filter",
+                            "empty",
+                            "cancel_after_upload",
+                            "filter",
+                        ):
+                            with self.subTest(case=case):
+                                responses.clear()
+                                requests.clear()
+                                upload.reset_mock()
+                                notice.reset_mock()
+                                group.image_buttons_notice = False
+                                process.reset_mock()
+                                cli.side_effect = complete_workflow
+                                progress = Mock(
+                                    cover=bot.JobState(False), cancelled=False
+                                )
+                                ref["outputs"] = {"12": {"images": [record]}}
+                                policy = None
+                                if case == "retry":
+                                    responses["/history/job"] = iter([(200, b"{}")])
+                                    responses["/view"] = iter([(503, b"busy")])
+                                elif case == "truncated":
+                                    responses["/view"] = iter(
+                                        [(200, raw, len(raw) + 10)]
+                                    )
+                                elif case == "partial":
+                                    ref["outputs"]["12"]["images"] = [
+                                        record,
+                                        {**record, "filename": "bad.png"},
+                                    ]
+                                    responses["/view"] = iter(
+                                        [
+                                            (200, raw),
+                                            (200, b"not an image"),
+                                        ]
+                                    )
+                                elif case == "missing":
+                                    responses["/view"] = repeat((503, b"busy"))
+                                elif case in ("missing_history", "cancel"):
+                                    responses["/history/job"] = repeat((200, b"{}"))
+                                elif case == "cancel_filtered":
+                                    policy = Mock(outputs={"12"}, threshold=0.5)
+                                    policy.matches.return_value = False
+                                    tag_history = {
+                                        "status": {
+                                            "status_str": "success",
+                                            "completed": True,
+                                        },
+                                        "outputs": {"3": {"text": ["allowed"]}},
+                                    }
+                                    responses["/history/tag"] = iter(
+                                        [
+                                            (
+                                                200,
+                                                json.dumps(
+                                                    {"tag": tag_history}
+                                                ).encode(),
+                                            )
+                                        ]
+                                    )
+                                    responses["/view"] = repeat((503, b"busy"))
+                                elif case in ("cancel_during_cleanup", "cli_failure"):
+
+                                    def cli_ends(*args, progress, **kwargs):
+                                        result = complete_workflow(
+                                            *args, progress=progress, **kwargs
+                                        )
+                                        if case == "cancel_during_cleanup":
+                                            progress.cancelled = True
+                                            return result
+                                        return {
+                                            "ok": False,
+                                            "error": {"code": "failed"},
+                                        }
+
+                                    cli.side_effect = cli_ends
+                                    if case == "cancel_during_cleanup":
+                                        progress.check.side_effect = (
+                                            lambda: bot.Progress.check(progress)
+                                        )
+                                    else:
+                                        failure = {
+                                            "status": {
+                                                "status_str": "error",
+                                                "messages": [
+                                                    [
+                                                        "execution_error",
+                                                        {
+                                                            "node_type": "UpscaleModelLoader"
+                                                        },
+                                                    ]
+                                                ],
+                                            }
+                                        }
+                                        responses["/history/job"] = iter(
+                                            [
+                                                (
+                                                    200,
+                                                    json.dumps(
+                                                        {"job": failure}
+                                                    ).encode(),
+                                                )
+                                            ]
+                                        )
+                                elif case == "preview":
+                                    ref["outputs"]["12"]["images"] = [
+                                        {**record, "type": "temp"}
+                                    ]
+                                elif case == "filter":
+                                    ref["outputs"]["12"]["images"] = [
+                                        {**record, "type": "temp"}
+                                    ]
+                                    policy = Mock(outputs={"12"}, threshold=0.5)
+                                    policy.matches.return_value = False
+                                elif case in ("mixed", "mixed_filter"):
+                                    ref["outputs"]["12"]["images"].insert(
+                                        0, {**record, "type": "temp"}
+                                    )
+                                    ref["outputs"]["preview"] = {
+                                        "images": [{**record, "type": "temp"}]
+                                    }
+                                    if case == "mixed_filter":
+                                        policy = Mock(outputs={"12"}, threshold=0.5)
+                                        policy.matches.return_value = False
+                                elif case == "empty":
+                                    ref["outputs"].clear()
+                                elif case == "cancel_after_upload":
+                                    ref["outputs"]["12"]["images"] = [record, record]
+                                    progress.sending = progress.cancelled = False
+                                    progress.cancel.side_effect = lambda: setattr(
+                                        progress, "cancelled", True
+                                    )
+
+                                    def check_cancelled():
+                                        if progress.cancelled:
+                                            raise bot.Cancelled
+
+                                    progress.check.side_effect = check_cancelled
+
+                                if case in ("cancel", "cancel_filtered"):
+                                    wait_path = (
+                                        "/view"
+                                        if case == "cancel_filtered"
+                                        else "/history/job"
+                                    )
+                                    progress.stop_prompt.side_effect = (
+                                        lambda prompt_id: bot.Progress.stop_prompt(
+                                            progress, prompt_id
+                                        )
+                                    )
+
+                                    def check():
+                                        if any(
+                                            path == wait_path for path, _ in requests
+                                        ):
+                                            bot.Progress.cancel(progress)
+                                            bot.Progress.check(progress)
+
+                                    progress.check.side_effect = check
+
+                                original_fetch = bot.fetch_render_image
+
+                                def fetch(image, job):
+                                    if case == "cancel_after_upload" and upload.called:
+                                        group.cancel(self.source_id)
+                                    return original_fetch(image, job)
+
+                                with ExitStack() as stack:
+                                    if case != "cancel_filtered":
+                                        tag = stack.enter_context(
+                                            patch.object(
+                                                bot, "tag_image", return_value="allowed"
+                                            )
+                                        )
+                                    if case == "cli_failure":
+                                        stack.enter_context(
+                                            patch.object(
+                                                bot,
+                                                "upscale_names",
+                                                return_value=["upscale"],
+                                            )
+                                        )
+                                    if case == "watcher_result":
+                                        stack.enter_context(
+                                            patch.object(
+                                                bot,
+                                                "watch_history",
+                                                side_effect=lambda progress, stop, finished: finished.update(
+                                                    ref
+                                                ),
+                                            )
+                                        )
+                                    stack.enter_context(
+                                        patch.object(
+                                            bot, "fetch_render_image", side_effect=fetch
+                                        )
+                                    )
+                                    future = Mock(
+                                        done=Mock(return_value=False),
+                                        cancel=Mock(return_value=False),
+                                    )
+                                    stack.enter_context(
+                                        patch.dict(
+                                            group.running,
+                                            {self.source_id: (future, progress)},
+                                        )
+                                    )
+                                    group.render_and_reply(
+                                        reply, {}, progress, content_filter=policy
+                                    )
+                                failures = {
+                                    "missing": "image_retrieve_failed",
+                                    "missing_history": "image_retrieve_failed",
+                                    "cancel": "cancelled",
+                                    "cancel_filtered": "cancelled",
+                                    "cancel_during_cleanup": "cancelled",
+                                    "cli_failure": "upscale_model_load_failed",
+                                    "empty": "generation_failed",
+                                }
+                                if case in failures:
+                                    upload.assert_not_called()
+                                    if case in ("cancel", "cancel_filtered"):
+                                        progress.stop_prompt.assert_not_called()
+                                        process.terminate.assert_not_called()
+                                    if case in ("cancel_during_cleanup", "cli_failure"):
+                                        self.assertIsNone(progress.prompt_id)
+                                        self.assertIsNone(progress.process)
+                                    self.assertIn(
+                                        group.tr(failures[case]),
+                                        progress.show.call_args.args[0],
+                                    )
+                                    continue
+                                if case == "cancel_after_upload":
+                                    self.assertEqual(upload.call_count, 2)
+                                    progress.cancel.assert_not_called()
+                                    self.assertTrue(progress.sending)
+                                    continue
+                                upload.assert_called_once()
+                                if case == "watcher_result":
+                                    self.assertEqual(
+                                        [path for path, _ in requests], ["/view"]
+                                    )
+                                    self.assertIsNone(progress.prompt_id)
+                                    self.assertIsNone(progress.process)
+                                if case in ("mixed", "mixed_filter"):
+                                    fields = upload.call_args.args[2]()
+                                    self.assertIn(
+                                        "tune:12:1:2",
+                                        [
+                                            button["callback_data"]
+                                            for row in fields["reply_markup"][
+                                                "inline_keyboard"
+                                            ]
+                                            for button in row
+                                        ],
+                                    )
+                                    self.assertEqual(
+                                        [
+                                            args["type"]
+                                            for path, args in requests
+                                            if path == "/view"
+                                        ],
+                                        [["output"]],
+                                    )
+                                    if case == "mixed_filter":
+                                        tag.assert_called_once_with(
+                                            f"{folder}/{name} [output]",
+                                            0.5,
+                                            progress,
+                                        )
+                                if case == "truncated":
+                                    self.assertEqual(
+                                        [path for path, _ in requests],
+                                        ["/history/job", "/view", "/view"],
+                                    )
+                                if case == "retry":
+                                    self.assertEqual(
+                                        [path for path, _ in requests],
+                                        [
+                                            "/history/job",
+                                            "/history/job",
+                                            "/view",
+                                            "/view",
+                                        ],
+                                    )
+                                if case == "partial":
+                                    self.assertEqual(
+                                        group.tr("telegram_partial", sent=1, total=2),
+                                        "Sent 1 of 2 images. The rest could not be sent.",
+                                    )
+                                    progress.show.assert_called_with(
+                                        group.tr("telegram_partial", sent=1, total=2),
+                                        final=True,
+                                    )
+                                if case in ("preview", "filter"):
+                                    fields = upload.call_args.args[2]()
+                                    self.assertEqual(
+                                        len(
+                                            fields["reply_markup"]["inline_keyboard"][0]
+                                        ),
+                                        1,
+                                    )
+                                    notice.assert_not_called()
+                                if case == "filter":
+                                    tag.assert_called_once_with(
+                                        f"{folder}/{name} [temp]", 0.5, progress
+                                    )
+                                    self.assertEqual(requests[-1][1]["type"], ["temp"])
+            finally:
+                server.shutdown()
+                thread.join()
 
     def test_rendered_photo_keyboard_opens_exact_output_with_canvas_provenance(self):
         actual = graph(seed=313)

@@ -254,6 +254,26 @@ class ExistingComfyTest(unittest.TestCase):
         self.assertEqual(config.read_text(), external)
         unrelated.terminate.assert_not_called()
 
+    def test_status_uses_only_the_launch_record_for_stop_time(self):
+        group = Mock(idle=bot.IdleTimer(5))
+        group.tr.side_effect = lambda key, **values: key
+        with (
+            patch.object(bot, "COMFY_PORT", "9001"),
+            patch.object(bot, "comfy_queue", return_value=False),
+            patch.object(bot, "active_process_record") as record,
+            patch.object(bot, "COMFY_LISTENER") as listener,
+            patch.object(bot, "own_comfy") as own,
+        ):
+            for saved, expected in (
+                (None, "external"),
+                ({"port": 9002}, "external"),
+                ({"port": 9001}, "idle"),
+            ):
+                record.return_value = saved
+                self.assertEqual(bot.Bot.status_view(group)[0], expected)
+            self.assertEqual(listener.mock_calls, [])
+            own.assert_not_called()
+
     def test_idle_leaves_user_comfyui_running_and_checks_ownership_once(self):
         idle = bot.IdleTimer(0)
         with (

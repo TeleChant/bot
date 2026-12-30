@@ -125,6 +125,24 @@ class CancelTest(unittest.TestCase):
         self.assertIsNone(self.press(progress, ADMIN))
         self.assertTrue(future.cancelled())
 
+        _, progress = self.submit(**{"from": {"id": ALICE}})
+        process = Mock()
+        progress.prompt_id, progress.process = "job", process
+
+        def post_comfy(*args):
+            progress.prompt_id = progress.process = None
+
+        with patch.object(bot, "post_comfy", side_effect=post_comfy) as post:
+            progress.cancel()
+        self.assertEqual(
+            [call.args for call in post.call_args_list],
+            [
+                ("queue", {"delete": ["job"]}),
+                ("interrupt", {"prompt_id": "job"}),
+            ],
+        )
+        process.terminate.assert_called_once()
+
     def test_unknown_submitters_leave_cancelling_to_admins(self):
         for sender in (
             {},

@@ -28,6 +28,7 @@ from http.client import HTTPException
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zlib import crc32
@@ -981,6 +982,11 @@ class IdleTimer:
         self.jobs = [job for job in self.jobs if not job.done()]
         return len(self.jobs)
 
+    def shows_stop_time(self):
+        if self.deadline is None or (saved := active_process_record()) is None:
+            return False
+        return str(saved.get("port", DEFAULT_PORT)) == COMFY_PORT
+
     def check(self):
         if self.deadline is None:
             if self.checked_record == self.process_record():
@@ -1042,7 +1048,7 @@ def watch_history(progress, stop, finished):
 
 
 def history_result(prompt_id, history):
-    """把工作紀錄整理成與 comfy CLI 相同的結果。"""
+    """從工作紀錄挑出要傳送的圖片，保留各圖在原節點的索引。"""
     if history["status"]["status_str"] != "success":
         detail = next(
             (
@@ -1061,22 +1067,15 @@ def history_result(prompt_id, history):
         if detail.get("node_type") == "UpscaleModelLoader":
             raise ComfyError("upscale_model_load_failed")
         raise ComfyError("generation_failed")
-    outputs = {
-        str(OUTPUT / image["subfolder"] / image["filename"]): (
-            node_id,
-            index,
-            len(images),
-        )
+    images = [
+        (image, (node_id, index, len(items)))
         for node_id, node in history["outputs"].items()
-        if (images := node.get("images"))
-        for index, image in enumerate(images)
-        if image["type"] == "output"
-    }
-    return {
-        "prompt_id": prompt_id,
-        "outputs": list(outputs),
-        "output_refs": outputs,
-    }
+        if (items := node.get("images"))
+        for index, image in enumerate(items)
+        if image["type"] in ("output", "temp")
+    ]
+    outputs = [entry for entry in images if entry[0]["type"] == "output"]
+    return {"prompt_id": prompt_id, "images": outputs or images}
 
 
 def start_comfy(progress):
@@ -1222,51 +1221,113 @@ def run_workflow(workflow, progress):
             watcher.join()
             # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
             post_comfy("free", {"unload_models": True, "free_memory": True})
+            prompt_id = progress.prompt_id
+            progress.prompt_id = progress.process = None
             progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
     if finished:
-        return history_result(progress.prompt_id, finished)
+        return history_result(prompt_id, finished)
     if not envelope["ok"]:
         error = envelope["error"]
         logging.error("comfy CLI failed (%s)", error["code"])  # 錯誤訊息可能帶有提示詞
-        if upscale_names(workflow) and progress.prompt_id:
+        if upscale_names(workflow) and prompt_id:
             try:
                 history = request_json(
-                    f"http://{COMFY_HOST}:{COMFY_PORT}/history/{progress.prompt_id}",
+                    f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}",
                     timeout=5,
                 )
-                status = history[progress.prompt_id]["status"]
+                status = history[prompt_id]["status"]
             except (HTTPException, OSError, KeyError, TypeError, ValueError):
                 pass
             else:
                 if status.get("status_str") == "error":
-                    return history_result(
-                        progress.prompt_id, history[progress.prompt_id]
-                    )
+                    return history_result(prompt_id, history[prompt_id])
         raise ComfyError("generation_failed")
     return envelope["data"]
 
 
+IMAGE_FETCH_SECONDS = 30
+MAX_RENDER_IMAGE_BYTES = 512 * 1024 * 1024
+
+
+def retry_image_request(request, progress):
+    deadline = time.monotonic() + IMAGE_FETCH_SECONDS
+    while True:
+        progress.check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ComfyError("image_retrieve_failed")
+        try:
+            result = request(min(5, remaining), deadline)
+        except (HTTPException, OSError, KeyError, ValueError):
+            progress.check()
+            time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+        else:
+            progress.check()
+            return result
+
+
 def render(workflow, progress):
     result = run_workflow(workflow, progress)
-    outputs = result["outputs"]
-    output_refs = result.get("output_refs", {})
-    remote = any(output.startswith(("http://", "https://")) for output in outputs)
-    if (prompt_id := result.get("prompt_id")) and not output_refs:
-        try:
-            history = request_json(
-                f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}", timeout=5
-            )
-            saved = history_result(prompt_id, history[prompt_id])
-        except (ComfyError, HTTPException, OSError, KeyError, TypeError, ValueError):
-            if remote:
-                raise
-        else:
-            if remote:
-                outputs = saved["outputs"]
-            output_refs = saved["output_refs"]
-    if not outputs:
+    if "images" not in result:
+        prompt_id = result["prompt_id"]
+
+        def history(timeout, _deadline):
+            return request_json(
+                f"http://{COMFY_HOST}:{COMFY_PORT}/history/{prompt_id}", timeout=timeout
+            )[prompt_id]
+
+        result = history_result(prompt_id, retry_image_request(history, progress))
+    if not result["images"]:
         raise ComfyError("generation_failed")
-    return [(Path(output), output_refs.get(output)) for output in outputs]
+    return result["images"]
+
+
+def fetch_render_image(image, progress):
+    query = urlencode({key: image[key] for key in ("filename", "subfolder", "type")})
+
+    def download_image(timeout, deadline):
+        with urlopen(
+            f"http://{COMFY_HOST}:{COMFY_PORT}/view?{query}", timeout=timeout
+        ) as response:
+            length = response.headers.get("Content-Length")
+            data = io.BytesIO()
+            while chunk := response.read1(64 * 1024):
+                progress.check()
+                if data.tell() + len(chunk) > MAX_RENDER_IMAGE_BYTES:
+                    raise ComfyError("image_retrieve_failed")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                data.write(chunk)
+            if length is not None and data.tell() != int(length):
+                raise OSError("Incomplete ComfyUI image response")
+            return data.getvalue()
+
+    return retry_image_request(download_image, progress)
+
+
+def render_image_name(image):
+    folder = image["subfolder"]
+    if os.name == "nt":
+        folder = folder.replace("\\", "/")
+    return "/".join(filter(None, (folder, image["filename"])))
+
+
+def matching_render_path(image, content):
+    if image["type"] != "output":
+        return None
+    try:
+        path = safe_path(OUTPUT, render_image_name(image))
+        if path is not None and path.is_file() and path.stat().st_size == len(content):
+            with path.open("rb") as file:
+                view = memoryview(content)
+                if all(
+                    file.read(65536) == view[index : index + 65536]
+                    for index in range(0, len(view), 65536)
+                ) and not file.read(1):
+                    return path
+    except OSError:
+        pass
+    return None
 
 
 def get_threshold():
@@ -2117,40 +2178,49 @@ def send_photo(
     tr,
     output_ref=None,
     *,
+    image_bytes=None,
+    progress=None,
     can_upscale=False,
     cover=None,
     owner=None,
 ):
     """傳 HD 照片（Telegram 照片最長邊上限 2560），附上取得原圖的按鈕。"""
-    jpeg = photo_jpeg(path)
-    name = image_button_name(path)
-    keyboard = []
-    files = []
+    source = path if image_bytes is None else io.BytesIO(image_bytes)
     try:
-        graph = load_graph(path)
-    except (KeyError, TypeError, ValueError):
-        pass
-    else:
-        keyboard.append(
-            [
-                button(tr("again"), f"again:{name}"),
-                button(tr("again4"), f"again4:{name}"),
-            ]
-        )
-        if (can_upscale or str(HIRES_SWITCH) in graph) and not is_hires(graph):
-            files.append(button(tr("hires"), f"hires:{name}"))
-    keyboard.append([*files, button(tr("original"), f"original:{name}")])
-    fits = len(f"original:{name}".encode()) <= CALLBACK_LIMIT
-    if not fits:
-        # Telegram would reject the photo. Only a long prefix in a workflow does this.
-        logging.warning("An image's name is too long for its buttons")
-        keyboard = []
-    tune_data = "tune:" + ":".join(map(str, output_ref or ()))
-    if len(tune_data.encode()) > CALLBACK_LIMIT:
-        tune_data = "tune:"
-    thread = reply.get("message_thread_id")
-    if fits and thread is not None and thread > 1:
-        keyboard.append([button(tr("tune"), tune_data)])
+        jpeg = photo_jpeg(source)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        if image_bytes is None:
+            raise
+        raise ComfyError("image_retrieve_failed") from None
+    keyboard = []
+    if path is not None:
+        name = image_button_name(path)
+        files = []
+        try:
+            graph = load_graph(path if image_bytes is None else io.BytesIO(image_bytes))
+        except (KeyError, TypeError, ValueError):
+            pass
+        else:
+            keyboard.append(
+                [
+                    button(tr("again"), f"again:{name}"),
+                    button(tr("again4"), f"again4:{name}"),
+                ]
+            )
+            if (can_upscale or str(HIRES_SWITCH) in graph) and not is_hires(graph):
+                files.append(button(tr("hires"), f"hires:{name}"))
+        keyboard.append([*files, button(tr("original"), f"original:{name}")])
+        fits = len(f"original:{name}".encode()) <= CALLBACK_LIMIT
+        if not fits:
+            # Telegram would reject the photo. Only a long prefix in a workflow does this.
+            logging.warning("An image's name is too long for its buttons")
+            keyboard = []
+        tune_data = "tune:" + ":".join(map(str, output_ref or ()))
+        if len(tune_data.encode()) > CALLBACK_LIMIT:
+            tune_data = "tune:"
+        thread = reply.get("message_thread_id")
+        if fits and thread is not None and thread > 1:
+            keyboard.append([button(tr("tune"), tune_data)])
     cover = cover or JobState(False)
     covered = cover.covered
 
@@ -2167,6 +2237,10 @@ def send_photo(
             **({"has_spoiler": True} if covered else {}),
         }
 
+    if progress is not None:
+        progress.check()
+        progress.sending = True
+        progress.show(tr("uploading"))
     sent = upload(api, "sendPhoto", fields, "photo", "telechant.jpg", jpeg)
     return sent["result"], covered
 
@@ -2338,15 +2412,16 @@ class Progress:
 
     def cancel(self):
         self.cancelled = True
-        if self.prompt_id:
-            self.stop_prompt()
-        if self.process:
-            self.process.terminate()
+        prompt_id, process = self.prompt_id, self.process
+        if prompt_id:
+            self.stop_prompt(prompt_id)
+        if process:
+            process.terminate()
 
-    def stop_prompt(self):
+    def stop_prompt(self, prompt_id):
         """只停這一個工作，不影響網頁介面送出的其他工作。"""
-        post_comfy("queue", {"delete": [self.prompt_id]})
-        post_comfy("interrupt", {"prompt_id": self.prompt_id})
+        post_comfy("queue", {"delete": [prompt_id]})
+        post_comfy("interrupt", {"prompt_id": prompt_id})
 
     def show(self, text, final=False):
         if self.note:
@@ -2365,9 +2440,9 @@ class Progress:
     def on_event(self, event):
         now = time.monotonic()
         if event.get("type") == "queued":
-            self.prompt_id = event["prompt_id"]
+            prompt_id = self.prompt_id = event["prompt_id"]
             if self.cancelled:  # 取消時還沒拿到工作 ID
-                self.stop_prompt()
+                self.stop_prompt(prompt_id)
             return
         if event.get("type") == "executing":
             self.executing = event.get("class_type")
@@ -3662,6 +3737,7 @@ class Bot:
         self.command_updates = command_updates
         self.status_lock = threading.Lock()
         self.status_text = None
+        self.image_buttons_notice = False
         self.rooms_file = group_rooms_file(chat_id)
         saved = (
             json.loads(self.rooms_file.read_text(encoding="utf-8"))
@@ -5249,7 +5325,7 @@ class Bot:
             text = self.tr("booting" if self.booting or jobs else "offline")
         elif queue or jobs:
             text = self.tr("busy", jobs=jobs)
-        elif self.idle.deadline is None:
+        elif not self.idle.shows_stop_time():
             text = self.tr("external")
         else:
             closing = time.localtime(
@@ -5675,9 +5751,9 @@ class Bot:
         def work():
             start_comfy(progress)
             place_images(workflow, self.output_folder(reply))
-            paths = render(workflow, progress)
+            images = render(workflow, progress)
             if content_filter is not None:
-                for path, output_ref in paths:
+                for image, output_ref in images:
                     if (
                         output_ref is None
                         or output_ref[0] not in content_filter.outputs
@@ -5686,11 +5762,8 @@ class Bot:
                     progress.check()
                     progress.show(self.tr("filter_checking"))
                     try:
-                        relative = path.resolve(strict=True).relative_to(
-                            OUTPUT.resolve()
-                        )
                         tags = tag_image(
-                            f"{relative.as_posix()} [output]",
+                            f"{render_image_name(image)} [{image['type']}]",
                             content_filter.threshold,
                             progress,
                         )
@@ -5703,11 +5776,15 @@ class Bot:
                         return self.tr("filter_unavailable")
                     if content_filter.matches(tags):
                         return self.tr("filter_image_blocked")
-                progress.check()
-            progress.sending = True  # Too late to cancel, but not to hide.
-            progress.show(self.tr("uploading"))
-            sent = 0
-            for path, output_ref in paths:
+            sent = unavailable = 0
+            for image, output_ref in images:
+                try:
+                    content = fetch_render_image(image, progress)
+                except ComfyError:
+                    unavailable += 1
+                    logging.warning("Could not retrieve a ComfyUI image")
+                    continue
+                path = matching_render_path(image, content)
                 try:
                     message, covered = send_photo(
                         self.api,
@@ -5715,10 +5792,15 @@ class Bot:
                         path,
                         self.tr,
                         output_ref,
+                        image_bytes=content,
+                        progress=progress,
                         can_upscale=can_upscale,
                         cover=progress.cover,
                         owner=progress.owner,
                     )
+                except ComfyError:
+                    unavailable += 1
+                    logging.warning("ComfyUI returned an invalid image")
                 except (HTTPException, OSError, ValueError) as error:
                     logging.error(
                         "Telegram photo delivery failed (%s)",
@@ -5727,10 +5809,31 @@ class Bot:
                 else:
                     sent += 1
                     self.covers.add_photo(self, message, progress.cover, covered)
-            if sent == 0:
-                return self.tr("telegram_failed")
-            if sent < len(paths):
-                return self.tr("telegram_partial", sent=sent, total=len(paths))
+                    if (
+                        image["type"] == "output"
+                        and path is None
+                        and not self.image_buttons_notice
+                    ):
+                        try:
+                            telegram_request(
+                                self.api,
+                                "sendMessage",
+                                {**reply, "text": self.tr("image_buttons_unavailable")},
+                            )
+                        except (HTTPException, OSError):
+                            logging.warning(
+                                "Could not send the missing image buttons notice"
+                            )
+                        else:
+                            self.image_buttons_notice = True
+                finally:
+                    del content
+            if not sent:
+                return self.tr(
+                    "image_retrieve_failed" if unavailable else "telegram_failed"
+                )
+            if sent < len(images):
+                return self.tr("telegram_partial", sent=sent, total=len(images))
 
         self.finish(work, reply, progress)
 
