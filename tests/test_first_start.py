@@ -677,7 +677,11 @@ server.serve_forever()
         self.assertEqual(self.ended(), 0)
         self.assertNotIn("Choose ComfyUI", self.output)
         self.assertNotIn("Choose a language", self.output)
-        self.assertEqual(set(data.iterdir()), set(files) - {self.root / ".env"})
+        log = data / "bot.log"
+        self.assertEqual(
+            set(data.iterdir()), (set(files) - {self.root / ".env"}) | {log}
+        )
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
         for path, contents in files.items():
             self.assertEqual(path.read_bytes(), contents)
 

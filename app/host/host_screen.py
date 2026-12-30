@@ -21,6 +21,7 @@ from app.host.live import (
     beside,
     can_draw,
     extent,
+    pad,
     say,
     terminal_size,
     width,
@@ -80,24 +81,33 @@ def color(text, rgb):
     return f"\033[38;{code(rgb)}m{text}{RESET}" if text else ""
 
 
+@functools.lru_cache(maxsize=512)
+def half_cell(top, bottom, truecolor):
+    def rgb_code(rgb):
+        return "2;{};{};{}".format(*rgb) if truecolor else f"5;{nearest(rgb)}"
+
+    if top is None and bottom is None:
+        return RESET, " "
+    if bottom is None:
+        return f"{RESET}\033[38;{rgb_code(top)}m", "▀"
+    if top is None:
+        return f"{RESET}\033[38;{rgb_code(bottom)}m", "▄"
+    return (
+        f"\033[38;{rgb_code(top)}m\033[48;{rgb_code(bottom)}m",
+        " " if top == bottom else "▀",
+    )
+
+
 def halves(grid):
     """Draw two rows of colors in each line. None is the terminal's own background.
 
     The lower color is the background, which also fills the space between lines.
     """
-    lines = []
+    lines, truecolor = [], many_colors()
     for upper, lower in zip(grid[::2], grid[1::2]):
         line, last = "", None
         for top, bottom in zip(upper, lower):
-            if top is None and bottom is None:
-                style, mark = RESET, " "
-            elif bottom is None:
-                style, mark = f"{RESET}\033[38;{code(top)}m", "▀"
-            elif top is None:
-                style, mark = f"{RESET}\033[38;{code(bottom)}m", "▄"
-            else:
-                style = f"\033[38;{code(top)}m\033[48;{code(bottom)}m"
-                mark = " " if top == bottom else "▀"
+            style, mark = half_cell(top, bottom, truecolor)
             line += (style if style != last else "") + mark
             last = style
         lines.append(line + RESET)
@@ -193,6 +203,42 @@ def shared_actor(data=DATA):
 def fits(lines, columns, rows):
     """The last column stays free, because terminals differ in when they wrap."""
     return len(lines) <= rows and max(map(extent, lines)) < columns
+
+
+def dialogue_box(
+    columns,
+    shade,
+    speech,
+    keys,
+    short_keys,
+    typed=(),
+    *,
+    voice=None,
+    ink=GREEN,
+    note=None,
+):
+    """Draw the dialogue borders and, when present, the input between them."""
+    inner = columns - 2
+    label = f" {speech} " if speech and inner >= 5 else ""
+    if label and width(label) > inner - 2:
+        while width(label) > inner - 4:
+            label = label[:-1]
+        label = label.rstrip() + "… "
+    keys = next(
+        (f" {line} " for line in (keys, short_keys) if width(line) + 2 <= inner - 1),
+        "",
+    )
+    top = color("╭─", shade) + color(label, voice or shade)
+    top += color("─" * (inner - 1 - width(label)) + "╮", shade)
+    side = color("│", shade)
+    body = [(2, color(pad(line, inner), ink)) for line in typed]
+    if note is not None:
+        body.append((2, pad(note, inner)))
+    return [
+        top,
+        *([(1, side), line, (columns, side)] for line in body),
+        color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
+    ]
 
 
 def framed(picture, side, seconds):
@@ -314,7 +360,7 @@ class OwnerScreen:
 
         self.show(frame, text)
 
-    def linked(self, username, language, steps):
+    def linked(self, username, language, steps, *, following=None):
         """Replace the code with a short animation, then with what to do next."""
         self.shows_code = False
         done = translate(language, "host_done")
@@ -323,9 +369,13 @@ class OwnerScreen:
         plain = "\n".join(words) + "\n"
         actor = self.actor
         if self.live is None:
-            return  # Telegram tells it. Nothing here may wait for the terminal.
+            if following is not None:
+                say(plain)
+                self.show(*following)
+            return
+        transition = {"then": following} if following is not None else {}
         if actor is None:
-            self.live.show(lambda *_: None, plain, seconds=0)
+            self.live.show(lambda *_: None, plain, seconds=0, **transition)
             return
         words[0] = color(done, YELLOW)
         try:
@@ -333,13 +383,17 @@ class OwnerScreen:
         except Exception as error:
             logging.info("Could not draw on the screen (%s)", type(error).__name__)
             frame, final = (lambda *_: None), plain
-        self.live.show(frame, final, seconds=CHANT_SECONDS)
+        self.live.show(
+            frame,
+            plain if following is not None else final,
+            seconds=CHANT_SECONDS,
+            **transition,
+        )
 
     @staticmethod
     def celebrate(actor, language, words):
         """Return the frames of the animation, and what they leave."""
         final = "\n".join(words) + "\n"
-        cheer = actor.says(language, "ok")
         columns, rows = terminal_size(sys.stdout)
         short = rows <= mascot.HEIGHT // 2 + 2
         size = max(map(width, words))
@@ -354,6 +408,7 @@ class OwnerScreen:
             shown = chant(actor, seconds, columns - 1, rows - 2)
             if not shown:
                 return None
+            cheer = actor.says(language, "ok")
             middle = max(1, (extent(shown[0]) - width(cheer)) // 2)
             shown.append([(middle, color(cheer, YELLOW))])
             return shown if fits(shown, columns, rows) else None

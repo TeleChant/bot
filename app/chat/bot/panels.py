@@ -21,6 +21,7 @@ from app.comfy.tagger import get_threshold
 from app.messaging.private_menu import update_menu
 from app.messaging.telegram_api import button, force_reply, rows, target
 from app.messaging.telegram_api import request as telegram_request
+from app.status import status
 from app.translations import LANGUAGES
 from app.workflow.canvas import prompt_node
 from app.workflow.prompts import tidy_prompt
@@ -273,8 +274,10 @@ class Panels:
             ensure_comfy()
             self.send_room(STATUS, {"text": self.tr("launch_ready")})
         except ComfyError as error:
+            status.failed("boot_failed" if error.values else str(error))
             self.send_room(STATUS, {"text": self.tr(str(error))})
         except Exception as error:  # 執行緒內的例外不記錄就會消失
+            status.failed("boot_failed")
             logging.error("Startup failed (%s): %s", type(error).__name__, error)
         finally:
             self.booting = False

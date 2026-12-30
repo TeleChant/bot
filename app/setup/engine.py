@@ -20,6 +20,7 @@ from app.comfy.comfy_launch import (
     probe_backend,
     running_workspace,
 )
+from app.host.run_log import installer_output
 from app.setup.assets import missing_file
 from app.setup.space import GIB
 from app.storage.files import SetupError
@@ -231,7 +232,10 @@ def install_comfy(workspace, backend, environment, restore=False):
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
-    with TemporaryDirectory(prefix="telechant-cli-") as config:
+    with (
+        TemporaryDirectory(prefix="telechant-cli-") as config,
+        installer_output() as output,
+    ):
         subprocess.run(
             [
                 sys.executable,
@@ -257,6 +261,7 @@ def install_comfy(workspace, backend, environment, restore=False):
             cwd=workspace.parent,
             env=launch_environment(os.environ),
             check=True,
+            **output,
         )
     if git_value(workspace, "rev-parse", "HEAD") != COMFY_COMMIT:
         raise SetupError(

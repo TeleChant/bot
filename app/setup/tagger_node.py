@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from app.comfy.comfy_launch import child_environment, workspace_path
+from app.host.run_log import installer_output
 from app.setup.assets import AssetVerificationError, install_asset, missing_file
 from app.storage.files import SetupError, atomic_new
 
@@ -134,20 +135,22 @@ def install_tagger(asset_root, assets, entry, python, cwd, env, flags):
             install_asset(asset, target)
     source = asset_root / "custom_nodes" / NODE_NAME
     if not has_tagger_packages(python, cwd, env):
-        subprocess.run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(python),
-                "-r",
-                str(source / "requirements.txt"),
-            ],
-            cwd=cwd,
-            env=child_environment(env),
-            check=True,
-        )
+        with installer_output() as output:
+            subprocess.run(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    str(python),
+                    "-r",
+                    str(source / "requirements.txt"),
+                ],
+                cwd=cwd,
+                env=child_environment(env),
+                check=True,
+                **output,
+            )
     if not entry.exists():
         atomic_new(
             entry, lambda file: file.write((source / "__init__.py").read_bytes())

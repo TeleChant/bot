@@ -3,10 +3,12 @@
 import logging
 from contextlib import ExitStack
 
+from app.comfy.api import ComfyError
 from app.messaging.telegram_api import button
 from app.setup.setup_host import HOST_LOCK, file_lock
 from app.setup.telegram_setup.host_run import HOST_BUSY
 from app.setup.telegram_setup.texts import RETRY_SECONDS, STEPS
+from app.status import status
 
 RESTART_SECONDS = 5  # Between two looks at a ComfyUI that is in use.
 
@@ -104,7 +106,15 @@ class Restarts:
                 locks.enter_context(file_lock(HOST_LOCK, timeout=0))
             except TimeoutError:
                 return "unknown"
-            return engine(self.may_restart, self.commit)
+            try:
+                return engine(self.may_restart, self.commit)
+            except Exception as error:
+                status.failed(
+                    str(error)
+                    if isinstance(error, ComfyError) and not error.values
+                    else "setup_restart_failed"
+                )
+                raise
 
     def tick_restart(self, now):
         if self.restart is not None and self.restart.done():
