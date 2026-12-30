@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import re
@@ -7,10 +8,11 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
+
 
 from PIL import Image, PngImagePlugin
 
@@ -31,7 +33,7 @@ def comfy_save(output, prefix):
     """Choose the path that ComfyUI's Save Image node would use."""
     folder = (output / prefix).parent
     folder.mkdir(parents=True, exist_ok=True)
-    name = Path(prefix).name
+    name = Path(prefix).name.replace("%month%", "12")
     pattern = re.compile(re.escape(name) + r"_(\d+)_\.png")
     used = [int(m[1]) for p in folder.iterdir() if (m := pattern.fullmatch(p.name))]
     return folder / f"{name}_{max(used, default=0) + 1:05}_.png"
@@ -131,12 +133,15 @@ class OutputFolderTest(unittest.TestCase):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.output = root / "comfy" / "output"
         self.output.mkdir(parents=True)
+        data = root / "data"
+        data.mkdir()
         self.example = Path(bot.__file__).with_name("examples")
         for name, value in {
             "ROOMS_FILE": root / "rooms.json",
             "WORKFLOW": filled_example(root),
             "TAG_WORKFLOW": Path("no-tagger.json"),
             "OUTPUT": self.output,
+            "DATA": data,
             "render": self.render,
             "fetch_render_image": self.fetch_render_image,
             "upload": self.upload,
@@ -292,7 +297,7 @@ class OutputFolderTest(unittest.TestCase):
         return sorted(
             path.relative_to(self.output).as_posix()
             for path in self.output.rglob("*")
-            if path.is_file()
+            if path.is_file() and path.name != output_folders.LOCATION_FILE
         )
 
     def test_each_group_and_topic_has_its_own_folder(self):
@@ -526,9 +531,10 @@ class OutputFolderTest(unittest.TestCase):
         used = []
         real = bot.load_graph_with_base
 
-        def load(path):
-            used.append(path.relative_to(self.output).as_posix())
-            return real(path)
+        def load(source):
+            if isinstance(source, Path):
+                used.append(source.relative_to(self.output).as_posix())
+            return real(source)
 
         with patch.object(bot, "load_graph_with_base", load):
             for photo, name in (
@@ -536,9 +542,17 @@ class OutputFolderTest(unittest.TestCase):
                 (new, "TeleChant/畫圖群 (1234567890)/貓咪 (33)/TeleChant_00001_.png"),
             ):
                 for action in ("again", "hires"):
-                    used.clear()
-                    self.assertEqual(self.press(photo, action), [])
-                    self.assertEqual(used[0], name)
+                    with self.subTest(name=name, action=action):
+                        used.clear()
+                        count = len(self.photos)
+                        with self.assertNoLogs(level="ERROR"):
+                            self.assertEqual(self.press(photo, action), [])
+                        self.assertEqual(used, [name])
+                        self.assertEqual(len(self.photos), count + 1)
+                        self.assertNotIn(
+                            self.groups[GROUP].tr("job_failed"),
+                            [fields.get("text") for _, fields in self.sent],
+                        )
         self.press(old, "original")
         self.assertEqual(self.files[-1][0], "TeleChant_00001_.png")
         # Images made from an old one go to the topic's folder.
@@ -1089,6 +1103,316 @@ class OutputFolderTest(unittest.TestCase):
                     self.assertEqual(self.press(photo, "again"), [])
                     rest = f"貓咪 (33)/{prefix}_00002_.png"
                     self.assertTrue(any(p.endswith(rest) for p in self.tree()))
+
+    def select_output(self, path):
+        self.output = bot.OUTPUT = path
+
+    @property
+    def marker(self):
+        return self.output / "TeleChant" / output_folders.LOCATION_FILE
+
+    @property
+    def location_record(self):
+        return bot.DATA / output_folders.LOCATION_RECORD
+
+    def test_unchanged_installation_keeps_names_and_buttons(self):
+        host_file = self.marker.with_name("Location.txt")
+        host_file.parent.mkdir()
+        host_file.write_text("Host notes", encoding="utf-8")
+        with patch("os.link", side_effect=OSError(errno.ENOTSUP, "no hard links")):
+            first = self.prompt()
+        marker = self.marker.read_bytes()
+        self.assertTrue(marker.startswith(b"\n"))
+        self.assertIs(json.loads(self.location_record.read_bytes()), True)
+        if os.name != "nt":
+            mode = stat.S_IMODE(host_file.stat().st_mode)
+            self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), mode)
+            self.assertEqual(stat.S_IMODE(self.location_record.stat().st_mode), mode)
+        second = self.prompt()
+        self.assertEqual(self.name_of(first), "@TeleChant_00001_.png")
+        self.assertEqual(self.name_of(second), "@TeleChant_00002_.png")
+        self.assertEqual(len(self.tree()), 3)
+        self.assertEqual(host_file.read_text(encoding="utf-8"), "Host notes")
+        self.assertEqual(self.press(first, "original"), [])
+        self.assertEqual(self.files[-1][0], "TeleChant_00001_ (33).png")
+        self.assertEqual(list(bot.DATA.iterdir()), [self.location_record])
+        self.assertEqual(self.marker.read_bytes(), marker)
+        self.assertFalse(
+            any(
+                "image_buttons_unavailable" in fields.get("text", "")
+                for _, fields in self.sent
+            )
+        )
+        workflow = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+        save = bot.find_node(workflow, "SaveImage")
+        photos = []
+        for prefix, expected in (
+            ("pic~%month%", "pic~12"),
+            ("pic~a%month%", "pic~a12"),
+            ("pic~512", "pic~512"),
+            ("2026~artwork", "2026~artwork"),
+            ("foo~abc", "foo~abc"),
+        ):
+            with self.subTest(prefix=prefix):
+                bot.set_widget(save, "filename_prefix", prefix)
+                bot.WORKFLOW.write_text(json.dumps(workflow), encoding="utf-8")
+                photo = self.prompt()
+                photos.append(photo)
+                name = f"{expected}_00001_.png"
+                self.assertTrue(any(Path(path).name == name for path in self.tree()))
+                self.assertEqual(self.name_of(photo), f"@{name}")
+                self.assertEqual(self.press(photo, "original"), [])
+                self.assertEqual(self.files[-1][0], f"{expected}_00001_ (33).png")
+
+        topic = next(self.output.rglob("TeleChant_00001_.png")).parent
+        legacy = topic / "legacy~abc_00001_.png"
+        self.save(legacy)
+        group = self.groups[GROUP]
+        self.assertEqual(
+            group.image_file(first, f"@{legacy.name}", strict=True), legacy
+        )
+        self.assertEqual(
+            bot.output_file(legacy.relative_to(self.output).as_posix()), legacy
+        )
+
+        duplicate = self.output.with_name("other")
+        shutil.copytree(self.output, duplicate)
+        self.select_output(duplicate)
+        self.marker.write_bytes(b"k7f\n")
+        for photo in photos:
+            self.assertEqual(
+                self.press(photo, "original"), [group.tr("image_other_location")]
+            )
+
+    def test_unmarked_same_name_is_refused_after_restart_and_switching_back_works(self):
+        first = self.prompt()
+        old = self.output
+        new = old.with_name("another output")
+        shutil.copytree(
+            old, new, ignore=shutil.ignore_patterns(output_folders.LOCATION_FILE)
+        )
+        self.select_output(new)
+        group = self.groups[GROUP]
+        with patch.object(output_folders, "pending_codes", {}):
+            for action in ("original", "again", "hires", "tune"):
+                self.assertEqual(
+                    self.press(first, action), [group.tr("image_other_location")]
+                )
+            self.assertFalse(self.marker.exists())
+            path = self.tree()[0]
+            graph = {"20": node("LoadImage", image=f"{path} [output]")}
+            with self.assertRaisesRegex(bot.ComfyError, "image_other_location"):
+                bot.place_images(graph, str(Path(path).parent))
+            self.save(new / "reference.png")
+            graph["20"]["inputs"]["image"] = "reference.png [output]"
+            bot.place_images(graph, str(Path(path).parent))
+            self.assertEqual(graph["20"]["inputs"]["image"], "reference.png [output]")
+            with self.assertRaisesRegex(bot.ComfyError, "image_other_location"):
+                group.image_file(first, "reference.png", strict=True)
+            fresh = self.prompt()
+        self.assertRegex(self.name_of(fresh), r"@TeleChant~~[a-z0-9]{3}_00001_\.png")
+        self.assertEqual(self.press(fresh, "again"), [])
+        self.assertEqual(
+            self.name_of(self.photos[-1]), self.name_of(fresh).replace("00001", "00002")
+        )
+        self.assertEqual(self.press(fresh, "original"), [])
+        self.assertEqual(self.files[-1][0], "TeleChant_00001_ (33).png")
+        tagged = next(new.rglob(self.name_of(fresh).removeprefix("@")))
+        self.select_output(old)
+        self.save(old / tagged.relative_to(new))
+        self.assertEqual(self.press(first, "original"), [])
+        downloads = len(self.files)
+        self.assertEqual(
+            self.press(fresh, "original"), [group.tr("image_other_location")]
+        )
+        self.assertEqual(len(self.files), downloads)
+        self.select_output(new)
+        self.assertEqual(self.press(fresh, "original"), [])
+
+    def test_copy_move_fresh_data_and_marker_removal(self):
+        photo = self.prompt()
+        copy = self.output.with_name("copy")
+        shutil.copytree(self.output, copy)
+        self.select_output(copy)
+        self.assertEqual(self.press(photo, "original"), [])
+        moved = copy.with_name("different user")
+        copy.rename(moved)
+        self.select_output(moved)
+        self.marker.write_bytes(b"\xef\xbb\xbf\r\nEdited note\r\n")
+        fresh_data = bot.DATA.with_name("fresh data")
+        fresh_data.mkdir()
+        with patch.object(bot, "DATA", fresh_data):
+            self.assertEqual(self.press(photo, "original"), [])
+            self.assertFalse(self.location_record.exists())
+            self.prompt()
+            self.assertTrue(self.location_record.exists())
+        self.marker.unlink()
+        self.assertEqual(
+            self.press(photo, "original"),
+            [self.groups[GROUP].tr("image_other_location")],
+        )
+
+    def test_move_prior_to_first_render_and_mismatching_render_write_nothing(self):
+        relative_guess = self.output.with_name("wrong guess")
+        relative_guess.mkdir()
+        with patch.object(bot, "OUTPUT", relative_guess):
+            photo = self.prompt()
+            self.assertNotIn("original:", str(photo["reply_markup"]))
+        self.assertEqual(list(relative_guess.iterdir()), [])
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.location_record.exists())
+        moved = self.output.with_name("moved before first matching render")
+        self.output.rename(moved)
+        self.select_output(moved)
+        self.assertEqual(self.name_of(self.prompt()), "@TeleChant_00002_.png")
+        self.assertTrue(self.marker.exists())
+        self.assertTrue(self.location_record.exists())
+        self.select_output(moved.with_name("missing drive"))
+        self.assertEqual(
+            self.press(self.photos[-1], "original"),
+            [self.groups[GROUP].tr("image_missing")],
+        )
+        self.assertFalse(self.output.exists())
+
+    def test_bad_identity_and_write_failures(self):
+        real_open = Path.open
+        denied = self.marker
+
+        @contextmanager
+        def fail_after_partial_write(file, path):
+            with file:
+
+                def partial(content):
+                    file.write(content[:2])
+                    raise OSError(errno.ENOSPC, "disk full", path)
+
+                yield Mock(write=partial)
+
+        def fail_write(path, mode="r", *args, **kwargs):
+            file = real_open(path, mode, *args, **kwargs)
+            if path == denied and mode == "xb":
+                return fail_after_partial_write(file, path)
+            return file
+
+        with (
+            patch.object(Path, "open", fail_write),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            self.assertEqual(self.name_of(self.prompt()), "@TeleChant_00001_.png")
+        self.assertNotIn(str(self.marker), "".join(logs.output))
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.location_record.exists())
+
+        denied = self.location_record
+        with (
+            patch.object(Path, "open", fail_write),
+            self.assertLogs(level="WARNING"),
+        ):
+            first = self.prompt()
+            self.assertEqual(self.name_of(first), "@TeleChant_00002_.png")
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.location_record.exists())
+        self.prompt()
+        self.assertTrue(self.location_record.exists())
+        for damaged in (b"garbled", b"BAD\n", b"\n" + b"x" * 1024):
+            self.marker.write_bytes(damaged)
+            with self.assertLogs(level="WARNING"):
+                self.assertNotIn("original:", str(self.prompt()["reply_markup"]))
+                self.assertEqual(
+                    self.press(first, "original"),
+                    [self.groups[GROUP].tr("image_location_unknown")],
+                )
+            self.assertEqual(self.marker.read_bytes(), damaged)
+
+        self.select_output(self.output.with_name("new"))
+        self.output.mkdir()
+        denied = self.marker
+        with (
+            patch.object(Path, "open", fail_write),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.assertNotIn("original:", str(self.prompt()["reply_markup"]))
+        self.assertFalse(self.marker.exists())
+        self.assertRegex(self.name_of(self.prompt()), r"~~[a-z0-9]{3}_")
+        self.assertEqual(list(self.marker.parent.glob(".telechant-*")), [])
+
+    def test_pending_codes_are_per_folder_and_other_bot_can_win_publication(self):
+        self.prompt()
+        b, c = (self.output.with_name(name) for name in ("b", "c"))
+        b.mkdir()
+        c.mkdir()
+        self.select_output(b)
+        with ThreadPoolExecutor(2) as pool:
+            codes = list(pool.map(lambda _: bot.output_location(), range(2)))
+        self.assertEqual(codes[0], codes[1])
+        self.select_output(c)
+        self.assertNotEqual(bot.output_location(), codes[0])
+        self.select_output(b)
+        create = output_folders.create
+        winner = "k7f" if codes[0] != "k7f" else "z42"
+
+        def publish_first(path, content):
+            if path == self.marker:
+                create(path, f"{winner}\n".encode())
+            return create(path, content)
+
+        with patch.object(output_folders, "create", publish_first):
+            self.assertNotIn("original:", str(self.prompt()["reply_markup"]))
+        self.assertEqual(bot.output_location(), winner)
+        self.assertIn(f"~~{winner}_", self.name_of(self.prompt()))
+
+        # Even a byte-for-byte match is insufficient if OUTPUT switched after saving.
+        shutil.copytree(
+            b,
+            c,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(output_folders.LOCATION_FILE),
+        )
+        (c / "TeleChant" / output_folders.LOCATION_FILE).write_text(f"{codes[0]}\n")
+        fetch = self.fetch_render_image
+
+        def fetch_and_switch(image, progress):
+            content = fetch(image, progress)
+            path = Path(image["subfolder"]) / image["filename"]
+            shutil.copyfile(b / path, c / path)
+            bot.OUTPUT = c
+            return content
+
+        with patch.object(bot, "fetch_render_image", fetch_and_switch):
+            self.assertNotIn("original:", str(self.prompt()["reply_markup"]))
+        self.assertEqual(
+            (c / "TeleChant" / output_folders.LOCATION_FILE).read_text(),
+            f"{codes[0]}\n",
+        )
+
+    def test_reserved_suffix_and_windows_prefix_count_toward_button_limit(self):
+        self.prompt()
+        self.select_output(self.output.with_name("other"))
+        self.output.mkdir()
+        code = bot.output_location()
+        workflow = json.loads(bot.WORKFLOW.read_text(encoding="utf-8"))
+        save = bot.find_node(workflow, "SaveImage")
+        for prefix, expected, buttons in (
+            (r"folder\print~~a1b~~k7f", f"folder/print~~{code}", True),
+            ("n" * 38, "n" * 38 + f"~~{code}", True),
+            ("n" * 39, "n" * 39 + f"~~{code}", False),
+        ):
+            with self.subTest(prefix=prefix):
+                bot.set_widget(save, "filename_prefix", prefix)
+                bot.WORKFLOW.write_text(json.dumps(workflow), encoding="utf-8")
+                photo = self.prompt()
+                self.assertTrue(
+                    any(p.endswith(f"/{expected}_00001_.png") for p in self.tree())
+                )
+                data = [
+                    b["callback_data"]
+                    for row in photo["reply_markup"]["inline_keyboard"]
+                    for b in row
+                ]
+                self.assertEqual(
+                    any(value.startswith("original:") for value in data), buttons
+                )
+                self.assertTrue(all(len(value.encode()) <= 64 for value in data))
 
     def test_source_images_are_found_after_a_rename(self):
         self.prompt()

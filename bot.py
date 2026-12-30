@@ -88,15 +88,23 @@ from covers import (
     cover_owner,
 )
 from output_folders import (
+    EARLIER as EARLIER_OUTPUT_ROOT,
+    IMAGE_CODE,
+    LOCATION_FILE,
+    LOCATION_RECORD,
+    PREFIX_CODE,
+    ROOT as OUTPUT_ROOT,
     current_path,
     find_image,
     group_number,
     has_links,
+    location_code,
     place_prefix,
     safe_path,
     split_output,
     topic_folder,
     topic_number,
+    write_location,
 )
 from live import say
 from first_start import first_start, runtime_lock, setup_language
@@ -2245,12 +2253,39 @@ def send_photo(
     return sent["result"], covered
 
 
-def output_file(name):
+def output_location():
+    try:
+        return location_code(OUTPUT, DATA / LOCATION_RECORD)
+    except (OSError, ValueError) as error:
+        logging.warning("Could not read the image location (%s)", type(error).__name__)
+        return None
+
+
+def output_file(name, *, topic=None, strict=False, workflow_source=False):
+    if not workflow_source or any(
+        Path(name).is_relative_to(root) for root in (OUTPUT_ROOT, EARLIER_OUTPUT_ROOT)
+    ):
+        try:
+            OUTPUT.stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            pass  # The location check reports unreadable paths.
+        code = output_location()
+        tagged = IMAGE_CODE.search(name.rsplit("/", 1)[-1])
+        if code is None or (tagged[1] if tagged else "") != code:
+            if strict:
+                raise ComfyError(
+                    "image_location_unknown" if code is None else "image_other_location"
+                )
+            return None
+    if topic is not None:
+        return find_image(OUTPUT, *topic, name)
     name = current_path(name)
     place = split_output(name)
     try:
         path = safe_path(OUTPUT, name)
-        if path is None:
+        if path is None or path == OUTPUT / OUTPUT_ROOT / LOCATION_FILE:
             return None
         if path.is_file():
             return path
@@ -2278,8 +2313,12 @@ def image_button_name(path):
 def place_images(workflow, folder):
     """Save a job's images in this folder. The workflow file does not change."""
 
+    code = output_location()
+
     def place(prefix):
-        placed = place_prefix(prefix, folder)
+        parent, _, name = place_prefix(prefix, folder).rpartition("/")
+        name = PREFIX_CODE.sub("", name) or "ComfyUI"
+        placed = f"{parent}/{name}" + (f"~~{code}" if code else "")
         if has_links(OUTPUT, placed):
             raise ComfyError("output_link")
         return placed
@@ -2290,20 +2329,20 @@ def place_images(workflow, folder):
                 prefix = get_widget(node, "filename_prefix")
                 if isinstance(prefix, str):
                     set_widget(node, "filename_prefix", place(prefix))
-        return
+        return code
     for key in graph_nodes(workflow, "SaveImage"):
         inputs = workflow[key]["inputs"]
         if isinstance(prefix := inputs.get("filename_prefix"), str):
             inputs["filename_prefix"] = place(prefix)
     for key in graph_nodes(workflow, "LoadImage"):
-        # The source image can be in a folder that was renamed since.
         inputs = workflow[key]["inputs"]
         image = inputs.get("image")
         if isinstance(image, str) and image.endswith(" [output]"):
             name = image.removesuffix(" [output]")
-            if (path := output_file(name)) is None:
+            if (path := output_file(name, strict=True, workflow_source=True)) is None:
                 raise ComfyError("image_missing")
             inputs["image"] = f"{path.relative_to(OUTPUT).as_posix()} [output]"
+    return code
 
 
 def send_original(api, reply, path):
@@ -2311,7 +2350,9 @@ def send_original(api, reply, path):
     inside = path.is_relative_to(OUTPUT)
     place = split_output(path.relative_to(OUTPUT).as_posix()) if inside else None
     # Topics number their images separately, so tell their downloads apart.
-    name = f"{path.stem} ({place[1]}){path.suffix}" if place else path.name
+    name = IMAGE_CODE.sub("", path.name)
+    if place:
+        name = f"{name.removesuffix(path.suffix)} ({place[1]}){path.suffix}"
     upload(
         api,
         "sendDocument",
@@ -3016,7 +3057,8 @@ class TunePanels:
         return (
             isinstance(image, str)
             and image.endswith(" [output]")
-            and output_file(image.removesuffix(" [output]")) is not None
+            and output_file(image.removesuffix(" [output]"), workflow_source=True)
+            is not None
         )
 
     def open(self, source, user, reply, request_key):
@@ -3046,7 +3088,12 @@ class TunePanels:
             self.send(reply, "tune_source")
             return
         name, output_ref = self.toolbar(source)
-        if not name or (path := self.group.image_file(source, name)) is None:
+        try:
+            path = self.group.image_file(source, name, strict=True) if name else None
+        except ComfyError as error:
+            self.send(reply, str(error))
+            return
+        if path is None:
             self.send(reply, "image_missing")
             return
         name = path.relative_to(OUTPUT).as_posix()
@@ -5651,18 +5698,20 @@ class Bot:
         except OSError:
             raise ComfyError("output_link") from None
 
-    def image_file(self, message, name):
+    def image_file(self, message, name, *, strict=False):
         """Find the image that a button on this message names."""
         if not name.startswith("@"):
-            return output_file(name)
+            return output_file(name, strict=strict)
         # A forwarded photo would point to another image with the same number.
         if not self.tuning.own_message(message):
             return None
-        return find_image(
-            OUTPUT,
-            group_number(self.chat_id),
-            topic_number(message.get("message_thread_id")),
+        return output_file(
             name.removeprefix("@"),
+            topic=(
+                group_number(self.chat_id),
+                topic_number(message.get("message_thread_id")),
+            ),
+            strict=strict,
         )
 
     def handle_image(self, action, message, path, user_id=None):
@@ -5750,7 +5799,7 @@ class Bot:
     ):
         def work():
             start_comfy(progress)
-            place_images(workflow, self.output_folder(reply))
+            code = place_images(workflow, self.output_folder(reply))
             images = render(workflow, progress)
             if content_filter is not None:
                 for image, output_ref in images:
@@ -5785,6 +5834,28 @@ class Bot:
                     logging.warning("Could not retrieve a ComfyUI image")
                     continue
                 path = matching_render_path(image, content)
+                can_attach = code is not None
+                if path is not None and can_attach:
+                    output = OUTPUT
+                    tagged = IMAGE_CODE.search(path.name)
+                    try:
+                        can_attach = (
+                            path.is_relative_to(output)
+                            and write_location(
+                                output,
+                                DATA / LOCATION_RECORD,
+                                tagged[1] if tagged else "",
+                            )
+                            and OUTPUT == output
+                        )
+                    except (OSError, ValueError) as error:
+                        can_attach = False
+                        logging.warning(
+                            "Could not confirm the image location (%s)",
+                            type(error).__name__,
+                        )
+                if not can_attach:
+                    path = None
                 try:
                     message, covered = send_photo(
                         self.api,
@@ -5818,7 +5889,14 @@ class Bot:
                             telegram_request(
                                 self.api,
                                 "sendMessage",
-                                {**reply, "text": self.tr("image_buttons_unavailable")},
+                                {
+                                    **reply,
+                                    "text": self.tr(
+                                        "image_buttons_unavailable"
+                                        if can_attach
+                                        else "image_location_unknown"
+                                    ),
+                                },
                             )
                         except (HTTPException, OSError):
                             logging.warning(
@@ -6158,12 +6236,16 @@ class Bot:
         if self.room_of(message) == SETTINGS:
             self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
         if action in ("original", "again", "again4", "hires"):
-            self.handle_image(
-                action,
-                message,
-                self.image_file(message, value),
-                query["from"].get("id"),
-            )
+            try:
+                path = self.image_file(message, value, strict=True)
+            except ComfyError as error:
+                telegram_request(
+                    self.api,
+                    "sendMessage",
+                    {**reply_target(message), "text": self.tr(str(error))},
+                )
+            else:
+                self.handle_image(action, message, path, query["from"].get("id"))
         elif action == "cancel":
             self.cancel(message["message_id"])
         elif action == "ask" and value in NUMBERS:

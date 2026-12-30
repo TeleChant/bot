@@ -197,6 +197,8 @@
   "again4": "🎲 再來 4 張",
   "hires": "✨ 高清重繪",
   "original": "📎 傳送原圖",
+  "image_other_location": "這張圖在先前使用的 ComfyUI 位置，切換回去後可以使用。",
+  "image_location_unknown": "無法確認這張圖的 ComfyUI 位置。請確認 ComfyUI 已開啟，並檢查 output/TeleChant/TeleChant-Location.txt 是否完整。",
   "image_missing": "找不到圖片。可能已刪除，或資料夾名稱裡的編號被改掉。",
   "output_link": "這個話題的圖片資料夾是連結或無法讀取。請改用 Bot 讀得到的一般資料夾。",
   "output_group": "群組",
