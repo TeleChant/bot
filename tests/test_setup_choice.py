@@ -22,19 +22,16 @@ from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.paths import ASSETS
-from app.setup import telegram_setup
-from app.setup.setup_host import (
-    OptionPlan,
-    SetupError,
-    SetupPlan,
-    SpaceError,
-)
+from app.setup.setup_host import OptionPlan, SetupPlan
+from app.setup.space import SpaceError
+from app.setup.telegram_setup import host_run, texts
+from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
 from app.workflow import workflow_defaults
 from app.workflow.workflow_defaults import fill_models, omit_example_hires
 
 READY = OptionPlan()
-host_setup = telegram_setup.host_setup  # The tests of the messages replace it.
+host_setup = host_run.host_setup  # The tests of the messages replace it.
 BASE = {"base": ("SDXL (6,938,078,334 bytes)",), "size": 6938078334}
 LACKS = SpaceError("/secret", 1.5 * 2**30)
 
@@ -138,7 +135,7 @@ class SetupChoiceTest(ChoiceCase):
                     if selected & bit:
                         expected_size += option.size
                 self.assertIn(
-                    f"Models to download: {telegram_setup.size_text(expected_size)}",
+                    f"Models to download: {texts.size_text(expected_size)}",
                     shown["text"],
                 )
                 for item in (*found.base, *UPSCALER.items, *TAGGER.items):
@@ -202,11 +199,11 @@ class SetupChoiceTest(ChoiceCase):
 
     def test_old_buttons_expire(self):
         number, shown = self.only(self.check(plan()))
-        self.clock += telegram_setup.OFFER_SECONDS - 1
+        self.clock += texts.OFFER_SECONDS - 1
         self.press(number, self.button(shown, "s1"))  # Using them keeps them.
-        self.clock += telegram_setup.OFFER_SECONDS - 1
+        self.clock += texts.OFFER_SECONDS - 1
         self.assertIsNone(self.press(number, self.button(shown, "s1")))
-        self.clock += telegram_setup.OFFER_SECONDS
+        self.clock += texts.OFFER_SECONDS
         for forget in (False, True):  # The second time is after a restart.
             if forget:
                 self.route.offers.clear()
@@ -248,13 +245,13 @@ class SetupChoiceTest(ChoiceCase):
             }
 
         with (
-            patch.object(telegram_setup, "file_lock", return_value=nullcontext()),
+            patch.object(host_run, "file_lock", return_value=nullcontext()),
             patch.object(state, "COMFY_CLI", True),
         ):
             for choice, offered, now in itertools.product(
                 (0, 1, 2, 3), ("all", "one"), ("base", "one", "all", "nothing")
             ):
-                names = frozenset(telegram_setup.chosen_names(choice))
+                names = frozenset(texts.chosen_names(choice))
                 if space(offered)[names]:
                     continue  # That screen has no button to start.
                 first = plan(space=space(offered), **BASE)
@@ -268,7 +265,7 @@ class SetupChoiceTest(ChoiceCase):
 
                 with (
                     self.subTest(choice=choice, offered=offered, now=now),
-                    patch.object(telegram_setup, "setup", side_effect=setup) as calls,
+                    patch.object(host_run, "setup", side_effect=setup) as calls,
                 ):
                     request = (self.root, first, choice, lambda: True)
                     if now == "nothing" or space(now)[names]:

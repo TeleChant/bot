@@ -20,7 +20,7 @@ from app.chat.group_join import (
 )
 from app.comfy import idle as comfy_idle
 from app.messaging import telegram_api
-from app.setup import telegram_setup
+from app.setup.telegram_setup import jobs as setup_jobs
 from app.setup.owner_language import OwnerLanguage
 from app.translations import translate
 
@@ -74,7 +74,7 @@ class GroupJoinTest(SetupCase):
         stack.enter_context(patch.object(Bot, "open_rooms", OPEN_ROOMS))
         stack.enter_context(
             patch_users(
-                (bot_rooms, telegram_setup),
+                (bot_rooms, setup_jobs),
                 "tag_workflow_configured",
                 return_value=False,
             )

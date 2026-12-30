@@ -12,7 +12,8 @@ from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.setup import first_start, setup_host
+from app.setup import engine, first_start, tagger_node
+from app.storage.files import SetupError
 
 ROOT = PROJECT
 
@@ -48,13 +49,13 @@ class ChildProcessTest(unittest.TestCase):
             "comfy in an environment": lambda: comfy_process.comfy(
                 "stop", environment=root
             ),
-            "git": lambda: setup_host.git_value(root, "status"),
-            "packages": lambda: setup_host.has_tagger_packages(
+            "git": lambda: engine.git_value(root, "status"),
+            "packages": lambda: tagger_node.has_tagger_packages(
                 sys.executable, root, os.environ
             ),
-            "version": lambda: setup_host.python_version(sys.executable),
+            "version": lambda: engine.python_version(sys.executable),
             "macOS language": first_start.mac_language,
-            "graphics card": lambda: setup_host.host_backend("Windows", "AMD64", None),
+            "graphics card": lambda: engine.host_backend("Windows", "AMD64", None),
         }
         with (
             patch.dict(
@@ -71,11 +72,11 @@ class ChildProcessTest(unittest.TestCase):
                     patch.object(
                         subprocess, "Popen", real if name == "manager" else python
                     ),
-                    patch.object(setup_host.shutil, "which", return_value="powershell"),
+                    patch.object(engine.shutil, "which", return_value="powershell"),
                 ):
                     try:
                         start()
-                    except setup_host.SetupError:
+                    except SetupError:
                         self.assertEqual(name, "graphics card")  # There is none.
                     lines = set(report.read_text().splitlines())
                     self.assertEqual(lines, {"False True False"})

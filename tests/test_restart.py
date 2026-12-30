@@ -16,7 +16,7 @@ from app.comfy import api as comfy_api
 from app.comfy import process as comfy_process
 from app.comfy import state
 from app.comfy.comfy_launch import LaunchError
-from app.setup import telegram_setup
+from app.setup.telegram_setup import restarts
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
 TAGGER_ONLY = plan(upscaler=INSTALLED)
@@ -94,7 +94,7 @@ class RestartCase(ChoiceCase):
             patch.object(comfy_process, "stop_owned_comfy", self.world.stop_owned),
             patch.object(comfy_process, "ensure_comfy", self.world.ensure_comfy),
             patch.object(time, "sleep", lambda seconds: None),
-            patch.object(telegram_setup, "file_lock", lambda *a, **k: nullcontext()),
+            patch.object(restarts, "file_lock", lambda *a, **k: nullcontext()),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

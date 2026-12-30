@@ -14,7 +14,7 @@ import segno
 import tests  # noqa: F401  Install the test guard.
 from app.comfy import state
 from app.host import host_screen, mascot
-from app.setup import owner, setup_host, startup_checks
+from app.setup import engine, owner, startup_checks
 from app.translations import translate
 
 CODE = "ABCD2345"
@@ -157,7 +157,7 @@ class FirstSetupTest(unittest.TestCase):
             data, workspace = root / "data", root / "ComfyUI"
             data.mkdir()
             if unfinished:
-                setup_host.install_marker(workspace).touch()
+                engine.install_marker(workspace).touch()
             for name, text in (("owner.local.json", owner), ("rooms.-100.json", group)):
                 if text is not None:
                     (data / name).write_text(text)
