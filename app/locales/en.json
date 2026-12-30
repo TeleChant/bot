@@ -538,6 +538,7 @@
   "host_comfy_env_case": "Use uppercase COMFYUI_DIR and COMFYUI_PORT in .env on Windows.",
   "host_comfy_stop_uncertain": "Could not confirm that the current ComfyUI stopped. Close it and try again.",
   "host_comfy_stopped": "Could not verify it is running",
+  "host_comfy_enlarge": "The window is too small. Enlarge it to continue.",
   "host_comfy_writes": "Your files, models and nodes stay intact.",
   "host_comfy_installs": "Ask before installing anything",
   "host_comfy_output": "Images will be saved to",

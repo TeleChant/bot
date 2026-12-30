@@ -31,7 +31,6 @@ from app.host.live import (
     Timed,
     clusters,
     say,
-    shorten,
     terminal_size,
     width,
 )
@@ -224,6 +223,7 @@ class Page(MenuSelection):
         current=None,
         notes=(),
         entry=False,
+        initial="",
         confirmation=None,
         checking=False,
         checked_path=None,
@@ -234,6 +234,8 @@ class Page(MenuSelection):
         self.current, self.notes, self.confirmation = current, notes, confirmation
         self.checking, self.checked_path = checking, checked_path
         self.entry = Entry() if entry else None
+        if self.entry is not None:
+            self.entry.text = initial
         self.portrait = layout.Portrait(actor)
         self.presented = self.plain_presented = None
 
@@ -304,6 +306,37 @@ class Page(MenuSelection):
         yield self.tr("host_comfy_writes")
         yield from confirm.notes
 
+    def small_confirmation(self, columns, room):
+        """Leave out details, but never a part of a location. None if it cannot fit."""
+        confirm = self.confirmation
+        place = full_path(confirm.workspace, columns, f" ({confirm.port})")
+        output = []
+        if confirm.output is not None:
+            output = [
+                *wrapped(self.tr("host_comfy_output"), columns),
+                *full_path(confirm.output, columns),
+            ]
+        room -= len(place) + len(output)
+        if (
+            room < 0
+            or width(place[-1]) > columns
+            or any(
+                width(group) > columns
+                for path in (confirm.workspace, confirm.output or "")
+                for group in path_groups(str(path))
+            )
+        ):
+            return None
+        version = self.tr("host_comfy_version", version=confirm.version)
+        facts = []
+        for item in (version, confirm.models, *confirm.notes):
+            lines = list(wrapped(item, columns))
+            if len(lines) <= room:
+                facts += lines
+                room -= len(lines)
+        end = list(wrapped(self.tr("host_comfy_writes"), columns))
+        return [*place, *facts, *output, *(end if len(end) <= room else ())]
+
     def text_frame(self, columns, rows, *, plain=False):
         shown, selected = self.selection
         count = len(shown)
@@ -316,51 +349,20 @@ class Page(MenuSelection):
         title = list(wrapped(self.title, columns))
         room = max(0, rows - len(title) - len(footer))
         marked = None
-        if self.confirmation:
-            full = plain and rows >= 22
-            if full:
-                body = [
-                    line
-                    for item in self.text_confirmation(columns)
-                    for line in wrapped(item, columns, literal=True)
-                    if line
-                ]
-            else:
-                confirm = self.confirmation
-                version = self.tr("host_comfy_version", version=confirm.version)
-                facts = f"{version}   {confirm.models}"
-                suffix = f" ({confirm.port})"
-                path = list(path_groups(str(home_relative(confirm.workspace))))
-                location_lines = (
-                    [path_tail(path, columns - width(suffix)) + suffix]
-                    if width(suffix) < columns
-                    else [path_tail(path, columns), *wrapped(suffix.strip(), columns)]
-                )
-                body = [
-                    *location_lines,
-                    *(
-                        [facts]
-                        if width(facts) <= columns
-                        else [
-                            shorten(version, columns),
-                            shorten(confirm.models, columns),
-                        ]
-                    ),
-                    *(shorten(note, columns) for note in confirm.notes),
-                ]
-                if confirm.output is not None:
-                    body += [
-                        self.tr("host_comfy_output"),
-                        path_tail(
-                            list(path_groups(str(home_relative(confirm.output)))),
-                            columns,
-                        ),
-                    ]
-                body.append(
-                    shorten(self.tr("host_comfy_writes").rstrip(".。"), columns)
-                )
-            if room < min(2, len(body)):
-                marked = False
+        enlarge = list(wrapped(self.tr("host_comfy_enlarge"), columns))
+        if self.confirmation and plain and rows >= 22:
+            body = [
+                line
+                for item in self.text_confirmation(columns)
+                for line in wrapped(item, columns, literal=True)
+                if line
+            ]
+            rows = max(rows, len(title) + len(body) + len(footer))
+            room = len(body)
+        elif self.confirmation:
+            body = self.small_confirmation(columns, room)
+            if body is None:
+                body, marked = enlarge, False
         elif self.entry is not None or self.checking:
             content = (
                 "> " + self.typed(columns - 2)
@@ -395,17 +397,18 @@ class Page(MenuSelection):
                     label = lead + location(*choice, max(1, path_room), single=True)[-1]
                 options.append(prefix + layout.tail(label, available))
             # In a small terminal keep both the diagnostic and the selected row.
+            hidden = len(details) > max(0, room - 1)
             details = details[: max(0, room - 1)]
             visible = layout.visible_options(count, selected, room - len(details))
             body = [*details, *(options[i] for i in visible)]
-            if not plain and selected not in visible:
+            if shown and selected not in visible:
                 marked = False
             elif shown and len(visible) < count:
                 marked = shown[selected][0] if visible else False
+            if hidden and shown and shown[selected][0] == "keep":
+                marked = False  # The location to keep cannot be seen.
+                body = [*enlarge, *(options[i] for i in visible)]
 
-        if self.confirmation and plain and rows >= 22:
-            rows = max(rows, len(title) + len(body) + len(footer))
-            room = len(body)
         lines = [*title, *body[:room], *footer]
         if plain:
             self.plain_presented = marked
@@ -433,54 +436,49 @@ class Page(MenuSelection):
             shown = self.tr("host_comfy_selected", number=self.index + 1)
         return readable(shown, shown)
 
-    def draw_confirmation(self, runs):
+    def confirmation_rows(self):
+        """Place both complete locations beside the character. None without room."""
         confirm = self.confirmation
-
-        def path_at(row, path, shade):
-            groups = list(path_groups(str(home_relative(path))))
-            cut = path_fit(groups, 42)
-            first, rest = "".join(groups[:cut]), groups[cut:]
-            runs.extend(
-                [(36, row, first, shade), (36, row + 1, path_tail(rest, 42), shade)]
+        place = full_path(confirm.workspace, 42)
+        output = full_path(confirm.output, 42) if confirm.output is not None else []
+        port = (36, self.tr("host_comfy_port") + "  " + str(confirm.port))
+        version = layout.tail(confirm.version, 11)
+        version = (56, self.tr("host_comfy_version", version=version))
+        notes = [list(wrapped(note, 42)) for note in confirm.notes]
+        extra = max(0, len(place) - 2), max(0, len(output) - 2)
+        # Long locations take the empty rows first.
+        ports = 9 + extra[0]
+        models = 11 if extra == (0, 0) else ports + 1
+        first = notes.pop(0) if notes and len(notes[0]) == 1 else []
+        label = models + 1 + (len(first) or not any(extra))
+        writes = label + 1 + max(2 if not any(extra) else 0, len(output))
+        writes += not any(extra)
+        rest = [line for note in notes for line in note]
+        if writes + len(rest) > 20 + (not any(extra)):
+            return None
+        rows = [
+            *((36, 6 + n, line, layout.GOLD) for n, line in enumerate(place)),
+            (port[0], ports, port[1], layout.SECONDARY),
+            (version[0], ports, version[1], layout.FOREGROUND),
+            (36, models, confirm.models, layout.FOREGROUND),
+            *((36, models + 1, line, layout.SECONDARY) for line in first),
+            (36, writes, self.tr("host_comfy_writes"), layout.SUCCESS),
+            *(
+                (36, writes + 1 + n + (writes + 1 + n >= 21), line, layout.SECONDARY)
+                for n, line in enumerate(rest)
+            ),
+        ]
+        if output:
+            rows.append((36, label, self.tr("host_comfy_output"), layout.SECONDARY))
+            rows.extend(
+                (36, label + 1 + n, line, layout.FOREGROUND)
+                for n, line in enumerate(output)
             )
-
-        path_at(6, confirm.workspace, layout.GOLD)
-        runs.extend(
-            [
-                (
-                    36,
-                    9,
-                    self.tr("host_comfy_port") + "  " + str(confirm.port),
-                    layout.SECONDARY,
-                ),
-                (
-                    56,
-                    9,
-                    self.tr(
-                        "host_comfy_version", version=layout.tail(confirm.version, 11)
-                    ),
-                    layout.FOREGROUND,
-                ),
-                (36, 11, confirm.models, layout.FOREGROUND),
-                (36, 17, self.tr("host_comfy_writes"), layout.SUCCESS),
-            ]
-        )
-        if confirm.output is not None:
-            runs.append((36, 13, self.tr("host_comfy_output"), layout.SECONDARY))
-            path_at(14, confirm.output, layout.FOREGROUND)
-        row = 12
-        for note in confirm.notes:
-            lines = list(wrapped(note, 42))
-            if row == 12 and len(lines) > 1:
-                row = 18
-            if row <= 21 < row + len(lines):
-                row = 22
-            for line in lines:
-                runs.append((36, row, line, layout.SECONDARY))
-                row = 18 if row == 12 else row + 1
+        return rows
 
     def __call__(self, seconds, columns, rows):
-        if columns < layout.COLUMNS or rows < layout.ROWS:
+        details = self.confirmation_rows() if self.confirmation else ()
+        if columns < layout.COLUMNS or rows < layout.ROWS or details is None:
             self.portrait.small()
             return Timed(self.text_frame(columns, rows), math.inf)
         pixels, runs = {}, []
@@ -509,15 +507,13 @@ class Page(MenuSelection):
                     cursor=not self.checking,
                 )
             notes = (line for note in self.notes for line in wrapped(note, 42))
-            for row, line in enumerate(notes, 15):
-                if row == 19:
-                    break
+            for row, line in zip((15, 16, 17, 18, 20, 21, 22, 23), notes):
                 runs.append((36, row, line, layout.ERROR if bad else layout.SECONDARY))
             layout.hints(runs, 36, 19, pairs)
             state = "lost" if bad else "search"
         elif self.confirmation:
             runs.append((36, 4, self.title, layout.ACCENT))
-            self.draw_confirmation(runs)
+            runs.extend(details)
             layout.hints(runs, 36, 21, pairs)
             state = "found"
         else:
@@ -555,13 +551,14 @@ class Page(MenuSelection):
         options = [choice for choice, _ in self.selection[0]]
         drawn = live.drawing
         marked = self.presented if drawn else self.plain_presented
-        if self.confirmation:
-            try:
-                columns, rows = terminal_size(live.stream)
-                if rows < 5 or columns < 12:
-                    marked = False
-            except (AttributeError, OSError, ValueError):
-                pass
+        try:
+            size = terminal_size(live.stream)
+            if drawn and size != live.size:
+                marked = False
+            if self.confirmation and (size[0] < 12 or size[1] < 5):
+                marked = False
+        except (AttributeError, OSError, ValueError):
+            pass
         for key in keys:
             if key in ("\r", "\n") and (
                 marked is False
@@ -769,6 +766,7 @@ def choose_comfy(
         finally:
             screen.portrait.leave(live)
             live.close()
+            keys[1]()
 
     def discover(workspace=None):
         found = []
@@ -790,52 +788,62 @@ def choose_comfy(
     ambiguous = []
     picker = picker_command()
     note = tr(problem) if problem else ""
-    path_error = ()
+    retry = None
     while True:
-        can_install = installable()
-        found, _ = discover()
-        found.extend(ambiguous)
-        ambiguous = []
+        if retry is None:
+            can_install = installable()
+            found, _ = discover()
+            found.extend(ambiguous)
+            ambiguous = []
 
-        def options():
-            items = [("keep", tr("host_comfy_keep"))] if setup else []
-            items.extend(
-                (pair, tr("host_comfy_use_running")) for pair in dict.fromkeys(found)
+            def options():
+                items = [("keep", tr("host_comfy_keep"))] if setup else []
+                items.extend(
+                    (pair, tr("host_comfy_use_running"))
+                    for pair in dict.fromkeys(found)
+                )
+                if picker:
+                    items.append(("folder", tr("host_comfy_folder")))
+                items.append(("path", tr("host_comfy_path")))
+                if can_install:
+                    items.append(("new", tr("host_comfy_new")))
+                if problem:
+                    items.append(("check", tr("host_comfy_check")))
+                return items
+
+            choice = page(
+                "host_comfy_title",
+                options,
+                current=(current, port) if setup else None,
+                notes=note.splitlines(),
             )
-            if picker:
-                items.append(("folder", tr("host_comfy_folder")))
-            items.append(("path", tr("host_comfy_path")))
-            if can_install:
-                items.append(("new", tr("host_comfy_new")))
-            if problem:
-                items.append(("check", tr("host_comfy_check")))
-            return items
-
-        choice = page(
-            "host_comfy_title",
-            options,
-            current=(current, port) if setup else None,
-            notes=note.splitlines(),
-        )
-        if not choice:
-            return False
-        if choice == "keep":
-            return original, None
-        entered = str(current) if choice == "check" else None
-        picker_error = False
-        if choice == "folder":
-            try:
-                with notice("host_comfy_folder_open"):
-                    entered = picked_path(picker, keys[0])
-            except (OSError, UnicodeError):
-                picker_error = True
-                choice = "path"
-            else:
-                if entered is None:
-                    continue
+            if not choice:
+                return False
+            if choice == "keep":
+                return original, None
+            entered = str(current) if choice == "check" else None
+            picker_error = False
+            if choice == "folder":
+                try:
+                    with notice("host_comfy_folder_open"):
+                        entered = picked_path(picker, keys[0])
+                except (OSError, UnicodeError):
+                    picker_error = True
+                    choice = "path"
+                else:
+                    if entered is None:
+                        continue
+        else:
+            choice, picker_error = "path", False
         if choice == "path":
-            notes = [tr("host_comfy_folder_failed")] if picker_error else path_error
-            entered = page("host_comfy_paste", tuple, notes=notes, entry=True)
+            initial, notes = retry or ("", ())
+            retry = None
+            note = ""
+            if picker_error:
+                notes = [tr("host_comfy_folder_failed")]
+            entered = page(
+                "host_comfy_paste", tuple, notes=notes, entry=True, initial=initial
+            )
             if not entered:
                 continue
         selected_port = port
@@ -890,7 +898,7 @@ def choose_comfy(
                     "host_comfy_count" if exact else "host_comfy_at_least", count=count
                 )
                 version = version_at(workspace) or tr("host_comfy_unknown")
-            path_error = ()
+            note = ""
             summary = []
             if not running and choice != "new":
                 summary.append(tr("host_comfy_stopped"))
@@ -949,7 +957,10 @@ def choose_comfy(
             note = tr(key, port=selected_port)
             if key == "host_comfy_python" and can_install:
                 note += "\n" + tr("host_comfy_try_new")
-            if choice == "path":
-                path_error = note.splitlines()
-                if key in (INVALID, "host_comfy_missing"):
-                    path_error.insert(0, tr("host_comfy_path_invalid"))
+            if choice == "path" and key in (
+                INVALID,
+                "host_comfy_missing",
+                "host_comfy_access",
+            ):
+                retry = entered, [tr("host_comfy_path_invalid"), *note.splitlines()]
+                note = ""

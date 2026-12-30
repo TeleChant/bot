@@ -275,6 +275,23 @@ class FirstStartTerminalTest(TerminalCase):
         self.read("Type or drag")
         self.type(f"{text}\r".encode())
 
+    def test_language_departure_discards_a_second_enter(self):
+        for delay in (0.05, 0.3):
+            with self.subTest(delay=delay):
+                self.root = folder(self)
+                self.launch("--setup", environment={"CHOOSE_COMFY": "1"})
+                self.read_language("en")
+                self.read()
+                self.assertTrue(self.screen[1])
+                self.type(b"\r")
+                time.sleep(delay)
+                self.type(b"\r")
+                self.read("Choose your ComfyUI folder")
+                self.read()
+                self.assertIn("Keep the current location", "\n".join(self.screen_lines))
+                self.type(b"\r")
+                self.assertEqual(self.ended(), 0)
+
     def test_first_start_accepts_a_dragged_parent_path(self):
         self.root = folder(self)
         workspace = self.workspace('測試 # "space"/Portable/ComfyUI')
@@ -347,7 +364,9 @@ class FirstStartTerminalTest(TerminalCase):
         self.read("Checking ComfyUI")
         self.read("Use this ComfyUI?")
         self.read("Use folder")
-        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI (8188)", self.plain)
+        shown = "".join(line.strip() for line in self.screen_lines)
+        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", shown)
+        self.assertIn("(8188)", shown)
         self.assertTrue(all(width(line) <= 40 for line in self.screen_lines))
         self.type(b"\r")
         self.assertEqual(self.ended(), 0)
@@ -363,10 +382,10 @@ class FirstStartTerminalTest(TerminalCase):
         self.enter_comfy_path(2, workspace)
         self.read("Use this ComfyUI?")
         self.read("Use folder")
-        self.assertIn("Checkpoint models  0", self.screen_lines[11])
+        (models,) = (line for line in self.screen_lines if "Checkpoint models" in line)
         self.assertTrue(all(width(line) <= 80 for line in self.screen_lines))
         # At column one, a loaded character would occupy the left pane.
-        self.assertEqual(self.screen_lines[11][:35], " " * 35)
+        self.assertEqual(models[:35], " " * 35)
         self.output = ""
         self.type(b"\x1b")
         self.read("Choose your ComfyUI folder")
@@ -525,7 +544,9 @@ class FirstStartTerminalTest(TerminalCase):
                                     screen.presented, running[int(number) - 2]
                                 )
                             return running[int(number) - 2]
-                        shown = rendered(screen, 80, 24, art=True)
+                        shown = rendered(
+                            screen, 80, 24, art=screen.confirmation_rows() is not None
+                        )
                         selected = (len(calls) - 2) // 2
                         rendered_path = shown.replace("\n", "")
                         port = running[-2 + selected][1]
@@ -536,7 +557,10 @@ class FirstStartTerminalTest(TerminalCase):
                             f"{workspaces[selected].parent.parent.name}/portable/ComfyUI",
                             rendered_path,
                         )
-                        self.assertIn(f"{tr('host_comfy_port')}  {port}", rendered_path)
+                        self.assertTrue(
+                            f"{tr('host_comfy_port')}  {port}" in rendered_path
+                            or f"({port})" in rendered_path
+                        )
                         self.assertIn(str(output.resolve()), rendered_path)
                         self.assertIn(tr("host_comfy_count", count=0), rendered_path)
                         self.assertIn(
@@ -763,9 +787,18 @@ server.serve_forever()
         self.assertEqual(env.read_text(), original)
 
         self.launch_comfy("--setup")
-        self.enter_comfy_path(2, self.root / "missing")
-        self.read("The folder does not exist")
+        bad = new.with_name("Nex")
+        self.enter_comfy_path(2, bad)
+        self.read("ComfyUI not found. Try another path.")
+        self.read("The folder does not exist.")
+        self.read()
+        self.assertIn("Nex", self.screen_lines[12])
+        self.type(b"\x7fw\r")
+        self.read("Use this ComfyUI?")
         self.output = ""
+        self.type(b"\x1b")
+        self.read("Choose your ComfyUI folder")
+        self.assertNotIn("The folder does not exist", self.output)
         self.enter_comfy_path(2, new)
         self.read("Use this ComfyUI?")
         self.read("Use folder")
@@ -782,6 +815,37 @@ server.serve_forever()
         self.assertEqual(
             dotenv_values(env), {"COMFYUI_DIR": str(new.resolve()), "OTHER": "keep"}
         )
+
+    def test_small_invalid_path_retains_text_and_esc_clears_error(self):
+        for term in ("xterm-256color", "dumb"):
+            with self.subTest(term=term):
+                self.root = folder(self)
+                self.launch(
+                    "--setup",
+                    environment={"CHOOSE_COMFY": "1", "TERM": term},
+                    columns=40,
+                    lines=10,
+                )
+                self.read_language("en")
+                self.type(b"\r")
+                self.read("Choose your ComfyUI folder")
+                self.type(b"2\r")
+                self.read("Type or drag")
+                self.type(str(self.root / "MissingPlace").encode())
+                self.read("MissingPlace")
+                self.output = ""
+                self.type(b"\r")
+                self.read("ComfyUI not found. Try another path.")
+                self.read("The folder does not exist")
+                self.read("MissingPlace" if term == "dumb" else "Enter Check")
+                if term != "dumb":
+                    self.assertIn("MissingPlace", self.plain)
+                self.output = ""
+                self.type(b"\x1b")
+                self.read("Keep the current location")
+                self.assertNotIn("The folder does not exist", self.output)
+                self.type(b"1\r")
+                self.assertEqual(self.ended(), 0)
 
     def test_configured_token_skips_comfyui_selection(self):
         self.root = folder(self)
@@ -926,7 +990,7 @@ class FirstStartTest(unittest.TestCase):
     def test_setup_paths_escape_invisible_characters_in_both_layouts(self):
         tr = lambda key, **values: translate("en", key, **values)
         family = "👨‍👩‍👧‍👦"
-        path = Path("/" + "long-parent/" * 8 + f"{family}/Parent\u200b/ComfyUI")
+        path = Path("/" + "long-parent/" * 3 + f"{family}/Parent\u200b/ComfyUI")
         output = path / "Out\u202eput"
         review = comfy_screen.Page(
             "host_comfy_confirm",
@@ -962,9 +1026,38 @@ class FirstStartTest(unittest.TestCase):
                         for _, text in parts(line)
                     )
                     for snippet in snippets:
-                        self.assertIn(snippet, shown)
+                        self.assertIn(snippet, shown.replace("\n", ""))
                     self.assertNotIn("\u200b", shown)
                     self.assertNotIn("\u202e", shown)
+
+    def test_confirmation_requires_both_complete_paths_in_four_languages(self):
+        workspace = Path("/" + "a" * 71 + "/ComfyUI")
+        output = Path("/" + "b" * 72 + "/output")
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                screen = comfy_screen.Page(
+                    "host_comfy_confirm",
+                    lambda: [("yes", "")],
+                    lambda key, **values: translate(language, key, **values),
+                    confirmation=comfy_screen.Confirmation(
+                        workspace, "12345", "1.0", "0 models", output, []
+                    ),
+                )
+                screen.refresh_options()
+                live = SimpleNamespace(drawing=True, stream=None)
+                screen(0, 40, 6)
+                self.assertIsNone(screen.handle(["\r"], live, None))
+                for plain in (False, True):
+                    lines = (
+                        screen.text_frame(39, 9, plain=True)
+                        if plain
+                        else screen(0, 40, 10).lines
+                    )
+                    self.assertIn(str(workspace), "".join(lines))
+                    self.assertIn(str(output), "".join(lines))
+                    self.assertIn("(12345)", "".join(lines))
+                    live.drawing = not plain
+                    self.assertEqual(screen.handle(["\r"], live, None), "yes")
 
     def test_language_order_and_preselection_follow_the_computer(self):
         common = ("en", "ja", "zh-Hant", "zh-Hans")

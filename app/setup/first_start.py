@@ -122,6 +122,7 @@ def runtime_lock(data):
 class LanguageScreen(MenuSelection):
     def __init__(self, actor, language=None):
         self.portrait = layout.Portrait(actor)
+        self.presented = True
         preferred = system_language()
         self.codes = (preferred, *(code for code in LANGUAGES if code != preferred))
         super().__init__(self.codes.index(language or preferred))
@@ -172,6 +173,11 @@ class LanguageScreen(MenuSelection):
         if columns < layout.COLUMNS or rows < layout.ROWS:
             self.portrait.small()
             footer = "   ".join(f"{key} {label}" for key, label in pairs)
+            # The options are more important than the words around them.
+            if len(text_page((title, footer), columns, rows)) >= rows:
+                footer = ""
+            if len(text_page((title, footer), columns, rows)) >= rows:
+                title = ""
             shown = layout.visible_options(
                 len(self.codes),
                 self.index,
@@ -187,7 +193,9 @@ class LanguageScreen(MenuSelection):
                 columns,
                 rows,
             )
+            self.presented = "> " + options[self.index] in lines
             return Timed(lines, math.inf)
+        self.presented = True
         pixels = {}
         runs = [(38, 6, title, layout.ACCENT)]
         layout.header(pixels, runs, 38, 3, 1, "TeleChant")
@@ -199,6 +207,8 @@ class LanguageScreen(MenuSelection):
         return self.portrait.draw("welcome", seconds, 5, 38, pixels, runs)
 
     def handle(self, keys, live, drop):
+        if not self.presented:
+            keys = [key for key in keys if key not in ("\r", "\n")]
         return self.choose(keys, self.codes, back=False)
 
 

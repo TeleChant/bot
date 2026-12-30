@@ -351,6 +351,7 @@ def run_page(screen, keys, *, refresh=False):
             drawn = False
         status = getattr(screen, "plain_status", None) if not drawn else None
         previous = ""
+        leaving = False
         try:
             if not drawn:
                 say(plain)
@@ -394,11 +395,14 @@ def run_page(screen, keys, *, refresh=False):
                 live.wake.set()
                 if result is not None:
                     if drawn and (portrait := getattr(screen, "portrait", None)):
+                        leaving = True
                         portrait.leave(live)
                     return result
         finally:
             if drawn:
                 live.close()
+                if leaving:
+                    drop()  # Those keys were not for a page that nobody saw.
             elif previous:
                 say("\n")
     except KeyboardInterrupt:

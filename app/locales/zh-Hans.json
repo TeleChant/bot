@@ -538,6 +538,7 @@
   "host_comfy_env_case": "在 Windows 上，请在 .env 中使用大写的 COMFYUI_DIR 和 COMFYUI_PORT。",
   "host_comfy_stop_uncertain": "无法确认当前的 ComfyUI 已停止。请关闭后重试。",
   "host_comfy_stopped": "未确认 ComfyUI 正在运行",
+  "host_comfy_enlarge": "窗口太小，请放大后继续。",
   "host_comfy_writes": "不会更改你的文件、模型或节点。",
   "host_comfy_installs": "安装前会先问你",
   "host_comfy_output": "图片会保存到",

@@ -191,7 +191,7 @@ class Portrait:
             self.finished.set()
 
     def leave(self, live):
-        if live.drawing and self.player is not None and self.player.last is not None:
+        if self.player is not None and self.player.last is not None:
             self.leaving = True
             live.wake.set()
             self.finished.wait(1.6)
