@@ -35,7 +35,15 @@ def delivery_uncertain(error):
 
 
 def request(api, method, fields=None, timeout=30):
+    if _active_transport is None:
+        raise OSError("Telegram transport is closed")
     return _active_transport.request(api, method, fields, timeout)
+
+
+def submit_request(api, method, fields, timeout):
+    if _active_transport is None:
+        raise OSError("Telegram transport is closed")
+    return _active_transport.submit_request(api, method, fields, timeout)
 
 
 def upload(api, method, fields, kind, filename, data, *, retry=True, limit=None):

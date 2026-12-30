@@ -20,6 +20,16 @@ def discard_message(api, request, chat_id, message_id, *, menu=False):
         clear_buttons(api, request, fields)
 
 
+def discard_messages(api, request, chat_id, message_ids):
+    """Delete messages with one short request, because the main loop waits for it."""
+    fields = {"chat_id": chat_id, "message_ids": message_ids[-100:]}
+    try:
+        request(api, "deleteMessages", fields, timeout=5)
+    except (OSError, HTTPException) as error:
+        if isinstance(error, HTTPError):
+            error.close()
+
+
 def clear_buttons(api, request, fields):
     try:
         request(
@@ -63,6 +73,13 @@ class PrivateMenu:
 
     def track_temporary(self, user_id, message_id):
         self.temporary.setdefault(user_id, []).append(message_id)
+
+    def accepts_callback(self, user_id, message_id):
+        # After a restart there is no current menu yet.
+        if self.current.setdefault(user_id, message_id) == message_id:
+            return True
+        discard_message(self.api, self.request, user_id, message_id, menu=True)
+        return False
 
     def send(self, user_id, text, reply_markup=None, *, temporary=False):
         fields = {"chat_id": user_id, "text": text}

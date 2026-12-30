@@ -4,9 +4,12 @@ import json
 import logging
 import secrets
 import time
+from http.client import HTTPException
+from urllib.error import HTTPError
 
 from app.host.host_screen import OwnerScreen
 from app.host.live import say
+from app.messaging.private_menu import discard_messages
 from app.messaging.telegram_api import button
 from app.messaging.topic_sessions import positive_id
 from app.setup.owner_language import OwnerLanguage
@@ -61,6 +64,7 @@ class OwnerRegistration:
         self.path = path
         self.lock = self.languages.lock
         self.registration_reply = None
+        self.registration_messages = {}
         self.username = None
         self.code = None
         self.deadlines = (0, 0)
@@ -190,6 +194,16 @@ class OwnerRegistration:
             self.issue()
             return "owner_code_printed"
 
+    def track_message(self, user_id, message_id):
+        if positive_id(message_id):
+            self.registration_messages.setdefault(user_id, []).append(message_id)
+
+    def clean_messages(self, user_id, *others):
+        tracked = [*self.registration_messages.get(user_id, ()), *others]
+        self.registration_messages.clear()
+        if tracked:
+            discard_messages(self.api, self.request, user_id, tracked)
+
     def handle_update(self, update, *, on_registered=None):
         """Handle private registration input and leave everything else alone."""
         query = update.get("callback_query")
@@ -207,6 +221,8 @@ class OwnerRegistration:
         ):
             return False
         language = self.languages.for_user(sender)
+        was_available = self.available
+        message_id = message.get("message_id")
         if query:
             if query.get("data") != "owner:new":
                 return False
@@ -216,12 +232,17 @@ class OwnerRegistration:
             if text is None:
                 return False
             key = self.claim(user_id, text, user_language(sender.get("language_code")))
+            # Other words can look like a code. Only what surely was one is removed.
+            if was_available and (
+                key == "owner_registered" or message["text"].startswith("/start")
+            ):
+                self.track_message(user_id, message_id)
         if key == "owner_registered":
             language, chosen = self.registration_reply
         fields = {"chat_id": user_id, "text": translate(language, key)}
         if key == "owner_registered" and self.languages.unsaved_for(user_id):
             fields["text"] += "\n" + translate(language, "owner_language_unsaved")
-        if key == "owner_code_expired":
+        if key in ("owner_code_expired", "owner_code_current", "owner_code_printed"):
             label = translate(language, "owner_code_new")
             fields["reply_markup"] = {"inline_keyboard": [[button(label, "owner:new")]]}
         try:
@@ -229,10 +250,26 @@ class OwnerRegistration:
                 self.request(
                     self.api, "answerCallbackQuery", {"callback_query_id": query["id"]}
                 )
-        except OSError:
-            pass  # The answer only stops the button's progress indicator.
+        except (OSError, HTTPException) as error:
+            if isinstance(error, HTTPError):
+                error.close()
         try:
-            self.request(self.api, "sendMessage", fields)
+            if query and positive_id(message_id):
+                self.request(
+                    self.api,
+                    "editMessageText",
+                    {**fields, "message_id": message_id},
+                )
+            else:
+                sent = self.request(self.api, "sendMessage", fields)
+                sent_id = (sent or {}).get("result", {}).get("message_id")
+                if was_available:
+                    self.track_message(user_id, sent_id)
+        except (OSError, HTTPException) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            if not query and key != "owner_registered":
+                raise
         finally:
             if key == "owner_registered":
                 host_language = self.host_language or language
@@ -251,6 +288,9 @@ class OwnerRegistration:
                 self.screen.give_up()  # Another process registered an owner.
         if key == "owner_registered" and on_registered is not None:
             on_registered(user_id, language, chosen)
+            self.clean_messages(user_id)
+        elif key == "owner_registered":
+            self.registration_messages.clear()
         return True
 
     def attempt(self, message):

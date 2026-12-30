@@ -228,7 +228,9 @@ def save_language(languages, owner, language):
     return False
 
 
-def first_start(root, owner_path, token, check, *, interactive, select_comfy):
+def first_start(
+    root, owner_path, token, check, *, interactive, select_comfy, token_saved=None
+):
     """Return the token, actor, host language, and language choices for Telegram."""
     languages = OwnerLanguage(owner_path)
     try:
@@ -283,6 +285,8 @@ def first_start(root, owner_path, token, check, *, interactive, select_comfy):
                 original=original,
             )
             if token:
+                if owner is None and token_saved is not None:
+                    token_saved(token)
                 break
             choose_language = not revisit
     return token, actor, language, languages

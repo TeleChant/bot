@@ -60,6 +60,7 @@ class DataFilesTest(unittest.TestCase):
                 "comfy-process.local.json",
                 "comfyui-launch.log",
                 "forced-prompts.local.json",
+                "group-access.local.json",
                 "launch-profile.local.json",
                 "owner.local.json",
                 "rooms.-100123.json",

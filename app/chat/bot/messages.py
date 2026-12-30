@@ -322,6 +322,8 @@ class Messages:
             changed = language != self.language
             self.language = language
             self.save_rooms()
+            if changed and self.update_member_tag is not None:
+                self.update_member_tag(self)
             if settings:
                 heading, keyboard = self.settings_view()
             else:

@@ -13,9 +13,11 @@ from queue import SimpleQueue
 from urllib.error import HTTPError
 
 from app.chat.bot import Bot
-from app.chat.bot.rooms import group_rooms_file
+from app.chat.bot.rooms import group_rooms_file, has_enabled_groups
 from app.chat.commands import queue_commands, run_command_updates
 from app.chat.covers import CoverUpdates
+from app.chat.group_access import FILE as GROUP_ACCESS_FILE
+from app.chat.group_access import GroupAccess
 from app.chat.group_join import GroupJoin, join_link
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.shared_prompts import SharedPrompts
@@ -39,7 +41,12 @@ from app.host.host_screen import NEEDED
 from app.host.live import Live, can_draw, say
 from app.host.run_log import run_log
 from app.host.status_screen import StatusScreen
-from app.messaging.telegram_api import telegram_error, telegram_transport
+from app.messaging import telegram_api
+from app.messaging.telegram_api import (
+    submit_request,
+    telegram_error,
+    telegram_transport,
+)
 from app.messaging.telegram_api import request as telegram_request
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
 from app.setup.first_start import first_start, runtime_lock, setup_language
@@ -230,6 +237,18 @@ def run_bot():
 def run_bot_session(finish_polling):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    access = None
+
+    def token_saved(token):
+        nonlocal access
+        access = group_access(f"https://api.telegram.org/bot{token}")
+        if access.choice is None and not has_enabled_groups(state.ROOMS_FILE):
+            try:
+                with telegram_transport():
+                    access.first_setup(True)
+            except (OSError, HTTPException):
+                pass  # Polling checks first setup again after connecting.
+
     token, actor, language, languages = first_start(
         state.DIRECTORY,
         state.DATA / "owner.local.json",
@@ -237,6 +256,7 @@ def run_bot_session(finish_polling):
         bot_name,
         interactive=interactive,
         select_comfy=select_host_comfy,
+        token_saved=token_saved,
     )
     host_language = language or DEFAULT_LANGUAGE
     check_token_permissions(state.DIRECTORY, host_language, interactive)
@@ -274,6 +294,7 @@ def run_bot_session(finish_polling):
                     actor=actor,
                     language=language,
                     languages=languages,
+                    access=access,
                 )
             except KeyboardInterrupt:
                 status.stopping()
@@ -292,8 +313,21 @@ def run_bot_session(finish_polling):
         logging.info("Bot stopped")
 
 
-def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
+def group_access(api):
+    return GroupAccess(
+        api,
+        telegram_request,
+        state.DATA / GROUP_ACCESS_FILE,
+        submit=submit_request if telegram_request is telegram_api.request else None,
+    )
+
+
+def poll_bot(
+    api, idle, workers, *, actor=None, language=None, languages=None, access=None
+):
     registration = None
+    access = access if access is not None else group_access(api)
+    workers.callback(access.finish, last=True)
 
     def close_screen():
         if registration is not None:
@@ -310,7 +344,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
 
     def create_group(chat_id):
-        return Bot(
+        group = Bot(
             api,
             chat_id,
             idle,
@@ -320,6 +354,8 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             shared_prompts=shared_prompts,
             covers=covers,
         )
+        group.update_member_tag = access.tag
+        return group
 
     if state.ROOMS_FILE.exists():
         chat_id = json.loads(state.ROOMS_FILE.read_text(encoding="utf-8")).get(
@@ -349,6 +385,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         finally:
             if group.initialized and not initialized:
                 group.refresh_commands()
+                access.activated(group)
             if group.rooms:
                 groups[group.chat_id] = group
         return group.initialized
@@ -418,6 +455,11 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     private_prompts = PrivatePromptSettings(
         api, groups, shared_prompts, registration.is_owner, registration=registration
     )
+
+    def on_registered(user_id, language, chosen):
+        access.registered()
+        private_prompts.registered(user_id, language, chosen)
+
     offset = 0
     online = retrying = False
     command_worker = None
@@ -432,6 +474,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
     def stop_commands():
         stopping.set()
         command_updates.put(None)
+        access.finish()  # The remaining images can take long.
         while idle.pending():  # Windows cannot interrupt joining a thread.
             time.sleep(0.2)
         if command_worker is not None:
@@ -448,6 +491,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             return offset
         try:
             if online:
+                access.tick()
                 for group in groups.values():
                     group.forget_jobs()
                     group.topic_sessions.tick()
@@ -476,6 +520,16 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 status.offline(False)
                 if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
+                access.connected(
+                    profile,
+                    eligible=registration.available
+                    and access.choice is None
+                    and not any(group.initialized for group in groups.values())
+                    and not (
+                        state.ROOMS_FILE.exists()
+                        and has_enabled_groups(state.ROOMS_FILE)
+                    ),
+                )
                 group_join = GroupJoin(
                     api,
                     telegram_request,
@@ -486,6 +540,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                     host_setup,
                     menu=private_prompts.menu,
                     languages=registration.languages,
+                    access=access,
                 )
                 private_prompts.group_join = group_join
                 queue_commands(command_updates)
@@ -501,7 +556,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 command_worker.start()
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
-                if not groups:
+                if not groups and access.can_show_link():
                     say(f'Add Bot to a group\n{join_link(profile["username"])}\n')
                 registration.open(profile["username"])
             poll_timeout = min(
@@ -533,6 +588,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                             else 25
                         ),
                         poll_timeout,
+                        access.poll_timeout(),
                     ),
                     "allowed_updates": ["message", "callback_query"],
                 },
@@ -574,7 +630,7 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
                 if (
                     not group_join.handle_update(update)
                     and not registration.handle_update(
-                        update, on_registered=private_prompts.registered
+                        update, on_registered=on_registered
                     )
                     and not private_prompts.handle_update(update)
                     and handle_update(

@@ -24,9 +24,7 @@ LOOKUP_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
 
 
 def join_link(username):
-    return (
-        f"https://t.me/{username}?startgroup=setup&admin=manage_topics+delete_messages"
-    )
+    return f"https://t.me/{username}?startgroup=setup&admin=manage_topics+delete_messages+manage_tags"
 
 
 def start_reply(message):
@@ -52,6 +50,7 @@ class JoinResult:
     status: str
     missing: tuple = ()
     chat_id: int | None = None
+    joined: bool = False
 
 
 class GroupJoin:
@@ -67,6 +66,7 @@ class GroupJoin:
         *,
         menu,
         languages,
+        access=None,
     ):
         self.api = api
         self.request = request
@@ -79,6 +79,7 @@ class GroupJoin:
         self.last_shared = 0
         self.menu = menu
         self.languages = languages
+        self.access = access
 
     def active(self, chat_id):
         group = self.groups.get(chat_id)
@@ -149,7 +150,20 @@ class GroupJoin:
                 member["status"] != "administrator" or not member.get(f"can_{right}")
             ):
                 missing.append(f"group_join_{right}")
-        return JoinResult("missing", tuple(missing)) if missing else JoinResult("ready")
+        return (
+            JoinResult("missing", tuple(missing), joined=True)
+            if missing
+            else JoinResult("ready", joined=True)
+        )
+
+    def note_join(self, result, actor, source):
+        if (
+            self.access is not None
+            and result.joined
+            and self.setup.is_owner(actor["id"])
+        ):
+            self.access.sources.setdefault(result.chat_id, source)
+            self.access.close_window("group joined")
 
     def assess(self, chat_id, actor):
         if not group_id(chat_id) or not human(actor):
@@ -157,7 +171,10 @@ class GroupJoin:
         if time.monotonic() < self.retry_at:
             return JoinResult("retry", chat_id=chat_id)
         try:
-            chat, chat_id = self.get_chat(chat_id)
+            original = chat_id
+            chat, chat_id = self.get_chat(original)
+            if chat_id != original and self.access is not None:
+                self.access.migrated(original, chat_id)
             if chat is None:
                 chat = self.lookup("getChat", chat_id)
             if not chat:
@@ -202,7 +219,11 @@ class GroupJoin:
             "\n".join(
                 [
                     *(tr(key) for key in result.missing),
-                    tr("group_join_continue", link=join_link(self.username)),
+                    (
+                        tr("group_join_continue", link=join_link(self.username))
+                        if self.can_show_link()
+                        else tr("group_join_again")
+                    ),
                 ]
             )
             if result.missing
@@ -236,7 +257,9 @@ class GroupJoin:
     def start_from_group(self, chat_id, actor):
         if self.active(chat_id) or not human(actor):
             return True
-        result = self.start(self.assess(chat_id, actor), actor)
+        result = self.assess(chat_id, actor)
+        self.note_join(result, actor, "link")
+        result = self.start(result, actor)
         if result.status == "unmanageable":
             return False
         if result.status in ("missing", "retry", "busy") and not self.setup.pending(
@@ -247,6 +270,9 @@ class GroupJoin:
 
     def shared_update(self, message):
         shared, chat = message["chat_shared"], message["chat"]
+        chat_id = shared.get("chat_id")
+        if self.access is not None and group_id(chat_id):
+            self.access.shared(chat_id)
         actor = message.get("from") or {}
         if (
             chat["type"] != "private"
@@ -259,7 +285,7 @@ class GroupJoin:
         ):
             return
         self.menu.clean_input(actor["id"], reply_id=message["message_id"])
-        self.show_result(shared.get("chat_id"), actor)
+        self.show_result(chat_id, actor)
         self.last_shared = message["message_id"]
 
     def private_translator(self, actor):
@@ -269,7 +295,10 @@ class GroupJoin:
         return {"text": tr("group_join_link"), "url": join_link(self.username)}
 
     def buttons(self, tr):
-        return [[button(tr("group_join_choose"), PICK_GROUP), self.link_button(tr)]]
+        return [[button(tr("group_join_choose"), PICK_GROUP)]]
+
+    def can_show_link(self):
+        return self.access is None or self.access.can_show_link()
 
     def private_callback(self, actor, query):
         data = query.get("data", "")
@@ -290,8 +319,24 @@ class GroupJoin:
                 error.close()
         message_id = query["message"]["message_id"]
         if data == PICK_GROUP:
-            self.menu.current.setdefault(user_id, message_id)
+            if not self.menu.accepts_callback(user_id, message_id):
+                return True
             tr = self.private_translator(actor)
+            if self.access is not None and (error := self.access.open_for_group()):
+                key, values = error
+                self.menu.show(
+                    user_id,
+                    tr(f"group_access_{key}", **values),
+                    {
+                        "inline_keyboard": [
+                            *self.buttons(tr),
+                            [button(tr("back"), "force:groups")],
+                        ]
+                    },
+                    message_id=message_id,
+                    replace_old=True,
+                )
+                return True
             rights = {
                 "is_anonymous": False,
                 "can_manage_chat": True,
@@ -305,7 +350,14 @@ class GroupJoin:
                 "can_delete_stories": False,
                 "can_manage_topics": True,
                 "can_delete_messages": True,
+                "can_pin_messages": False,
+                "can_post_messages": False,
+                "can_edit_messages": False,
+                "can_manage_direct_messages": False,
+                "can_send_welcome_messages": False,
             }
+            # Telegram grants can_manage_tags even when omitted. Requiring it can
+            # hide groups where the user doesn't have that permission.
             request_chat = {
                 "request_id": GROUP_REQUEST_ID,
                 "chat_is_channel": False,
@@ -332,6 +384,19 @@ class GroupJoin:
                 },
                 tr("group_join_keyboard_closed"),
             )
+            if self.access is not None:
+                self.menu.show(
+                    user_id,
+                    tr("group_join_again"),
+                    {
+                        "inline_keyboard": [
+                            *self.buttons(tr),
+                            [button(tr("back"), "force:groups")],
+                        ]
+                    },
+                    message_id=message_id,
+                    replace_old=True,
+                )
         else:
             value = data.removeprefix(RECHECK_GROUP)
             if (
@@ -357,7 +422,7 @@ class GroupJoin:
             if result.missing
             else tr(f"group_join_{result.status}")
         )
-        if result.missing or result.status == "unmanageable":
+        if self.can_show_link() and (result.missing or result.status == "unmanageable"):
             rows.append([self.link_button(tr)])
         if result.status in ("missing", "retry", "busy"):
             rows.append(
@@ -377,7 +442,9 @@ class GroupJoin:
             message_id if message_id is not None else self.menu.current.get(user_id)
         )
 
-        result = self.start(self.assess(chat_id, actor), actor)
+        result = self.assess(chat_id, actor)
+        self.note_join(result, actor, "button")
+        result = self.start(result, actor)
         self.menu.show(
             user_id,
             **self.result_view(result, actor),
@@ -409,6 +476,7 @@ class GroupJoin:
                 feedback = f"group_join_{result.status}"
             else:
                 feedback = None
+                self.note_join(result, actor, "link")
                 result = self.start(result, actor)
             if feedback:
                 group = self.groups.get(result.chat_id) or self.create(result.chat_id)
@@ -430,12 +498,19 @@ class GroupJoin:
             return True
         if not message or message["chat"]["type"] not in GROUP_TYPES:
             return False
+        actor = message.get("from") or {}
+        # Whoever added it: the choice of the owner was used, or somebody else came first.
+        if self.access is not None and any(
+            member.get("id") == self.bot_id
+            for member in message.get("new_chat_members", ())
+        ):
+            self.access.close_window("group joined")
         parts = message.get("text", "").split(maxsplit=1)
         if not self.is_setup_link(parts):
             return False
         if message.get("sender_chat") is not None:
             return False
-        return self.start_from_group(message["chat"]["id"], message.get("from") or {})
+        return self.start_from_group(message["chat"]["id"], actor)
 
     def is_setup_link(self, parts):
         return (

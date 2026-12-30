@@ -47,6 +47,10 @@ class FakeTelegram:
                 )
             }
         messages = self.messages[chat_id]
+        if method == "deleteMessages":
+            for message_id in fields["message_ids"]:
+                messages.pop(message_id, None)
+            return {"result": True}
         message_id = fields["message_id"]
         if message_id not in messages:
             raise OSError("The message does not exist")
@@ -134,7 +138,7 @@ class PrivateMenuTest(unittest.TestCase):
         self.tap(menu, f"group:{GROUP}")
         prompt = self.open_input(menu)
         self.say("soft shadows", reply=prompt)
-        self.assertEqual(set(self.telegram.messages[ALICE]), {menu - 1, menu})
+        self.assertEqual(set(self.telegram.messages[ALICE]), {menu})
         text = self.bot_messages()[menu]["text"]
         self.assertIn(self.group.tr("forced_saved"), text)
         self.assertIn("soft shadows", text)

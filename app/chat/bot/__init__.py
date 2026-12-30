@@ -8,11 +8,10 @@ from app.chat.bot.generation import Generation
 from app.chat.bot.jobs import Jobs
 from app.chat.bot.messages import Messages
 from app.chat.bot.panels import Panels
-from app.chat.bot.rooms import Rooms, group_rooms_file
+from app.chat.bot.rooms import Rooms, group_rooms_file, rooms_initialized
 from app.chat.bot.topic_input import TopicInputs
 from app.chat.bot.topic_panel import TopicPanel
 from app.chat.covers import CoverUpdates
-from app.chat.panels import NEGATIVE, SETTINGS, STATUS
 from app.chat.tuning import TunePanels
 from app.comfy import state
 from app.messaging.telegram_api import request as telegram_request
@@ -70,6 +69,7 @@ class Bot(
         self.filter_verified = False
         self.topic_panels = {}
         self.bot_id = None
+        self.update_member_tag = None
         self.topic_sessions = TopicSessions(
             api,
             chat_id,
@@ -78,9 +78,7 @@ class Bot(
             self.tr,
         )
         self.tuning = TunePanels(self)
-        self.initialized = saved.get(
-            "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
-        )
+        self.initialized = rooms_initialized(saved)
         self.start_panel_pending = saved.get("start_panel_pending", False)
         progress_id = saved.get("start_progress_id")
         self.start_progress_id = progress_id if positive_id(progress_id) else None
