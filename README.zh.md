@@ -15,8 +15,8 @@ TeleChant 可從 Telegram 執行本機 ComfyUI 生圖工作流。在話題中傳
 先安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/) 與 [Git](https://git-scm.com/downloads)，再開啟終端機貼上：
 
 ```sh
-git clone https://github.com/TeleChant/bot.git
-cd bot
+git clone https://github.com/TeleChant/telechant-bot.git
+cd telechant-bot
 uv run --locked --no-dev bot.py
 ```
 
@@ -70,7 +70,7 @@ uv run --locked --no-dev bot.py
 <details>
 <summary>遇到問題</summary>
 
-- **Bot 沒有回應？** 電腦重新開機或關掉終端機後，Bot 就會停止。回到下載的 `bot` 資料夾重新啟動，使用時讓終端機保持開啟。
+- **Bot 沒有回應？** 電腦重新開機或關掉終端機後，Bot 就會停止。回到下載的 `telechant-bot` 資料夾重新啟動，使用時讓終端機保持開啟。
 - **清單裡沒有你的 ComfyUI？** 等它完全啟動，按 Esc 返回後再進來一次。
 - **還沒出現輸入框就貼上 token？** 終端機可能已經把它顯示出來。擔心被看到時，到 BotFather 按 **Revoke** 換一個新的。
 - **放在外接硬碟裝不起來？** 請改放電腦的內建磁碟。Mac 的 exFAT 或 FAT32 外接硬碟[需要另外設定](#外接硬碟)。

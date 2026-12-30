@@ -15,8 +15,8 @@ TeleChant is an independent project. It is not affiliated with ComfyUI or Telegr
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/downloads), then open a terminal and paste:
 
 ```sh
-git clone https://github.com/TeleChant/bot.git
-cd bot
+git clone https://github.com/TeleChant/telechant-bot.git
+cd telechant-bot
 uv run --locked --no-dev bot.py
 ```
 
@@ -70,7 +70,7 @@ To change the language or ComfyUI, stop the bot with Ctrl+C and run the same lin
 <details>
 <summary>Problems</summary>
 
-- **The bot does not answer?** It stops when you restart the computer or close the terminal. Go to the `bot` folder that you downloaded and start it again. Keep the terminal open while you use it.
+- **The bot does not answer?** It stops when you restart the computer or close the terminal. Go to the `telechant-bot` folder that you downloaded and start it again. Keep the terminal open while you use it.
 - **Your ComfyUI is not in the list?** Wait until it has fully started, press Esc, and open the page again.
 - **You pasted the token before the input box appeared?** The terminal may have shown it. If someone could have seen it, tap **Revoke** in BotFather to get a new one.
 - **It cannot be installed on an external disk?** Use the computer's internal disk. On a Mac, external disks formatted as exFAT or FAT32 [need extra setup](#external-disks).

@@ -15,8 +15,8 @@
 [uv](https://docs.astral.sh/uv/getting-started/installation/) と [Git](https://git-scm.com/downloads) をインストールしてから、ターミナルを開いて貼り付けます。
 
 ```sh
-git clone https://github.com/TeleChant/bot.git
-cd bot
+git clone https://github.com/TeleChant/telechant-bot.git
+cd telechant-bot
 uv run --locked --no-dev bot.py
 ```
 
@@ -70,7 +70,7 @@ uv run --locked --no-dev bot.py
 <details>
 <summary>困ったとき</summary>
 
-- **Bot が反応しないとき**：パソコンを再起動するか、ターミナルを閉じると Bot は止まります。ダウンロードした `bot` フォルダーでもう一度起動し、使う間はターミナルを開いたままにしてください。
+- **Bot が反応しないとき**：パソコンを再起動するか、ターミナルを閉じると Bot は止まります。ダウンロードした `telechant-bot` フォルダーでもう一度起動し、使う間はターミナルを開いたままにしてください。
 - **一覧に ComfyUI が出ないとき**：起動が終わるのを待ち、Esc で戻ってからもう一度開いてください。
 - **入力欄が出る前にトークンを貼り付けたとき**：ターミナルに表示された可能性があります。人に見られたかもしれない場合は、BotFather で **Revoke** を押して新しいものに変えてください。
 - **外付けディスクにインストールできないとき**：パソコンの内蔵ディスクに置いてください。Mac で exFAT や FAT32 形式の外付けディスクを使うには、[追加の設定が必要です](#外付けディスク)。
