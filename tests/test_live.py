@@ -8,6 +8,7 @@ import textwrap
 import time
 import unittest
 from pathlib import PurePosixPath
+from unittest.mock import patch
 
 import psutil
 
@@ -68,6 +69,39 @@ class TextColumnsTest(unittest.TestCase):
             comfy_screen.full_path(PurePosixPath("abc👨‍👩‍👧‍👦🇹🇼"), 7, " (7)"),
             ["abc👨‍👩‍👧‍👦", "🇹🇼 (7)"],
         )
+
+    def test_comfy_confirmation_shows_invisible_path_characters(self):
+        from app.setup import comfy_screen
+
+        family = "👨‍👩‍👧‍👦"
+        workspace = PurePosixPath("/workspaces") / family
+
+        def confirmation(folder):
+            page = comfy_screen.Page(
+                [((workspace / folder, 9000), None)],
+                tuple,
+                lambda key: key,
+                "en",
+                speech="comfy_confirm",
+            )
+            return page.details(80)
+
+        self.assertEqual(confirmation("ComfyUI"), [f"{workspace}/ComfyUI (9000)"])
+        self.assertEqual(
+            confirmation("Comfy\u200dUI"),
+            [rf"{workspace}/Comfy\u200dUI (9000)"],
+        )
+
+    def test_wrapped_clusters_are_split_once_regardless_of_line_count(self):
+        unit = "中e\u0301👨‍👩‍👧‍👦"
+        text = unit * 100
+        with patch.object(live, "clusters", wraps=live.clusters) as split_clusters:
+            self.assertEqual(list(live.wrapped(text, 500, literal=True)), [text])
+            one_line_calls = split_clusters.call_count
+            split_clusters.reset_mock()
+            self.assertEqual(list(live.wrapped(text, 5, literal=True)), [unit] * 100)
+            self.assertEqual(split_clusters.call_count, one_line_calls)
+            self.assertEqual(one_line_calls, 1)
 
     def test_dialogue_box_right_edge_with_long_mixed_text(self):
         from app.host import host_screen

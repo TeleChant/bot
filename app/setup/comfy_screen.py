@@ -25,8 +25,8 @@ from app.host.live import (
     ELLIPSIS,
     beside,
     clusters,
-    emoji_format,
     fitting_groups,
+    printable,
     say,
     terminal_size,
     width,
@@ -86,9 +86,7 @@ def home_relative(path):
 
 
 def display(path):
-    return "".join(
-        c for c in str(home_relative(path)) if c.isprintable() or emoji_format(c)
-    )
+    return printable(str(home_relative(path)))
 
 
 def path_lines(text, columns):
@@ -114,10 +112,7 @@ def path_lines(text, columns):
 
 
 def full_path(path, columns, suffix=""):
-    text = "".join(
-        c if c.isprintable() or emoji_format(c) else repr(c)[1:-1]
-        for c in str(home_relative(path))
-    )
+    text = printable(str(home_relative(path)), lambda char: repr(char)[1:-1])
     lines = list(wrapped(text, columns, literal=True))
     if not lines:
         return [suffix]

@@ -46,6 +46,23 @@ def emoji_format(char):
     return char == JOINER or "\U000e0020" <= char <= "\U000e007f"
 
 
+def printable(text, replace=lambda char: ""):
+    """Replace what cannot be seen, except between two parts of an emoji.
+
+    Otherwise two different names could look the same.
+    """
+    shown = ""
+    for group in clusters(text):
+        previous = None
+        for part in group.split(JOINER):
+            emoji = category(part[:1] or " ") == "So" and group_width(part) == 2
+            if previous is not None:
+                shown += JOINER if previous and emoji else replace(JOINER)
+            shown += "".join(c if c.isprintable() else replace(c) for c in part)
+            previous = emoji
+    return shown
+
+
 def regional_indicator(char):
     return "🇦" <= char <= "🇿"
 
@@ -118,31 +135,46 @@ def fitting_groups(groups, columns):
     return count
 
 
-def split_line(text, columns, *, words=False, literal=False, closing=()):
+def line_end(groups, start, columns, *, words=False, literal=False, closing=()):
+    """Return where the line from `start` ends and where the next one starts."""
+    total = len(groups)
+    end = start + fitting_groups(islice(groups, start, None), columns)
+    if end == total:
+        return end, end
+    if end == start:
+        return start, start + 1  # Not even one cluster fits.
+    if literal:
+        return end, end
+    if words or (
+        words is None and groups[end - 1][-1].isascii() and groups[end][0].isascii()
+    ):
+        end = next((n for n in range(end, start, -1) if groups[n] == " "), end)
+
+    def skip(number):
+        while number < total and groups[number].isspace():
+            number += 1
+        return number
+
+    following = skip(end)
+    while (
+        end > start + 1
+        and (groups[following][0] if following < total else "") in closing
+    ):
+        end -= 1
+        following = following if groups[end].isspace() else end
+    while end > start and groups[end - 1].isspace():
+        end -= 1
+    return end, following
+
+
+def split_line(text, columns, **options):
     """Split plain text without control codes at a cluster boundary.
 
     `words` None keeps only ASCII words together.
     """
     groups = list(clusters(text))
-    end = fitting_groups(groups, columns)
-    if end == len(groups):
-        return text, ""
-    if not end:
-        return "", "".join(groups[1:])
-    if literal:
-        return "".join(groups[:end]), "".join(groups[end:])
-    if words or (
-        words is None and groups[end - 1][-1].isascii() and groups[end][0].isascii()
-    ):
-        end = next((n for n in range(end, 0, -1) if groups[n] == " "), end)
-    while end > 1 and "".join(groups[end:]).lstrip()[:1] in closing:
-        end -= 1
-    left, right = end, end
-    while left and groups[left - 1].isspace():
-        left -= 1
-    while right < len(groups) and groups[right].isspace():
-        right += 1
-    return "".join(groups[:left]), "".join(groups[right:])
+    end, following = line_end(groups, 0, columns, **options)
+    return "".join(groups[:end]), "".join(groups[following:])
 
 
 def shorten(text, columns, *, words=False):
@@ -171,10 +203,12 @@ def display_name(text):
 def wrapped(text, columns, **options):
     if not text:
         yield ""
-    while text:
-        line, text = split_line(text, columns, **options)
-        if line:
-            yield line
+    groups, start = list(clusters(text)), 0
+    while start < len(groups):
+        end, following = line_end(groups, start, columns, **options)
+        if end > start:
+            yield "".join(groups[start:end])
+        start = following
 
 
 def text_page(items, columns, rows):
