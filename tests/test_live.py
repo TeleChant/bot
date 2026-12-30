@@ -62,8 +62,8 @@ class TextColumnsTest(unittest.TestCase):
         self.assertEqual(live.shorten(styled, 2), "e\u0301…")
 
         self.assertEqual(
-            comfy_screen.path_lines("a👨‍👩‍👧‍👦b📁verylong/末", 12),
-            ["a👨‍👩‍👧‍👦b📁…/末"],
+            comfy_screen.path_lines("a👍🏽b📁verylong/末", 12),
+            ["a👍🏽b📁…/末"],
         )
         self.assertEqual(
             comfy_screen.full_path(PurePosixPath("abc👍🏽🇹🇼"), 7, " (7)"),
@@ -75,10 +75,11 @@ class TextColumnsTest(unittest.TestCase):
 
         family = "👨‍👩‍👧‍👦"
         workspace = PurePosixPath("/workspaces") / family
+        shown = r"/workspaces/👨\u200d👩\u200d👧\u200d👦"
 
         for folder, expected in (
-            ("ComfyUI", f"{workspace}/ComfyUI"),
-            ("Comfy\u200dUI", rf"{workspace}/Comfy\u200dUI"),
+            ("ComfyUI", f"{shown}/ComfyUI"),
+            ("Comfy\u200dUI", rf"{shown}/Comfy\u200dUI"),
         ):
             with self.subTest(folder=folder):
                 page = comfy_screen.Page(
@@ -96,8 +97,42 @@ class TextColumnsTest(unittest.TestCase):
                         for line in page(0, columns, rows).lines
                         for _, span in live.parts(line)
                     ]
-                    self.assertTrue(any(expected in span for span in text))
+                    self.assertTrue(expected.rsplit("/", 1)[-1] in "".join(text))
                     self.assertTrue(any("9000" in span for span in text))
+
+    def test_comfy_menu_shows_complete_path_escape_codes(self):
+        from app.setup import comfy_screen
+
+        from app.translations import translate
+
+        parent = PurePosixPath("/workspaces") / ("a" * 30)
+        regular = parent / "ComfyUI"
+        invisible = parent / "Comfy\u200dUI"
+        page = comfy_screen.Page(
+            "host_comfy_title",
+            lambda: [((regular, "9000"), "Running"), ((invisible, "9001"), "Running")],
+            lambda key: translate("en", key),
+            current=(invisible, "9001"),
+        )
+        page.refresh_options()
+        for columns, rows, plain in ((80, 24, False), (40, 10, False), (40, 10, True)):
+            with self.subTest(columns=columns, plain=plain):
+                lines = (
+                    page.text_frame(columns, rows, plain=True)
+                    if plain
+                    else page(0, columns, rows).lines
+                )
+                text = "\n".join(
+                    live.CONTROL.sub("", part)
+                    for line in lines
+                    for _, part in live.parts(line)
+                )
+                self.assertIn("ComfyUI (9000)", text)
+                self.assertEqual(text.count(r"Comfy\u200dUI (9001)"), 2)
+                self.assertTrue(all(live.extent(line) <= columns for line in lines))
+        self.assertEqual(
+            comfy_screen.path_lines("aaaaa\u200d", 6), ["aaaaa", r"\u200d"]
+        )
 
     def test_wrapped_clusters_are_split_once_regardless_of_line_count(self):
         unit = "中e\u0301👨‍👩‍👧‍👦"

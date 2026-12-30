@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from shlex import split
 
@@ -29,9 +30,7 @@ from app.host.live import (
     Live,
     Timed,
     clusters,
-    fitting_groups,
     say,
-    split_line,
     shorten,
     terminal_size,
     width,
@@ -89,56 +88,106 @@ def home_relative(path):
     return Path("~") / path.relative_to(home) if path.is_relative_to(home) else path
 
 
-def display(path):
-    return "".join(c for c in str(home_relative(path)) if c.isprintable())
+def escaped(text):
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in text)
+
+
+def path_groups(text):
+    """Keep printable graphemes and each displayed escape together."""
+    for visible, chars in groupby(text, str.isprintable):
+        if visible:
+            yield from clusters("".join(chars))
+        else:
+            yield from map(escaped, chars)
+
+
+def path_fit(groups, columns):
+    count = 0
+    for group in groups:
+        columns -= width(group)
+        if columns < 0:
+            break
+        count += 1
+    return count
+
+
+def path_rows(groups, columns):
+    row, used = [], 0
+    for group in groups:
+        size = width(group)
+        if size > columns:
+            continue
+        if used + size > columns:
+            yield row
+            row, used = [], 0
+        row.append(group)
+        used += size
+    if row:
+        yield row
+
+
+def path_tail(groups, columns):
+    if columns < 1:
+        return ""
+    if path_fit(groups, columns) == len(groups):
+        return "".join(groups)
+    count = path_fit(reversed(groups), columns - 1)
+    return ELLIPSIS + "".join(groups[len(groups) - count :])
 
 
 def path_lines(text, columns):
-    """Shorten the middle. Wrap a final folder name too wide for one line."""
+    """Shorten the middle, keeping escape codes and the folder name intact."""
     if columns < 1:
         return [""]
-    if width(text) <= columns:
-        return [text]
+    if width(shown := escaped(text)) <= columns:
+        return [shown]
     end = re.search(r"[/\\][^/\\]+$", text.rstrip("/\\"))
     if not end:
-        return list(wrapped(text, columns)) or [""]
-    suffix = end[0]
-    separator = next(clusters(suffix))
+        return [
+            "".join(row) for row in path_rows(list(path_groups(text)), columns)
+        ] or [""]
+    suffix = escaped(end[0])
+    prefix = list(path_groups(text[: end.start()])) or [suffix[0]]
     room = min(columns - width(suffix) - 1, columns // 2)
-    prefix = list(clusters(text[: end.start()])) or [separator]
-    cut = fitting_groups(prefix, room)
+    cut = path_fit(prefix, room)
     if cut < min(3, len(prefix)):
-        cut = fitting_groups(prefix[:3], columns - 1)
+        cut = path_fit(prefix[:3], columns - 1)
         head = "".join(prefix[:cut]) + ELLIPSIS
-        folder = suffix[1:] if len(separator) == 1 else suffix
-        return [head, *wrapped(folder, columns)]
+        return [
+            head,
+            *(
+                "".join(row)
+                for row in path_rows(list(path_groups(end[0][1:])), columns)
+            ),
+        ]
     return ["".join(prefix[:cut]) + ELLIPSIS + suffix]
 
 
-def escaped(text):
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
-
-
 def full_path(path, columns, suffix=""):
-    text = escaped(str(home_relative(path)))
-    lines = list(wrapped(text, columns, literal=True))
+    groups = list(path_groups(str(home_relative(path))))
+    lines = list(path_rows(groups, columns))
     if not lines:
         return [suffix]
-    if width(lines[-1] + suffix) > columns:
-        last = list(clusters(lines.pop()))
+    if width("".join(lines[-1]) + suffix) > columns:
+        last = lines.pop()
         # Keep the port together, with as much of the final path line as fits.
-        kept = fitting_groups(reversed(last[1:]), columns - width(suffix))
+        kept = path_fit(reversed(last[1:]), columns - width(suffix))
         cut = len(last) - kept
-        lines.extend(("".join(last[:cut]), "".join(last[cut:])))
-    lines[-1] += suffix
-    return lines
+        lines.extend((last[:cut], last[cut:]))
+    result = ["".join(line) for line in lines]
+    result[-1] += suffix
+    return result
 
 
-def location(path, port, columns):
+def location(path, port, columns, *, single=False):
+    text = str(home_relative(path))
     suffix = f" ({port})" if port else ""
-    if width(suffix) + 8 > columns:
-        return [*path_lines(display(path), columns), suffix.strip()]
-    lines = path_lines(display(path), columns - width(suffix))
+    if width(suffix) >= columns or (not single and width(suffix) + 8 > columns):
+        return [*path_lines(text, columns), suffix.strip()]
+    room = columns - width(suffix)
+    lines = path_lines(text, room)
+    if single and len(lines) > 1:
+        lines = [path_tail(list(path_groups(text)), room)]
     lines[-1] += suffix
     return lines
 
@@ -210,9 +259,13 @@ class Page(MenuSelection):
     def watch(self):
         return self.selection, self.entry and self.entry.text, self.portrait.leaving
 
-    def typed(self):
+    def typed(self, columns):
         text = self.entry.text if self.entry is not None else self.checked_path
-        return "*" * len(text) if looks_like_token(text) else escaped(text)
+        return (
+            "*" * min(len(text), columns)
+            if looks_like_token(text)
+            else path_tail(list(path_groups(text)), columns)
+        )
 
     def key_pairs(self, count):
         back = ("Esc", self.tr("host_setup_back"))
@@ -277,11 +330,11 @@ class Page(MenuSelection):
                 version = self.tr("host_comfy_version", version=confirm.version)
                 facts = f"{version}   {confirm.models}"
                 suffix = f" ({confirm.port})"
-                path = escaped(str(home_relative(confirm.workspace)))
+                path = list(path_groups(str(home_relative(confirm.workspace))))
                 location_lines = (
-                    [layout.tail(path, columns - width(suffix)) + suffix]
+                    [path_tail(path, columns - width(suffix)) + suffix]
                     if width(suffix) < columns
-                    else [layout.tail(path, columns), *wrapped(suffix.strip(), columns)]
+                    else [path_tail(path, columns), *wrapped(suffix.strip(), columns)]
                 )
                 body = [
                     *location_lines,
@@ -298,8 +351,9 @@ class Page(MenuSelection):
                 if confirm.output is not None:
                     body += [
                         self.tr("host_comfy_output"),
-                        layout.tail(
-                            escaped(str(home_relative(confirm.output))), columns
+                        path_tail(
+                            list(path_groups(str(home_relative(confirm.output)))),
+                            columns,
                         ),
                     ]
                 body.append(
@@ -309,7 +363,7 @@ class Page(MenuSelection):
                 marked = False
         elif self.entry is not None or self.checking:
             content = (
-                "> " + layout.tail(self.typed(), columns - 2)
+                "> " + self.typed(columns - 2)
                 if self.checked_path is not None
                 or (not plain and self.entry is not None)
                 else ""
@@ -338,8 +392,7 @@ class Page(MenuSelection):
                         label + " " if plain and available >= width(label) + 17 else ""
                     )
                     path_room = available - width(lead)
-                    paths = location(*choice, max(8, path_room))
-                    label = lead + layout.tail(" ".join(paths), path_room)
+                    label = lead + location(*choice, max(1, path_room), single=True)[-1]
                 options.append(prefix + layout.tail(label, available))
             # In a small terminal keep both the diagnostic and the selected row.
             details = details[: max(0, room - 1)]
@@ -373,7 +426,7 @@ class Page(MenuSelection):
 
     def plain_status(self, columns):
         if self.entry is not None:
-            shown = "> " + layout.tail(self.typed(), columns - 2)
+            shown = "> " + self.typed(columns - 2)
         elif self.confirmation is not None or self.checking:
             return ""
         else:
@@ -384,11 +437,11 @@ class Page(MenuSelection):
         confirm = self.confirmation
 
         def path_at(row, path, shade):
-            first, rest = split_line(
-                escaped(str(home_relative(path))), 42, literal=True
-            )
+            groups = list(path_groups(str(home_relative(path))))
+            cut = path_fit(groups, 42)
+            first, rest = "".join(groups[:cut]), groups[cut:]
             runs.extend(
-                [(36, row, first, shade), (36, row + 1, layout.tail(rest, 42), shade)]
+                [(36, row, first, shade), (36, row + 1, path_tail(rest, 42), shade)]
             )
 
         path_at(6, confirm.workspace, layout.GOLD)
@@ -451,7 +504,7 @@ class Page(MenuSelection):
                     11,
                     43,
                     self.tr("host_comfy_path_label"),
-                    self.typed(),
+                    self.typed(43 - 7),
                     layout.ERROR if bad else layout.ACCENT,
                     cursor=not self.checking,
                 )
@@ -483,8 +536,8 @@ class Page(MenuSelection):
                 choice, label = shown[index]
                 y = start + 2 * row
                 if isinstance(choice, tuple):
-                    paths = location(*choice, 37)
-                    label, description = " ".join(paths), label
+                    room = 37 - max(0, len(str(index + 1)) - 2)
+                    label, description = location(*choice, room, single=True)[-1], label
                     runs.append((42, y + 1, description, layout.SECONDARY))
                 layout.option(pixels, runs, y, index + 1, label, index == selected)
             if shown and len(visible) < len(shown):

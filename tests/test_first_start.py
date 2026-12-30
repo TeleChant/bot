@@ -306,7 +306,7 @@ class FirstStartTerminalTest(TerminalCase):
 
     def test_setup_small_start_and_resize_preserve_scroll_and_typed_path(self):
         self.root = folder(self)
-        workspace = self.workspace("Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI")
+        workspace = self.workspace("👧\u200d👦/Tiny-ComfyUI")
         self.launch(
             "--setup",
             environment={"CHOOSE_COMFY": "1", "MANY_COMFY": "1"},
@@ -340,14 +340,14 @@ class FirstStartTerminalTest(TerminalCase):
         self.resize(80, 24)
         self.read("╭─ Path")
         self.read()
-        self.assertIn(r"Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI", self.plain)
+        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", self.plain)
         self.resize(40, 10)
         self.read()
         self.type(b"\r")
         self.read("Checking ComfyUI")
         self.read("Use this ComfyUI?")
         self.read("Use folder")
-        self.assertIn(r"Parent\u200b👨‍👩‍👧‍👦/Tiny-ComfyUI (8188)", self.plain)
+        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI (8188)", self.plain)
         self.assertTrue(all(width(line) <= 40 for line in self.screen_lines))
         self.type(b"\r")
         self.assertEqual(self.ended(), 0)
@@ -926,7 +926,7 @@ class FirstStartTest(unittest.TestCase):
     def test_setup_paths_escape_invisible_characters_in_both_layouts(self):
         tr = lambda key, **values: translate("en", key, **values)
         family = "👨‍👩‍👧‍👦"
-        path = Path("/" + "long-parent/" * 8 + f"Parent\u200b{family}/ComfyUI")
+        path = Path("/" + "long-parent/" * 8 + f"{family}/Parent\u200b/ComfyUI")
         output = path / "Out\u202eput"
         review = comfy_screen.Page(
             "host_comfy_confirm",
@@ -948,10 +948,10 @@ class FirstStartTest(unittest.TestCase):
             for screen, snippets in (
                 (
                     review,
-                    (r"Parent\u200b" + family + "/ComfyUI", r"Out\u202eput", "51000"),
+                    (r"Parent\u200b/ComfyUI", r"Out\u202eput", "51000"),
                 ),
-                (entry, (r"/Work\u200b" + family,)),
-                (checking, (r"/Work\u200b" + family,)),
+                (entry, (r"👨\u200d👩\u200d👧\u200d👦",)),
+                (checking, (r"👨\u200d👩\u200d👧\u200d👦",)),
             ):
                 with self.subTest(columns=columns, title=screen.title):
                     lines = screen(0, columns, rows).lines
