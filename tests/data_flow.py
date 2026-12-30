@@ -5,7 +5,6 @@ Run by test_data_files.py in another process, because the places are fixed on im
 
 import json
 import os
-import shutil
 import sys
 import types
 from pathlib import Path

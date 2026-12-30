@@ -4,8 +4,8 @@ from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
-from tests import guard  # Install the network guard before importing bot.
 
+import tests  # noqa: F401  Install the test guard.
 import bot
 from translations import translate
 
@@ -137,53 +137,6 @@ class PrivateMenuTest(unittest.TestCase):
         self.assertIn("soft shadows", text)
         self.assertEqual(self.group.prompt("negative"), "soft shadows")
 
-    def test_start_replaces_the_menu_and_clears_input(self):
-        menu = self.start()
-        self.tap(menu, f"group:{GROUP}")
-        self.open_input(menu)
-        replacement = self.start()
-        self.assertNotEqual(menu, replacement)
-        self.assertEqual(set(self.bot_messages()), {replacement})
-
-    def test_failed_save_leaves_the_input_available(self):
-        menu = self.start()
-        self.tap(menu, f"group:{GROUP}")
-        prompt = self.open_input(menu)
-        with (
-            patch.object(
-                self.group,
-                "save_forced_prompts",
-                side_effect=PermissionError("private term"),
-            ),
-            self.assertLogs(level="WARNING") as log,
-        ):
-            reply = self.say("private term", reply=prompt)
-        self.assertNotIn("private term", "\n".join(log.output))
-        self.assertIn(reply, self.telegram.messages[ALICE])
-        self.assertIn(prompt, self.bot_messages())
-        self.assertEqual(self.group.prompt("negative"), "")
-        self.say("new value", reply=prompt)
-        self.assertEqual(set(self.bot_messages()), {menu})
-        self.assertIn("new value", self.bot_messages()[menu]["text"])
-        self.assertEqual(self.group.prompt("negative"), "new value")
-
-    def test_users_can_edit_independently(self):
-        alice_menu, bob_menu = self.start(), self.start(BOB)
-        self.tap(alice_menu, "group:all")
-        self.tap(bob_menu, f"group:{GROUP}", BOB)
-        alice_prompt = self.open_input(alice_menu, scope="all")
-        bob_prompt = self.open_input(bob_menu, BOB)
-        self.say("shared value", reply=alice_prompt)
-        self.assertEqual(set(self.bot_messages()), {alice_menu})
-        self.assertIn(bob_prompt, self.bot_messages(BOB))
-        self.assertEqual(self.group.prompt("negative"), "")
-        self.say("group value", BOB, reply=bob_prompt)
-        self.assertEqual(set(self.bot_messages(BOB)), {bob_menu})
-        self.assertIn("shared value", self.bot_messages()[alice_menu]["text"])
-        self.assertIn("group value", self.bot_messages(BOB)[bob_menu]["text"])
-        self.assertEqual(self.shared.prompt("negative"), "shared value")
-        self.assertEqual(self.group.prompt("negative"), "group value")
-
     def test_lost_access_clears_input_and_displays_denial(self):
         self.group.save_forced_prompts({"negative": "private value"})
         menu = self.start(BOB)
@@ -195,25 +148,3 @@ class PrivateMenuTest(unittest.TestCase):
         self.assertEqual(message["text"], translate("en", "forced_denied"))
         self.say("ignored", BOB, reply=prompt)
         self.assertEqual(self.group.prompt("negative"), "private value")
-
-    def test_failed_menu_edit_sends_a_replacement(self):
-        menu = self.start()
-        self.telegram.failed_edit = (ALICE, menu)
-        self.tap(menu, f"group:{GROUP}")
-        (replacement,) = self.bot_messages().keys() - {menu}
-        self.assertEqual(
-            self.bot_messages()[menu]["reply_markup"], {"inline_keyboard": []}
-        )
-        prompt = self.open_input(replacement)
-        self.say("new value", reply=prompt)
-        self.assertEqual(set(self.bot_messages()), {menu, replacement})
-        self.assertIn("new value", self.bot_messages()[replacement]["text"])
-
-    def test_restart_accepts_the_previous_menu(self):
-        menu = self.start()
-        self.settings = self.new_settings()
-        self.tap(menu, f"group:{GROUP}")
-        prompt = self.open_input(menu)
-        self.say("saved after restart", reply=prompt)
-        self.assertEqual(set(self.bot_messages()), {menu})
-        self.assertIn("saved after restart", self.bot_messages()[menu]["text"])

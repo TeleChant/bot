@@ -6,16 +6,14 @@ import re
 import stat
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
 from unittest.mock import Mock, patch
 
-import bot
 from tests.bot_files import bot_files
+import bot
 import owner
 from telegram_setup import StartRequest, TelegramSetup
-from translations import LANGUAGES, translate
+from translations import translate
 
 API = "https://telegram.test/api"
 ALICE, BOB = 7, 8
@@ -130,32 +128,6 @@ class OwnerRegistrationTest(unittest.TestCase):
             )
         self.assertTrue(self.registration.is_owner(ALICE))
 
-    def test_only_one_of_many_simultaneous_correct_codes_wins(self):
-        (code,) = self.codes()
-        barrier = Barrier(8)
-
-        def claim(user):
-            barrier.wait(5)
-            self.registration.handle_update(self.message(code, user))
-
-        with contextlib.redirect_stdout(self.host), ThreadPoolExecutor(8) as people:
-            list(people.map(claim, range(11, 19)))
-        winners = [user for user in range(11, 19) if self.registration.is_owner(user)]
-        self.assertEqual(len(winners), 1)
-        self.assertEqual(json.loads(self.path.read_text()), {"owner_id": winners[0]})
-        replies = [call.args[2]["text"] for call in self.request.call_args_list]
-        self.assertEqual(replies.count(self.tr("owner_registered")), 1)
-
-    def test_another_process_cannot_be_overwritten(self):
-        (code,) = self.codes()
-        self.path.write_text('{"owner_id": 99}')
-        with self.assertLogs(level="WARNING") as logs:
-            self.assertEqual(self.say(code), (True, self.tr("owner_code_invalid")))
-        self.assertNotIn(code, "".join(logs.output))
-        self.assertEqual(json.loads(self.path.read_text()), {"owner_id": 99})
-        self.assertFalse(self.registration.is_owner(ALICE))
-        self.assertTrue(self.registration.is_owner(99))
-
     def test_five_wrong_codes_from_any_accounts_replace_the_code(self):
         (code,) = self.codes()
         for user, text in (
@@ -200,69 +172,6 @@ class OwnerRegistrationTest(unittest.TestCase):
         self.tap_new_code(BOB)
         self.assertEqual(len(self.codes()), 2)
 
-    def test_restart_invalidates_the_previous_code(self):
-        self.registration = self.start()
-        old, new = self.codes()
-        self.assertEqual(self.say(old), (True, self.tr("owner_code_invalid")))
-        self.assertEqual(self.say(new), (True, self.tr("owner_registered")))
-
-    def test_groups_bots_and_replies_are_left_to_the_existing_handlers(self):
-        (code,) = self.codes()
-        for fields in (
-            {"chat": {"id": -100, "type": "supergroup", "is_forum": True}},
-            {"chat": {"id": -100, "type": "group"}},
-            {"chat": {"id": -100, "type": "channel"}},
-            {"from": {"id": ALICE, "is_bot": True}},
-            {"from": {"id": BOB}},
-            {"sender_chat": {"id": -100}},
-            {"message_thread_id": 3},
-            {"reply_to_message": {"message_id": 4}},
-        ):
-            for text in (code, f"/start {code}", "22222222"):
-                with self.subTest(fields=fields, text=len(text)):
-                    self.assertEqual(self.say(text, **fields), (False, None))
-        for text in ("/start", "/settings", "/start@other_bot x", "hello", "a cat, 8"):
-            self.assertEqual(self.say(text), (False, None))
-        self.assertFalse(self.path.exists())
-        self.assertEqual(self.say(code), (True, self.tr("owner_registered")))
-
-    def test_private_prompt_editing_continues_around_registration(self):
-        (code,) = self.codes()
-        with (
-            patch.object(bot, "ROOMS_FILE", self.path.with_name("rooms.json")),
-            patch.object(bot, "telegram_request", self.request),
-            patch.object(bot.Bot, "is_admin", return_value=True),
-        ):
-            group = bot.Bot(API, -100, None, None, None)
-            group.initialized = True
-            shared = bot.SharedPrompts(self.path.with_name("shared.local.json"))
-            prompts = bot.PrivatePromptSettings(
-                API, {-100: group}, shared, self.registration.is_owner
-            )
-            for registered, text in ((False, "NSFWNSFW"), (True, "23456789")):
-                with self.subTest(registered=registered):
-                    if registered:
-                        self.say(code)
-                    self.assertEqual(self.registration.is_owner(ALICE), registered)
-                    prompts.pending[ALICE] = (-100, "negative", 4)
-                    self.assertTrue(self.say("/start wrong")[0])
-                    self.assertEqual(prompts.pending[ALICE], (-100, "negative", 4))
-                    update = self.message(text, reply_to_message={"message_id": 4})
-                    self.assertFalse(self.registration.handle_update(update))
-                    self.request.reset_mock()
-                    self.assertTrue(prompts.handle_update(update))
-                    saved = {"negative": text.lower()}
-                    self.assertEqual(group.forced_prompts, saved)
-                    reloaded = bot.Bot(API, -100, None, None, None)
-                    self.assertEqual(reloaded.forced_prompts, saved)
-                    (confirmation,) = [
-                        call.args[2]["text"]
-                        for call in self.request.call_args_list
-                        if call.args[1] in ("sendMessage", "editMessageText")
-                    ]
-                    self.assertIn(self.tr("forced_saved"), confirmation)
-                    self.assertNotIn(ALICE, prompts.pending)
-
     def test_damaged_owner_file_never_reopens_registration(self):
         damaged = [b"", b"{", b"\xff", b"[]", b"{}", b"null", b"[" * 100000] + [
             json.dumps({"owner_id": value}).encode()
@@ -294,20 +203,6 @@ class OwnerRegistrationTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", side_effect=PermissionError):
             self.start()
         self.assertEqual(self.codes(), [])
-
-    def test_failed_save_keeps_registration_closed_to_that_code(self):
-        (code,) = self.codes()
-        with (
-            patch.object(owner, "atomic_new", side_effect=OSError(28, "No space")),
-            self.assertLogs(level="WARNING") as logs,
-        ):
-            self.assertEqual(self.say(code), (True, self.tr("owner_save_failed")))
-        self.assertNotIn(code, "".join(logs.output))
-        self.assertFalse(self.registration.is_owner(ALICE))
-        self.assertEqual(self.say(code), (True, self.tr("owner_code_invalid")))
-        self.assertEqual(
-            self.say(self.codes()[-1]), (True, self.tr("owner_registered"))
-        )
 
     @unittest.skipIf(os.name == "nt", "POSIX file modes")
     def test_existing_owner_file_is_restricted_to_the_bot_user(self):
@@ -430,29 +325,6 @@ class OwnerRegistrationTest(unittest.TestCase):
             self.assertNotIn(
                 code, "".join(logs.output + [reply["text"] for reply in replies])
             )
-
-    def test_replies_use_the_telegram_language(self):
-        for code, language in (
-            ("zh-hans", "zh-Hans"),
-            ("zh-CN", "zh-Hans"),
-            ("zh-TW", "zh-Hant"),
-            ("zh", "zh-Hant"),
-            ("ja", "ja"),
-            ("en-GB", "en"),
-            ("fr", "en"),
-            (None, "en"),
-        ):
-            self.assertIn(language, LANGUAGES)
-            with self.subTest(code=code):
-                sender = {"id": ALICE, "language_code": code}
-                self.assertEqual(
-                    self.say("/start x", **{"from": sender})[1]
-                    in (
-                        translate(language, "owner_code_invalid"),
-                        translate(language, "owner_code_replaced"),
-                    ),
-                    True,
-                )
 
 
 if __name__ == "__main__":

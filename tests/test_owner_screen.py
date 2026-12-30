@@ -6,6 +6,7 @@ from tests.terminal import TerminalCase, folder
 
 PROGRAM = """
 import pathlib, sys, time
+import tests
 import owner
 sent = []
 def request(api, method, fields):

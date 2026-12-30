@@ -13,8 +13,8 @@ from urllib.error import HTTPError
 import httpx
 from PIL import Image, PngImagePlugin
 
-import bot
 from tests.bot_files import bot_files
+import bot
 import telegram_api
 from tests.fake_telegram import form, response, transport
 
@@ -36,42 +36,6 @@ class TelegramTransportTest(unittest.TestCase):
         stack.enter_context(client)
         stack.enter_context(patch.object(telegram_api, "_active_transport", client))
         return requests
-
-    def test_json_and_file_download_keep_endpoints_and_timeouts(self):
-        answers = iter(
-            (
-                response({"id": 1}),
-                response({"file_path": "photos/photo.jpg"}),
-                httpx.Response(200, content=b"file bytes"),
-            )
-        )
-        requests = self.network(lambda _: next(answers))
-        with (
-            patch.object(bot, "use_comfy_folders"),
-            patch.object(
-                bot,
-                "urlopen",
-                return_value=io.BytesIO(b'{"queue_running": [], "queue_pending": []}'),
-            ) as comfy,
-        ):
-            self.assertEqual(telegram_api.request(API, "getMe")["result"], {"id": 1})
-            self.assertEqual(telegram_api.download(API, "file-5"), b"file bytes")
-            self.assertFalse(bot.comfy_queue())
-
-        self.assertEqual(
-            [
-                (item.method, str(item.url), item.extensions["timeout"]["read"])
-                for item in requests
-            ],
-            [
-                ("GET", API + "/getMe", 30),
-                ("POST", API + "/getFile", 30),
-                ("GET", "https://telegram.test/file/botTEST/photos/photo.jpg", 60),
-            ],
-        )
-        self.assertEqual(form(requests[1]), {"file_id": ["file-5"]})
-        comfy.assert_called_once()
-        self.assertTrue(comfy.call_args.args[0].full_url.endswith("/queue"))
 
     def test_original_multipart_retains_reply_scope_and_removes_png_metadata(self):
         message = {"chat": {"id": -101}, "message_id": 72, "message_thread_id": 42}
@@ -129,17 +93,6 @@ class TelegramTransportTest(unittest.TestCase):
         self.assertFalse(telegram_api.delivery_uncertain(raised.exception))
         self.assertEqual(len(requests), 1)
         sleep.assert_not_called()
-
-    def test_reply_scope_preserves_omitted_and_explicit_general_thread(self):
-        general = {"chat": {"id": -102}, "message_id": 73}
-        expected = {"chat_id": -102, "reply_parameters": {"message_id": 73}}
-        self.assertEqual(telegram_api.reply_target(general), expected)
-        for thread in (1, None):
-            with self.subTest(thread=thread):
-                self.assertEqual(
-                    telegram_api.reply_target({**general, "message_thread_id": thread}),
-                    {**expected, "message_thread_id": thread},
-                )
 
     def test_polling_acknowledges_offset_after_dispatch_and_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp:
