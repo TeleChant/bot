@@ -260,7 +260,7 @@ class Jobs:
             old_prompt = data["prompt_id"] if data["stage"] == "running" else None
             progress.replaying = restored and data["stage"] != "queued"
             progress.fixed_models = data["fixed_models"]
-            saved.save(stage="running", interruptions=data["interruptions"] + 1)
+            saved.begin_attempt()
             if old_prompt:
                 stop_previous_prompt(old_prompt, progress)
             saved.save(prompt_id=None)

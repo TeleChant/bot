@@ -224,6 +224,11 @@ def run_bot(screen=None):
     polling = True
     forcing = False
     stopping = threading.Event()
+    delivery = None
+
+    def remember_delivery(active):
+        nonlocal delivery
+        delivery = active
 
     def finish_polling():
         nonlocal polling
@@ -235,16 +240,28 @@ def run_bot(screen=None):
             return
         if number != signal.SIGINT or interrupted or status.now().state == "stop":
             forcing = True
-            log_retained_jobs()
+            if delivery is not None:
+                delivery.stop_requested = lambda: True
+            progress = delivery.render_progress if delivery is not None else None
+            saved = progress.saved if progress is not None else None
+
             # Executor and transport joins can block on network requests or queued
             # work. Give the terminal and our processes time to close, then exit.
             deadline = time.monotonic() + 3.2
+            rollback = None
+            if saved is not None:
+                rollback = threading.Thread(target=saved.undo_interruption, daemon=True)
+                rollback.start()
+            threading.Thread(target=log_retained_jobs, daemon=True).start()
             screen = None
             if isinstance(sys.stdout, Live):
                 screen = threading.Thread(target=sys.stdout.close, daemon=True)
                 screen.start()
             try:
                 close_terminal_comfy(force=True)
+                if rollback is not None:
+                    # Give the atomic write a chance within the existing exit deadline.
+                    rollback.join(max(0, min(0.03, deadline - time.monotonic())))
                 if screen is not None:
                     screen.join(max(0, deadline - time.monotonic()))
             finally:
@@ -266,7 +283,9 @@ def run_bot(screen=None):
             previous = signal.signal(number, terminal_signal)
             handlers.callback(signal.signal, number, previous)
         try:
-            run_bot_session(finish_polling, screen, stopping=stopping)
+            run_bot_session(
+                finish_polling, screen, stopping=stopping, on_delivery=remember_delivery
+            )
         finally:
             if interrupted:
                 close_terminal_comfy()
@@ -274,7 +293,7 @@ def run_bot(screen=None):
             raise KeyboardInterrupt
 
 
-def run_bot_session(finish_polling, screen=None, *, stopping=None):
+def run_bot_session(finish_polling, screen=None, *, stopping=None, on_delivery=None):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     access = None
@@ -341,6 +360,7 @@ def run_bot_session(finish_polling, screen=None, *, stopping=None):
                     access=access,
                     screen=screen,
                     stopping=stopping,
+                    on_delivery=on_delivery,
                 )
             except KeyboardInterrupt:
                 status.stopping()
@@ -376,6 +396,7 @@ def poll_bot(
     access=None,
     screen=None,
     stopping=None,
+    on_delivery=None,
 ):
     registration = None
     access = access if access is not None else group_access(api)
@@ -407,6 +428,8 @@ def poll_bot(
     # Leaves after the jobs that can still send photos.
     covers = workers.enter_context(CoverUpdates(telegram_request))
     delivery = workers.enter_context(Delivery(polling=True))
+    if on_delivery is not None:
+        on_delivery(delivery)
     transfers = workers.enter_context(
         ThreadPoolExecutor(4, thread_name_prefix="telegram-file")
     )
@@ -567,6 +590,7 @@ def poll_bot(
         private_prompts.registered(user_id, language, chosen)
 
     online = retrying = False
+    telegram_offline = False
     recovering = ()
     recovered_updates = set()
     membership = {}
@@ -601,7 +625,7 @@ def poll_bot(
 
     def stop_commands():
         stopping.set()
-        delivery.end_polling(keep_current=True)
+        delivery.end_polling(keep_current=True, offline=telegram_offline)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
         command_updates.put(None)
@@ -645,6 +669,7 @@ def poll_bot(
         try:
             if not online:
                 profile = telegram_request(api, "getMe", {})["result"]
+                telegram_offline = False
                 status.offline(False)
                 if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
@@ -748,6 +773,7 @@ def poll_bot(
                 timeout=5 if outage is not None and not retrying else 35,
             )["result"]
             retrying = False
+            telegram_offline = False
             status.offline(False)
         except PollInterrupted:
             continue
@@ -757,7 +783,8 @@ def poll_bot(
                     f"Telegram HTTP {error.code}. Check the bot token and stop other instances."
                 ) from None
             retrying = True
-            status.offline(error.code != 429)
+            telegram_offline = error.code != 429
+            status.offline(telegram_offline)
             with error:
                 delay = telegram_error(error)[1] if error.code == 429 else 5
             logging.warning(
@@ -768,6 +795,7 @@ def poll_bot(
             )
         except (OSError, HTTPException, ValueError) as error:
             retrying = True
+            telegram_offline = True
             status.offline(True)
             logging.warning(
                 "Could not reach Telegram (%s). Retrying shortly.",

@@ -283,10 +283,34 @@ class Session:
             stack.callback(file.close)
             stack.callback(logger.removeHandler, file)
             stack.enter_context(publish_status(self.root / "status.local", self.screen))
-            with ExitStack() as workers:
-                main.poll_bot(
-                    "https://telegram.test", self.idle, workers, screen=self.screen
+            if real_signals:
+                stack.enter_context(
+                    patch.multiple(
+                        main,
+                        abort_comfy_cli=lambda: False,
+                        own_comfy=lambda **_: None,
+                        active_process_record=lambda: None,
+                    )
                 )
+
+            def run(finish_polling, screen, **options):
+                with ExitStack() as workers:
+                    try:
+                        main.poll_bot(
+                            "https://telegram.test",
+                            self.idle,
+                            workers,
+                            screen=screen,
+                            **options,
+                        )
+                    finally:
+                        finish_polling()
+
+            if real_signals:
+                with patch.object(main, "run_bot_session", run):
+                    main.run_bot(self.screen)
+            else:
+                run(lambda: None, self.screen)
 
     def tagged(self, args):
         self.mark("tagged", args[1])
@@ -346,7 +370,7 @@ class SavedJobsTest(unittest.TestCase):
         return session
 
     def test_real_sigterm_and_sigkill_resume_all_four_states(self):
-        for signum in (signal.SIGTERM, signal.SIGKILL):
+        for signum in (signal.SIGTERM, signal.SIGKILL, signal.SIGHUP, signal.SIGINT):
             with self.subTest(signum=signum):
                 session = self.session()
                 root = session.root
@@ -376,14 +400,23 @@ class SavedJobsTest(unittest.TestCase):
 
                         wait_for(ready)
                         child.send_signal(signum)
-                        if signum == signal.SIGTERM:
+                        if signum in (signal.SIGTERM, signal.SIGINT):
                             wait_for(
                                 lambda: '"state": "stop"'
                                 in (root / "status.local").read_text()
                             )
-                            (root / "release").touch()
+                            if signum == signal.SIGTERM:
+                                (root / "release").touch()
+                            else:
+                                child.send_signal(signal.SIGINT)
                         self.assertEqual(
-                            child.wait(8), 0 if signum == signal.SIGTERM else -signum
+                            child.wait(8),
+                            {
+                                signal.SIGTERM: 0,
+                                signal.SIGKILL: -9,
+                                signal.SIGHUP: 129,
+                                signal.SIGINT: 130,
+                            }[signum],
                         )
                     finally:
                         if child.poll() is None:
@@ -400,7 +433,7 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertEqual(records[2].data["argument"]["1"]["inputs"]["seed"], 3)
                 session.poll()
                 self.assertEqual(
-                    session.renders, [3, 4] if signum == signal.SIGKILL else [4]
+                    session.renders, [4] if signum == signal.SIGTERM else [3, 4]
                 )
                 self.assertEqual(
                     session.interrupts,
@@ -408,7 +441,7 @@ class SavedJobsTest(unittest.TestCase):
                         [
                             ("interrupt", {"prompt_id": "prompt-3"}),
                         ]
-                        if signum == signal.SIGKILL
+                        if signum != signal.SIGTERM
                         else []
                     ),
                 )
@@ -493,6 +526,24 @@ class SavedJobsTest(unittest.TestCase):
         job.rendered(batch)
         session.deleted.add(111)
         calls = 0
+        replacement_attempts = 0
+        wait_times = []
+        request = session.request
+
+        def limited(api, method, fields, *args, **kwargs):
+            nonlocal replacement_attempts
+            if method == "editMessageReplyMarkup" and fields["message_id"] == 110:
+                session.requests.append((method, fields))
+                raise error(429, "buttons limited")
+            if (
+                method == "sendMessage"
+                and fields.get("reply_parameters", {}).get("message_id") == 11
+                and fields.get("disable_notification")
+            ):
+                replacement_attempts += 1
+                if replacement_attempts == 1:
+                    raise error(429, "replacement limited")
+            return request(api, method, fields, *args, **kwargs)
 
         def callback(number, action, progress):
             return {
@@ -524,8 +575,21 @@ class SavedJobsTest(unittest.TestCase):
 
         dispatch = main.handle_update
         session.on_poll = poll
-        session.poll(
-            lambda item, *args: False if item.get("fixture") else dispatch(item, *args)
+        session.request = limited
+        with patch.object(main, "time", SimpleNamespace(sleep=wait_times.append)):
+            session.poll(
+                lambda item, *args: (
+                    False if item.get("fixture") else dispatch(item, *args)
+                )
+            )
+        self.assertEqual(len(wait_times), 1)
+        self.assertEqual(replacement_attempts, 2)
+        self.assertEqual(
+            sum(
+                method == "editMessageReplyMarkup" and fields["message_id"] == 110
+                for method, fields in session.requests
+            ),
+            1,
         )
         self.assertEqual(session.renders, [])
         self.assertEqual(session.receipts, [(11, 0, GROUP, 11, True)])

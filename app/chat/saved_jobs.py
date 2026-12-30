@@ -7,13 +7,18 @@ import re
 import stat
 import time
 from copy import deepcopy
+from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from threading import RLock
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from app.chat.delivery import PreparedImage, PreparedReply
-from app.comfy import state
+from app.chat.progress import Progress
+from app.comfy import api as comfy_api, state
 from app.comfy.api import ComfyError
+from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
 from app.storage.output_folders import (
     ROOT,
@@ -107,6 +112,7 @@ class SavedJob:
         self.path, self.data = path, data
         self.lock = RLock()
         self.done = False
+        self.counted_interruption = False
 
     def save(self, **changes):
         with self.lock:
@@ -128,6 +134,32 @@ class SavedJob:
         with self.lock:
             self.done = True
             remove(self.path)
+
+    def begin_attempt(self):
+        with self.lock:
+            self.save(stage="running", interruptions=self.data["interruptions"] + 1)
+            self.counted_interruption = not self.done
+
+    def undo_interruption(self):
+        """Best effort during a forced terminal exit."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if (
+                self.done
+                or not self.counted_interruption
+                or self.data["stage"] != "running"
+                or is_link(self.path.parent)
+            ):
+                return
+            data = self.data | {"interruptions": self.data["interruptions"] - 1}
+            write_json(self.path, data)
+            self.data = data
+            self.counted_interruption = False
+        except (OSError, TypeError, ValueError):
+            pass
+        finally:
+            self.lock.release()
 
     def rendered(self, result):
         with self.lock:
@@ -380,12 +412,8 @@ def preserve_receipts(result, previous):
 
 
 def stop_previous_prompt(prompt_id, progress=None):
-    from http.client import HTTPException
-
-    from app.comfy.api import post_comfy, request_json
-
     try:
-        queue = request_json(
+        queue = comfy_api.request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
         )
         running, pending = (
@@ -397,19 +425,13 @@ def stop_previous_prompt(prompt_id, progress=None):
     if progress is not None:
         progress.check()
     if pending:
-        post_comfy("queue", {"delete": [prompt_id]})
+        comfy_api.post_comfy("queue", {"delete": [prompt_id]})
     if running or pending:
-        post_comfy("interrupt", {"prompt_id": prompt_id})
+        comfy_api.post_comfy("interrupt", {"prompt_id": prompt_id})
 
 
 def restore_job(saved, group, request, bot_id, membership, fallback):
     """Register a saved job before the first batch of Telegram updates."""
-    from functools import partial
-    from urllib.error import HTTPError
-
-    from app.chat.progress import Progress
-    from app.messaging.telegram_api import telegram_error
-
     data = saved.data
     reply = data["reply"]
     chat_id = reply["chat_id"]
@@ -505,12 +527,13 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
                 },
             )
         except HTTPError as error:
-            if error.code not in (400, 403, 404):
+            if error.code not in (400, 403, 404, 429):
                 raise
             with error:
-                description, _ = telegram_error(error)
-            if "not modified" not in description:
-                progress.message_id = None
+                if error.code != 429:
+                    description, _ = telegram_error(error)
+                    if "not modified" not in description:
+                        progress.message_id = None
 
     if progress.message_id is None:
         try:

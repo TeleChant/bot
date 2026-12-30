@@ -147,7 +147,7 @@ class Delivery:
             sleep(0.1)
         self.worker.shutdown(wait=False)
 
-    def end_polling(self, *, keep_current=False):
+    def end_polling(self, *, keep_current=False, offline=False):
         """Nothing tells anymore when an outage is over, so what waits is given up."""
         with self.changed:
             if not self.ending:
@@ -177,7 +177,7 @@ class Delivery:
                         if job.future is not self.keep and not job.progress.cancelled:
                             job.given_up = True
                 self.ending = True
-                if self.waiting_for_poll:
+                if offline or self.waiting_for_poll:
                     self.abandon()
                 self.changed.notify_all()
 
@@ -227,6 +227,8 @@ class Delivery:
 
     def edit_timeout(self, final):
         """Return how long a progress edit may take, or None to leave it out."""
+        if self.abandoned:
+            return None
         if self.ending and self.retry_at is not None:
             return STOP_SECONDS if final else None
         if self.waiting_for_poll:
@@ -243,7 +245,9 @@ class Delivery:
                     result,
                     future,
                     offline=self.retry_at is not None,
-                    given_up=self.draining_current and future is not self.keep,
+                    given_up=self.abandoned
+                    or self.draining_current
+                    and future is not self.keep,
                 )
             )
             self.changed.notify()
@@ -267,6 +271,8 @@ class Delivery:
 
     def defer_final(self, edit):
         with self.changed:
+            if self.abandoned:
+                return
             if not self.ending:
                 self.final_edits.append((monotonic(), edit))
                 return
@@ -388,10 +394,9 @@ class Delivery:
         except RequestNotSent:
             progress.pause_send()
             with self.changed:
+                ending = self.ending or self.stop_requested()
                 if job.given_up or (
-                    self.ending
-                    and progress.saved is not None
-                    and job.result.has_uncertain
+                    ending and progress.saved is not None and job.result.has_uncertain
                 ):
                     job.given_up = True
                     self.pending.remove(job)
@@ -402,14 +407,14 @@ class Delivery:
                     self.deadline = None
                 self.retry_at = monotonic() + RETRY_SECONDS
                 self.outage += 1
-                self.waiting_for_poll = self.polling and not self.ending
-                if self.ending and self.deadline is None:
+                self.waiting_for_poll = self.polling and not ending
+                if ending and self.deadline is None:
                     self.deadline = monotonic() + STOP_SECONDS
                 for pending in self.pending:
                     pending.offline = True
             if self.waiting_for_poll:
                 interrupt_poll()
-            if first and not self.ending and not progress.cancelled:
+            if first and not ending and not progress.cancelled:
                 progress.show(waiting, timeout=OFFLINE_EDIT_SECONDS)
             return
         except HTTPError as error:  # finish propagates only HTTP 429.
