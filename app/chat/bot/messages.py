@@ -11,7 +11,7 @@ from app.comfy.models import checkpoints, selected_upscaler
 from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target
 from app.messaging.telegram_api import request as telegram_request
-from app.paths import command
+from app.paths import command as host_command
 from app.translations import LANGUAGES
 from app.workflow.prompts import build_workflow
 from app.workflow.settings import NUMBERS, get_scale, set_size, workflow_size
@@ -124,7 +124,7 @@ class Messages:
                         {
                             **reply,
                             "text": self.tr(
-                                "tagger_disabled", command=command("install")
+                                "tagger_disabled", command=host_command("install")
                             ),
                         },
                     )

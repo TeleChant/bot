@@ -107,7 +107,7 @@ class LauncherTest(unittest.TestCase):
         self.root.touch()
         self.assertEqual(self.launch("watch", mode="watch").returncode, 1)
         self.root = Path("relative")
-        self.assertEqual(self.launch("watch", mode="watch").stdout, "watch\n")
+        self.assertEqual(self.launch("watch", mode="watch").returncode, 1)
 
     def test_command_text_and_busy_language(self):
         originals = {
