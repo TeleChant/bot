@@ -53,9 +53,11 @@ Scan the QR code shown in your own terminal.
 ### 5. Add a group
 
 1. Create a group in Telegram, and turn on **Topics** under **Edit** in the group's info.
-2. In your private chat with the bot, tap **Add Bot to a group**. Keep the **Manage Topics** and **Delete Messages** permissions.
+2. In your private chat with the bot, tap **Add group**, then choose the group with the button at the bottom. If it is not listed, use the link in the message. Keep the **Manage Topics** and **Delete Messages** permissions.
 3. Follow the message in the group's General topic and tap **Install on host**. The included model is about 6.94 GB.
 4. Create a topic and send what you want to see, such as `a cat sitting by the window`.
+
+After the first setup, only you can add the bot to groups. To let other people add it too, change this in the menu of your private chat with the bot.
 
 Every member of the group can use your computer to make images, so add the bot only to groups you trust. You can also [limit who can use it](#access-and-local-gpu-use).
 
