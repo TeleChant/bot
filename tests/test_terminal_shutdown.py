@@ -127,7 +127,7 @@ def queue():
     state.COMFY_RUNNING = True
     return False
 
-process.comfy_queue = queue
+process.comfy_queue = main.comfy_queue = queue
 comfy = process.comfy
 def launch(*args, **kwargs):
     result = comfy(*args, **kwargs)

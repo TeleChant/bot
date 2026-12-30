@@ -28,6 +28,7 @@ from app.comfy.idle import IdleTimer
 from app.comfy.process import (
     abort_comfy_cli,
     active_process_record,
+    comfy_queue,
     own_comfy,
     restart_blocker,
     restart_comfy,
@@ -144,6 +145,9 @@ def close_terminal_comfy(*, force=False):
     def close():
         launching = abort_comfy_cli() if force else False
         if (saved := own_comfy(remember=False)) is not None:
+            if not force and comfy_queue():  # Somebody uses its web page.
+                logging.warning("ComfyUI stays open, because it still has other jobs")
+                return
             try:
                 if stop_owned_comfy(saved, timeout=1.5, log_failure=logging.warning):
                     return
@@ -269,6 +273,8 @@ def run_bot_session(finish_polling):
             except KeyboardInterrupt:
                 status.stopping()
                 logging.info("Shutting down with %s jobs remaining", idle.pending())
+                while idle.pending():  # Windows cannot interrupt joining a thread.
+                    time.sleep(0.2)
                 raise
             finally:
                 finish_polling()
