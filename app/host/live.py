@@ -181,8 +181,11 @@ def in_front(stream):
 
 def has_other_screen():
     """Return whether drawings can stay away from what the terminal showed before."""
-    if os.environ.get("STY"):
-        return False  # GNU Screen ignores it unless its settings turn it on.
+    if os.environ.get("TMUX") and not os.environ.get("STY"):
+        return True  # Whatever name it has for its terminal.
+    # GNU Screen ignores it unless its settings turn it on.
+    if os.environ.get("STY") or os.environ.get("TERM", "").startswith("screen"):
+        return False
     try:
         import curses
 
@@ -323,9 +326,17 @@ class Live:
         self.view = frame, plain, seconds, then
         self.wake.set()
 
+    def resume_output(self):
+        """Undo Ctrl+S. The thread can wait in a write that only this ends."""
+        with suppress(Exception):
+            import termios
+
+            termios.tcflow(self.fileno(), termios.TCOON)
+
     def close(self):
         """Remove the drawing, and give the terminal back."""
         self.closing.set()
+        self.resume_output()
         self.wake.set()
         if self.thread.ident is not None:
             self.thread.join(2)
@@ -360,6 +371,7 @@ class Live:
         self.suspending = True
         try:
             if not self.ended:
+                self.resume_output()
                 self.suspended.wait(1.5)
             if callable(self.stop_handler):
                 self.stop_handler(number, frame)
