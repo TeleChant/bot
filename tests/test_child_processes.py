@@ -26,7 +26,7 @@ class ChildProcessTest(unittest.TestCase):
             "import os\n"
             f"with open({str(report)!r}, 'a') as file:\n"
             "    print('TELEGRAM_BOT_TOKEN' in os.environ, 'PATH' in os.environ,"
-            " file=file)\n"
+            " 'BOT_TOKEN' in os.environ, file=file)\n"
         )
         (root / "cm_cli.py").write_text(code)
         launch = comfy_launch.LaunchPlan(
@@ -53,7 +53,10 @@ class ChildProcessTest(unittest.TestCase):
             "graphics card": lambda: setup_host.host_backend("Windows", "AMD64", None),
         }
         with (
-            patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "token"}),
+            patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "fixture-token", "BOT_TOKEN": "fixture-token"},
+            ),
             patch.object(bot, "COMFY_DIR", root),
             patch.object(bot, "COMFY_CLI", Path(sys.executable)),
         ):
@@ -71,7 +74,7 @@ class ChildProcessTest(unittest.TestCase):
                     except setup_host.SetupError:
                         self.assertEqual(name, "graphics card")  # There is none.
                     lines = set(report.read_text().splitlines())
-                    self.assertEqual(lines, {"False True"})
+                    self.assertEqual(lines, {"False True False"})
 
 
 if __name__ == "__main__":

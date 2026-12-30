@@ -19,6 +19,7 @@ from comfy_launch import (
     running_workspaces,
     running_workspace,
 )
+from folder_picker import picked_path, picker_command
 from host_screen import fits
 from live import say, terminal_size, width
 from setup_host import EnvCaseError, SetupError, install_marker, write_env
@@ -226,13 +227,15 @@ def workspace_at(path):
     )
 
 
-def entered_workspace(text):
-    if looks_like_token(text):
+def entered_workspace(text, *, literal=False):
+    if not literal and looks_like_token(text):
         raise ChoiceError("host_comfy_token_in_path")
     error = INVALID
-    for spelling in path_spellings(text):
+    for spelling in (text,) if literal else path_spellings(text):
         try:
-            path = Path(spelling).expanduser()
+            path = Path(spelling)
+            if not literal:
+                path = path.expanduser()
             if not path.is_absolute():
                 continue
             path = path.resolve()
@@ -367,6 +370,7 @@ def choose_comfy(
         )
 
     ambiguous = []
+    picker = picker_command()
     note = tr(problem) if problem else ""
     while True:
         can_install = installable()
@@ -383,6 +387,8 @@ def choose_comfy(
                 )
                 for pair in dict.fromkeys(found)
             )
+            if picker:
+                items.append(("folder", tr("host_comfy_folder")))
             items.append(("path", tr("host_comfy_path")))
             if can_install:
                 items.append(("new", tr("host_comfy_new")))
@@ -401,6 +407,16 @@ def choose_comfy(
         if choice == "keep":
             return original, None
         entered = str(current) if choice == "check" else None
+        if choice == "folder":
+            say(tr("host_comfy_folder_open") + "\n")
+            try:
+                entered = picked_path(picker, keys[0])
+            except (OSError, UnicodeError):
+                say(tr("host_comfy_folder_failed") + "\n")
+                choice = "path"
+            else:
+                if entered is None:
+                    continue
         if choice == "path":
             entered = page([tr("host_comfy_paste")], tuple, entry=True)
             if not entered:
@@ -413,7 +429,7 @@ def choose_comfy(
             elif choice == "new":
                 workspace = default
             else:
-                workspace = entered_workspace(entered)
+                workspace = entered_workspace(entered, literal=choice == "folder")
                 ports = {port for _, port in discover(workspace)}
                 target = workspace.resolve()
                 ports.update(
@@ -485,7 +501,6 @@ def choose_comfy(
                     raise ChoiceError("host_comfy_occupied")
                 if choice == "new" and not installable():
                     raise ChoiceError(INVALID)
-                # Create the image-location identity here before publishing .env (PR A).
 
             if updates:
                 saved = write_env(

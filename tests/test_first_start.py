@@ -8,6 +8,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 from contextlib import nullcontext
@@ -18,13 +19,14 @@ from dotenv import dotenv_values
 from translations import translate
 
 PROGRAM = """
-import os, sys, threading, time
+import os, shutil, sys, threading, time
 from contextlib import nullcontext
 from pathlib import Path
 import tests
 from tests.guard import allow_port
 import comfy_launch
 import comfy_screen
+import folder_picker
 import psutil
 import bot
 import data_files
@@ -44,6 +46,15 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
+picker_bin = root / "bin"
+if os.environ.get("FAKE_PICKER"):
+    folder_picker.platform = SimpleNamespace(system=lambda: "Darwin")
+    os.environ["PATH"] = str(picker_bin) + os.pathsep + os.environ["PATH"]
+folder_picker.which = lambda name: shutil.which(name, path=str(picker_bin))
+def guard_picker(event, args):
+    if event == "subprocess.Popen" and Path(args[0]).name == "osascript":
+        assert Path(args[0]) == picker_bin / "osascript", "Real folder picker"
+sys.addaudithook(guard_picker)
 if os.environ.get("LINK_ERROR"):
     import errno
     def fail_link(*_):
@@ -256,6 +267,75 @@ class FirstStartTerminalTest(TerminalCase):
         settings = dotenv_values(self.root / ".env")
         self.assertEqual(settings["COMFYUI_DIR"], str(workspace.resolve()))
         self.assertNotIn("COMFYUI_PORT", settings)
+
+    def fake_picker(self, script):
+        executable = self.root / "bin" / "osascript"
+        executable.parent.mkdir(exist_ok=True)
+        executable.write_text(f"#!{sys.executable}\n" + script)
+        executable.chmod(0o755)
+
+    def test_setup_folder_picker_selects_cancels_and_falls_back(self):
+        self.root = folder(self)
+        place = self.workspace('A "quoted" folder')
+        env = self.root / ".env"
+        self.fake_picker("print()\n")
+        self.launch_comfy("--setup", FAKE_PICKER="1", TERM="dumb")
+        self.read("2. Choose a folder")
+
+        self.output = ""
+        self.type(b"2\r")
+        self.read("Choose ComfyUI")
+        self.assertNotIn("Could not use the folder picker", self.output)
+        self.assertFalse(env.exists())
+
+        self.fake_picker("raise SystemExit(1)\n")
+        self.type(b"2\r")
+        self.read("Could not use the folder picker")
+        self.read("Paste or drag")
+        self.assertFalse(env.exists())
+
+        self.fake_picker(f"print({str(place)!r})\n")
+        self.output = ""
+        self.type(b"\x1b")
+        self.read("Choose ComfyUI")
+        self.type(b"2\r")
+        self.read("Confirm ComfyUI")
+        self.type(b"\r")
+        self.assertEqual(self.ended(), 0)
+        self.assertEqual(dotenv_values(env)["COMFYUI_DIR"], str(place.resolve()))
+
+    def test_setup_folder_picker_esc_closes_dialog_and_ssh_hides_it(self):
+        self.root = folder(self)
+        started = self.root / "picker.pid"
+        self.fake_picker(
+            "import os, time\n"
+            "from pathlib import Path\n"
+            f"Path({str(started)!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(15)\n"
+        )
+        self.launch_comfy("--setup", FAKE_PICKER="1", TERM="dumb")
+        self.read("2. Choose a folder")
+        self.output = ""
+        self.type(b"2\r")
+        self.read("The folder picker is open")
+        deadline = time.monotonic() + 3
+        while not (started.exists() and started.read_text()):
+            self.assertLess(time.monotonic(), deadline, "The fake picker did not start")
+            time.sleep(0.02)
+        pid = int(started.read_text())
+
+        self.type(b"\x1b")
+        self.read("Choose ComfyUI")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.type(b"1\r")
+        self.assertEqual(self.ended(), 0)
+
+        self.launch_comfy("--setup", FAKE_PICKER="1", SSH_TTY="/dev/pts/1", TERM="dumb")
+        self.read("2. Enter a path")
+        self.assertNotIn("Choose a folder", self.output)
+        self.type(b"1\r")
+        self.assertEqual(self.ended(), 0)
 
     def test_setup_chooses_a_running_comfyui_on_its_port(self):
         self.root = folder(self)
