@@ -197,6 +197,8 @@
   "again4": "🎲 もう4枚",
   "hires": "✨ 高画質化",
   "original": "📎 元画像を送信",
+  "image_other_location": "この画像は以前使っていた ComfyUI の保存先にあります。保存先を戻すと使えます。",
+  "image_location_unknown": "この画像の ComfyUI の保存先を確認できませんでした。ComfyUI が起動しているか、output/TeleChant/TeleChant-Location.txt が壊れていないか確認してください。",
   "image_missing": "画像が見つかりません。削除されたか、フォルダー名の番号が変更された可能性があります。",
   "output_link": "このトピックの画像フォルダーはリンクであるか、読み取れません。Bot が読み取れる通常のフォルダーを使ってください。",
   "output_group": "グループ",

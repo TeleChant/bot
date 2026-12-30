@@ -197,6 +197,8 @@
   "again4": "🎲 Generate 4 more",
   "hires": "✨ High-res redraw",
   "original": "📎 Send original",
+  "image_other_location": "This image is in a previously used ComfyUI location. Switch back to use it.",
+  "image_location_unknown": "The ComfyUI location for this image could not be verified. Make sure ComfyUI is running and check that output/TeleChant/TeleChant-Location.txt is intact.",
   "image_missing": "Image missing. It may have been deleted, or the number in its folder's name was changed.",
   "output_link": "The folder for this topic's images is a link or cannot be read. Use a normal folder that the bot can read.",
   "output_group": "Group",

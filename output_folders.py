@@ -7,15 +7,31 @@ are not supported, because they can lead to another topic or out of the output f
 """
 
 import filecmp
+import logging
 import os
 import posixpath
 import re
+import secrets
 import stat
+import threading
 import time
 import unicodedata
 from pathlib import PurePath, PurePosixPath
 
 ROOT = "TeleChant"
+LOCATION_FILE = "TeleChant-Location.txt"
+LOCATION_RECORD = "image-location.local.json"
+LOCATION_NOTE = (
+    f"{LOCATION_FILE} identifies this TeleChant image location. Do not delete.\n"
+    f"{LOCATION_FILE} 用於辨認 TeleChant 的圖片位置，請勿刪除。"
+)
+LOCATION_LOCK = threading.RLock()
+pending_codes = {}
+used_codes = set()
+UNREAD = object()
+CODE = r"[a-z0-9]{3}"
+PREFIX_CODE = re.compile(rf"(?:~~{CODE})+\Z")
+IMAGE_CODE = re.compile(rf"~~({CODE})(?=_[0-9]{{5,}}_\.png$)")
 EARLIER = "TeleComfy"  # Images can record a path from before the folder was renamed.
 GENERAL = 1
 NAME_LIMIT = 40
@@ -195,3 +211,98 @@ def place_prefix(prefix, folder):
     parent, name = posixpath.split(prefix)
     name = re.sub(r"\.{2,}", ".", name)
     return posixpath.join(folder, parent, "ComfyUI" if name in ("", ".") else name)
+
+
+def location_file(output):
+    path = safe_path(output, f"{ROOT}/{LOCATION_FILE}")
+    if path is None:
+        raise OSError("linked image location")
+    return path
+
+
+def read_location(output):
+    """Return None for a missing identity, or its code (empty for the first location)."""
+    path = location_file(output)
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise ValueError("image location identity is not a regular file")
+        with path.open("rb") as file:
+            content = file.read(1025)
+    except FileNotFoundError:
+        return None
+    code, newline, _ = content.partition(b"\n")
+    code = code.decode("utf-8-sig").removesuffix("\r")
+    if len(content) > 1024 or not newline or (code and not re.fullmatch(CODE, code)):
+        raise ValueError("invalid image location identity")
+    return code
+
+
+def location_code(output, record, *, stored=UNREAD):
+    with LOCATION_LOCK:
+        if stored is UNREAD:
+            stored = read_location(output)
+        if stored is not None:
+            pending_codes.pop(output, None)
+            if stored:
+                used_codes.add(stored)
+            return stored
+        try:
+            record.lstat()
+        except FileNotFoundError:
+            return ""
+        if output not in pending_codes:
+            alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+            if len(used_codes) >= len(alphabet) ** 3:
+                raise ValueError("no image location codes available")
+            while True:
+                code = "".join(secrets.choice(alphabet) for _ in range(3))
+                if code not in used_codes:
+                    break
+            pending_codes[output] = code
+            used_codes.add(code)
+        return pending_codes[output]
+
+
+def create(path, content):
+    """Exclusively create a small file, including on disks without hard links."""
+    file = path.open("xb")
+    try:
+        with file as stream:
+            stream.write(content)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def write_location(output, record, code):
+    """Confirm a matched image's code and remember the location without overwriting it."""
+    with LOCATION_LOCK:
+        stored = read_location(output)
+        if code != location_code(output, record, stored=stored):
+            # Another process may have published its identity and record since our read.
+            stored = read_location(output) if stored is None else stored
+            if stored != code:
+                return False
+        if stored is None:
+            try:
+                content = f"{code}\n{LOCATION_NOTE}\n".encode("utf-8")
+                create(location_file(output), content)
+            except FileExistsError:
+                if read_location(output) != code:
+                    return False
+            except OSError as error:
+                logging.warning(
+                    "Could not save the image location (%s)", type(error).__name__
+                )
+                return code == "" and output.is_dir()
+            pending_codes.pop(output, None)
+    try:
+        if not record.exists():
+            create(record, b"true\n")
+    except FileExistsError:
+        pass
+    except OSError as error:
+        logging.warning(
+            "Could not remember the first image location (%s)", type(error).__name__
+        )
+    return True

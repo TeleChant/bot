@@ -108,6 +108,8 @@ Bot 只依括號裡的編號找資料夾。前面的名稱可以自行修改，�
 
 直接在 ComfyUI 產生的圖會留在原本的位置。
 
+搬移圖片時，請一起搬移整個 `TeleChant/`，包含 `TeleChant-Location.txt`。複製到新硬碟後，圖片按鈕照常使用。兩份資料夾輪流生圖可能產生檔名相同、內容不同的圖片。更新後，Bot 第一次在磁碟上確認生圖結果時，會新增兩個小檔案，分別是 `output/TeleChant/TeleChant-Location.txt` 與 `data/image-location.local.json`。
+
 ### 圖片轉文字
 
 Bot 主人在論壇群組送出 `/start`，在選裝畫面勾選**圖片轉標籤**後安裝。新裝與補裝的做法相同。執行中的 ComfyUI 重啟後才會載入新的節點。由 Bot 啟動的，會在所有生圖工作做完後自動重啟。你自己開的，請等生圖工作做完後自行重啟。

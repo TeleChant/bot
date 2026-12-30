@@ -108,6 +108,8 @@ The bot finds a folder by the number in parentheses. You can change the name in 
 
 Images that you create in ComfyUI itself stay where they are.
 
+Move the entire `TeleChant/` folder, including `TeleChant-Location.txt`, when moving your images. Buttons keep working on a copy on a new drive. Generating images in both copies can create different images with the same filename. After the update, the first image the Bot verifies on disk adds two small files, `output/TeleChant/TeleChant-Location.txt` and `data/image-location.local.json`.
+
 ### Image to text
 
 The Bot owner sends `/start` in the forum group, selects **Image to tags**, and installs it. This is the same for new and existing installations. A running ComfyUI must restart to load the new node. If the bot started it, it restarts by itself when all images are done. If you started it yourself, restart it yourself when the images are done.
