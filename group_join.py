@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 
 from telegram_api import button, reply_target, target, telegram_error
 from topic_sessions import positive_id
-from translations import translate
+from translations import LANGUAGES, translate
 
 GROUP_REQUEST_ID = 51952
 GROUP_TYPES = ("group", "supergroup")
@@ -19,6 +19,7 @@ ABSENT_STATUSES = ("left", "kicked")
 PICK_GROUP = "group-join:pick"
 RECHECK_GROUP = "group-join:check:"
 GROUP_RECHECK = "group-join:recheck"
+RECHECK_LANGUAGES = {f"{GROUP_RECHECK}:{code}": code for code in LANGUAGES}
 LOOKUP_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
 
 
@@ -184,13 +185,15 @@ class GroupJoin:
             self.setup.begin(group, message, start_reply(message))
         return JoinResult("started", chat_id=chat_id)
 
-    def group_result(self, actor, result, *, message_id=None):
+    def group_result(self, actor, result, *, message_id=None, language=None):
         chat_id = result.chat_id
         group = self.groups.get(chat_id) or self.create(chat_id)
-        self.setup.prepare_group_language(
-            group, actor.get("id") if human(actor) else None
-        )
-        tr = group.tr
+        if language is None or group.has_saved_language:
+            self.setup.prepare_group_language(
+                group, actor.get("id") if human(actor) else None
+            )
+            language = group.language
+        tr = partial(translate, language)
         text = (
             "\n".join(
                 [
@@ -206,7 +209,7 @@ class GroupJoin:
         rows = (
             []
             if result.status == "started"
-            else [[button(tr("group_join_check"), GROUP_RECHECK)]]
+            else [[button(tr("group_join_check"), f"{GROUP_RECHECK}:{language}")]]
         )
         fields = {
             "chat_id": chat_id,
@@ -382,9 +385,10 @@ class GroupJoin:
         if query := update.get("callback_query"):
             message = query.get("message") or {}
             chat = message.get("chat") or {}
-            if (
-                chat.get("type") not in GROUP_TYPES
-                or query.get("data") != GROUP_RECHECK
+            data = query.get("data")
+            language = RECHECK_LANGUAGES.get(data)
+            if chat.get("type") not in GROUP_TYPES or (
+                data != GROUP_RECHECK and language is None
             ):
                 return False
             actor = query.get("from") or {}
@@ -404,16 +408,19 @@ class GroupJoin:
                 result = self.start(result, actor)
             if feedback:
                 group = self.groups.get(result.chat_id) or self.create(result.chat_id)
-                self.setup.prepare_group_language(
-                    group, actor.get("id") if human(actor) else None
+                fields["text"] = (
+                    group.tr(feedback)
+                    if group.has_saved_language or language is None
+                    else translate(language, feedback)
                 )
-                fields["text"] = group.tr(feedback)
             try:
                 self.request(self.api, "answerCallbackQuery", fields, timeout=5)
             except LOOKUP_ERRORS as error:
                 self.lookup_failed(error)
             if not feedback:
-                self.group_result(actor, result, message_id=message["message_id"])
+                self.group_result(
+                    actor, result, message_id=message["message_id"], language=language
+                )
             return True
         message = update.get("message")
         if message and "chat_shared" in message:

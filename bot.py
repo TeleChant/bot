@@ -3687,6 +3687,7 @@ class Bot:
         progress_id = saved.get("start_progress_id")
         self.start_progress_id = progress_id if positive_id(progress_id) else None
         self.language = saved.get("language", DEFAULT_LANGUAGE)
+        self.has_saved_language = saved.get("language") in LANGUAGES
         if self.language not in LANGUAGES:
             self.language = DEFAULT_LANGUAGE
 
@@ -3776,6 +3777,7 @@ class Bot:
             encoding="utf-8",
         )
         temporary.replace(self.rooms_file)
+        self.has_saved_language = True
 
     def forced_title(self, tr=None):
         return (tr or self.tr)("forced_group", chat_id=self.chat_id)
@@ -6212,7 +6214,7 @@ class PrivatePromptSettings:
 
     def registered(self, user_id, language, chosen):
         if chosen:
-            self.show_groups(user_id, language, onboarding=True)
+            self.show_groups(user_id, language)
         else:
             self.show_picker(user_id, language, onboarding=True)
 
@@ -6223,10 +6225,10 @@ class PrivatePromptSettings:
         *,
         message_id=None,
         first=False,
-        onboarding=False,
     ):
         self.cancel_input(user_id)
         keyboard = []
+        tr = partial(translate, language)
         owner = self.is_owner(user_id)
         linking = self.registration is not None and self.registration.owner is None
         if (
@@ -6238,9 +6240,8 @@ class PrivatePromptSettings:
             self.show_picker(user_id, language, first=True, message_id=message_id)
             return
         if owner:
-            keyboard.append(
-                [button(translate(language, "forced_all"), "force:group:all")]
-            )
+            keyboard.append([button(tr("forced_all_manage"), "force:group:all")])
+        has_manageable_group = False
         for chat_id in self.groups:
             if self.authorized_group(chat_id, user_id) is None:
                 continue
@@ -6251,6 +6252,7 @@ class PrivatePromptSettings:
                 title = chat["result"]["title"]
             except (HTTPException, KeyError, OSError, TypeError, ValueError):
                 title = str(chat_id)
+            has_manageable_group = True
             label = f"{title} ({chat_id})" if title != str(chat_id) else title
             keyboard.append([button(label, f"force:group:{chat_id}")])
         key = "forced_groups" if keyboard else "forced_no_groups"
@@ -6264,15 +6266,14 @@ class PrivatePromptSettings:
             instructions = translate(language, key)
             text = f"{instructions}\n\n{text}" if keyboard else instructions
         if owner and self.group_join:
-            tr = partial(translate, language)
             keyboard.extend(self.group_join.buttons(tr))
-            if onboarding:
-                text += f"\n\n{tr('group_join_next')}"
+            if not has_manageable_group:
+                text = tr("group_join_next")
         if self.languages and (owner or linking):
             keyboard.append(language_row(language))
         self.show_menu(
             user_id,
-            partial(translate, language),
+            tr,
             text,
             {"inline_keyboard": keyboard},
             message_id=message_id,
