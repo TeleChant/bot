@@ -45,10 +45,12 @@ class PrivateFile(RotatingFileHandler):
         pass  # A failed write must never print the record or interrupt the Bot.
 
     def terminal_record(self, record):
-        if record.levelno >= logging.WARNING:
+        # A record can say that it must, or need not, appear on the drawing.
+        notice = getattr(record, "notice", record.levelno >= logging.WARNING)
+        if notice:
             text = " ".join(record.getMessage().split())
             self.warning = time.monotonic(), without_home(text)
-        return not self.drawing or record.levelno >= logging.WARNING
+        return not self.drawing or notice or record.levelno >= logging.WARNING
 
 
 @contextmanager
@@ -130,7 +132,9 @@ def installer_output(folder=DATA):
         if os.name != "nt":
             with suppress(OSError):
                 os.fchmod(log.fileno(), 0o600)
-        logging.info("Installation details: data/%s", INSTALL_LOG)
+        logging.info(
+            "Installation details: data/%s", INSTALL_LOG, extra={"notice": True}
+        )
     with log:
         output = {"stdout": log}
         if isinstance(sys.stderr, Live):

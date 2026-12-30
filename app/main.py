@@ -446,7 +446,10 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             with error:
                 delay = telegram_error(error)[1] if error.code == 429 else 5
             logging.warning(
-                "Telegram returned HTTP %s. Retrying in %s seconds.", error.code, delay
+                "Telegram returned HTTP %s. Retrying in %s seconds.",
+                error.code,
+                delay,
+                extra={"notice": False},  # The status tells it until it is over.
             )
             time.sleep(delay)
             continue
@@ -454,7 +457,9 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
             retrying = True
             status.offline(True)
             logging.warning(
-                "Could not reach Telegram (%s). Retrying shortly.", type(error).__name__
+                "Could not reach Telegram (%s). Retrying shortly.",
+                type(error).__name__,
+                extra={"notice": False},
             )
             time.sleep(5)
             continue
