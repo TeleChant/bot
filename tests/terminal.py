@@ -2,6 +2,7 @@
 
 import codecs
 import os
+import re
 import select
 import signal
 import subprocess
@@ -22,7 +23,7 @@ try:
 except ImportError:  # Windows
     pty = None
 
-HIDE = "\033[?25l"
+SCREEN = re.compile(r"(\033\[\?1049[hl])")
 # This keeps the terminal, which some systems take away when its first program ends.
 # It also notes how the terminal was before the program, and how it is afterwards.
 HOLDER = """
@@ -148,12 +149,60 @@ class TerminalCase(unittest.TestCase):
         self.pid = None
         self.assertEqual((word, same), ("ended", "True"))
         self.read()
-        self.assertNotIn(HIDE, self.output)
+        self.assert_restored()
         return int(code)
+
+    def assert_restored(self):
+        self.assertEqual(self.screen[1], "")
+        for mode, restored, changed in (
+            (25, "h", "l"),
+            (1049, "l", "h"),
+            (2026, "l", "h"),
+        ):
+            self.assertGreaterEqual(
+                self.output.rfind(f"\033[?{mode}{restored}"),
+                self.output.rfind(f"\033[?{mode}{changed}"),
+            )
+
+    @property
+    def screen(self):
+        """Return primary history and the current alternate screen's output."""
+        history, alternate = [], []
+        active = False
+        for piece in SCREEN.split(self.output):
+            if piece == "\033[?1049h":
+                active = True
+            elif piece == "\033[?1049l":
+                active = False
+                alternate.clear()
+            else:
+                (alternate if active else history).append(piece)
+        return live.CONTROL.sub("", "".join(history)), "".join(alternate)
 
     @property
     def plain(self):
         return live.CONTROL.sub("", self.output)
+
+    @property
+    def screen_lines(self):
+        """Replay the absolute row and column writes after the last erase."""
+        data = live.CONTROL.sub(
+            lambda match: match[0] if match[0][-1] in "HG" else "",
+            self.screen[1].rsplit("\033[2J", 1)[-1],
+        )
+        lines = {}
+        for row, writes in re.findall(
+            r"\033\[(\d+);1H(.*?)(?=\033\[\d+;1H|\Z)", data, re.S
+        ):
+            line = lines.get(int(row), "")
+            for column, text in re.findall(r"\033\[(\d+)G([^\033]*)", writes):
+                start = int(column) - 1
+                line = line.ljust(start)
+                line = line[:start] + text + line[start + len(text) :]
+            lines[int(row)] = line
+        return [
+            lines.get(row, "").rstrip() for row in range(1, max(lines, default=0) + 1)
+        ]
 
 
 def folder(case):

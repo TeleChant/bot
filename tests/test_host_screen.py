@@ -66,6 +66,8 @@ class HostScreenTest(unittest.TestCase):
                 self.subTest(name=name),
                 self.assertNoCode() as logs,
                 patch.dict(os.environ, COLOR, clear=True),
+                patch.object(sys, "stdout", Screen()),
+                patch.object(host_screen.live, "in_front", return_value=False),
                 patch.object(target, name, side_effect=failure),
                 patch.object(host_screen, "say") as say,
             ):

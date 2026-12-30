@@ -16,24 +16,13 @@ from app.host.host_screen import (
     dialogue_box,
     halves,
 )
-from app.host.live import Timed, pad, width
+from app.host.live import Timed, pad, split_line, text_page, width
 from app.host.playback import Actions, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS
 from app.status import status
 from app.translations import translate
 
 ACTIONS = ASSETS / "host" / "actions"
-
-
-def split_line(text, columns, *, words=False):
-    used = 0
-    for end, char in enumerate(text):
-        used += width(char)
-        if used > columns:
-            if words and char != " ":
-                end = text.rfind(" ", 0, end + 1) + 1
-            return text[:end].rstrip(), text[end:].lstrip()
-    return text, ""
 
 
 def shorten(text, columns, *, words=False):
@@ -43,7 +32,11 @@ def shorten(text, columns, *, words=False):
     return line + "…"
 
 
-def status_lines(language, snapshot, running, jobs, now, download_names, columns):
+def finished(language, count):
+    return translate(language, "host_status_finished", count=count) if count else ""
+
+
+def status_lines(language, snapshot, running, jobs, now, download_names, columns=None):
     state = snapshot.state
 
     def tr(key, **values):
@@ -63,7 +56,9 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
                 pass
         if not note:
             note = tr("failed_help")
-        if width(note) > columns:
+        elif columns is None:
+            note += " " + tr("failed_help")
+        if columns is not None and width(note) > columns:
             prefix = text + " · "
             words = language == "en"
             first, rest = split_line(note, columns - width(prefix), words=words)
@@ -88,8 +83,8 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
         text = tr(state)
     if jobs and state != "stop":
         text += " · " + tr("queue", count=jobs)
-    if state in ("idle", "done") and snapshot.finished:
-        note = tr("finished", count=snapshot.finished)
+    if columns is not None and state in ("idle", "done"):
+        note = finished(language, snapshot.finished)
     elif state in ("download", "fix"):
         note = tr("keep_open")
     return text, note, shade
@@ -141,10 +136,38 @@ class StatusScreen:
         self.picture = picture
 
     def __call__(self, seconds, columns, rows):
-        if columns < WIDTH or rows < HEIGHT // 2 + 4:
-            return Timed(None, math.inf)
         snapshot, character, running, jobs, warning = self.inputs
         now = monotonic()
+        until = math.inf
+        if snapshot.state == "offline":
+            until = snapshot.started + int(now - snapshot.started) + 1
+        if columns < WIDTH or rows < HEIGHT // 2 + 4:
+            self.resume()  # Return to the current activity when there is room again.
+            frame = None
+        else:
+            frame = self.animation(snapshot, character, now)
+        if frame is None:
+            text, note, _ = status_lines(
+                self.language, snapshot, running, jobs, now, self.download_names
+            )
+            if warning:
+                until = min(until, warning[0])
+            lines = text_page(
+                (
+                    text,
+                    note,
+                    warning[1] if warning else "",
+                    finished(self.language, snapshot.finished),
+                    self.keys,
+                    self.running,
+                ),
+                columns,
+                rows,
+            )
+            return Timed(lines, seconds + until - now)
+        return self.draw(seconds, columns, now, min(until, frame.until), frame)
+
+    def animation(self, snapshot, character, now):
         switching = character is not self.character
         frame = (
             self.player.frame(snapshot, now, leave=switching) if self.player else None
@@ -153,11 +176,10 @@ class StatusScreen:
             self.select(character)
             if self.player is not None:
                 frame = self.player.frame(snapshot, now)
-        if frame is None:
-            return Timed(None, math.inf)
-        until = frame.until
-        if snapshot.state == "offline":
-            until = min(until, snapshot.started + int(now - snapshot.started) + 1)
+        return frame
+
+    def draw(self, seconds, columns, now, until, frame):
+        snapshot, _, running, jobs, warning = self.inputs
         try:
             speech = translate(
                 self.language, f"host_{self.character.kind}_status_{frame.state}"

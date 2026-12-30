@@ -22,6 +22,7 @@ from app.comfy.comfy_launch import (
 )
 from app.host.host_screen import GRAY, GREEN, RED, SHORT, VIOLET, YELLOW, color, fits
 from app.host.live import beside, say, terminal_size, width
+from app.host.live import wrapped as wrap_lines
 from app.setup.engine import install_marker
 from app.setup.folder_picker import picked_path, picker_command
 from app.setup.setting_files import EnvCaseError, write_env
@@ -125,26 +126,10 @@ def location(path, port, columns):
 
 
 def wrapped(text, columns, *, literal=False):
-    while width(text) > columns:
-        used = 0
-        for cut, char in enumerate(text, 1):
-            used += width(char)
-            if used > columns:
-                break
-        limit = max(1, cut - 1)
-        if literal:
-            yield text[:limit]
-            text = text[limit:]
-            continue
-        if text[limit - 1].isascii() and text[limit].isascii():
-            space = text.rfind(" ", 1, limit + 1)
-            limit = space if space > 0 else limit
-        # Carry the preceding character over with any closing punctuation.
-        while limit > 1 and text[limit:].lstrip()[:1] in CLOSING_PUNCTUATION:
-            limit -= 1
-        yield text[:limit].rstrip()
-        text = text[limit:].lstrip()
-    yield text
+    # Carry the preceding character over with any closing punctuation.
+    yield from wrap_lines(
+        text, columns, words=None, literal=literal, closing=CLOSING_PUNCTUATION
+    )
 
 
 def looks_like_token(text):

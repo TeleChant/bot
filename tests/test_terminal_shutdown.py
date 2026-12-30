@@ -261,12 +261,14 @@ class TerminalShutdownTest(TerminalCase):
         self.assertEqual(self.ended(seconds=6), 130)
         self.assertIn("job 1 complete", self.output)
         self.assertIn("job 2 complete", self.output)
+        self.assertNotIn("\033[?", self.output)
         self.wait_stopped(server)
         self.wait_stopped(cli)
 
     def test_second_ctrl_c_stops_running_cli_and_comfy_without_draining(self):
         for flags, cli_name in (((), "run-pid-1"), (("starting",), "launch-pid")):
             self.boot(*flags, screen=True)
+            self.read("\033[?1049h")
             server, cli = self.child("server-pid"), self.child(cli_name)
             self.type(b"\x03")
             self.read("Stopping", seconds=2)
@@ -275,8 +277,11 @@ class TerminalShutdownTest(TerminalCase):
             if flags:
                 self.assertFalse((self.root / "owned.json").exists())
                 self.assertEqual(os.getpgid(server.pid), cli.pid)
+            else:
+                self.type(b"\x13")  # Ctrl+S must not prevent terminal cleanup.
             self.type(b"\x03")
             self.assertEqual(self.ended(seconds=5), 130)
+            self.assertIn("Connected to Telegram", self.screen[0])
             self.assertFalse((self.root / "run-pid-2").exists())
             self.assertNotIn("job 1 complete", self.output)
             self.assertNotIn("Could not verify the Bot's ComfyUI", self.output)
@@ -290,6 +295,14 @@ class TerminalShutdownTest(TerminalCase):
         self.assertEqual(self.tell(seconds=5).split()[:2], ["ended", "129"])
         self.pid = None
         self.assertFalse((self.root / "run-pid-2").exists())
+        self.wait_stopped(cli)
+        self.wait_stopped(server)
+        self.boot(screen=True)
+        self.read("\033[?1049h")
+        server, cli = self.child("server-pid"), self.child("run-pid-1")
+        os.kill(self.pid, signal.SIGHUP)
+        self.assertEqual(self.ended(seconds=5), 129)
+        self.assertIn("Connected to Telegram", self.screen[0])
         self.wait_stopped(cli)
         self.wait_stopped(server)
         for signum, flags, exit_code in (

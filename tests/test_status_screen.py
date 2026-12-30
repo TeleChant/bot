@@ -212,8 +212,18 @@ class TextTest(unittest.TestCase):
                         status_screen.status, "now", return_value=snapshot
                     ):
                         screen.watch()
-                        self.assertIsNone(screen(0, 80, 23).lines)
-                        self.assertIsNone(screen(0, 79, 24).lines)
+                        for columns, rows in ((80, 23), (79, 24), (20, 5), (1, 1)):
+                            compact = screen(0, columns, rows).lines
+                            self.assertLessEqual(len(compact), rows)
+                            self.assertTrue(
+                                all(live.width(line) <= columns for line in compact)
+                            )
+                            if columns >= 20:
+                                self.assertEqual(
+                                    compact[0].split()[0], expected.split()[0]
+                                )
+                            if columns >= 79 and reason == "example_next_step":
+                                self.assertIn(CATALOGS["en"][reason], " ".join(compact))
                         lines = screen(0, 80, 24).lines
                     self.assertEqual(len(lines), 24)
                     self.assertTrue(all(live.extent(line) < 80 for line in lines))
@@ -341,6 +351,9 @@ def telegram(api, method, fields, **kwargs):
             if command.exists():
                 text = command.read_text()
                 command.unlink()
+                if text.startswith("progress "):
+                    status.progress(int(text.split()[1]), 100)
+                    continue
                 if text.startswith("character "):
                     host_screen.change_character(text.split()[1], root)
                 logging.info("info %s", text)
@@ -385,6 +398,8 @@ class BotTerminalTest(TerminalCase):
             "-c",
             BOT,
             str(self.root),
+            columns=100,
+            lines=30,
             environment={"COLORTERM": "truecolor"},
         )
         self.read("ComfyUI running")
@@ -395,25 +410,65 @@ class BotTerminalTest(TerminalCase):
         self.command("while drawing")
         self.read("warning while drawing")
         self.read()
-        self.assertIn(
-            "Generating 45%", self.output.split("warning while drawing", 1)[1]
-        )
+        warning = self.output.index("warning while drawing")
+        update = self.output[
+            self.output.rfind("\033[?2026h", 0, warning) : self.output.index(
+                "\033[?2026l", warning
+            )
+        ]
+        self.assertIn("\033[?1049l", update[: update.index("warning while drawing")])
+        self.assertIn("\033[?1049h", update)
+        self.assertIn("Generating 45%", update)
         self.read("\033[2G\033[38;2;200;145;20m warning while drawing")
         self.assertNotIn("info while drawing", self.output)
-        self.resize(80, 23)
-        self.read("@test_bot running\r\n")
+        self.assertEqual(len(self.screen_lines), 24)
+        self.resize(60, 20)
+        self.command("progress 57")
+        self.read("Generating 57%")
         self.command("while small")
-        self.read("info while small")
-        mark = len(self.output)
-        self.resize(80, 24)
+        self.read("warning while small")
         self.read()
-        self.assertIn("Generating 45%", self.output[mark:])
+        self.assertEqual(
+            self.screen_lines,
+            [
+                "Generating 57%",
+                "warning while small",
+                "Ctrl+C: Stop",
+                "@test_bot running",
+            ],
+        )
+        self.resize(20, 5)
+        self.command("progress 68")
+        self.read("Generating 68%")
+        self.read()
+        self.assertEqual(
+            self.screen_lines,
+            [
+                "Generating 68%",
+                "warning while small",
+                "Ctrl+C: Stop",
+                "@test_bot running",
+            ],
+        )
+        self.resize(100, 30)
+        self.command("progress 79")
+        self.read("Generating 79%")
+        self.read()
+        self.assertEqual(len(self.screen_lines), 24)
+        self.assertIn("Generating 79%", self.screen_lines[21])
+        self.assertEqual(sum("Generating" in line for line in self.screen_lines), 1)
         self.assertNotIn("private prompt", self.output)
         self.type(b"\x03")
         self.assertEqual(self.ended(), 130)
         self.assertIn("Stopping", self.output)
         self.assertIn("Exiting. Please wait.", self.output)
-        self.assertNotIn("Generating", self.output[self.output.rfind("\033[J") :])
+        history, _ = self.screen
+        self.assertIn("Program instructions", history)
+        self.assertIn("warning while drawing", history)
+        self.assertIn("warning while small", history)
+        self.assertNotIn("info while small", history)
+        self.assertIn("info while small", (self.root / "bot.log").read_text())
+        self.assertNotIn("Generating", history)
 
     def test_no_or_broken_pictures_fall_back(self):
         for mode in ("absent", "damaged"):
@@ -422,10 +477,13 @@ class BotTerminalTest(TerminalCase):
                 self.start(sys.executable, "-c", BOT, str(self.root))
                 self.read("@test_bot running")
                 self.command(mode)
-                self.read(f"info {mode}")
+                self.read(f"warning {mode}")
+                self.read()
+                self.assertEqual(self.screen_lines[0], "Generating 45%")
+                self.assertIn(f"warning {mode}", self.screen_lines)
                 (self.root / "exit").touch()
                 self.assertEqual(self.ended(), 0)
-                self.assertNotIn("Generating", self.output)
+                self.assertNotIn("Generating", self.screen[0])
                 self.assertIn(f"info {mode}", (self.root / "bot.log").read_text())
 
     def test_log_depends_on_terminal_logging(self):
@@ -463,5 +521,7 @@ class BotTerminalTest(TerminalCase):
                 check=True,
                 timeout=15,
             )
-        self.assertIn("plain history", (redirected / "stdout.log").read_text())
+        output = (redirected / "stdout.log").read_text()
+        self.assertIn("plain history", output)
+        self.assertNotIn("\033[?", output)
         self.assertFalse((redirected / "bot.log").exists())

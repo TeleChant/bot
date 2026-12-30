@@ -1,11 +1,14 @@
 """The drawing at the bottom of a real terminal, run by a real program."""
 
 import os
+import re
 import signal
 import sys
 import textwrap
 import time
 import unittest
+
+import psutil
 
 from tests.terminal import TerminalCase, folder
 
@@ -17,21 +20,89 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 def frame(seconds, columns, rows):
     if columns < 20:
         return None
-    return ["SECRET code", [(1, "still"), (9, f"tick {int(seconds * 8)}")]]
-drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()
+    return [f"SECRET code ({columns})", [(1, "still"), (9, f"tick {int(seconds * 8)}")]]
+print("original history", flush=True)
 """
 
 
 class DrawingTest(TerminalCase):
     def run_code(self, code, *arguments):
-        self.start(sys.executable, "-c", PROGRAM + textwrap.dedent(code), *arguments)
+        self.start(
+            sys.executable,
+            "-c",
+            PROGRAM
+            + 'drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()\n'
+            + textwrap.dedent(code),
+            *arguments,
+        )
 
     def test_every_way_to_end_restores_the_terminal(self):
-        self.run_code("print('ready')\nraise RuntimeError('problem')\n")
-        self.read("ready")
-        self.assertEqual(self.ended(), 1)
-        self.assertIn("RuntimeError: problem", self.plain)
-        self.assertNotIn("SECRET", self.output[self.output.rfind("\033[J") :])
+        for ending, code, message in (
+            ("drawing.close()", 0, ""),
+            ("raise SystemExit(0)", 0, ""),
+            ("raise RuntimeError('problem')", 1, "RuntimeError: problem"),
+            (
+                "os.kill(os.getpid(), signal.SIGINT)",
+                -signal.SIGINT,
+                "KeyboardInterrupt",
+            ),
+            (
+                "drawing.show(lambda *_: 1 / 0, 'PLAIN TEXT\\n'); time.sleep(0.5)",
+                0,
+                "Could not draw (ZeroDivisionError)",
+            ),
+        ):
+            with self.subTest(ending=ending):
+                self.run_code("time.sleep(0.4)\n" + ending + "\n")
+                self.read("SECRET code")
+                self.assertEqual(self.ended(), code)
+                history, _ = self.screen
+                self.assertIn("original history", history)
+                self.assertIn(message, history)
+                self.assertNotIn("SECRET", history)
+
+    def test_resize_and_suspend_keep_one_screen_and_preserve_history(self):
+        page = """
+drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()
+try:
+    while True:
+        signal.pause()
+except KeyboardInterrupt:
+    raise SystemExit(130)
+"""
+        self.start(sys.executable, "-c", PROGRAM + page, columns=90)
+        for columns in (90, 60, 200):
+            self.resize(columns, 24)
+            label = f"SECRET code ({columns})"
+            self.read(label)
+            history, alternate = self.screen
+            self.assertEqual(history.strip(), "original history")
+            self.assertIn("\033[2J", alternate)
+            visible = alternate.rsplit("\033[2J", 1)[1]
+            self.assertEqual(re.findall(r"SECRET code \(\d+\)", visible), [label])
+            self.assertIn("\033[1;1H\033[1G" + label, visible)
+            self.assertIn("still", visible)
+
+        self.type(b"\x1a")
+        self.read("\033[?1049l")
+        deadline = time.monotonic() + 3
+        while psutil.Process(self.pid).status() != psutil.STATUS_STOPPED:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assert_restored()
+        mark = len(self.output)
+        os.kill(self.pid, signal.SIGCONT)
+        self.read()
+        resumed = self.output[mark:]
+        self.assertEqual(resumed.count("\033[?1049h"), 1)
+        self.assertEqual(resumed.count("SECRET code (200)"), 1)
+        self.resize(15, 24)
+        self.read("PLAIN TEXT")
+        self.assert_restored()
+        self.assertIn("original history", self.screen[0])
+        self.assertNotIn("SECRET", self.screen[0])
+        self.type(b"\x03")
+        self.assertEqual(self.ended(), 130)
 
 
 OWNER = """
@@ -82,7 +153,7 @@ class OwnerTerminalTest(TerminalCase):
     def test_linking_goes_on_while_the_terminal_is_stopped(self):
         self.run_code("""
             registration.open("test_bot")
-            note("READY")
+            note("READY", registration.code)
             while not pathlib.Path(sys.argv[1], "claim").exists():
                 time.sleep(0.02)
             say("/start " + registration.code)
@@ -90,8 +161,25 @@ class OwnerTerminalTest(TerminalCase):
             note("LINKED", registration.owner)
             threading.Event().wait()
             """)
-        self.read("test_bot")
-        self.noted("READY")
+        self.read("https://t.me/test_bot?start=")
+        code = self.noted("READY").split()[1]
+        self.resize(20, 2)
+        self.read()
+        self.assertEqual(self.screen_lines[0], code)
+        self.assertNotIn("https://", "".join(self.screen_lines))
+        self.resize(20, 8)
+        self.read()
+        lines = self.screen_lines
+        self.assertEqual(lines[0], code)
+        self.assertEqual("".join(lines[1:3]), "https://t.me/test_bot?start=" + code)
+        self.assertEqual(lines[3], "@test_bot")
+        self.assertRegex(lines[4], r"^\d+:\d{2}$")
+        self.assertTrue(all(len(line) <= 20 for line in lines))
+        self.assertNotIn(code, self.screen[0])
+        mark = len(self.output)
+        self.resize(150, 40)
+        self.read()
+        self.assertIn("https://t.me/test_bot?start=", self.output[mark:])
         self.type(b"\x13")  # Ctrl+S
         (self.place / "claim").touch()
         self.assertIn("LINKED 7", self.noted("LINKED"))
@@ -100,6 +188,11 @@ class OwnerTerminalTest(TerminalCase):
         self.read("logged meanwhile")
         os.kill(self.pid, signal.SIGINT)
         self.assertNotEqual(self.ended(), 0)
+        history, _ = self.screen
+        self.assertIn("1. go on", history)
+        self.assertIn("logged meanwhile", history)
+        self.assertNotIn("?start=", history)
+        self.assertNotIn(code, history)
 
 
 if __name__ == "__main__":
