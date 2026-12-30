@@ -18,6 +18,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 
 FRAME = 0.125
 POLL = 0.2
@@ -38,6 +39,45 @@ def width(text):
     if SINGLE_COLUMN.fullmatch(text):
         return len(text)
     return len(text) + sum(unicodedata.east_asian_width(char) in "WF" for char in text)
+
+
+def split_line(text, columns, *, words=False, literal=False, closing=()):
+    used = 0
+    for limit, char in enumerate(text):
+        used += width(char)
+        if used > columns:
+            if not limit:
+                return "", text[1:]
+            if literal:
+                return text[:limit], text[limit:]
+            if words or (
+                words is None and text[limit - 1].isascii() and char.isascii()
+            ):
+                space = text.rfind(" ", 1, limit + 1)
+                limit = space if space > 0 else limit
+            while limit > 1 and text[limit:].lstrip()[:1] in closing:
+                limit -= 1
+            return text[:limit].rstrip(), text[limit:].lstrip()
+    return text, ""
+
+
+def wrapped(text, columns, **options):
+    if not text:
+        yield ""
+    while text:
+        line, text = split_line(text, columns, **options)
+        if line:
+            yield line
+
+
+def text_page(items, columns, rows, *, words=False):
+    """Wrap messages in priority order and keep the rows that fit."""
+    if columns < 1 or rows < 1:
+        return []
+    lines = (
+        line for text in items if text for line in wrapped(text, columns, words=words)
+    )
+    return list(islice(lines, rows)) or [""]
 
 
 def pad(text, columns):

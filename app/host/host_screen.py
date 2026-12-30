@@ -18,12 +18,14 @@ from app.host import still_screen
 from app.host.live import (
     RESET,
     Live,
+    Timed,
     beside,
     can_draw,
     extent,
     pad,
     say,
     terminal_size,
+    text_page,
     width,
 )
 from app.storage.data_files import DATA
@@ -267,17 +269,19 @@ class OwnerScreen:
         self.data = data
         self.shows_code = False
 
-    def show(self, frame, text):
+    def show(self, frame, text, *, live_text=None):
         """Draw frames, or show the text while that is impossible."""
+        fallback = text if live_text is None else live_text
         if self.live is not None and not self.live.ended:
-            self.live.show(frame, text)
+            self.live.show(frame, fallback)
             return
         if self.live is not None:  # The terminal took nothing more.
-            say(text)
+            say(fallback)
             return
         try:
             if can_draw(sys.stdout, NEEDED):
-                self.live = Live(sys.stdout, frame, text).start()
+                text = fallback
+                self.live = Live(sys.stdout, frame, fallback).start()
         except Exception as error:
             # The error can contain the link, and with it the code.
             logging.info("Could not draw on the screen (%s)", type(error).__name__)
@@ -292,10 +296,6 @@ class OwnerScreen:
         if not live.DRAWS:
             still_screen.show(text, words, link)
             return
-        # The plain instructions still serve terminals that cannot draw at all.
-        # Once a live page is possible, keep the code off the primary screen.
-        if self.live is not None or can_draw(sys.stdout, NEEDED):
-            text = f"@{username}\nResize the terminal to show the registration code.\n"
         replaced, self.shows_code = self.shows_code, True
         try:
             picture, side = draw_code(link)
@@ -303,8 +303,7 @@ class OwnerScreen:
         except Exception as error:
             # The error can contain the link, and with it the code.
             logging.info("Could not draw the QR code (%s)", type(error).__name__)
-            self.show(lambda *_: None, text)
-            return
+            picture, side = [], 0
 
         def frame(seconds, columns, rows):
             language, left = self.language, max(0, seconds_left())
@@ -313,6 +312,31 @@ class OwnerScreen:
                 return translate(language, f"host_{key}")
 
             clock = f"{left // 60}:{left % 60:02}"
+
+            def compact():
+                # Both values are ASCII. Show a link only when all of its rows fit.
+                code_rows = math.ceil(len(secret) / max(1, columns))
+                url = link if len(link) <= (rows - code_rows) * columns else ""
+                return Timed(
+                    text_page(
+                        (
+                            secret,
+                            url,
+                            f"@{username}",
+                            clock if left else tr("expired"),
+                            tr("owner"),
+                            tr("press"),
+                            f"{tr('or_send')} @{username}",
+                        ),
+                        columns,
+                        rows,
+                        words=language == "en",
+                    ),
+                    seconds + 1,
+                )
+
+            if not picture or side >= columns or len(picture) + 1 > rows:
+                return compact()
             bar = "█" * round(24 * left / valid)
             state = (
                 color(f"{clock} {bar}", GREEN) if left else color(tr("expired"), RED)
@@ -360,9 +384,9 @@ class OwnerScreen:
                     return [*drawn, *below]
                 words = words[2:]
             drawn = [*beside((picture, side), (words, size)), link]
-            return drawn if fits(drawn, columns, rows) else None
+            return drawn if fits(drawn, columns, rows) else compact()
 
-        self.show(frame, text)
+        self.show(frame, text, live_text="")
 
     def linked(self, username, language, steps, *, following=None):
         """Replace the code with a short animation, then with what to do next."""

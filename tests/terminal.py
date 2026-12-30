@@ -183,6 +183,27 @@ class TerminalCase(unittest.TestCase):
     def plain(self):
         return live.CONTROL.sub("", self.output)
 
+    @property
+    def screen_lines(self):
+        """Replay the absolute row and column writes after the last erase."""
+        data = live.CONTROL.sub(
+            lambda match: match[0] if match[0][-1] in "HG" else "",
+            self.screen[1].rsplit("\033[2J", 1)[-1],
+        )
+        lines = {}
+        for row, writes in re.findall(
+            r"\033\[(\d+);1H(.*?)(?=\033\[\d+;1H|\Z)", data, re.S
+        ):
+            line = lines.get(int(row), "")
+            for column, text in re.findall(r"\033\[(\d+)G([^\033]*)", writes):
+                start = int(column) - 1
+                line = line.ljust(start)
+                line = line[:start] + text + line[start + len(text) :]
+            lines[int(row)] = line
+        return [
+            lines.get(row, "").rstrip() for row in range(1, max(lines, default=0) + 1)
+        ]
+
 
 def folder(case):
     place = tempfile.TemporaryDirectory()

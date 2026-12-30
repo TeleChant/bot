@@ -63,12 +63,12 @@ class DrawingTest(TerminalCase):
 
     def test_resize_and_suspend_keep_one_screen_and_preserve_history(self):
         page = """
-from app.setup.token_screen import keyboard, run_page
-class Page:
-    frame = staticmethod(frame)
-    plain = "PLAIN TEXT\\n"
-with keyboard() as keys:
-    run_page(Page(), keys)
+drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()
+try:
+    while True:
+        signal.pause()
+except KeyboardInterrupt:
+    raise SystemExit(130)
 """
         self.start(sys.executable, "-c", PROGRAM + page, columns=90)
         for columns in (90, 60, 200):
@@ -153,7 +153,7 @@ class OwnerTerminalTest(TerminalCase):
     def test_linking_goes_on_while_the_terminal_is_stopped(self):
         self.run_code("""
             registration.open("test_bot")
-            note("READY")
+            note("READY", registration.code)
             while not pathlib.Path(sys.argv[1], "claim").exists():
                 time.sleep(0.02)
             say("/start " + registration.code)
@@ -162,10 +162,20 @@ class OwnerTerminalTest(TerminalCase):
             threading.Event().wait()
             """)
         self.read("https://t.me/test_bot?start=")
-        self.noted("READY")
-        self.resize(40, 12)
-        self.read("Resize the terminal to show the registration code.")
-        self.assert_restored()
+        code = self.noted("READY").split()[1]
+        self.resize(20, 2)
+        self.read()
+        self.assertEqual(self.screen_lines[0], code)
+        self.assertNotIn("https://", "".join(self.screen_lines))
+        self.resize(20, 8)
+        self.read()
+        lines = self.screen_lines
+        self.assertEqual(lines[0], code)
+        self.assertEqual("".join(lines[1:3]), "https://t.me/test_bot?start=" + code)
+        self.assertEqual(lines[3], "@test_bot")
+        self.assertRegex(lines[4], r"^\d+:\d{2}$")
+        self.assertTrue(all(len(line) <= 20 for line in lines))
+        self.assertNotIn(code, self.screen[0])
         mark = len(self.output)
         self.resize(150, 40)
         self.read()
@@ -182,6 +192,7 @@ class OwnerTerminalTest(TerminalCase):
         self.assertIn("1. go on", history)
         self.assertIn("logged meanwhile", history)
         self.assertNotIn("?start=", history)
+        self.assertNotIn(code, history)
 
 
 if __name__ == "__main__":
