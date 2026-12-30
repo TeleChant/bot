@@ -11,15 +11,13 @@ import httpx
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
+from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import panels, updates
 from app.chat import covers
 from app.chat import covers as chat_covers
-from app.comfy import jobs as comfy_jobs
+from app.chat.bot import Bot
 from app.comfy import state
-from app.comfy import tagger as comfy_tagger
 from app.messaging import telegram_api
 from app.messaging.telegram_ptb import PtbTransport
 
@@ -33,7 +31,6 @@ class SpoilerTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         for name, value in {
             "WORKFLOW": filled_example(self.root),
@@ -47,8 +44,8 @@ class SpoilerTest(unittest.TestCase):
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
-        self.queue_job = bot.Bot.queue_job
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.queue_job = Bot.queue_job
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.groups = {}
         for chat in (GROUP, OTHER):
             group = self.groups[chat] = self.open_group(chat)
@@ -58,7 +55,7 @@ class SpoilerTest(unittest.TestCase):
             group.initialize_generation_settings()
 
     def open_group(self, chat):
-        return bot.Bot(API, chat, None, None, SimpleQueue())
+        return Bot(API, chat, None, None, SimpleQueue())
 
     def request(self, url, fields=None, **kwargs):
         if url.endswith("/getChatMember"):

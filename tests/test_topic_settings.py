@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_settings_checkpoints
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import panels, updates
+from app.chat.bot import Bot
+from app.chat.bot import topic_input, topic_panel
 from app.comfy import state
 from app.messaging import telegram_api
 from app.workflow import canvas as workflow_canvas
@@ -38,7 +39,7 @@ class TopicSettingsTest(unittest.TestCase):
         stack.enter_context(patch.object(state, "OUTPUT", self.root))
         stack.enter_context(
             patch.object(
-                bot, "checkpoints", return_value={"choice": "topic.safetensors"}
+                topic_input, "checkpoints", return_value={"choice": "topic.safetensors"}
             )
         )
         self.requests = stack.enter_context(
@@ -49,7 +50,7 @@ class TopicSettingsTest(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.requests)
             )
         )
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.groups = {}
         for chat_id, label in ((self.first_chat, "a"), (self.second_chat, "b")):
             group = self.groups[chat_id] = self.open_group(chat_id)
@@ -64,7 +65,7 @@ class TopicSettingsTest(unittest.TestCase):
             group.initialize_generation_settings()
 
     def open_group(self, chat_id):
-        return bot.Bot(self.api, chat_id, None, None, SimpleQueue())
+        return Bot(self.api, chat_id, None, None, SimpleQueue())
 
     def request(self, url, fields=None, **kwargs):
         if url.endswith("/getChatMember"):
@@ -270,7 +271,7 @@ class TopicSettingsTest(unittest.TestCase):
             if entry.get("callback_data", "").endswith(":negative:show")
         )
         first.transfers = Mock()
-        with patch.object(bot, "upload") as upload:
+        with patch.object(topic_panel, "upload") as upload:
             self.update(
                 first.chat_id,
                 self.topic,
@@ -413,7 +414,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.click("direct:off")
 
         models = {"choice": "a.safetensors", "other": "b.safetensors"}
-        with patch_settings_checkpoints(return_value=models):
+        with patch_settings_checkpoints(topic_input, return_value=models):
             for page, field, old, new, expected in (
                 ("model", "ckpt_name", "model:choice", "model:other", "b.safetensors"),
                 ("sampler", "sampler_name", "sampler:heun", "sampler:euler", "euler"),

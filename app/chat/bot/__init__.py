@@ -1,0 +1,93 @@
+"""Assemble the Telegram bot and initialize its group state."""
+
+import json
+import threading
+
+from app.chat.bot.filtering import Filtering
+from app.chat.bot.generation import Generation
+from app.chat.bot.jobs import Jobs
+from app.chat.bot.messages import Messages
+from app.chat.bot.panels import Panels
+from app.chat.bot.rooms import Rooms, group_rooms_file
+from app.chat.bot.topic_input import TopicInputs
+from app.chat.bot.topic_panel import TopicPanel
+from app.chat.covers import CoverUpdates
+from app.chat.panels import NEGATIVE, SETTINGS, STATUS
+from app.chat.tuning import TunePanels
+from app.comfy import state
+from app.messaging.telegram_api import request as telegram_request
+from app.messaging.topic_sessions import TopicSessions, positive_id
+from app.translations import DEFAULT_LANGUAGE, LANGUAGES, translate
+
+
+class Bot(
+    Messages, Jobs, Panels, TopicInputs, TopicPanel, Filtering, Generation, Rooms
+):
+    def __init__(
+        self,
+        api,
+        chat_id,
+        idle,
+        renderer,
+        command_updates,
+        *,
+        transfers=None,
+        shared_prompts=None,
+        covers=None,
+    ):
+        self.api = api
+        self.chat_id = chat_id
+        self.idle = idle
+        self.asking = None  # settings 房間正在等使用者輸入的數字欄位
+        self.booting = False
+        self.running = {}  # 進度訊息 ID：（Future, Progress）
+        self.renderer = renderer
+        self.transfers = transfers
+        self.shared_prompts = shared_prompts
+        self.covers = covers or CoverUpdates(telegram_request)
+        self.command_updates = command_updates
+        self.status_lock = threading.Lock()
+        self.status_text = None
+        self.image_buttons_notice = False
+        self.rooms_file = group_rooms_file(chat_id)
+        saved = (
+            json.loads(self.rooms_file.read_text(encoding="utf-8"))
+            if self.rooms_file.exists()
+            else {}
+        )
+        self.rooms = saved.get("rooms", {})
+        self.chat_only_topics = set(saved.get("chat_only_topics", []))
+        self.forced_prompts = saved.get("forced_prompts", {})
+        self.default_negative = saved.get("default_negative")
+        self.generation_settings = saved.get("generation_settings", {})
+        self.topic_settings = saved.get("topic_settings") or {}
+        self.topic_names = {
+            int(key): name for key, name in (saved.get("topic_names") or {}).items()
+        }
+        self.topic_inputs = {}
+        self.filter_inputs = {}
+        self.filter_probe = None
+        self.filter_verified = False
+        self.topic_panels = {}
+        self.bot_id = None
+        self.topic_sessions = TopicSessions(
+            api,
+            chat_id,
+            state.ROOMS_FILE.with_name(f"topic-sessions.{chat_id}.local.json"),
+            telegram_request,
+            self.tr,
+        )
+        self.tuning = TunePanels(self)
+        self.initialized = saved.get(
+            "initialized", {SETTINGS, STATUS, NEGATIVE}.issubset(self.rooms)
+        )
+        self.start_panel_pending = saved.get("start_panel_pending", False)
+        progress_id = saved.get("start_progress_id")
+        self.start_progress_id = progress_id if positive_id(progress_id) else None
+        self.language = saved.get("language", DEFAULT_LANGUAGE)
+        self.has_saved_language = saved.get("language") in LANGUAGES
+        if self.language not in LANGUAGES:
+            self.language = DEFAULT_LANGUAGE
+
+    def tr(self, key, **values):
+        return translate(self.language, key, **values)

@@ -13,10 +13,12 @@ from PIL import Image
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import panels, updates
 from app.chat import photos as chat_photos
 from app.chat import progress as chat_progress
+from app.chat.bot import Bot
+from app.chat.bot import jobs as bot_jobs
+from app.chat.bot import messages as bot_messages
 from app.comfy import idle as comfy_idle
 from app.comfy import jobs as comfy_jobs
 from app.comfy import state
@@ -47,7 +49,7 @@ class CancelTest(unittest.TestCase):
             )
         )
         stack.enter_context(
-            patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy", Mock())
+            patch_users((bot_jobs, comfy_tagger), "start_comfy", Mock())
         )
         self.root = root
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
@@ -60,7 +62,7 @@ class CancelTest(unittest.TestCase):
         for chat in (GROUP, OTHER):
             renderer = Mock()
             renderer.submit.side_effect = self.enqueue
-            group = bot.Bot(API, chat, comfy_idle.IdleTimer(5), renderer, SimpleQueue())
+            group = Bot(API, chat, comfy_idle.IdleTimer(5), renderer, SimpleQueue())
             group.initialized = True
             group.rooms = {panels.SETTINGS: {"thread": 17}}
             self.groups[chat] = group
@@ -346,7 +348,7 @@ class CancelTest(unittest.TestCase):
     def test_image_tagging_jobs_belong_to_the_person_who_sent_the_image(self):
         group = self.groups[GROUP]
         with (
-            patch.object(bot, "tag_workflow_configured", return_value=True),
+            patch.object(bot_messages, "tag_workflow_configured", return_value=True),
             patch.object(group, "tagging_threshold", return_value=0.35),
         ):
             future, progress = self.submit(
@@ -368,9 +370,9 @@ class CancelTest(unittest.TestCase):
             return {"prompt_id": "job"}
 
         with (
-            patch.object(bot, "tag_workflow_configured", return_value=True),
+            patch.object(bot_messages, "tag_workflow_configured", return_value=True),
             patch.object(self.groups[GROUP], "tagging_threshold", return_value=0.35),
-            patch.object(bot, "download", return_value=b"downloaded photo"),
+            patch.object(bot_jobs, "download", return_value=b"downloaded photo"),
             patch.object(comfy_tagger, "run_workflow", side_effect=run),
         ):
             self.submit(

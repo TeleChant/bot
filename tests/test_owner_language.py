@@ -11,8 +11,8 @@ from unittest.mock import patch
 from tests.test_private_menu import ALICE, API, BOB, GROUP, FakeTelegram
 
 from tests.patches import patch_private_prompt_requests
-from app import main as bot
 from app.chat import private_prompts, shared_prompts
+from app.chat.bot import Bot
 from app.comfy import state
 from app.setup import owner
 from app.setup.owner_language import CALLBACK, FILE
@@ -51,7 +51,7 @@ class OwnerLanguageTest(unittest.TestCase):
         elif not available:
             self.owner_path.write_text("{")
         with patch.object(state, "ROOMS_FILE", self.root / "rooms.json"):
-            self.group = bot.Bot(API, GROUP, None, None, None)
+            self.group = Bot(API, GROUP, None, None, None)
         self.group.initialized = True
         self.group.language = "ja"
         self.group.topic_names = {4: "任意名稱"}

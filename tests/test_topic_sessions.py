@@ -10,17 +10,17 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
+from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import panels, updates
 from app.chat import photos as chat_photos
+from app.chat.bot import Bot
 from app.comfy import idle as comfy_idle
 from app.comfy import state
 from app.messaging import telegram_api, topic_sessions
 from app.workflow import workflow_defaults
 
-QUEUE_JOB = bot.Bot.queue_job
+QUEUE_JOB = Bot.queue_job
 
 
 class TemporaryTopicTest(unittest.TestCase):
@@ -46,7 +46,7 @@ class TemporaryTopicTest(unittest.TestCase):
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(self.network))
         )
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.messages = {}
         self.events = []
         self.next_message = 110
@@ -67,7 +67,7 @@ class TemporaryTopicTest(unittest.TestCase):
             group.save_rooms()
 
     def open_group(self, chat):
-        return bot.Bot(self.api, chat, None, None, SimpleQueue())
+        return Bot(self.api, chat, None, None, SimpleQueue())
 
     def request(self, url, fields=None, **kwargs):
         method = url.rpartition("/")[2]
@@ -400,7 +400,7 @@ class TemporaryTopicTest(unittest.TestCase):
             active = self.groups[self.chat]
             active.idle = comfy_idle.IdleTimer(5)
             active.renderer = Mock(submit=Mock(return_value=Future()))
-            with patch.object(bot.Bot, "queue_job", QUEUE_JOB):
+            with patch.object(Bot, "queue_job", QUEUE_JOB):
                 self.say(text, user=self.member)
 
         say_without_running_comfy("owl while chat-only")
@@ -460,7 +460,7 @@ class TemporaryTopicTest(unittest.TestCase):
         group.transfers = Mock(submit=lambda send, *args: send(*args))
         with (
             patch.multiple(state, DATA=self.root, OUTPUT=self.root),
-            patch_users((bot, chat_photos), "upload") as upload,
+            patch.object(chat_photos, "upload") as upload,
         ):
             for entry in buttons:
                 data = entry["callback_data"]

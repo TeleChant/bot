@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
 from tests.patches import patch_private_prompt_requests
-from app import main as bot
 from app.chat import private_prompts, shared_prompts
+from app.chat.bot import Bot
 from app.comfy import state
 from app.translations import translate
 
@@ -29,7 +29,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.admins = {(GROUP, ADMIN), (OTHER, OWNER)}
         self.groups = {}
         for chat in (GROUP, OTHER):
-            group = self.groups[chat] = bot.Bot(API, chat, None, None, None)
+            group = self.groups[chat] = Bot(API, chat, None, None, None)
             group.initialized = True
             group.save_forced_prompts({"negative": f"group {chat}"})
         self.shared = shared_prompts.SharedPrompts(self.path)

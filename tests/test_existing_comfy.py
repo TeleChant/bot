@@ -15,8 +15,9 @@ from comfy_cli import constants, utils
 
 from tests.guard import allow_port
 from tests.patches import patch_users
-from app import main as bot
 from app import translations
+from app.chat.bot import Bot
+from app.chat.bot import panels as bot_panels
 from app.comfy import api as comfy_api
 from app.comfy import folders as comfy_folders
 from app.comfy import idle as comfy_idle
@@ -100,12 +101,12 @@ class ExistingComfyTest(unittest.TestCase):
         group = Mock()
         group.idle.pending.return_value = 0
         group.tr.side_effect = lambda key: translations.translate("en", key)
-        bot.Bot.handle_power(group, "off")
+        Bot.handle_power(group, "off")
         return group
 
     def test_power_button_leaves_user_comfyui_running(self):
         with (
-            patch_users((bot, comfy_process), "comfy_queue", return_value=False),
+            patch.object(bot_panels, "comfy_queue", return_value=False),
             patch.object(comfy_process, "comfy", return_value={"ok": True}) as cli,
             patch.object(psutil, "Process") as process,
         ):
@@ -124,7 +125,7 @@ class ExistingComfyTest(unittest.TestCase):
         replacement.create_time.return_value = 200
         replacement.terminate.side_effect = stopped.touch
         with (
-            patch_users((bot, comfy_process), "comfy_queue", return_value=False),
+            patch_users((bot_panels, comfy_process), "comfy_queue", return_value=False),
             patch.object(comfy_process, "process_started", return_value=100),
             patch.object(
                 comfy_process, "answering_processes", return_value=[replacement]

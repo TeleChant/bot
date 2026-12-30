@@ -14,11 +14,12 @@ from urllib.error import HTTPError
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
-from app import main as bot
+from tests.patches import patch_comfy_requests
 from app.chat import panels, updates
 from app.chat import covers
 from app.chat import photos as chat_photos
+from app.chat.bot import Bot
+from app.chat.bot import jobs as bot_jobs
 from app.comfy import idle as comfy_idle
 from app.comfy import process as comfy_process
 from app.comfy import state
@@ -53,18 +54,16 @@ class CoverTest(unittest.TestCase):
         }.items():
             stack.enter_context(patch.object(state, name, value))
         for (module, name), value in {
-            (bot, "render"): self.render,
-            (bot, "fetch_render_image"): lambda image, progress: (
+            (bot_jobs, "render"): self.render,
+            (bot_jobs, "fetch_render_image"): lambda image, progress: (
                 self.root / image["filename"]
             ).read_bytes(),
             (chat_photos, "upload"): self.upload,
         }.items():
             stack.enter_context(patch.object(module, name, value))
+        stack.enter_context(patch.object(comfy_process, "comfy_queue", lambda: False))
         stack.enter_context(
-            patch_users((bot, comfy_idle, comfy_process), "comfy_queue", lambda: False)
-        )
-        stack.enter_context(
-            patch_users((bot, comfy_process), "use_comfy_folders", lambda: None)
+            patch.object(comfy_process, "use_comfy_folders", lambda: None)
         )
         requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
@@ -95,7 +94,7 @@ class CoverTest(unittest.TestCase):
         return threading.Event(), opened
 
     def open_group(self, chat):
-        group = bot.Bot(
+        group = Bot(
             API, chat, self.idle, self.renderer, SimpleQueue(), covers=self.covers
         )
         group.initialized = True

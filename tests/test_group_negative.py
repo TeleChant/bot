@@ -9,12 +9,13 @@ from unittest.mock import patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_settings_checkpoints, patch_users
+from tests.patches import patch_comfy_requests, patch_settings_checkpoints
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import panels, shared_prompts, updates
+from app.chat.bot import Bot
+from app.chat.bot import messages as bot_messages
+from app.chat.bot.rooms import group_rooms_file
 from app.comfy import idle as comfy_idle
-from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
@@ -36,7 +37,7 @@ class GroupNegativeTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
+        stack.enter_context(patch.object(comfy_tagger, "start_comfy"))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
         self.template = self.root / "workflow.json"
@@ -60,9 +61,10 @@ class GroupNegativeTest(unittest.TestCase):
         stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
         stack.enter_context(patch.object(state, "OUTPUT", self.root))
         stack.enter_context(patch.object(state, "INPUT", self.root))
-        stack.enter_context(patch.object(bot, "comfy_queue", return_value=None))
         stack.enter_context(
-            patch_settings_checkpoints(return_value={"test": "group-a.safetensors"})
+            patch_settings_checkpoints(
+                bot_messages, return_value={"test": "group-a.safetensors"}
+            )
         )
         self.requests = stack.enter_context(
             patch_comfy_requests(side_effect=self.request)
@@ -72,10 +74,10 @@ class GroupNegativeTest(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.requests)
             )
         )
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.groups = {}
         for chat_id, suffix in ((-101, "a"), (-102, "b")):
-            bot.group_rooms_file(chat_id).write_text(
+            group_rooms_file(chat_id).write_text(
                 json.dumps(
                     {
                         "rooms": {
@@ -95,7 +97,7 @@ class GroupNegativeTest(unittest.TestCase):
             self.groups[chat_id] = self.open_group(chat_id)
 
     def open_group(self, chat_id):
-        return bot.Bot(self.api, chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
+        return Bot(self.api, chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
 
     def request(self, url, fields, **kwargs):
         if url.endswith("/getChatMember"):
