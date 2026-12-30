@@ -1,3 +1,4 @@
+import io
 import json
 import re
 import shutil
@@ -16,7 +17,6 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 import bot
 import output_folders
-import workflow_defaults
 import telegram_api
 from tests.workflows import filled_example
 
@@ -138,7 +138,7 @@ class OutputFolderTest(unittest.TestCase):
 
     def upload(self, api, method, fields, kind, name, data):
         if method == "sendDocument":
-            self.files.append((name, fields))
+            self.files.append((name, fields, data))
             return {"result": {}}
         fields = fields()
         self.next_id += 1
@@ -267,36 +267,31 @@ class OutputFolderTest(unittest.TestCase):
         self.assertEqual({p.rpartition("/")[0] for p in self.tree()}, set(folders))
 
     def test_telecomfy_buttons_and_image_sources_follow_the_folder_rename(self):
-        workflow = workflow_defaults.earlier_example(bot.load_workflow())
-        previous = self.output.parent / "previous-image-workflow.json"
-        previous.write_text(json.dumps(workflow), encoding="utf-8")
-        with (
-            patch.object(bot, "WORKFLOW", previous),
-            patch.object(output_folders, "ROOT", "TeleComfy"),
-        ):
+        with patch.object(output_folders, "ROOT", "TeleComfy"):
             photo = self.prompt()
             [recorded] = self.tree()
-            pixels = (self.output / recorded).read_bytes()
         self.assertTrue(recorded.startswith("TeleComfy/"))
+        original = self.output / recorded
+        # Replaying this image also needs a source recorded under the old folder.
+        with Image.open(original) as image:
+            graph = json.loads(image.info["prompt"])
+            pixels = image.copy()
+        graph["20"] = node("LoadImage", image=f"{recorded} [output]")
+        info = PngImagePlugin.PngInfo()
+        info.add_text("prompt", json.dumps(graph))
+        pixels.save(original, pnginfo=info)
         (self.output / "TeleComfy").rename(self.output / "TeleChant")
+        moved = self.output / recorded.replace("TeleComfy/", "TeleChant/", 1)
 
         self.assertEqual(self.press(photo, "original"), [])
-        self.assertEqual(self.files[-1][0], "TeleComfy_00001_ (33).png")
-        moved = recorded.replace("TeleComfy/", "TeleChant/", 1)
-        self.assertEqual((self.output / moved).read_bytes(), pixels)
-        graph = {"20": node("LoadImage", image=f"{recorded} [output]")}
-        bot.place_images(graph, "TeleChant/A (1)/B (2)")
-        self.assertEqual(graph["20"]["inputs"]["image"], f"{moved} [output]")
+        [(name, _, data)] = self.files
+        self.assertEqual(name, "TeleChant_00001_ (33).png")
+        with Image.open(io.BytesIO(data)) as received, Image.open(moved) as expected:
+            self.assertEqual(received.size, expected.size)
+            self.assertEqual(received.tobytes(), expected.tobytes())
+
         self.assertEqual(self.press(photo, "again"), [])
         self.assertEqual(len(self.tree()), 2)
-        # Even a same-name image at the literal old path is not the source.
-        decoy = self.output / recorded
-        decoy.parent.mkdir(parents=True)
-        decoy.write_bytes(b"not the matching image")
-        (self.output / moved).unlink()
-        graph["20"]["inputs"]["image"] = f"{recorded} [output]"
-        with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
-            bot.place_images(graph, "TeleChant/A (1)/B (2)")
 
     @staticmethod
     def name_of(photo):

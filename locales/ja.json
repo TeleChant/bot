@@ -406,7 +406,6 @@
   "host_butler_offline": "Telegram の応答がありません。",
   "host_butler_ok": "結構です。詠唱を始めます。",
   "host_step_register": "この Bot を登録します。Telegram に接続すると、ここにコードが表示されます。",
-  "host_step_check": "この Bot を以前に使っていた場合は、停止して data/ に不足がないか確認してください。",
   "host_token_none": "Bot トークンがありません",
   "host_token_open": "1. @BotFather を開く",
   "host_token_new": "2. /newbot で名前を決める",

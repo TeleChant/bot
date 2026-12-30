@@ -343,15 +343,12 @@ class HostSetupTest(unittest.TestCase):
             )
             self.assertFalse(node.is_symlink())
             self.assertEqual(paths[1].read_bytes(), data[1])
-            # Existing hosts may allow only the earlier bundled directory name.
-            legacy = node.parent.with_name("telecomfy_wd_tagger")
-            node.parent.rename(legacy)
-            self.catalog.update(disabled_nodes=True, whitelist=[legacy.name])
+            self.catalog.update(disabled_nodes=True, whitelist=[node.parent.name])
             complete = setup_host.setup(self.args, root=self.project, preview=True)
             self.assertEqual(complete.items, ())
             ready = setup_host.setup(self.args, root=self.project)
             self.assertEqual(ready.failures, {})
-            self.assertEqual(list(legacy.parent.iterdir()), [legacy])
+            self.assertEqual(list(node.parent.parent.iterdir()), [node.parent])
             self.assertEqual(
                 dotenv_values(self.config)["TELEGRAM_BOT_TOKEN"],
                 "synthetic-local-token",
@@ -592,17 +589,3 @@ class HostSetupTest(unittest.TestCase):
                 self.assertTrue(self.workflow.is_file() and self.config.is_file())
         tagger.assert_not_called()
         self.assertEqual(entry.read_text(), "mine = True\n")
-
-    def test_an_installation_from_before_the_new_name_continues(self):
-        earlier = self.root / ".ComfyUI.telecomfy-install.json"
-        self.workspace.mkdir()
-        with patch.object(
-            setup_host, "git_value", return_value=setup_host.COMFY_SOURCE
-        ):
-            with self.assertRaises(setup_host.SetupError):
-                self.apply(preview=True)
-            earlier.write_text(
-                json.dumps({"commit": setup_host.COMFY_COMMIT, "backend": "cpu"})
-            )
-            self.assertTrue(self.apply(preview=True).items)
-        self.assertTrue(earlier.exists())

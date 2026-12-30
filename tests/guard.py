@@ -111,7 +111,7 @@ def install():
     import psutil
 
     for key in list(os.environ):
-        if key.startswith(("COMFY", "TELEGRAM_", "TELECOMFY_", "TELECHANT_")):
+        if key.startswith(("COMFY", "TELEGRAM_", "TELECHANT_")):
             del os.environ[key]
 
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex

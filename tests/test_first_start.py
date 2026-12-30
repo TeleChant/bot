@@ -80,7 +80,6 @@ comfy_launch.psutil.process_iter = lambda: [psutil.Process(int(pid))] if pid els
 occupied = comfy_screen.occupied
 comfy_screen.occupied = lambda candidate: candidate == port and occupied(candidate)
 bot.use_comfy_folders = lambda: None
-bot.upgrade_settings = lambda *_: []
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
 bot.bot_name = lambda _: "test_bot"
@@ -535,7 +534,6 @@ class FirstStartTest(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": " padded "}),
-            patch.object(bot, "upgrade_settings", return_value=[]),
             patch.object(
                 bot, "first_start", return_value=("fixture", None, None, None)
             ) as start,
