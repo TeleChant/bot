@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import errno
 import hashlib
 import json
 import math
@@ -24,7 +25,13 @@ from zipfile import is_zipfile
 from dotenv import set_key
 from dotenv.main import DotEnv
 
-from data_files import DataFolderError, data_folder, prepare_data
+from data_files import (
+    UNSUPPORTED,
+    DataFolderError,
+    data_folder,
+    file_modes_unsupported,
+    prepare_data,
+)
 from comfy_launch import (
     child_environment,
     comfy_folders,
@@ -299,7 +306,23 @@ def atomic_new(target, write):
         if os.name == "nt":
             temp.rename(target)  # Windows rename fails if the destination exists.
         else:
-            os.link(temp, target)
+            try:
+                os.link(temp, target)
+            except OSError as error:
+                if error.errno not in UNSUPPORTED:
+                    raise
+                # EPERM can also mean a policy denied the link on a regular disk.
+                if error.errno == errno.EPERM and not file_modes_unsupported(
+                    target.parent
+                ):
+                    raise
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    os.close(fd)
+                    os.replace(temp, target)
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)

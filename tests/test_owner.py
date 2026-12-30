@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import json
 import os
@@ -313,6 +314,12 @@ class OwnerRegistrationTest(unittest.TestCase):
     def test_existing_owner_file_is_restricted_to_the_bot_user(self):
         self.path.write_text('{"owner_id": 7}')
         self.path.chmod(0o644)
+        with patch.object(
+            Path, "chmod", side_effect=PermissionError(errno.EPERM, "not the owner")
+        ):
+            registration = self.start()
+        self.assertFalse(registration.is_owner(ALICE))
+        self.assertFalse(registration.available)
         self.assertTrue(self.start().is_owner(ALICE))
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
 

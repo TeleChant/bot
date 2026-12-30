@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import io
 import itertools
@@ -27,6 +28,96 @@ from upgrade import REMOVED, upgrade_settings
 from workflow_defaults import CHECKPOINT_PLACEHOLDER, fill_models
 
 ASSETS = (setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS)
+
+
+@unittest.skipIf(os.name == "nt", "Windows already publishes with rename")
+class AtomicNewTest(unittest.TestCase):
+    def test_existing_target_and_io_errors_skip_reservation(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("setup_host.os.open", wraps=os.open) as reserve,
+        ):
+            target = Path(root) / "record"
+            for code in (errno.EEXIST, errno.EIO):
+                with self.subTest(code=code):
+                    error = OSError(code, os.strerror(code))
+
+                    def link(*_):
+                        reserve.reset_mock()
+                        raise error
+
+                    with (
+                        patch("os.link", side_effect=link),
+                        self.assertRaises(type(error)) as raised,
+                    ):
+                        setup_host.atomic_new(target, lambda file: file.write(b"new"))
+                    self.assertIs(raised.exception, error)
+                    reserve.assert_not_called()
+                    self.assertFalse(target.exists())
+
+    def test_fallback_excludes_existing_files_and_cleans_up_failed_replace(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "record"
+            target.write_bytes(b"original")
+            write = lambda file: file.write(b"new")
+            with patch("os.link", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+                with self.assertRaises(FileExistsError):
+                    setup_host.atomic_new(target, write)
+                self.assertEqual(target.read_bytes(), b"original")
+                target.unlink()
+                error = OSError(errno.ENOSPC, "disk full")
+
+                def fail_replace(source, destination):
+                    self.assertEqual(source.read_bytes(), b"new")
+                    self.assertEqual(destination.read_bytes(), b"")
+                    raise error
+
+                with patch("os.replace", side_effect=fail_replace):
+                    with self.assertRaises(OSError) as raised:
+                        setup_host.atomic_new(target, write)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_supported_filesystems_and_failed_reservations_do_not_replace(self):
+        with tempfile.TemporaryDirectory() as root, patch("os.replace") as replace:
+            target = Path(root) / "record"
+            write = lambda file: file.write(b"new")
+            setup_host.atomic_new(target, write)
+            self.assertEqual(target.read_bytes(), b"new")
+            missing = target.with_name("missing")
+            denied = PermissionError(errno.EPERM, "link denied")
+            with self.subTest("EPERM on a filesystem with permissions"):
+                with (
+                    patch("os.link", side_effect=denied),
+                    patch("data_files.fstat", return_value=Mock(st_mode=0o600)),
+                    self.assertRaises(PermissionError) as raised,
+                ):
+                    setup_host.atomic_new(missing, write)
+                self.assertIs(raised.exception, denied)
+                self.assertFalse(missing.exists())
+            for code in (errno.EPERM, errno.EACCES, errno.ENOSPC, errno.EROFS):
+                error = OSError(code, "link failed")
+
+                def fail_link(*_):
+                    raise OSError(errno.EPERM, "hard links unsupported")
+
+                original_open = os.open
+
+                def open_file(path, *args, **kwargs):
+                    if path == missing:
+                        raise error
+                    return original_open(path, *args, **kwargs)
+
+                with (
+                    patch("os.link", side_effect=fail_link),
+                    patch("data_files.fstat", return_value=Mock(st_mode=0o700)),
+                    patch("os.open", side_effect=open_file),
+                ):
+                    with self.assertRaises(OSError) as raised:
+                        setup_host.atomic_new(missing, write)
+                    self.assertIs(raised.exception, error)
+            replace.assert_not_called()
+            self.assertEqual(list(Path(root).iterdir()), [target])
 
 
 class HostSetupTest(unittest.TestCase):

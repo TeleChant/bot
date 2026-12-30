@@ -2,10 +2,10 @@
 
 import json
 import logging
-import os
 import secrets
 import time
 
+from data_files import private_mode
 from host_screen import OwnerScreen
 from live import say
 from owner_language import OwnerLanguage
@@ -24,8 +24,8 @@ OWNER_RECORD_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError)
 def read_owner(path, *, secure=False):
     """Return the owner's ID or None for a missing record. Invalid records raise."""
     try:
-        if secure and os.name != "nt" and path.stat().st_mode & 0o077:
-            path.chmod(0o600)
+        if secure:
+            private_mode(path, 0o600)
         owner = json.loads(path.read_bytes())["owner_id"]
     except FileNotFoundError:
         if not path.is_symlink():
@@ -158,7 +158,8 @@ class OwnerRegistration:
             except OSError as error:
                 created = False
                 logging.warning(
-                    "Could not finish saving the Bot owner (%s)", type(error).__name__
+                    "Could not finish saving the Bot owner (%s)",
+                    error.strerror or type(error).__name__,
                 )
             else:
                 created = True
