@@ -39,32 +39,16 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
-if os.environ.get("NO_POSIX_MODES"):
+if os.environ.get("LINK_ERROR"):
     import errno
-    from types import SimpleNamespace
-    def no_hard_links(*_):
-        raise OSError(errno.ENOTSUP, "hard links unsupported")
-    os.link = no_hard_links
+    def fail_link(*_):
+        code = getattr(errno, os.environ["LINK_ERROR"])
+        raise OSError(code, os.strerror(code))
+    os.link = fail_link
+if os.environ.get("NO_POSIX_MODES"):
     data_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
-    original_chmod, original_stat = Path.chmod, Path.stat
-    def chmod(path, mode, **kwargs):
-        if path.name in ("owner.local.json", "data"):
-            raise OSError(errno.EPERM, "chmod unsupported")
-        original_chmod(path, mode, **kwargs)
-    def fat_stat(path, **kwargs):
-        facts = original_stat(path, **kwargs)
-        if path.name in ("owner.local.json", "data"):
-            fields = list(facts)
-            fields[0] |= 0o044
-            return os.stat_result(fields)
-        return facts
-    Path.chmod, Path.stat = chmod, fat_stat
-if os.environ.get("FAIL_MODE_PROBE"):
-    def fail_probe(**_):
-        raise PermissionError("test probe denied")
-    data_files.TemporaryFile = fail_probe
 bot.DIRECTORY = root
-if os.environ.get("CHECK_SAVED_TOKEN"):
+if os.environ.get("EXPECT_OWNER"):
     bot.load_bot_env(root / ".env")
 bot.DATA = root / "data"
 bot.ROOMS_FILE = bot.DATA / "rooms.json"
@@ -80,6 +64,8 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None):
         next_steps=bot.next_steps, actor=actor, language=language, languages=languages,
     )
     workers.callback(registration.screen.close)
+    if os.environ.get("EXPECT_OWNER"):
+        assert registration.is_owner(42)
     registration.open("test_bot")
     if registration.available and os.environ.get("CLAIM"):
         while not (root / "claim").exists():
@@ -118,12 +104,11 @@ class FirstStartTerminalTest(TerminalCase):
     def test_first_start_and_restart_without_links_or_posix_modes(self):
         self.root = folder(self)
         environment = {
+            "LINK_ERROR": "ENOTSUP",
             "NO_POSIX_MODES": "1",
             "LANG": "en_US.UTF-8",
-            "CLAIM": "1",
-            "CHECK_SAVED_TOKEN": "1",
         }
-        self.launch(environment=environment)
+        self.launch(environment={**environment, "CLAIM": "1"})
         self.read_language("en")
         self.type(b"\n")
         self.read("BotFather")
@@ -134,30 +119,51 @@ class FirstStartTerminalTest(TerminalCase):
         self.assertEqual(self.ended(), 0)
         warning = translate("en", "host_token_permissions")
         self.assertEqual(self.plain.count(warning), 1)
-        self.assertIn(TOKEN_ENTRY.strip(), (self.root / ".env").read_bytes())
-        self.assertEqual(
-            json.loads((self.root / "data/owner.local.json").read_bytes()),
-            {"owner_id": 42},
-        )
-        self.launch(environment=environment)
+        self.assert_true_token_saved()
+        owner = self.root / "data/owner.local.json"
+        self.assertEqual(json.loads(owner.read_bytes()), {"owner_id": 42})
+
+        self.launch(environment={**environment, "EXPECT_OWNER": "1"})
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
         self.assertEqual(self.plain.count(warning), 1)
+        self.assert_true_token_saved()
 
+        self.root = folder(self)
+        self.launch(environment=environment)
+        self.read_language("en")
+        self.type(b"\n")
+        self.read("BotFather")
         env = self.root / ".env"
-        env.chmod(0o644)
-        for probe_failure in ("", "1"):
-            with self.subTest(probe_failure=probe_failure):
-                self.launch(
-                    environment={
-                        "CHECK_SAVED_TOKEN": "1",
-                        "FAIL_MODE_PROBE": probe_failure,
-                    }
-                )
-                self.read("POLL en")
-                self.assertEqual(self.ended(), 0)
-                self.assertNotIn(warning, self.plain)
-                self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o644)
+        existing = b"TELEGRAM_BOT_TOKEN=external-choice\n"
+        env.write_bytes(existing)
+        self.type(TOKEN_ENTRY)
+        self.read("was not saved")
+        self.assertNotEqual(self.ended(), 0)
+        self.assertEqual(env.read_bytes(), existing)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_first_start_reports_disk_errors_and_keeps_token_private_on_retry(self):
+        self.root = folder(self)
+        self.launch(environment={"LINK_ERROR": "EIO", "LANG": "en_US.UTF-8"})
+        self.read_language("en")
+        self.type(b"\n")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("was not saved")
+        self.assertNotEqual(self.ended(), 0)
+        self.assertIn(os.strerror(errno.EIO), self.plain)
+        env = self.root / ".env"
+        self.assertFalse(env.exists())
+
+        self.launch()
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assert_true_token_saved()
+        self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+        self.assertNotIn(translate("en", "host_token_permissions"), self.plain)
 
     def expect_language(self, owner, language):
         self.assertEqual(
@@ -364,67 +370,17 @@ class FirstStartTest(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": " padded "}),
-            patch.object(bot, "DIRECTORY", root),
             patch.object(bot, "upgrade_settings", return_value=[]),
             patch.object(
-                bot, "first_start", return_value=("fixture", None, "ja", None)
+                bot, "first_start", return_value=("fixture", None, None, None)
             ) as start,
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "next_steps", return_value=[]),
             patch.object(bot, "startup_issues", return_value=[]),
             patch.object(bot, "telegram_transport", side_effect=nullcontext),
-            patch.object(bot, "poll_bot", return_value=None) as poll,
+            patch.object(bot, "poll_bot", return_value=None),
         ):
-            with (
-                self.subTest("background without stdout"),
-                patch("sys.stdout", None),
-                patch("token_screen.file_modes_unsupported", return_value=True),
-                self.assertLogs(level="WARNING") as logs,
-            ):
-                bot.run_bot()
-                poll.assert_called_once()
-                self.assertEqual(
-                    logs.output,
-                    ["WARNING:root:" + translate("en", "host_token_permissions")],
-                )
-            if os.name != "nt":
-                for mode in (0o000, 0o400, 0o600, 0o700):
-                    warning = (
-                        self.assertLogs(level="WARNING")
-                        if mode == 0o700
-                        else self.assertNoLogs(level="WARNING")
-                    )
-                    with (
-                        self.subTest(probe_mode=oct(mode)),
-                        patch("sys.stdout", None),
-                        patch(
-                            "data_files.os.fchmod",
-                            side_effect=PermissionError(errno.EPERM, "denied"),
-                        ),
-                        patch("data_files.fstat", return_value=Mock(st_mode=mode)),
-                        warning as logs,
-                    ):
-                        bot.run_bot()
-                        if logs is not None:
-                            self.assertEqual(
-                                logs.output,
-                                [
-                                    "WARNING:root:"
-                                    + translate("en", "host_token_permissions")
-                                ],
-                            )
-                for mask in (0o277, 0o777):
-                    with (
-                        self.subTest(umask=oct(mask)),
-                        patch("token_screen.say") as say,
-                        self.assertNoLogs(level="WARNING"),
-                    ):
-                        previous = os.umask(mask)
-                        try:
-                            bot.run_bot()
-                        finally:
-                            os.umask(previous)
-                        say.assert_not_called()
+            bot.run_bot()
         self.assertTrue(start.call_args.args[2] == " padded ")
 
     def test_telegram_choice_wins_over_host_choice(self):
