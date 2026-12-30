@@ -9,10 +9,20 @@ from unittest.mock import Mock, patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests, patch_users
+
 from app import main as bot
+from app.chat import progress as chat_progress
+from app.comfy import api as comfy_api
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
+from app.comfy import process as comfy_process
 from app.comfy import state
-from app.paths import ASSETS
 from app.messaging import telegram_api
+from app.paths import ASSETS
+from app.workflow import canvas as workflow_canvas
+from app.workflow import upscale as workflow_upscale
+from app.workflow import workflow_defaults
 from app.workflow.workflow_defaults import omit_example_hires
 
 EXAMPLE = ASSETS / "examples" / "text-to-image-hires.json"
@@ -45,9 +55,7 @@ class MissingModelsTest(unittest.TestCase):
                 TAG_WORKFLOW=root / "no-tagger.json",
             )
         )
-        requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
-        )
+        requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
@@ -61,9 +69,11 @@ class MissingModelsTest(unittest.TestCase):
 
     def host(self, checkpoint, upscaler):
         workflow = json.loads(EXAMPLE.read_text(encoding="utf-8"))
-        loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-        bot.set_widget(loader, "ckpt_name", checkpoint)
-        bot.set_widget(bot.hires_node(workflow, 101), "model_name", upscaler)
+        loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+        workflow_defaults.set_widget(loader, "ckpt_name", checkpoint)
+        workflow_defaults.set_widget(
+            workflow_canvas.hires_node(workflow, 101), "model_name", upscaler
+        )
         self.workflow.write_text(json.dumps(workflow), encoding="utf-8")
 
     def request(self, url, fields=None, **kwargs):
@@ -82,24 +92,26 @@ class MissingModelsTest(unittest.TestCase):
         return {"result": {"message_id": 5}}
 
     def progress(self):
-        return bot.Progress("api", {"chat_id": -101}, "queued", self.group.tr)
+        return chat_progress.Progress("api", {"chat_id": -101}, "queued", self.group.tr)
 
     def models(self, workflow):
-        loader = bot.find_node(workflow, "CheckpointLoaderSimple")
-        return bot.get_widget(loader, "ckpt_name"), bot.upscale_names(workflow)
+        loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+        return workflow_defaults.get_widget(
+            loader, "ckpt_name"
+        ), workflow_upscale.upscale_names(workflow)
 
     def run_job(self, workflow):
         """Run a job up to the point where the CLI would start."""
-        started = Mock(side_effect=bot.Cancelled)
+        started = Mock(side_effect=comfy_jobs.Cancelled)
         with (
-            patch.object(bot, "ensure_comfy"),
-            patch.object(bot, "comfy_queue", return_value=False),
-            patch.object(bot.tempfile, "TemporaryDirectory", started),
+            patch.object(comfy_process, "ensure_comfy"),
+            patch.object(comfy_process, "comfy_queue", return_value=False),
+            patch.object(tempfile, "TemporaryDirectory", started),
         ):
             progress = self.progress()
             reply = {"chat_id": -101, "reply_parameters": {"message_id": 1}}
             self.group.finish(
-                lambda: bot.run_workflow(workflow, progress), reply, progress
+                lambda: comfy_jobs.run_workflow(workflow, progress), reply, progress
             )
         return started.called
 
@@ -125,7 +137,7 @@ class MissingModelsTest(unittest.TestCase):
                 workflow = self.group.generation_workflow(33)
                 self.assertTrue(self.run_job(workflow))
                 self.assertEqual(self.models(workflow), expected)
-                loader = bot.find_node(workflow, "CheckpointLoaderSimple")
+                loader = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
                 named = loader["widgets_values_named"]["ckpt_name"]
                 self.assertEqual(named, expected[0])
                 # Every later text of this job still tells which model is used.
@@ -207,16 +219,16 @@ class MissingModelsTest(unittest.TestCase):
 
             with (
                 self.subTest(upscaler=upscaler),
-                patch.object(bot, "ensure_comfy"),
-                patch.object(bot, "comfy_queue", return_value=False),
-                patch.object(bot, "watch_history"),
-                patch.object(bot, "post_comfy"),
-                patch.object(bot, "comfy", comfy),
-                patch.object(bot, "request_json", request),
+                patch.object(comfy_process, "ensure_comfy"),
+                patch.object(comfy_process, "comfy_queue", return_value=False),
+                patch.object(comfy_jobs, "watch_history"),
+                patch.object(comfy_jobs, "post_comfy"),
+                patch.object(comfy_jobs, "comfy", comfy),
+                patch_users((comfy_jobs, comfy_models), "request_json", request),
                 self.assertLogs(level="ERROR"),
-                self.assertRaisesRegex(bot.ComfyError, expected),
+                self.assertRaisesRegex(comfy_api.ComfyError, expected),
             ):
-                bot.run_workflow(workflow, progress)
+                comfy_jobs.run_workflow(workflow, progress)
 
     def image(self, upscaler, checkpoint="host.safetensors"):
         """Save a real image that was made with these models."""

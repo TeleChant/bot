@@ -8,7 +8,8 @@ from pathlib import Path
 from PIL import Image, PngImagePlugin
 
 import tests  # noqa: F401  Installs the guard.
-from app import main as bot
+from app.workflow import canvas as workflow_canvas
+from app.workflow import upscale as workflow_upscale
 
 
 class StoredNamesTest(unittest.TestCase):
@@ -40,7 +41,7 @@ class StoredNamesTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as folder:
                     path = Path(folder) / "image.png"
                     Image.new("RGB", (8, 8)).save(path, pnginfo=info)
-                    loaded = bot.load_graph_with_base(path)
+                    loaded = workflow_canvas.load_graph_with_base(path)
                 self.assertEqual(loaded[0]["1"]["inputs"]["text"], "a cat")
                 self.assertEqual(loaded[1:], (verified, True))
 
@@ -49,7 +50,7 @@ class StoredNamesTest(unittest.TestCase):
             "links": [],
             "extra": {"telecomfy_upscaler": "mine.pth"},
         }
-        self.assertEqual(bot.dynamic_upscaler(workflow), "mine.pth")
+        self.assertEqual(workflow_upscale.dynamic_upscaler(workflow), "mine.pth")
 
 
 if __name__ == "__main__":

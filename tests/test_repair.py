@@ -9,11 +9,14 @@ from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, host_setup
+
 from app import main as bot
+from app.comfy import models as comfy_models
 from app.comfy import state
 from app.paths import ASSETS
-from app.setup import setup_host
-from app.setup import telegram_setup
+from app.setup import setup_host, telegram_setup
+from app.workflow import prompts as workflow_prompts
+from app.workflow import settings as workflow_settings
 from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
     fill_models,
@@ -281,7 +284,7 @@ class RepairTest(RepairCase):
                 self.assertIn("workflow.old-1.local.json", self.text())
                 self.assertEqual([p.read_bytes() for p in self.kept()], [data])
                 self.assertEqual(self.used(), ("good.ckpt", ["up.pth"]))
-                self.assertTrue(bot.workflow_works(self.now()))
+                self.assertTrue(workflow_settings.workflow_works(self.now()))
         self.assertEqual(self.downloads, [])
 
     def test_a_missing_file_is_rebuilt_in_a_group_that_had_one(self):
@@ -413,7 +416,7 @@ class RepairTest(RepairCase):
         self.model("mine.pth", "upscale_models")
         self.model("good.ckpt")
         original = encoded(example())
-        works = bot.workflow_works
+        works = workflow_settings.workflow_works
         for name, last in (("ours", None), ("someone else", b"{}")):
             with self.subTest(name):
                 self.calls.clear()
@@ -430,7 +433,7 @@ class RepairTest(RepairCase):
                         self.workflow.write_bytes(last)
                     return False
 
-                with patch.object(bot, "workflow_works", broken):
+                with patch.object(telegram_setup, "workflow_works", broken):
                     real = setup_host.json_replace
 
                     def save(path, value, data):
@@ -526,16 +529,16 @@ class RepairTest(RepairCase):
         self.model("good.ckpt")
         self.workflow.write_bytes(encoded(example()))
         group = self.activate_group()
-        queued = bot.build_workflow(group.generation_workflow(), "a cat")
+        queued = workflow_prompts.build_workflow(group.generation_workflow(), "a cat")
         self.begin()
         self.tap("m0")
         self.tap("w")
         progress = Mock(tr=group.tr)
         with (
-            patch.object(bot, "online_checkpoints", lambda: ["good.ckpt"]),
-            patch.object(bot, "online_upscalers", lambda: ["mine.pth"]),
+            patch.object(comfy_models, "online_checkpoints", lambda: ["good.ckpt"]),
+            patch.object(comfy_models, "online_upscalers", lambda: ["mine.pth"]),
         ):
-            bot.use_available_models(queued, progress)
+            comfy_models.use_available_models(queued, progress)
         node = find_node(queued, "CheckpointLoaderSimple")
         self.assertEqual(get_widget(node, "ckpt_name"), "good.ckpt")
         self.assertIn("good.ckpt", progress.note)

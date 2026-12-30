@@ -1,10 +1,11 @@
 from queue import SimpleQueue
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
-from unittest.mock import patch
 
 from tests.test_telegram_setup import SetupCase
+
 from app import main as bot
-from app.messaging import telegram_api
+from app import translations
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
     PICK_GROUP,
@@ -12,6 +13,9 @@ from app.chat.group_join import (
     GroupJoin,
     join_link,
 )
+from app.comfy import idle as comfy_idle
+from app.messaging import telegram_api
+from app.setup import telegram_setup
 from app.setup.owner_language import OwnerLanguage
 from app.translations import translate
 
@@ -60,9 +64,13 @@ class GroupJoinTest(SetupCase):
             languages=self.languages,
         )
         self.private.group_join = self.join
+        tag_workflow_configured = Mock(return_value=False)
         for patcher in (
             patch.object(bot.Bot, "open_rooms", OPEN_ROOMS),
-            patch.object(bot, "tag_workflow_configured", return_value=False),
+            patch.object(bot, "tag_workflow_configured", tag_workflow_configured),
+            patch.object(
+                telegram_setup, "tag_workflow_configured", tag_workflow_configured
+            ),
             patch.object(bot, "comfy_configured", return_value=True),
             patch.object(bot, "comfy_queue", return_value=None),
         ):
@@ -70,7 +78,7 @@ class GroupJoinTest(SetupCase):
             self.addCleanup(patcher.stop)
 
     def create_group(self, chat_id):
-        return bot.Bot("api", chat_id, bot.IdleTimer(15), None, SimpleQueue())
+        return bot.Bot("api", chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
 
     def telegram(self, url, fields=None, **kwargs):
         method = urlsplit(url).path.rsplit("/", 1)[-1]
@@ -203,7 +211,7 @@ class GroupJoinTest(SetupCase):
         self.group_recheck(actor)
         self.assertEqual(
             self.methods("answerCallbackQuery")[-1]["text"],
-            translate(bot.DEFAULT_LANGUAGE, "group_join_unmanageable"),
+            translate(translations.DEFAULT_LANGUAGE, "group_join_unmanageable"),
         )
         saved = '{"language": "zh-Hans"}'
         rooms_file.write_text(saved, encoding="utf-8")

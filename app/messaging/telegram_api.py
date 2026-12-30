@@ -10,6 +10,8 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
+from app.messaging.errors import RequestNotSent
+
 UPLOAD_RETRY_DELAYS = (5, 15, 30, 60)
 DEFAULT_RETRY_AFTER = 30
 _active_transport = None
@@ -26,10 +28,6 @@ def telegram_transport():
             yield
     finally:
         _active_transport = None
-
-
-class RequestNotSent(OSError):
-    """The connection failed before any part of the HTTP request was sent."""
 
 
 def delivery_uncertain(error):

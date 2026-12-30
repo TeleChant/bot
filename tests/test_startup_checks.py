@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -10,8 +11,11 @@ import tests  # noqa: F401  Install the test guard.
 from app import main as bot
 from app.comfy import state
 from app.paths import ASSETS
-from app.setup import telegram_setup
+from app.setup import startup_checks, telegram_setup
 from app.setup.setup_host import SetupCliUnavailable
+from app.workflow import canvas as workflow_canvas
+from app.workflow import workflow_defaults
+from tests.patches import patch_comfy_requests
 
 EXAMPLES = ASSETS / "examples"
 
@@ -60,8 +64,8 @@ class StartupCheckTest(unittest.TestCase):
         with (
             patch.object(state, "COMFY_CLI", None),
             patch.object(bot, "telegram_request", side_effect=request) as telegram,
-            patch.object(bot, "request_json") as comfy_api,
-            patch.object(bot.signal, "signal", register),
+            patch_comfy_requests() as comfy_api,
+            patch.object(signal, "signal", register),
             patch.dict(
                 os.environ,
                 {
@@ -94,10 +98,14 @@ class StartupCheckTest(unittest.TestCase):
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
         workflow = json.loads((EXAMPLES / "text-to-image-hires.json").read_text())
-        checkpoint = bot.find_node(workflow, "CheckpointLoaderSimple")
-        bot.set_widget(checkpoint, "ckpt_name", "custom-missing.safetensors")
-        bot.set_widget(
-            bot.hires_node(workflow, 101), "model_name", "missing-upscale.pth"
+        checkpoint = workflow_defaults.find_node(workflow, "CheckpointLoaderSimple")
+        workflow_defaults.set_widget(
+            checkpoint, "ckpt_name", "custom-missing.safetensors"
+        )
+        workflow_defaults.set_widget(
+            workflow_canvas.hires_node(workflow, 101),
+            "model_name",
+            "missing-upscale.pth",
         )
         workflow["nodes"] += [
             {"id": 401, "type": "MissingRuntimeNode", "inputs": []},
@@ -114,8 +122,8 @@ class StartupCheckTest(unittest.TestCase):
                 "input": {"required": {"model_name": [["actual.pth"]]}}
             },
         }
-        with patch.object(bot, "request_json", return_value=catalog) as api:
-            issues = bot.startup_issues()
+        with patch.object(startup_checks, "request_json", return_value=catalog) as api:
+            issues = startup_checks.startup_issues()
         api.assert_called_once_with("http://127.0.0.1:8188/object_info", timeout=2)
         self.assertTrue(
             any(

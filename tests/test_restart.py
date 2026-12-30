@@ -2,19 +2,22 @@
 
 import json
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-
 from tests.test_setup_choice import ChoiceCase, Later
-from app import main as bot
-from app.comfy import state
-from app.setup import telegram_setup
-from app.comfy.comfy_launch import LaunchError
 from tests.test_telegram_setup import INSTALLED, plan
+
+from app import main as bot
+from app.comfy import api as comfy_api
+from app.comfy import process as comfy_process
+from app.comfy import state
+from app.comfy.comfy_launch import LaunchError
+from app.setup import telegram_setup
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
 TAGGER_ONLY = plan(upscaler=INSTALLED)
@@ -55,7 +58,7 @@ class World:
         self.test.assertTrue(self.owned)
         self.stops.append("own")
         if self.stop_error:
-            raise bot.ComfyError(self.stop_error)
+            raise comfy_api.ComfyError(self.stop_error)
         self.state = "off"
         return True
 
@@ -63,7 +66,7 @@ class World:
         self.slow("start")
         self.starts += 1
         if self.start_error:
-            raise bot.ComfyError(self.start_error)
+            raise comfy_api.ComfyError(self.start_error)
         self.state, self.owned, self.loaded = "idle", True, self.loads
 
 
@@ -74,24 +77,24 @@ class RestartCase(ChoiceCase):
         self.renderer = Later()
         self.route.idle = self.idle = Mock()
         self.route.submit_restart = lambda work: self.renderer.submit(
-            lambda: work(bot.restart_comfy)
+            lambda: work(comfy_process.restart_comfy)
         )
         self.route.tagger_waits = lambda: self.world.tagger_loaded() is False
-        self.route.restart_blocker = bot.restart_blocker
+        self.route.restart_blocker = comfy_process.restart_blocker
         for patcher in (
-            patch.object(bot, "engine_state", lambda: self.world.state),
-            patch.object(bot, "tagger_loaded", self.world.tagger_loaded),
-            patch.object(bot, "select_launch", self.world.select_launch),
-            patch.object(bot, "own_comfy", self.world.ownership_record),
-            patch.object(bot, "can_listen_again", return_value=True),
+            patch.object(comfy_process, "engine_state", lambda: self.world.state),
+            patch.object(comfy_process, "tagger_loaded", self.world.tagger_loaded),
+            patch.object(comfy_process, "select_launch", self.world.select_launch),
+            patch.object(comfy_process, "own_comfy", self.world.ownership_record),
+            patch.object(comfy_process, "can_listen_again", return_value=True),
             patch.object(
-                bot,
+                comfy_process,
                 "comfy_settings",
                 side_effect=lambda: "changed" if self.world.changed else "saved",
             ),
-            patch.object(bot, "stop_owned_comfy", self.world.stop_owned),
-            patch.object(bot, "ensure_comfy", self.world.ensure_comfy),
-            patch.object(bot.time, "sleep", lambda seconds: None),
+            patch.object(comfy_process, "stop_owned_comfy", self.world.stop_owned),
+            patch.object(comfy_process, "ensure_comfy", self.world.ensure_comfy),
+            patch.object(time, "sleep", lambda seconds: None),
             patch.object(telegram_setup, "file_lock", lambda *a, **k: nullcontext()),
         ):
             patcher.start()
@@ -304,7 +307,7 @@ class EngineTest(unittest.TestCase):
             patch.object(state, "COMFY_STARTED", self.record),
             patch.object(state, "COMFY_PROCESS", None),
             patch.object(state, "COMFY_DIRECT_PROCESS", None),
-            patch.object(bot.time, "sleep", lambda seconds: None),
+            patch.object(time, "sleep", lambda seconds: None),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -316,16 +319,16 @@ class EngineTest(unittest.TestCase):
             "its ID was used again": (6.0, True, False),
             "it ended": (None, True, False),
         }
-        with patch.object(bot, "process_started", return_value=5.0):
-            bot.remember_process(11, "same")
+        with patch.object(comfy_process, "process_started", return_value=5.0):
+            comfy_process.remember_process(11, "same")
         for name, (started, answers, expected) in cases.items():
             with (
                 self.subTest(name),
-                patch.object(bot, "process_started", return_value=started),
-                patch.object(bot, "answers_from", return_value=answers),
-                patch.object(bot, "comfy") as cli,
+                patch.object(comfy_process, "process_started", return_value=started),
+                patch.object(comfy_process, "answers_from", return_value=answers),
+                patch.object(comfy_process, "comfy") as cli,
             ):
-                saved = bot.own_comfy()
+                saved = comfy_process.own_comfy()
                 self.assertEqual(saved and saved["pid"], 11 if expected else None)
                 cli.assert_not_called()
         state.COMFY_PROCESS = None
@@ -333,13 +336,13 @@ class EngineTest(unittest.TestCase):
             self.record.write_text(text)
             with (
                 self.subTest(text=text),
-                patch.object(bot, "process_started", return_value=None),
-                patch.object(bot, "comfy") as cli,
+                patch.object(comfy_process, "process_started", return_value=None),
+                patch.object(comfy_process, "comfy") as cli,
             ):
-                self.assertFalse(bot.own_comfy())
+                self.assertFalse(comfy_process.own_comfy())
                 cli.assert_not_called()
         self.record.unlink()
-        self.assertFalse(bot.own_comfy())
+        self.assertFalse(comfy_process.own_comfy())
 
     def test_only_a_successful_start_is_recorded(self):
         folder = Path("/venv")
@@ -353,16 +356,18 @@ class EngineTest(unittest.TestCase):
             state.COMFY_PROCESS = None
             with (
                 self.subTest(envelope=envelope),
-                patch.object(bot, "comfy_queue", side_effect=[None, False]),
-                patch.object(bot, "select_launch", return_value=launch),
-                patch.object(bot, "load_profile"),
-                patch.object(bot, "comfy", return_value=envelope),
+                patch.object(comfy_process, "comfy_queue", side_effect=[None, False]),
+                patch.object(comfy_process, "select_launch", return_value=launch),
+                patch.object(comfy_process, "load_profile"),
+                patch.object(comfy_process, "comfy", return_value=envelope),
                 patch.object(
-                    bot, "process_started", side_effect=[5.0] if recorded else []
+                    comfy_process,
+                    "process_started",
+                    side_effect=[5.0] if recorded else [],
                 ),
-                patch.object(bot, "comfy_settings", return_value="same"),
+                patch.object(comfy_process, "comfy_settings", return_value="same"),
             ):
-                bot.ensure_comfy()
+                comfy_process.ensure_comfy()
                 self.assertEqual(self.record.exists(), recorded)
                 if recorded:
                     saved = json.loads(self.record.read_text())

@@ -5,12 +5,16 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
-
 from tests.fake_telegram import FakeTransport
+from tests.patches import patch_comfy_requests
+from tests.workflows import filled_example
+
 from app import main as bot
 from app.comfy import state
 from app.messaging import telegram_api
-from tests.workflows import filled_example
+from app.workflow import canvas as workflow_canvas
+from app.workflow import settings as workflow_settings
+from app.workflow import workflow_defaults
 
 
 class TopicSettingsTest(unittest.TestCase):
@@ -38,7 +42,7 @@ class TopicSettingsTest(unittest.TestCase):
             )
         )
         self.requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(
@@ -315,31 +319,44 @@ class TopicSettingsTest(unittest.TestCase):
         self.assertEqual(
             (reply["chat_id"], reply["message_thread_id"]), (first.chat_id, self.topic)
         )
-        self.assertEqual(bot.workflow_size(snapshot), [768, 1152, 1536, 2304])
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(snapshot, "CheckpointLoaderSimple"), "ckpt_name"
+            workflow_settings.workflow_size(snapshot), [768, 1152, 1536, 2304]
+        )
+        self.assertEqual(
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(snapshot, "CheckpointLoaderSimple"),
+                "ckpt_name",
             ),
             "topic.safetensors",
         )
-        sampler = bot.find_node(snapshot, "KSampler")
-        self.assertEqual(bot.get_widget(sampler, "sampler_name"), "heun")
-        self.assertEqual(bot.get_widget(sampler, "cfg"), 8.25)
-        self.assertEqual(bot.get_widget(sampler, "steps"), 29)
+        sampler = workflow_defaults.find_node(snapshot, "KSampler")
+        self.assertEqual(workflow_defaults.get_widget(sampler, "sampler_name"), "heun")
+        self.assertEqual(workflow_defaults.get_widget(sampler, "cfg"), 8.25)
+        self.assertEqual(workflow_defaults.get_widget(sampler, "steps"), 29)
         self.assertEqual(
-            bot.get_widget(bot.find_node(snapshot, "EmptyLatentImage"), "batch_size"), 3
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(snapshot, "EmptyLatentImage"), "batch_size"
+            ),
+            3,
         )
         self.assertTrue(
-            bot.get_widget(bot.hires_node(snapshot, bot.HIRES_SWITCH), "switch")
+            workflow_defaults.get_widget(
+                workflow_canvas.hires_node(snapshot, workflow_canvas.HIRES_SWITCH),
+                "switch",
+            )
         )
         self.assertEqual(
-            bot.workflow_size(first.generation_workflow(self.other_topic)),
+            workflow_settings.workflow_size(
+                first.generation_workflow(self.other_topic)
+            ),
             [512, 512, 1536, 1536],
         )
         self.assertEqual(second.topic_overrides(self.topic), {})
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(second.generation_workflow(self.topic), "KSampler"),
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(
+                    second.generation_workflow(self.topic), "KSampler"
+                ),
                 "steps",
             ),
             38,
@@ -347,10 +364,12 @@ class TopicSettingsTest(unittest.TestCase):
 
         self.click("inherit:steps")
         first.save_generation_settings(steps=25)
-        self.assertEqual(bot.get_widget(sampler, "steps"), 29)
+        self.assertEqual(workflow_defaults.get_widget(sampler, "steps"), 29)
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(first.generation_workflow(self.topic), "KSampler"),
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(
+                    first.generation_workflow(self.topic), "KSampler"
+                ),
                 "steps",
             ),
             25,

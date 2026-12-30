@@ -12,11 +12,9 @@ from unittest.mock import Mock, patch
 import segno
 
 import tests  # noqa: F401  Install the test guard.
-from app import main as bot
 from app.comfy import state
-from app.host import host_screen
-from app.host import mascot
-from app.setup import owner
+from app.host import host_screen, mascot
+from app.setup import owner, setup_host, startup_checks
 from app.translations import translate
 
 CODE = "ABCD2345"
@@ -159,7 +157,7 @@ class FirstSetupTest(unittest.TestCase):
             data, workspace = root / "data", root / "ComfyUI"
             data.mkdir()
             if unfinished:
-                bot.install_marker(workspace).touch()
+                setup_host.install_marker(workspace).touch()
             for name, text in (("owner.local.json", owner), ("rooms.-100.json", group)):
                 if text is not None:
                     (data / name).write_text(text)
@@ -178,9 +176,9 @@ class FirstSetupTest(unittest.TestCase):
                 ),
                 patch.dict(os.environ, environment, clear=True),
             ):
-                stage = bot.setup_stage()
-                steps = "\\n".join(bot.next_steps())
-                return steps, "\n".join(bot.startup_issues(stage))
+                stage = startup_checks.setup_stage()
+                steps = "\\n".join(startup_checks.next_steps())
+                return steps, "\n".join(startup_checks.startup_issues(stage))
 
     def test_a_first_setup_shows_the_next_steps_and_no_warnings(self):
         owner = '{"owner_id": 7}'

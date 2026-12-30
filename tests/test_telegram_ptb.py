@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import signal
 import socket
 import ssl
 import tempfile
@@ -16,12 +17,14 @@ from unittest.mock import patch
 import httpx
 
 from tests.bot_files import bot_files
+from tests.fake_telegram import form, response, transport
+
 from app import main as bot
 from app.comfy import state
-from app.paths import ASSETS
 from app.messaging import telegram_api
-from tests.fake_telegram import form, response, transport
+from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_ptb import PtbTransport, TransportError
+from app.paths import ASSETS
 
 API = "https://api.telegram.org/botTEST"
 # For tests with real connections, which must never reach Telegram.
@@ -272,7 +275,7 @@ class PtbTransportTest(unittest.TestCase):
             logging.getLogger("telechant-test").debug("ready")
             with (
                 PtbTransport() as client,
-                self.assertRaises(telegram_api.RequestNotSent),
+                self.assertRaises(RequestNotSent),
             ):
                 client.request(LOCAL_API, "getChat", {}, 5)
         self.assertTrue(seen)
@@ -319,12 +322,12 @@ class PtbTransportTest(unittest.TestCase):
             bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
-            patch.object(bot.signal, "signal", register),
+            patch.object(signal, "signal", register),
             patch(
                 "app.messaging.telegram_ptb.PtbTransport",
                 return_value=transport(api, poll),
             ),
-            patch.object(bot.time, "sleep") as sleep,
+            patch.object(time, "sleep") as sleep,
             self.assertLogs(level="INFO") as logs,
         ):
             bot.main()
@@ -411,7 +414,7 @@ class PtbTransportTest(unittest.TestCase):
             bot_files(Path(tmp)),
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
-            patch.object(bot.signal, "signal", register),
+            patch.object(signal, "signal", register),
             self.assertLogs(level="INFO"),
         ):
             for phase in ("before", "after"):
@@ -550,7 +553,7 @@ class PtbTransportTest(unittest.TestCase):
                     ASSETS / "examples" / "text-to-image-hires.json",
                 ),
                 patch.object(bot, "comfy_configured", return_value=False),
-                patch.object(bot.signal, "signal", register),
+                patch.object(signal, "signal", register),
                 patch(
                     "app.messaging.telegram_ptb.PtbTransport",
                     return_value=transport(bot_api, poll),

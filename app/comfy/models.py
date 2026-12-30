@@ -1,0 +1,229 @@
+"""Discover available ComfyUI models and resolve workflow model choices."""
+
+import json
+from hashlib import blake2s
+from http.client import HTTPException
+from zlib import crc32
+
+from app.comfy import state
+from app.comfy.api import ComfyError, request_json
+from app.workflow.canvas import TUNE_RESULT, graph_nodes
+from app.workflow.upscale import (
+    apply_upscalers,
+    dynamic_upscaler,
+    upscale_assignments,
+    upscale_names,
+)
+from app.workflow.workflow_defaults import (
+    CHECKPOINT_PLACEHOLDER,
+    UPSCALER_PLACEHOLDER,
+    find_node,
+    get_widget,
+    set_widget,
+    upscale_loaders,
+)
+
+
+def load_workflow(path=None):
+    return json.loads((path or state.WORKFLOW).read_text(encoding="utf-8"))
+
+
+def used_nodes(graph, name):
+    """Return the nodes of one kind that lead to a saved image."""
+    pending, seen = graph_nodes(graph, "SaveImage"), set()
+    while pending:
+        key = pending.pop()
+        if key in seen or key not in graph:
+            continue
+        seen.add(key)
+        for value in graph[key]["inputs"].values():
+            if isinstance(value, list) and value and isinstance(value[0], str):
+                pending.append(value[0])
+    return [graph[key] for key in seen if graph[key]["class_type"] == name]
+
+
+def host_models():
+    """Return the checkpoint and the upscalers of the host's own workflow."""
+    try:
+        workflow = load_workflow()
+        node = find_node(workflow, "CheckpointLoaderSimple")
+        upscalers = {
+            loader["id"]: get_widget(loader, "model_name")
+            for loader in upscale_loaders(workflow, include_custom_outputs=True)
+        }
+        return get_widget(node, "ckpt_name"), upscalers
+    except (OSError, LookupError, StopIteration, TypeError, ValueError):
+        return None, {}
+
+
+def short_name(name):
+    """Fit a model name into a message, which has a limited length."""
+    return name if len(name) <= 200 else f"{name[:100]}…{name[-99:]}"
+
+
+def use_available_models(workflow, progress):
+    """Use the host's models if ComfyUI no longer has the ones that a group chose.
+
+    Settings do not change, so a model that comes back is used again. Images keep the
+    checkpoint of their source, so a missing one is reported instead.
+    """
+    canvas = "nodes" in workflow
+    if canvas:
+        loaders = [
+            n for n in workflow["nodes"] if n["type"] == "CheckpointLoaderSimple"
+        ]
+        if len(loaders) != 1:
+            loaders = []  # Not a workflow that the Bot fills in.
+        tuned = (workflow.get("extra") or {}).get(TUNE_RESULT) is True
+        names = [get_widget(node, "ckpt_name") for node in loaders]
+    else:
+        tuned = True
+        names = [
+            node["inputs"].get("ckpt_name")
+            for node in used_nodes(workflow, "CheckpointLoaderSimple")
+        ]
+    checkpoints = online_checkpoints() if names else None
+    models = upscale_names(workflow)
+    upscalers = online_upscalers() if models else None
+    progress.check()  # A press on Cancel comes before any problem with a model.
+    missing = [
+        name for name in names if checkpoints is not None and name not in checkpoints
+    ]
+    if missing and tuned:
+        raise ComfyError("source_model_missing", model=short_name(str(missing[0])))
+    notes = []
+
+    def note(key, old, new):
+        text = progress.tr(key, old=short_name(old), new=short_name(new))
+        if text not in notes:
+            notes.append(text)
+
+    checkpoint, host_upscalers = (None, {}) if tuned else host_models()
+    if missing:
+        if checkpoint not in checkpoints:
+            raise ComfyError("host_model_missing", model=short_name(missing[0]))
+        set_widget(loaders[0], "ckpt_name", checkpoint)
+        note("model_replaced", missing[0], checkpoint)
+    if upscalers is not None:
+        if not tuned:
+            for node in upscale_loaders(workflow, include_custom_outputs=True):
+                chosen = get_widget(node, "model_name")
+                if chosen in upscalers:
+                    continue
+                default = host_upscalers.get(node["id"])
+                if default not in upscalers:
+                    raise ComfyError("host_upscaler_missing", model=short_name(chosen))
+                set_widget(node, "model_name", default)
+                note("upscaler_replaced", chosen, default)
+        if not set(upscale_names(workflow)).issubset(upscalers):
+            raise ComfyError("upscale_model_missing")
+    if notes:  # The check of a finished image must not clear them.
+        progress.note = "\n".join(notes)
+
+
+def restore_hires_upscalers(graph, template):
+    """Resolve inherited loaders against the current workflow, not the old image."""
+    current = {
+        key: None if name == UPSCALER_PLACEHOLDER else name
+        for key, name in upscale_assignments(template).items()
+    }
+    fallback = dynamic_upscaler(template)
+    has_current = any(current.values()) or fallback is not None
+    for key, original in upscale_assignments(graph).items():
+        name = current.get(key) or fallback
+        if not name and not has_current and original != UPSCALER_PLACEHOLDER:
+            name = original
+        if not name:
+            raise ComfyError("upscale_model_choose")
+        graph[key]["inputs"]["model_name"] = name
+
+
+def use_current_upscalers(graph, model):
+    """Give an older image the upscaler of the settings, or else of the workflow."""
+    if not model and "nodes" not in graph:
+        try:
+            template = load_workflow()
+            current, fallback = upscale_assignments(template), dynamic_upscaler(
+                template
+            )
+        except (OSError, LookupError, AttributeError, TypeError, ValueError):
+            return  # The image still has its own.
+        for key in upscale_assignments(graph):
+            name = current.get(key, UPSCALER_PLACEHOLDER)
+            if name == UPSCALER_PLACEHOLDER:
+                name = fallback
+            if name:
+                graph[key]["inputs"]["model_name"] = name
+            elif any(name != UPSCALER_PLACEHOLDER for name in current.values()):
+                raise ComfyError("upscale_model_choose")  # There are several.
+    apply_upscalers(graph, model)
+
+
+def host_upscaler():
+    """Return the upscaler of the host's workflow, even for an image without one."""
+    try:
+        return dynamic_upscaler(load_workflow())
+    except (OSError, LookupError, TypeError, ValueError):
+        return None
+
+
+def online_checkpoints():
+    try:
+        info = request_json(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/CheckpointLoaderSimple",
+            timeout=5,
+        )
+        names = info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
+        if not isinstance(names, list) or not all(
+            isinstance(name, str) for name in names
+        ):
+            return None
+        return names
+    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def checkpoints():
+    """代號：模型檔名。按鈕資料上限 64 bytes，檔名可能太長，所以用代號。"""
+    names = online_checkpoints()
+    if names is None:
+        names = sorted(
+            str(path.relative_to(state.CHECKPOINTS))
+            for path in state.CHECKPOINTS.rglob("*")
+            if path.suffix in (".safetensors", ".ckpt")
+            and not path.name.startswith(".")
+        )
+        # Extra model folders are unknown until ComfyUI runs.
+        try:
+            node = find_node(load_workflow(), "CheckpointLoaderSimple")
+            current = get_widget(node, "ckpt_name")
+        except (OSError, LookupError, TypeError, ValueError):
+            current = CHECKPOINT_PLACEHOLDER
+        if current not in (*names, CHECKPOINT_PLACEHOLDER):
+            names.append(current)
+    return {f"{crc32(name.encode()):08x}": name for name in names}
+
+
+def online_upscalers():
+    try:
+        info = request_json(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/UpscaleModelLoader",
+            timeout=5,
+        )
+        entry = info["UpscaleModelLoader"]["input"]["required"]["model_name"]
+        names = entry[0] if isinstance(entry[0], list) else entry[1]["options"]
+        if isinstance(names, list) and all(isinstance(name, str) for name in names):
+            return tuple(dict.fromkeys(names))
+    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return None
+
+
+def upscaler_id(name):
+    return blake2s(name.encode(), digest_size=8).hexdigest()
+
+
+def selected_upscaler(key):
+    return next(
+        (name for name in online_upscalers() or () if upscaler_id(name) == key), None
+    )

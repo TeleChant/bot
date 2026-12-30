@@ -1,17 +1,22 @@
+import platform
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
-from tests.bot_files import bot_files
-from app import main as bot
-from app.comfy import state
-from app.messaging import telegram_api
-from tests.fake_telegram import FakeTransport
-from app.comfy import comfy_launch
+import psutil
+
 from tests.bot_env import without_environment
+from tests.bot_files import bot_files
+from tests.fake_telegram import FakeTransport
+
+from app import main as bot
+from app.comfy import comfy_launch, state
+from app.comfy import process as comfy_process
+from app.messaging import telegram_api
 
 
 class LaunchTest(unittest.TestCase):
@@ -61,24 +66,28 @@ class LaunchTest(unittest.TestCase):
             ),
             patch.object(state, "COMFY_DIRECT_PROCESS", None),
             patch.object(state, "COMFY_PROFILE", self.profile),
-            patch.object(bot, "select_launch", return_value=plan),
-            patch.object(bot, "comfy_queue", side_effect=[None, None, False, False]),
-            patch.object(bot.time, "sleep") as sleep,
+            patch.object(comfy_process, "select_launch", return_value=plan),
+            patch.object(
+                comfy_process, "comfy_queue", side_effect=[None, None, False, False]
+            ),
+            patch.object(time, "sleep") as sleep,
             patch.object(subprocess, "DETACHED_PROCESS", 8, create=True),
             patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
             patch.object(subprocess, "Popen", return_value=process) as popen,
-            patch.object(bot.psutil, "Process", return_value=process),
-            patch.object(bot.psutil, "wait_procs", return_value=([process], [])),
-            patch.object(bot, "forget_background"),
-            patch.object(bot, "answers_from", return_value=True),
-            patch.object(bot, "answering_processes", side_effect=[[process], []]),
-            patch.object(bot, "comfy") as cli,
+            patch.object(psutil, "Process", return_value=process),
+            patch.object(psutil, "wait_procs", return_value=([process], [])),
+            patch.object(comfy_process, "forget_background"),
+            patch.object(comfy_process, "answers_from", return_value=True),
+            patch.object(
+                comfy_process, "answering_processes", side_effect=[[process], []]
+            ),
+            patch.object(comfy_process, "comfy") as cli,
         ):
-            bot.ensure_comfy()
+            comfy_process.ensure_comfy()
             sleep.assert_called_once_with(1)
             self.assertEqual(popen.call_args.args[0][0], str(embedded))
             self.assertEqual(popen.call_args.kwargs["cwd"], self.root)
-            bot.stop_comfy()
+            comfy_process.stop_comfy()
             process.terminate.assert_called_once()
             cli.assert_not_called()
 
@@ -116,7 +125,7 @@ class LaunchTest(unittest.TestCase):
             patch.object(state, "ROOMS_FILE", rooms),
             patch.object(state, "COMFY_PROFILE", self.profile),
             patch.object(telegram_api, "_active_transport", FakeTransport(network)),
-            patch.object(bot.platform, "system", return_value="Linux"),
+            patch.object(platform, "system", return_value="Linux"),
             patch.object(bot.Bot, "handle_power") as power,
         ):
             group = bot.Bot(api, chat, None, None, SimpleQueue())

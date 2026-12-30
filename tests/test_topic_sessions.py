@@ -6,15 +6,19 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
-from urllib.error import HTTPError
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
-from app.comfy import state
-from app.messaging import telegram_api
+from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-from app.messaging import topic_sessions
+
+from app import main as bot
+from app.chat import photos as chat_photos
+from app.comfy import idle as comfy_idle
+from app.comfy import state
+from app.messaging import telegram_api, topic_sessions
+from app.workflow import workflow_defaults
 
 QUEUE_JOB = bot.Bot.queue_job
 
@@ -37,7 +41,7 @@ class TemporaryTopicTest(unittest.TestCase):
             patch.object(topic_sessions.time, "time", return_value=5000)
         )
         self.network = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(self.network))
@@ -321,7 +325,9 @@ class TemporaryTopicTest(unittest.TestCase):
     def test_two_people_two_groups_and_queued_generation_keep_their_scopes(self):
         self.say("owl")
         queued = self.jobs.call_args.args[2]
-        before = bot.get_widget(bot.find_node(queued, "KSampler"), "steps")
+        before = workflow_defaults.get_widget(
+            workflow_defaults.find_node(queued, "KSampler"), "steps"
+        )
         self.jobs.reset_mock()
         a = self.start()
         b = self.start(user=self.bob)
@@ -352,13 +358,17 @@ class TemporaryTopicTest(unittest.TestCase):
         self.assertEqual(self.groups[self.chat].topic_overrides(a.workspace), {})
         self.assertEqual(self.groups[self.other_chat].topic_overrides(self.source), {})
         self.assertEqual(
-            bot.get_widget(bot.find_node(queued, "KSampler"), "steps"), before
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(queued, "KSampler"), "steps"
+            ),
+            before,
         )
         self.jobs.assert_not_called()
         self.say("new owl")
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(self.jobs.call_args.args[2], "KSampler"), "steps"
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(self.jobs.call_args.args[2], "KSampler"),
+                "steps",
             ),
             39,
         )
@@ -385,7 +395,7 @@ class TemporaryTopicTest(unittest.TestCase):
 
         def say_without_running_comfy(text):
             active = self.groups[self.chat]
-            active.idle = bot.IdleTimer(5)
+            active.idle = comfy_idle.IdleTimer(5)
             active.renderer = Mock(submit=Mock(return_value=Future()))
             with patch.object(bot.Bot, "queue_job", QUEUE_JOB):
                 self.say(text, user=self.member)
@@ -435,7 +445,9 @@ class TemporaryTopicTest(unittest.TestCase):
         metadata.add_text("prompt", json.dumps(graph()))
         Image.new("RGB", (8, 8)).save(self.root / "prior.png", pnginfo=metadata)
         actions = ("again", "again4", "hires", "original", "tune")
-        buttons = [bot.button(action, f"{action}:prior.png") for action in actions]
+        buttons = [
+            telegram_api.button(action, f"{action}:prior.png") for action in actions
+        ]
         buttons[-1]["callback_data"] = "tune:12:0:1"
         photo = {
             **self.make_message(self.chat, self.source, self.bot_id, 100),
@@ -445,7 +457,7 @@ class TemporaryTopicTest(unittest.TestCase):
         group.transfers = Mock(submit=lambda send, *args: send(*args))
         with (
             patch.multiple(state, DATA=self.root, OUTPUT=self.root),
-            patch.object(bot, "upload") as upload,
+            patch_users((bot, chat_photos), "upload") as upload,
         ):
             for entry in buttons:
                 data = entry["callback_data"]

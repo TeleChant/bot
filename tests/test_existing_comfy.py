@@ -4,17 +4,24 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import psutil
-
 from comfy_cli import constants, utils
 
 from tests.guard import allow_port
+from tests.patches import patch_users
+
 from app import main as bot
+from app import translations
+from app.comfy import api as comfy_api
+from app.comfy import folders as comfy_folders
+from app.comfy import idle as comfy_idle
+from app.comfy import process as comfy_process
 from app.comfy import state
 
 QUEUE = {"queue_running": [], "queue_pending": []}
@@ -93,14 +100,14 @@ class ExistingComfyTest(unittest.TestCase):
     def press_stop(self):
         group = Mock()
         group.idle.pending.return_value = 0
-        group.tr.side_effect = lambda key: bot.translate("en", key)
+        group.tr.side_effect = lambda key: translations.translate("en", key)
         bot.Bot.handle_power(group, "off")
         return group
 
     def test_power_button_leaves_user_comfyui_running(self):
         with (
-            patch.object(bot, "comfy_queue", return_value=False),
-            patch.object(bot, "comfy", return_value={"ok": True}) as cli,
+            patch_users((bot, comfy_process), "comfy_queue", return_value=False),
+            patch.object(comfy_process, "comfy", return_value={"ok": True}) as cli,
             patch.object(psutil, "Process") as process,
         ):
             group = self.press_stop()
@@ -118,17 +125,19 @@ class ExistingComfyTest(unittest.TestCase):
         replacement.create_time.return_value = 200
         replacement.terminate.side_effect = stopped.touch
         with (
-            patch.object(bot, "comfy_queue", return_value=False),
-            patch.object(bot, "process_started", return_value=100),
-            patch.object(bot, "answering_processes", return_value=[replacement]),
-            patch.object(bot.psutil, "wait_procs", return_value=([replacement], [])),
-            patch.object(bot, "forget_background"),
+            patch_users((bot, comfy_process), "comfy_queue", return_value=False),
+            patch.object(comfy_process, "process_started", return_value=100),
+            patch.object(
+                comfy_process, "answering_processes", return_value=[replacement]
+            ),
+            patch.object(psutil, "wait_procs", return_value=([replacement], [])),
+            patch.object(comfy_process, "forget_background"),
         ):
             group = self.press_stop()
         self.assertFalse(stopped.exists(), "The replacement process was stopped")
         self.assertEqual(
             group.send_room.call_args.args[1]["text"],
-            bot.translate("en", "stop_external"),
+            translations.translate("en", "stop_external"),
         )
 
     def test_idle_stops_owned_comfyui_after_bot_restart_or_a_new_launch(self):
@@ -136,18 +145,18 @@ class ExistingComfyTest(unittest.TestCase):
             with (
                 self.subTest(owned=owned),
                 self.server(self.workspace) as (server, _),
-                patch.object(bot, "use_comfy_folders"),
-                patch.object(bot.time, "monotonic", return_value=100) as clock,
+                patch.object(comfy_process, "use_comfy_folders"),
+                patch.object(time, "monotonic", return_value=100) as clock,
             ):
                 if owned:
-                    bot.remember_process(server.pid, "same")
+                    comfy_process.remember_process(server.pid, "same")
                     state.COMFY_PROCESS = (
                         None  # Read the saved record on the next start.
                     )
                     self.assertEqual(
                         json.loads(self.record.read_text())["pid"], server.pid
                     )
-                timer = bot.IdleTimer(1)
+                timer = comfy_idle.IdleTimer(1)
                 timer.check()
                 self.assertIsNone(server.poll())
                 clock.return_value += 60
@@ -174,19 +183,19 @@ class ExistingComfyTest(unittest.TestCase):
             patch.object(state, "COMFY_ARGS", ["--cpu"]),
             patch.object(state, "COMFY_LISTENER"),
             patch.object(
-                bot,
+                comfy_folders,
                 "request_json",
                 side_effect=[stats, OSError("offline"), OSError("offline")],
             ),
         ):
             state.COMFY_LISTENER.main.return_value = None
-            bot.use_comfy_folders()
+            comfy_folders.use_comfy_folders()
             self.assertEqual((state.INPUT, state.OUTPUT), reported)
             state.INPUT = state.OUTPUT = None
-            bot.use_comfy_folders()
+            comfy_folders.use_comfy_folders()
             self.assertEqual((state.INPUT, state.OUTPUT), reported)
             with patch.object(state, "COMFY_ARGS", ["--cpu", "--port", "9000"]):
-                bot.use_comfy_folders()
+                comfy_folders.use_comfy_folders()
             self.assertEqual(
                 (state.INPUT, state.OUTPUT),
                 (self.workspace / "input", self.workspace / "output"),
@@ -197,13 +206,17 @@ class ExistingComfyTest(unittest.TestCase):
         unrelated.mkdir()
         with (
             self.server(unrelated),
-            patch.object(bot, "comfy", side_effect=AssertionError("unexpected CLI")),
             patch.object(
-                bot, "select_launch", side_effect=AssertionError("unexpected launch")
+                comfy_process, "comfy", side_effect=AssertionError("unexpected CLI")
             ),
-            self.assertRaisesRegex(bot.ComfyError, "comfy_other_workspace"),
+            patch.object(
+                comfy_process,
+                "select_launch",
+                side_effect=AssertionError("unexpected launch"),
+            ),
+            self.assertRaisesRegex(comfy_api.ComfyError, "comfy_other_workspace"),
         ):
-            bot.ensure_comfy()
+            comfy_process.ensure_comfy()
 
 
 if __name__ == "__main__":

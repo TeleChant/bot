@@ -3,6 +3,7 @@
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -31,6 +32,8 @@ def load_bot_env(path):
 
 
 DIRECTORY = PROJECT
+# Cache the temporary directory before .env can change it.
+tempfile.gettempdir()
 load_bot_env(DIRECTORY / ".env")
 
 

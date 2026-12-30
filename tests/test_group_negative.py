@@ -9,10 +9,20 @@ from unittest.mock import patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
-from app.comfy import state
-from app.messaging import telegram_api
+from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
+
+from app import main as bot
+from app.comfy import idle as comfy_idle
+from app.comfy import jobs as comfy_jobs
+from app.comfy import models as comfy_models
+from app.comfy import state
+from app.comfy import tagger as comfy_tagger
+from app.messaging import telegram_api
+from app.workflow import canvas as workflow_canvas
+from app.workflow import prompts as workflow_prompts
+from app.workflow import settings as workflow_settings
+from app.workflow import workflow_defaults
 
 
 class GroupNegativeTest(unittest.TestCase):
@@ -26,12 +36,14 @@ class GroupNegativeTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.object(bot, "start_comfy"))
+        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
         self.template = self.root / "workflow.json"
-        workflow = bot.load_workflow(filled_example(self.root))
-        bot.set_widget(bot.prompt_node(workflow, "negative"), "text", "shared baseline")
+        workflow = comfy_models.load_workflow(filled_example(self.root))
+        workflow_defaults.set_widget(
+            workflow_canvas.prompt_node(workflow, "negative"), "text", "shared baseline"
+        )
         self.template.write_text(json.dumps(workflow), encoding="utf-8")
         self.template_bytes = self.template.read_bytes()
         self.tagger = self.root / "tagger.json"
@@ -55,7 +67,7 @@ class GroupNegativeTest(unittest.TestCase):
             )
         )
         self.requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
+            patch_comfy_requests(side_effect=self.request)
         )
         stack.enter_context(
             patch.object(
@@ -85,7 +97,7 @@ class GroupNegativeTest(unittest.TestCase):
             self.groups[chat_id] = self.open_group(chat_id)
 
     def open_group(self, chat_id):
-        return bot.Bot(self.api, chat_id, bot.IdleTimer(15), None, SimpleQueue())
+        return bot.Bot(self.api, chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
 
     def request(self, url, fields, **kwargs):
         if url.endswith("/getChatMember"):
@@ -140,8 +152,8 @@ class GroupNegativeTest(unittest.TestCase):
             "105": node("KSampler", positive=["5", 0], negative=["70", 0], seed=7),
             "108": node("ComfySwitchNode", switch=False, on_false=["8", 0]),
         }
-        graph["5"]["_meta"] = {bot.BASE_PROMPT: "landscape"}
-        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale default"}
+        graph["5"]["_meta"] = {workflow_canvas.BASE_PROMPT: "landscape"}
+        graph["7"]["_meta"] = {workflow_canvas.BASE_PROMPT: "stale default"}
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text("prompt", json.dumps(graph))
         Image.new("RGB", (8, 8)).save(
@@ -158,14 +170,19 @@ class GroupNegativeTest(unittest.TestCase):
                 self.assertEqual(reply["chat_id"], chat_id)
                 self.assertEqual(reply["message_thread_id"], self.image_topic)
                 for sampler in (
-                    bot.find_node(workflow, "KSampler"),
-                    bot.hires_node(workflow, bot.HIRES_SAMPLER),
+                    workflow_defaults.find_node(workflow, "KSampler"),
+                    workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SAMPLER),
                 ):
-                    prompt = bot.prompt_node(workflow, "negative", sampler)
-                    self.assertEqual(bot.get_widget(prompt, "text"), expected)
-                    positive = bot.prompt_node(workflow, "positive", sampler)
+                    prompt = workflow_canvas.prompt_node(workflow, "negative", sampler)
                     self.assertEqual(
-                        bot.get_widget(positive, "text"), f"positive {suffix}, a cat"
+                        workflow_defaults.get_widget(prompt, "text"), expected
+                    )
+                    positive = workflow_canvas.prompt_node(
+                        workflow, "positive", sampler
+                    )
+                    self.assertEqual(
+                        workflow_defaults.get_widget(positive, "text"),
+                        f"positive {suffix}, a cat",
                     )
                 for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
                     self.jobs.reset_mock()
@@ -232,8 +249,8 @@ class GroupNegativeTest(unittest.TestCase):
             "11": node("ImageScale", image=["8", 0], width=64, height=64),
             "12": node("SaveImage", images=["11", 0]),
         }
-        graph["5"]["_meta"] = {bot.BASE_PROMPT: "landscape"}
-        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale default"}
+        graph["5"]["_meta"] = {workflow_canvas.BASE_PROMPT: "landscape"}
+        graph["7"]["_meta"] = {workflow_canvas.BASE_PROMPT: "stale default"}
 
         def save_image(value):
             metadata = PngImagePlugin.PngInfo()
@@ -271,15 +288,22 @@ class GroupNegativeTest(unittest.TestCase):
                 self.update(group.chat_id, self.image_topic, text="a cat")
                 self.assertEqual(self.jobs.call_count, 1)
                 workflow = self.jobs.call_args.args[2]
-                hires = bot.hires_node(workflow, bot.HIRES_SAMPLER)
+                hires = workflow_canvas.hires_node(
+                    workflow, workflow_canvas.HIRES_SAMPLER
+                )
                 self.assertIsNotNone(hires)
-                for sampler in (bot.find_node(workflow, "KSampler"), hires):
+                for sampler in (
+                    workflow_defaults.find_node(workflow, "KSampler"),
+                    hires,
+                ):
                     for side, text in (
                         ("positive", f"{positive}a cat"),
                         ("negative", f"{negative}{baseline}"),
                     ):
-                        prompt = bot.prompt_node(workflow, side, sampler)
-                        self.assertEqual(bot.get_widget(prompt, "text"), text)
+                        prompt = workflow_canvas.prompt_node(workflow, side, sampler)
+                        self.assertEqual(
+                            workflow_defaults.get_widget(prompt, "text"), text
+                        )
                 for action in ("hires", "again"):
                     self.jobs.reset_mock()
                     self.update(
@@ -309,7 +333,7 @@ class GroupNegativeTest(unittest.TestCase):
             "6": node("KSampler", positive=["5", 0], negative=["7", 0]),
             "105": node("KSampler", positive=["13", 0], negative=["17", 0]),
         }
-        canvas = bot.load_workflow(self.template)
+        canvas = comfy_models.load_workflow(self.template)
         nodes = {item["id"]: item for item in canvas["nodes"]}
         for source, copy, link in ((5, 205, 21), (7, 207, 22)):
             canvas["nodes"].append(
@@ -317,11 +341,11 @@ class GroupNegativeTest(unittest.TestCase):
             )
             next(item for item in canvas["links"] if item[0] == link)[1] = copy
             text = "sharp cat" if source == 5 else "old hires"
-            bot.set_widget(canvas["nodes"][-1], "text", text)
-        bot.set_widget(nodes[5], "text", "cat")
+            workflow_defaults.set_widget(canvas["nodes"][-1], "text", text)
+        workflow_defaults.set_widget(nodes[5], "text", "cat")
         forced = {"positive": ["bot", "group"], "negative": ["NSFW", ""]}
         for workflow in (graph, canvas):
-            bot.apply_group_prompts(workflow, "blurry", forced)
+            workflow_prompts.apply_group_prompts(workflow, "blurry", forced)
         positive = {"5": "bot, group, cat", "13": "bot, group, sharp cat"}
         for key, text in {
             **positive,
@@ -330,12 +354,15 @@ class GroupNegativeTest(unittest.TestCase):
         }.items():
             self.assertEqual(graph[key]["inputs"]["text"], text)
         for sampler, text in (
-            (bot.find_node(canvas, "KSampler"), positive["5"]),
-            (bot.hires_node(canvas, bot.HIRES_SAMPLER), positive["13"]),
+            (workflow_defaults.find_node(canvas, "KSampler"), positive["5"]),
+            (
+                workflow_canvas.hires_node(canvas, workflow_canvas.HIRES_SAMPLER),
+                positive["13"],
+            ),
         ):
             for side, expected in (("positive", text), ("negative", "NSFW, blurry")):
-                prompt = bot.prompt_node(canvas, side, sampler)
-                self.assertEqual(bot.get_widget(prompt, "text"), expected)
+                prompt = workflow_canvas.prompt_node(canvas, side, sampler)
+                self.assertEqual(workflow_defaults.get_widget(prompt, "text"), expected)
 
     def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
         shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
@@ -348,7 +375,9 @@ class GroupNegativeTest(unittest.TestCase):
         self.update(-101, self.image_topic, text=typed)
         workflow = self.jobs.call_args.args[2]
         text = {
-            side: bot.get_widget(bot.prompt_node(workflow, side), "text")
+            side: workflow_defaults.get_widget(
+                workflow_canvas.prompt_node(workflow, side), "text"
+            )
             for side in ("positive", "negative")
         }
         self.assertEqual(
@@ -365,11 +394,11 @@ class GroupNegativeTest(unittest.TestCase):
         graph = {
             str(node["id"]): {
                 "class_type": "CLIPTextEncode",
-                "inputs": {"text": bot.get_widget(node, "text")},
+                "inputs": {"text": workflow_defaults.get_widget(node, "text")},
             }
             for node in (
-                bot.prompt_node(workflow, "positive"),
-                bot.prompt_node(workflow, "negative"),
+                workflow_canvas.prompt_node(workflow, "positive"),
+                workflow_canvas.prompt_node(workflow, "negative"),
             )
         }
         positive, negative = graph
@@ -436,32 +465,49 @@ class GroupNegativeTest(unittest.TestCase):
         reply, _, workflow = self.jobs.call_args.args
         self.assertEqual(reply["chat_id"], first.chat_id)
         self.assertEqual(reply["message_thread_id"], self.image_topic)
-        self.assertEqual(bot.workflow_size(workflow), [768, 1152, 1536, 2304])
         self.assertEqual(
-            bot.get_widget(
-                bot.find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name"
+            workflow_settings.workflow_size(workflow), [768, 1152, 1536, 2304]
+        )
+        self.assertEqual(
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(workflow, "CheckpointLoaderSimple"),
+                "ckpt_name",
             ),
             "group-a.safetensors",
         )
-        sampler = bot.find_node(workflow, "KSampler")
-        self.assertEqual(bot.get_widget(sampler, "cfg"), 8.5)
-        self.assertEqual(bot.get_widget(sampler, "steps"), 36)
-        self.assertEqual(bot.get_widget(sampler, "sampler_name"), "heun")
+        sampler = workflow_defaults.find_node(workflow, "KSampler")
+        self.assertEqual(workflow_defaults.get_widget(sampler, "cfg"), 8.5)
+        self.assertEqual(workflow_defaults.get_widget(sampler, "steps"), 36)
+        self.assertEqual(workflow_defaults.get_widget(sampler, "sampler_name"), "heun")
         self.assertEqual(
-            bot.get_widget(bot.find_node(workflow, "EmptyLatentImage"), "batch_size"), 3
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(workflow, "EmptyLatentImage"), "batch_size"
+            ),
+            3,
         )
         self.assertTrue(
-            bot.get_widget(bot.hires_node(workflow, bot.HIRES_SWITCH), "switch")
+            workflow_defaults.get_widget(
+                workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SWITCH),
+                "switch",
+            )
         )
         self.assertEqual(
-            bot.get_widget(bot.hires_node(workflow, bot.HIRES_SAMPLER), "steps"), 18
+            workflow_defaults.get_widget(
+                workflow_canvas.hires_node(workflow, workflow_canvas.HIRES_SAMPLER),
+                "steps",
+            ),
+            18,
         )
 
         self.update(second.chat_id, self.image_topic, text="mountains")
         _, _, other_workflow = self.jobs.call_args.args
-        self.assertEqual(bot.workflow_size(other_workflow), initial["size"])
         self.assertEqual(
-            bot.get_widget(bot.find_node(other_workflow, "KSampler"), "steps"),
+            workflow_settings.workflow_size(other_workflow), initial["size"]
+        )
+        self.assertEqual(
+            workflow_defaults.get_widget(
+                workflow_defaults.find_node(other_workflow, "KSampler"), "steps"
+            ),
             initial["steps"],
         )
         self.assertEqual(second.rooms_file.read_bytes(), untouched)
@@ -496,10 +542,10 @@ class GroupNegativeTest(unittest.TestCase):
 
         with (
             patch.object(
-                bot, "run_workflow", return_value={"prompt_id": "test"}
+                comfy_tagger, "run_workflow", return_value={"prompt_id": "test"}
             ) as run,
             patch.object(
-                bot,
+                comfy_tagger,
                 "request_json",
                 return_value={
                     "test": {
@@ -509,6 +555,8 @@ class GroupNegativeTest(unittest.TestCase):
                 },
             ),
         ):
-            self.assertEqual(bot.describe(b"image data", first_request[1], None), "tag")
+            self.assertEqual(
+                comfy_tagger.describe(b"image data", first_request[1], None), "tag"
+            )
             self.assertEqual(run.call_args.args[0]["2"]["inputs"]["threshold"], 0.55)
         self.assertEqual(self.tagger.read_bytes(), self.tagger_bytes)

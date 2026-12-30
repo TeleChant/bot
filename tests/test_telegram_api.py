@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -14,10 +15,13 @@ import httpx
 from PIL import Image, PngImagePlugin
 
 from tests.bot_files import bot_files
+from tests.fake_telegram import form, response, transport
+
 from app import main as bot
+from app.chat import photos as chat_photos
+from app.comfy import api as comfy_api
 from app.comfy import state
 from app.messaging import telegram_api
-from tests.fake_telegram import form, response, transport
 
 API = "https://telegram.test/botTEST"
 
@@ -47,7 +51,7 @@ class TelegramTransportTest(unittest.TestCase):
             path = Path(tmp) / "selected.png"
             Image.new("RGBA", (4, 6), (10, 25, 90, 127)).save(path, pnginfo=metadata)
             requests = self.network(lambda _: response({}))
-            bot.send_original(API, telegram_api.reply_target(message), path)
+            chat_photos.send_original(API, telegram_api.reply_target(message), path)
 
         [request] = requests
         self.assertEqual(str(request.url), API + "/sendDocument")
@@ -99,7 +103,7 @@ class TelegramTransportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stop = None
             trace = []
-            errors = [StopIteration(), RecursionError(), bot.ComfyError("x")]
+            errors = [StopIteration(), RecursionError(), comfy_api.ComfyError("x")]
 
             def register(_signum, handler):
                 nonlocal stop
@@ -133,7 +137,7 @@ class TelegramTransportTest(unittest.TestCase):
                 bot_files(Path(tmp)),
                 patch.object(bot, "comfy_configured", return_value=False),
                 patch.object(bot, "handle_update", side_effect=dispatch),
-                patch.object(bot.signal, "signal", register),
+                patch.object(signal, "signal", register),
                 patch(
                     "app.messaging.telegram_ptb.PtbTransport",
                     return_value=transport(api, poll),

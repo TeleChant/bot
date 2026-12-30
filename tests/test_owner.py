@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import signal
 import stat
 import tempfile
 import unittest
@@ -10,9 +11,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests.bot_files import bot_files
+
 from app import main as bot
 from app.comfy import state
-from app.setup import owner
+from app.setup import owner, owner_language
 from app.translations import translate
 
 API = "https://telegram.test/api"
@@ -236,7 +238,7 @@ class OwnerRegistrationTest(unittest.TestCase):
                         "callback_query": {
                             "id": "language",
                             "from": {"id": ALICE, "language_code": "zh-Hant"},
-                            "data": bot.OWNER_LANGUAGE_CALLBACK + "ja",
+                            "data": owner_language.CALLBACK + "ja",
                             "message": {
                                 "chat": {"id": ALICE, "type": "private"},
                                 "message_id": 2,
@@ -266,7 +268,7 @@ class OwnerRegistrationTest(unittest.TestCase):
                 "handle_update",
                 side_effect=lambda update, *_: routed.append(update["message"]["chat"]),
             ),
-            patch.object(bot.signal, "signal", lambda _, handler: stop.append(handler)),
+            patch.object(signal, "signal", lambda _, handler: stop.append(handler)),
             contextlib.redirect_stdout(self.host),
             self.assertLogs(level="DEBUG") as logs,
         ):

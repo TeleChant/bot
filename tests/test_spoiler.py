@@ -11,11 +11,16 @@ import httpx
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
-from app.comfy import state
-from app.chat import covers
-from app.messaging import telegram_api
+from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
+
+from app import main as bot
+from app.chat import covers
+from app.chat import covers as chat_covers
+from app.comfy import jobs as comfy_jobs
+from app.comfy import state
+from app.comfy import tagger as comfy_tagger
+from app.messaging import telegram_api
 from app.messaging.telegram_ptb import PtbTransport
 
 API = "https://telegram.test/api"
@@ -28,7 +33,7 @@ class SpoilerTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.object(bot, "start_comfy"))
+        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         for name, value in {
             "WORKFLOW": filled_example(self.root),
@@ -38,9 +43,7 @@ class SpoilerTest(unittest.TestCase):
         }.items():
             stack.enter_context(patch.object(state, name, value))
         self.sent = []
-        requests = stack.enter_context(
-            patch.object(bot, "request_json", side_effect=self.request)
-        )
+        requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
@@ -198,7 +201,7 @@ class SpoilerTest(unittest.TestCase):
             "reply_markup": {
                 "inline_keyboard": [
                     [{"text": "Again", "callback_data": "again:"}],
-                    [bot.cover_button(False, 7)],
+                    [chat_covers.cover_button(False, 7)],
                 ]
             },
         }
@@ -213,7 +216,7 @@ class SpoilerTest(unittest.TestCase):
             poll_options={"trust_env": False},
         )
         with client, patch.object(telegram_api, "_active_transport", client):
-            updates = covers.CoverUpdates(bot.telegram_request, threaded=False)
+            updates = covers.CoverUpdates(telegram_api.request, threaded=False)
             updates.set_photo(self.groups[GROUP], message, True)
             self.assertTrue(updates.step())
         url, body = bodies.pop()

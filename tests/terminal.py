@@ -1,5 +1,6 @@
 """Run a program in a real pseudo-terminal."""
 
+import codecs
 import os
 import select
 import signal
@@ -61,6 +62,7 @@ class TerminalCase(unittest.TestCase):
         self.addCleanup(os.close, self.main)
         self.resize(columns, lines)
         self.output, self.told = "", b""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.note, note = os.pipe()
         self.addCleanup(os.close, self.note)
         holder = subprocess.Popen(
@@ -111,7 +113,7 @@ class TerminalCase(unittest.TestCase):
                 if ready == self.note:
                     self.told += data
                 else:
-                    self.output += data.decode("utf-8", "replace")
+                    self.output += self.decoder.decode(data)
         line, _, self.told = self.told.partition(b"\n")
         return line.decode()
 
@@ -120,7 +122,7 @@ class TerminalCase(unittest.TestCase):
         end = time.monotonic() + (seconds if until else 0.5)
         while time.monotonic() < end and not (until and until in self.output):
             if select.select([self.main], [], [], 0.1)[0]:
-                self.output += os.read(self.main, 65536).decode("utf-8", "replace")
+                self.output += self.decoder.decode(os.read(self.main, 65536))
         if until and until not in self.output:
             self.fail(f"{until!r} did not appear in {self.output[-400:]!r}")
 
