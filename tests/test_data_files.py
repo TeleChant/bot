@@ -64,6 +64,7 @@ class DataFilesTest(unittest.TestCase):
                 "launch-profile.local.json",
                 "owner.local.json",
                 "rooms.-100123.json",
+                "status.local",
                 "tagger.local.json",
                 "topic-sessions.-100123.local.json",
                 "workflow.local.json",

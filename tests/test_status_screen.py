@@ -1,16 +1,22 @@
 """Exercise the status screen without loading the development action sheets."""
 
 import json
+import os
+import select
+import signal
+import time
 import lzma
 import subprocess
 import sys
 import unittest
+from itertools import chain, repeat
 from unittest.mock import patch
 
 import tests
 from tests.terminal import TerminalCase, folder
 
-from app.host import host_screen, live, mascot, status_screen
+from app.host import host_screen, live, mascot, status_file, status_screen
+from app.paths import PROJECT
 from app.host.playback import Actions, Playback
 from app.status import Snapshot
 from app.translations import CATALOGS
@@ -309,6 +315,7 @@ class TextTest(unittest.TestCase):
 
 BOT = """
 import logging, sys, time
+from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -316,12 +323,23 @@ import tests
 from app import main
 from app.host import host_screen, status_screen
 from app.status import status
+from app.setup.owner_language import OwnerLanguage
+from app.host.run_log import HOME
 
 root = Path(sys.argv[1])
 main.state.DATA = root
 main.state.ROOMS_FILE = root / "rooms.json"
 status_screen.ACTIONS = root
-main.first_start = lambda *args, **kwargs: ("fixture", None, "en", None)
+languages = OwnerLanguage(root / "owner.local.json")
+main.first_start = lambda *args, **kwargs: ("123:PRIVATE_TOKEN", None, "en", languages)
+pending = Future()
+if (root / "watch-fixture").exists():
+    real_timer = main.IdleTimer
+    def timer(minutes):
+        idle = real_timer(minutes)
+        idle.jobs.append(pending)
+        return idle
+    main.IdleTimer = timer
 main.comfy_configured = lambda: False
 main.check_token_permissions = lambda *args: None
 main.startup_issues = lambda stage: []
@@ -345,6 +363,9 @@ def telegram(api, method, fields, **kwargs):
         raise SystemExit(0)
     while (root / "start_idle").exists():
         time.sleep(0.02)
+    if (root / "watch-fixture").exists():
+        status.delivered()
+        logging.warning("%s %s%s", HOME, chr(27) + "[31m", "w" * 350)
     with status.doing("paint", "private prompt/image.png"):
         status.progress(45, 100)
         while not (root / "exit").exists():
@@ -355,11 +376,21 @@ def telegram(api, method, fields, **kwargs):
                 if text.startswith("progress "):
                     status.progress(int(text.split()[1]), 100)
                     continue
+                if text.startswith("language "):
+                    assert languages.choose(42, text.split()[1])
+                    continue
+                if text == "download":
+                    with status.doing("download", main.CHECKPOINT.name):
+                        status.progress(3, 4)
+                        while not (root / "exit").exists():
+                            time.sleep(0.02)
+                    break
                 if text.startswith("character "):
                     host_screen.change_character(text.split()[1], root)
                 logging.info("info %s", text)
                 logging.warning("warning %s", text)
             time.sleep(0.02)
+    pending.set_result(None)
     if (root / "crash").exists():
         raise RuntimeError("https://api.telegram.org/botPRIVATE_TOKEN")
     raise SystemExit(0)
@@ -526,3 +557,216 @@ class BotTerminalTest(TerminalCase):
         self.assertIn("plain history", output)
         self.assertNotIn("\033[?", output)
         self.assertFalse((redirected / "bot.log").exists())
+
+    def test_watcher_matches_bot_and_updates_character_language(self):
+        self.root = self.fixture()
+        (self.root / "watch-fixture").touch()
+        path = self.root / status_file.FILE
+        screen = status_screen.StatusScreen(
+            source=lambda: status_file.read_status(path, "en")
+        )
+
+        def wait_for(predicate):
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                view = screen.watch()
+                if view.snapshot and predicate(view):
+                    return view
+                time.sleep(0.05)
+            self.fail(f"Status did not update: {view}")
+
+        self.start(sys.executable, "-c", BOT, str(self.root), columns=60, lines=20)
+        self.read("Generating 45% · Queued 1")
+        view = wait_for(lambda view: view.snapshot.state == "paint")
+        self.read()
+        self.assertEqual(screen(0, 60, 20).lines[0], self.screen_lines[0])
+        self.assertEqual(screen(0, 60, 20).lines[2], self.screen_lines[2])
+        self.assertEqual(
+            (view.snapshot.finished, view.name, view.language), (1, "test_bot", "en")
+        )
+        self.assertEqual(view.warning[1], "~ " + "w" * 298)
+        first = view.character
+        replacement = next(actor for actor in mascot.characters() if actor is not first)
+        self.command(f"character {replacement.id}")
+        wait_for(lambda view: view.character is replacement)
+        self.command("language ja")
+        changed = wait_for(lambda view: view.language == "ja")
+        self.assertIs(changed.character, replacement)
+        self.assertIn(CATALOGS["ja"]["host_watch_keys"], screen(0, 80, 20).lines)
+        self.command("download")
+        wait_for(lambda view: view.snapshot.state == "download")
+        self.assertIn("SDXL 1.0", screen(0, 60, 20).lines[0])
+        raw = path.read_text()
+        for private in (
+            "private prompt",
+            "image.png",
+            "PRIVATE_TOKEN",
+            "safetensors",
+        ):
+            self.assertNotIn(private, raw)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        (self.root / "exit").touch()
+        self.assertEqual(self.ended(), 0)
+        self.assertTrue(json.loads(path.read_text())["stopped"])
+
+    def test_write_failure_keeps_redirected_bot_running(self):
+        root = self.fixture()
+        (root / status_file.FILE).mkdir()
+        (root / "quick").touch()
+        result = subprocess.run(
+            [sys.executable, "-c", BOT, str(root)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        self.assertIn("Connected to Telegram as @test_bot", result.stderr)
+        self.assertIn("plain history", result.stderr)
+        self.assertEqual(result.stderr.count("Could not write Bot status"), 1)
+        self.assertFalse((root / "bot.log").exists())
+
+        path = folder(self) / status_file.FILE
+        screen = status_screen.StatusScreen(data=root, counts=lambda _: (None, 0))
+        samples = chain(
+            [ValueError("Could not collect status")], repeat(screen.sample())
+        )
+        with (
+            self.assertLogs(level="WARNING") as logs,
+            patch.object(screen, "sample", side_effect=samples),
+        ):
+            with status_file.publish_status(path, screen):
+                until = time.monotonic() + 5
+                while not path.exists() and time.monotonic() < until:
+                    time.sleep(0.05)
+                self.assertFalse(json.loads(path.read_text())["stopped"])
+            self.assertTrue(json.loads(path.read_text())["stopped"])
+        self.assertEqual(
+            logs.output, ["WARNING:root:Could not write Bot status (ValueError)"]
+        )
+
+
+WATCH = """
+import os, runpy, sys
+from pathlib import Path
+import tests
+from app.storage import data_files
+
+data_files.DATA = Path(sys.argv[1])
+def audit(event, args):
+    if event == "open" and isinstance(args[0], (str, bytes)):
+        path = Path(os.fsdecode(args[0]))
+        assert path.name not in {".env", "bot.lock"}, path
+        assert not (args[2] & (os.O_CREAT | os.O_TRUNC | os.O_APPEND)), path
+    if event == "import":
+        assert args[0] != "app.main" and not args[0].startswith("app.comfy"), args[0]
+before = set(sys.modules)
+sys.addaudithook(audit)
+sys.argv = [sys.argv[2], "--watch"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+assert sys.dont_write_bytecode
+assert "app.main" not in sys.modules
+assert not any(name.startswith("app.comfy") for name in sys.modules.keys() - before)
+"""
+
+
+def watch_record(now):
+    return dict(
+        status_file.record(
+            status_screen.View(
+                "en", Snapshot("paint", now, share=0.45), mascot.characters()[0]
+            ),
+            {},
+        ),
+        updated=now,
+        stopped=False,
+    )
+
+
+class WatchTerminalTest(TerminalCase):
+    def test_quit_interrupt_and_closed_terminal(self):
+        root = folder(self)
+        path = root / status_file.FILE
+        for action in (b"zq", b"\x03", signal.SIGTERM, signal.SIGHUP, None):
+            with self.subTest(action=action):
+                path.write_text(json.dumps(watch_record(time.monotonic())))
+                self.start(
+                    sys.executable, "-c", WATCH, str(root), str(PROJECT / "bot.py")
+                )
+                self.read("Generating 45%")
+                if isinstance(action, bytes):
+                    self.type(action)
+                elif action is not None:
+                    os.kill(self.pid, action)
+                else:
+                    self.hangup()
+                    self.assertEqual(self.tell(seconds=5).split()[:2], ["ended", "0"])
+                    self.pid = None
+                    continue
+                self.assertEqual(self.ended(seconds=5), 0)
+                self.assertNotIn("zq", self.plain)
+                self.assertEqual(list(root.iterdir()), [path])
+
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with subprocess.Popen(
+                [sys.executable, "-c", WATCH, str(root), str(PROJECT / "bot.py")],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as viewer:
+                try:
+                    self.assertTrue(select.select([viewer.stdout], [], [], 5)[0])
+                    self.assertIn("Generating 45%", viewer.stdout.readline())
+                    self.assertFalse(
+                        select.select([viewer.stdout], [], [], live.POLL * 2)[0]
+                    )
+                    viewer.send_signal(number)
+                    self.assertEqual(viewer.communicate(timeout=5), ("", ""))
+                    self.assertEqual(viewer.returncode, 0)
+                finally:
+                    if viewer.poll() is None:
+                        viewer.kill()
+
+
+class WatchFileTest(unittest.TestCase):
+    def test_unavailable_file_and_recovery(self):
+        root = folder(self) / "data"
+        path = root / status_file.FILE
+        screen = status_screen.StatusScreen(
+            source=lambda: status_file.read_status(path, "en")
+        )
+
+        def shown():
+            screen.watch()
+            return screen(0, 80, 23).lines[0]
+
+        self.assertEqual(shown(), "Bot is not running.")
+        self.assertFalse(root.exists())
+        root.mkdir()
+        missing = "Could not read Bot status."
+        stopped = "Bot is not running."
+        for change, expected in (
+            (None, missing),
+            ("{", missing),
+            ({"version": 9}, missing),
+            ({"started": None}, missing),
+            ({"share": "NaN"}, missing),
+            ({"download": "\033[31m"}, missing),
+            ({"updated": 84}, stopped),
+            ({"updated": 101}, stopped),
+            ({"stopped": True}, stopped),
+        ):
+            with (
+                self.subTest(change=change),
+                patch.object(status_file, "monotonic", return_value=100),
+            ):
+                if change is not None:
+                    path.write_text(
+                        change
+                        if isinstance(change, str)
+                        else json.dumps(watch_record(100) | change)
+                    )
+                self.assertEqual(shown(), expected)
+                path.write_text(json.dumps(watch_record(100) | {"future_field": []}))
+                self.assertEqual(shown(), "Generating 45%")
+                path.unlink()

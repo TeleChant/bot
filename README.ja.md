@@ -69,6 +69,8 @@ uv run --locked --no-dev bot.py
 
 言語や ComfyUI を変更するには、Ctrl+C で止めてから、最後に `--setup` を付けて実行します。
 
+Bot をバックグラウンドで実行しているときは、別のターミナルで同じフォルダーを開き、`uv run --locked --no-dev bot.py --watch` を実行すると状態を確認できます。q や Ctrl+C を押すかターミナルを閉じると表示が終了します。Bot は稼働を続けます。
+
 <details>
 <summary>困ったとき</summary>
 

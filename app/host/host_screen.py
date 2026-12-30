@@ -11,6 +11,7 @@ import os
 import random
 import stat
 import sys
+import threading
 
 from app.host import live
 from app.host import mascot
@@ -171,6 +172,9 @@ def read_selection(data=DATA):
     return None
 
 
+_actor_lock = threading.Lock()
+
+
 @functools.cache
 def _current_actor(data):
     return Actor(read_selection(data))
@@ -178,7 +182,8 @@ def _current_actor(data):
 
 def current_actor(data=DATA):
     """Return the actor shared by the terminal screens in this run."""
-    return _current_actor(data)
+    with _actor_lock:
+        return _current_actor(data)
 
 
 def change_character(choice, data=DATA):

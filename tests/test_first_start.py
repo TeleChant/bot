@@ -97,7 +97,7 @@ bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
 bot.bot_name = lambda _: "test_bot"
 bot.telegram_transport = nullcontext
-def poll(api, idle, workers, *, actor=None, language="en", languages=None, access=None):
+def poll(api, idle, workers, *, actor=None, language="en", languages=None, access=None, screen=None):
     registration = OwnerRegistration(
         api, lambda *_: None, state.DATA / "owner.local.json",
         next_steps=startup_checks.next_steps, actor=actor, language=language, languages=languages,
@@ -679,7 +679,8 @@ server.serve_forever()
         self.assertNotIn("Choose a language", self.output)
         log = data / "bot.log"
         self.assertEqual(
-            set(data.iterdir()), (set(files) - {self.root / ".env"}) | {log}
+            set(data.iterdir()),
+            (set(files) - {self.root / ".env"}) | {log, data / "status.local"},
         )
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
         for path, contents in files.items():
@@ -776,7 +777,7 @@ class FirstStartTest(unittest.TestCase):
         with (
             patch.object(sys, "platform", "darwin"),
             patch.dict(os.environ, {"LANG": "ja_JP.UTF-8"}, clear=True),
-            patch("app.setup.first_start.subprocess.run") as defaults,
+            patch("app.translations.subprocess.run") as defaults,
         ):
             defaults.return_value.stdout = '(\n    "zh-Hant-XX",\n    "en-US"\n)\n'
             check_choice("zh-Hant")
@@ -900,7 +901,9 @@ class FirstStartTest(unittest.TestCase):
             ):
                 bot.cli([])
                 bot.cli(["--setup"])
-                run.assert_called_once_with()
+                run.assert_called_once()
+                (screen,), keywords = run.call_args
+                self.assertEqual((screen.data, keywords), (root, {}))
                 setup.assert_called_once_with(
                     root / "owner.local.json", state.DIRECTORY, bot.select_host_comfy
                 )
@@ -930,12 +933,18 @@ class FirstStartTest(unittest.TestCase):
         script = """
 import runpy, subprocess, sys
 from pathlib import Path
+from time import monotonic, sleep
 import tests
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
 state.DATA = Path(sys.argv[1])
-def run():
+def run(screen=None):
+    if screen is not None:
+        until = monotonic() + 5
+        while not (state.DATA / "status.local").exists():
+            assert monotonic() < until
+            sleep(0.02)
     child = subprocess.Popen([sys.executable, "-c", "import threading; threading.Event().wait()"],
                              stdout=subprocess.DEVNULL, close_fds=False)
     print(child.pid, flush=True)
@@ -945,13 +954,14 @@ if sys.argv[2] == "setup":
     bot.setup_language = lambda *_: run()
     sys.argv = [str(PROJECT / "bot.py"), "--setup"]
 else:
-    bot.run_bot = run if sys.argv[2] == "hold" else lambda: print("started")
+    bot.run_bot = run if sys.argv[2] == "hold" else lambda screen: print("started")
     sys.argv = [str(PROJECT / "bot.py")]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
-        command = [sys.executable, "-c", script, str(root)]
         for mode in ("hold", "setup"):
             with self.subTest(mode=mode):
+                root = folder(self)
+                command = [sys.executable, "-c", script, str(root)]
                 with subprocess.Popen(
                     [*command, mode], stdout=subprocess.PIPE, text=True
                 ) as bot_process:
@@ -962,7 +972,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         )
                         self.assertNotEqual(other.returncode, 0)
                         self.assertIn("already running", other.stdout + other.stderr)
-                        self.assertEqual(set(os.listdir(root)), {"bot.lock"})
+                        expected = (
+                            {"bot.lock", "status.local"}
+                            if mode == "hold"
+                            else {"bot.lock"}
+                        )
+                        self.assertEqual(set(os.listdir(root)), expected)
                         bot_process.kill()
                         bot_process.wait(timeout=5)
                         os.kill(child, 0)

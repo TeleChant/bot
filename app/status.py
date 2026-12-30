@@ -14,6 +14,8 @@ _PRIORITY = {
     "download": 3,
 }
 
+STATES = {*_PRIORITY, "idle", "done", "failed", "offline", "stop"}
+
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:

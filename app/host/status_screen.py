@@ -1,6 +1,7 @@
 """The status drawing and the few Bot details that can appear on it."""
 
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 from time import monotonic
 
@@ -16,11 +17,12 @@ from app.host.host_screen import (
     dialogue_box,
     halves,
 )
+from app.host.mascot import Character
 from app.host.live import Timed, pad, split_line, text_page, width
 from app.host.playback import Actions, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS
-from app.status import status
-from app.translations import translate
+from app.status import Snapshot, status
+from app.translations import DEFAULT_LANGUAGE, translate
 
 ACTIONS = ASSETS / "host" / "actions"
 
@@ -73,7 +75,13 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
         note = tr("stop_wait" if jobs else "stop_exit")
     elif state in ("paint", "download"):
         share = round(100 * (snapshot.share or 0))
-        item = download_names.get(snapshot.item) if state == "download" else None
+        item = None
+        if state == "download":
+            item = (
+                snapshot.item
+                if download_names is None
+                else download_names.get(snapshot.item)
+            )
         text = (
             tr("download_item", name=item, percent=share)
             if item
@@ -90,25 +98,77 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
     return text, note, shade
 
 
+@dataclass(frozen=True)
+class View:
+    language: str
+    snapshot: Snapshot | None = None
+    character: Character | None = None
+    running: bool | None = None
+    jobs: int = 0
+    warning: tuple[float, str] | None = None
+    name: str | None = None
+    message: str = ""
+
+
 class StatusScreen:
-    def __init__(self, name, language, data, counts, download_names):
-        self.language, self.data = language, data
-        self.counts, self.download_names = counts, download_names
-        self.running = translate(language, "host_status_running", name=f"@{name}")
-        self.keys = translate(language, "host_status_keys")
+    def __init__(
+        self,
+        name=None,
+        language=DEFAULT_LANGUAGE,
+        data=None,
+        counts=None,
+        download_names=None,
+        *,
+        source=None,
+    ):
+        self.data, self.counts = data, counts
+        self.download_names = download_names or {}
+        self.identity = lambda: (name, language)
+        self.source = source
         self.character = self.player = self.picture = None
 
-    drawing = staticmethod(run_log.drawing)
+    def drawing(self, shown):
+        if self.source is None:
+            run_log.drawing(shown)
 
-    def watch(self):
+    def sample(self):
         snapshot = status.now()
-        self.inputs = (
+        name, language = self.identity()
+        return View(
+            language,
             snapshot,
             current_actor(self.data).character,
             *self.counts(snapshot.state),
             run_log.recent_warning(),
+            name,
         )
-        return self.inputs
+
+    def watch(self):
+        self.view = self.source() if self.source else self.sample()
+        self.language = self.view.language
+        self.running = (
+            translate(self.language, "host_status_running", name=f"@{self.view.name}")
+            if self.view.name
+            else ""
+        )
+        key = "host_watch_keys" if self.source else "host_status_keys"
+        self.keys = translate(self.language, key)
+        return self.view
+
+    def text(self, now):
+        snapshot, warning = self.view.snapshot, self.view.warning
+        if snapshot is None:
+            return (
+                translate(self.language, "host_watch_" + self.view.message),
+                translate(self.language, "host_watch_start"),
+            )
+        text, note, _ = self.details(now)
+        return (
+            text,
+            note,
+            warning[1] if warning else "",
+            finished(self.language, snapshot.finished),
+        )
 
     def resume(self):
         if self.player is not None:
@@ -136,7 +196,23 @@ class StatusScreen:
         self.picture = picture
 
     def __call__(self, seconds, columns, rows):
-        snapshot, character, running, jobs, warning = self.inputs
+        try:
+            return self.frame(seconds, columns, rows)
+        except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+            if self.source is None:
+                raise
+            self.view = View(self.language, message="unreadable")
+            return self.frame(seconds, columns, rows)
+
+    def frame(self, seconds, columns, rows):
+        snapshot, character, warning = (
+            self.view.snapshot,
+            self.view.character,
+            self.view.warning,
+        )
+        if snapshot is None:
+            self.character = self.player = self.picture = None
+            return Timed(text_page((*self.text(0), self.keys), columns, rows), math.inf)
         now = monotonic()
         until = math.inf
         if snapshot.state == "offline":
@@ -145,25 +221,11 @@ class StatusScreen:
             self.resume()  # Return to the current activity when there is room again.
             frame = None
         else:
-            frame = self.animation(snapshot, character, now)
+            frame = self.animation(snapshot, character, now) if character else None
         if frame is None:
-            text, note, _ = status_lines(
-                self.language, snapshot, running, jobs, now, self.download_names
-            )
             if warning:
                 until = min(until, warning[0])
-            lines = text_page(
-                (
-                    text,
-                    note,
-                    warning[1] if warning else "",
-                    finished(self.language, snapshot.finished),
-                    self.keys,
-                    self.running,
-                ),
-                columns,
-                rows,
-            )
+            lines = text_page((*self.text(now), self.keys, self.running), columns, rows)
             return Timed(lines, seconds + until - now)
         return self.draw(seconds, columns, now, min(until, frame.until), frame)
 
@@ -178,8 +240,21 @@ class StatusScreen:
                 frame = self.player.frame(snapshot, now)
         return frame
 
+    def details(self, now, columns=None):
+        view = self.view
+        return status_lines(
+            view.language,
+            view.snapshot,
+            view.running,
+            view.jobs,
+            now,
+            None if self.source else self.download_names,
+            columns,
+        )
+
     def draw(self, seconds, columns, now, until, frame):
-        snapshot, _, running, jobs, warning = self.inputs
+        view = self.view
+        warning = view.warning
         try:
             speech = translate(
                 self.language, f"host_{self.character.kind}_status_{frame.state}"
@@ -188,9 +263,7 @@ class StatusScreen:
             speech = ""
         columns = min(columns - 1, 100)
         room = columns - 4
-        text, note, ink = status_lines(
-            self.language, snapshot, running, jobs, now, self.download_names, room
-        )
+        text, note, ink = self.details(now, room)
         hint = None if ink in (RED, YELLOW) else GRAY
         if warning is not None and hint is not None:  # 24 lines leave no room above.
             expires, note = warning
@@ -201,7 +274,7 @@ class StatusScreen:
             shade,
             speech,
             f"{self.running}   {self.keys}",
-            self.running,
+            self.keys if self.source else self.running,
             voice=RED if ink == RED else YELLOW,
         )
         side = color("│", shade)

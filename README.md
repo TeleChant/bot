@@ -69,6 +69,8 @@ uv run --locked --no-dev bot.py
 
 To change the language or ComfyUI, stop the bot with Ctrl+C and run the same line with `--setup` at the end.
 
+When the Bot runs in the background, open another terminal in the same folder and run `uv run --locked --no-dev bot.py --watch` to see its current status. Press q or Ctrl+C, or close that terminal, to exit the viewer. The Bot keeps running.
+
 <details>
 <summary>Problems</summary>
 
