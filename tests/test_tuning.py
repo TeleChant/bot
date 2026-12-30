@@ -13,15 +13,15 @@ from urllib.error import HTTPError
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
+from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app import main as bot
 from app.chat import shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
+from app.chat.bot import Bot
+from app.chat.bot import jobs as bot_jobs
 from app.comfy import api as comfy_api
 from app.comfy import images as comfy_images
-from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
@@ -73,7 +73,7 @@ class TuningTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
+        stack.enter_context(patch.object(bot_jobs, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         workflow = filled_example(self.root)
         stack.enter_context(patch.object(state, "WORKFLOW", workflow))
@@ -98,7 +98,7 @@ class TuningTest(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.requests)
             )
         )
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.now = stack.enter_context(
             patch.object(time, "monotonic", return_value=5000)
         )
@@ -118,7 +118,7 @@ class TuningTest(unittest.TestCase):
         }
 
     def make_group(self, chat):
-        group = bot.Bot(self.api, chat, None, None, SimpleQueue())
+        group = Bot(self.api, chat, None, None, SimpleQueue())
         group.initialized = True
         group.default_negative = "group-negative"
         group.forced_prompts = {
@@ -470,13 +470,15 @@ class TuningTest(unittest.TestCase):
             with self.subTest(notice=notice):
                 progress = Mock(cover=chat_covers.JobState(False))
                 with (
-                    patch.object(bot, "render", return_value=paths),
-                    patch.object(bot, "fetch_render_image", return_value=b"image"),
+                    patch.object(bot_jobs, "render", return_value=paths),
+                    patch.object(bot_jobs, "fetch_render_image", return_value=b"image"),
                     patch.object(
-                        bot, "matching_render_path", return_value=self.root / "test.png"
+                        bot_jobs,
+                        "matching_render_path",
+                        return_value=self.root / "test.png",
                     ),
-                    patch.object(bot, "tag_image", side_effect=responses) as tag,
-                    patch.object(bot, "send_photo") as upload,
+                    patch.object(bot_jobs, "tag_image", side_effect=responses) as tag,
+                    patch.object(bot_jobs, "send_photo") as upload,
                 ):
 
                     def send(*args, **kwargs):
@@ -555,9 +557,9 @@ class TuningTest(unittest.TestCase):
         progress = Mock()
         with (
             patch.object(
-                bot, "render", return_value=[(self.root / "unverified.png", None)]
+                bot_jobs, "render", return_value=[(self.root / "unverified.png", None)]
             ),
-            patch.object(bot, "send_photo") as upload,
+            patch.object(bot_jobs, "send_photo") as upload,
         ):
             job({}, workflow, progress)
         upload.assert_not_called()
@@ -612,10 +614,12 @@ class TuningTest(unittest.TestCase):
                     {"status": status, "outputs": {"3": {"text": texts}}},
                 ]
                 with (
-                    patch.object(bot, "render", return_value=paths),
-                    patch.object(bot, "fetch_render_image", return_value=b"image"),
+                    patch.object(bot_jobs, "render", return_value=paths),
+                    patch.object(bot_jobs, "fetch_render_image", return_value=b"image"),
                     patch.object(
-                        bot, "matching_render_path", return_value=self.root / "test.png"
+                        bot_jobs,
+                        "matching_render_path",
+                        return_value=self.root / "test.png",
                     ),
                     patch.object(
                         comfy_tagger,
@@ -630,7 +634,7 @@ class TuningTest(unittest.TestCase):
                         ],
                     ),
                     patch.object(
-                        bot, "send_photo", return_value=({"message_id": 1}, False)
+                        bot_jobs, "send_photo", return_value=({"message_id": 1}, False)
                     ) as upload,
                 ):
                     job(

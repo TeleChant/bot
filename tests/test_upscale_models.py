@@ -10,8 +10,8 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
-from app import main as bot
 from app.chat import panels, updates
+from app.chat.bot import Bot
 from app.comfy import api as comfy_api
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -74,7 +74,7 @@ class UpscaleModelsTest(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.requests)
             )
         )
-        self.jobs = stack.enter_context(patch.object(bot.Bot, "queue_job"))
+        self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.groups = {}
         for chat in (-101, -102):
             group = self.groups[chat] = self.load(chat)
@@ -84,7 +84,7 @@ class UpscaleModelsTest(unittest.TestCase):
             group.save_rooms()
 
     def load(self, chat):
-        return bot.Bot("https://mock.telegram", chat, None, None, SimpleQueue())
+        return Bot("https://mock.telegram", chat, None, None, SimpleQueue())
 
     def request(self, url, fields=None, **kwargs):
         if url.endswith("/UpscaleModelLoader"):

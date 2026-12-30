@@ -12,8 +12,8 @@ import psutil
 from tests.bot_env import without_environment
 from tests.bot_files import bot_files
 from tests.fake_telegram import FakeTransport
-from app import main as bot
 from app.chat import updates
+from app.chat.bot import Bot
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.messaging import telegram_api
@@ -126,9 +126,9 @@ class LaunchTest(unittest.TestCase):
             patch.object(state, "COMFY_PROFILE", self.profile),
             patch.object(telegram_api, "_active_transport", FakeTransport(network)),
             patch.object(platform, "system", return_value="Linux"),
-            patch.object(bot.Bot, "handle_power") as power,
+            patch.object(Bot, "handle_power") as power,
         ):
-            group = bot.Bot(api, chat, None, None, SimpleQueue())
+            group = Bot(api, chat, None, None, SimpleQueue())
             group.initialized = True
 
             def dispatch(**update):

@@ -10,9 +10,9 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
-from app import main as bot
 from app.chat import panels
 from app.chat import progress as chat_progress
+from app.chat.bot import Bot
 from app.comfy import api as comfy_api
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -59,7 +59,7 @@ class MissingModelsTest(unittest.TestCase):
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
-        self.group = bot.Bot("api", -101, None, None, SimpleQueue())
+        self.group = Bot("api", -101, None, None, SimpleQueue())
         self.group.initialized = True
         self.group.rooms = {panels.SETTINGS: {"thread": 17}}
         self.group.initialize_generation_settings()

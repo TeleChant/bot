@@ -11,12 +11,12 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
-from app import main as bot
+from tests.patches import patch_comfy_requests
 from app.chat import panels
+from app.chat.bot import Bot
+from app.chat.bot import jobs as bot_jobs
 from app.comfy import api as comfy_api
 from app.comfy import idle as comfy_idle
-from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
@@ -36,7 +36,7 @@ class FilterReadinessTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch_users((bot, comfy_jobs, comfy_tagger), "start_comfy"))
+        stack.enter_context(patch.object(bot_jobs, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.tagger = self.root / "tagger.json"
         self.catalog = set()
@@ -70,7 +70,7 @@ class FilterReadinessTest(unittest.TestCase):
             group.save_generation_settings(content_filter_terms=["cat"])
 
     def load(self, chat=-101):
-        return bot.Bot(self.api, chat, self.idle, self.executor, SimpleQueue())
+        return Bot(self.api, chat, self.idle, self.executor, SimpleQueue())
 
     def request(self, url, fields=None, **kwargs):
         if "/object_info/" in url:
@@ -230,7 +230,7 @@ class FilterReadinessTest(unittest.TestCase):
         for tags in ("cat", comfy_api.ComfyError("generation_failed")):
             with (
                 patch.object(
-                    bot,
+                    bot_jobs,
                     "render",
                     return_value=[
                         (
@@ -239,8 +239,8 @@ class FilterReadinessTest(unittest.TestCase):
                         )
                     ],
                 ),
-                patch.object(bot, "tag_image", side_effect=[tags]) as tagger,
-                patch.object(bot, "send_photo") as photo,
+                patch.object(bot_jobs, "tag_image", side_effect=[tags]) as tagger,
+                patch.object(bot_jobs, "send_photo") as photo,
             ):
                 job({"reply_parameters": {"message_id": 72}}, denied, progress)
                 tagger.assert_called_once_with("first.png [output]", 0.35, progress)

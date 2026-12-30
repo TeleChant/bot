@@ -9,7 +9,7 @@ from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, host_setup
-from app import main as bot
+from app.chat.bot.rooms import group_rooms_file
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.paths import ASSETS
@@ -350,7 +350,7 @@ class RepairTest(RepairCase):
                     self.calls.clear()
                     self.route.panels.clear()
                     self.groups.clear()
-                    bot.group_rooms_file(-101).unlink(missing_ok=True)
+                    group_rooms_file(-101).unlink(missing_ok=True)
                     self.downloads.clear()
                     for folder in self.models.iterdir():
                         shutil.rmtree(folder)
@@ -508,7 +508,7 @@ class RepairTest(RepairCase):
         group.initialize_generation_settings()
         group.save_generation_settings(ckpt_name="own.ckpt", steps=33)
         group.save_topic_settings(42, {"cfg": 3.5})
-        rooms = bot.group_rooms_file(-101)
+        rooms = group_rooms_file(-101)
         before = rooms.read_bytes()
         (self.models / "checkpoints/mine.ckpt").unlink()
         self.model("good.ckpt")

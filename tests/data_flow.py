@@ -27,7 +27,10 @@ before = listing()
 from tests import guard  # noqa: E402  It stops every request that is not replaced.
 from app import main as bot  # noqa: E402
 from app.chat import commands, private_prompts  # noqa: E402
-from app.chat import progress as chat_progress  # noqa: E402
+from app.chat.bot import Bot  # noqa: E402
+from app.chat.bot import messages as bot_messages  # noqa: E402
+from app.chat.bot import panels as bot_panels  # noqa: E402
+from app.chat.bot import rooms as bot_rooms  # noqa: E402
 from app.comfy import comfy_launch, state  # noqa: E402
 from app.comfy import folders as comfy_folders  # noqa: E402
 from app.comfy import models as comfy_models  # noqa: E402
@@ -251,7 +254,15 @@ def note_group(made):
 
 with (
     patch_users(
-        (bot, commands, private_prompts, chat_progress), "telegram_request", telegram
+        (
+            bot,
+            bot_messages,
+            bot_rooms,
+            commands,
+            private_prompts,
+        ),
+        "telegram_request",
+        telegram,
     ),
     patch.object(
         bot, "telegram_transport", lambda: __import__("contextlib").nullcontext()
@@ -260,8 +271,8 @@ with (
         bot, "OwnerRegistration", keep(setup_owner.OwnerRegistration, note_registration)
     ),
     patch.object(bot, "TelegramSetup", keep(telegram_setup.TelegramSetup, note_route)),
-    patch.object(bot, "Bot", keep(bot.Bot, note_group)),
-    patch.object(bot, "comfy_queue", return_value=None),
+    patch.object(bot, "Bot", keep(Bot, note_group)),
+    patch.object(bot_panels, "comfy_queue", return_value=None),
     patch_comfy_requests(side_effect=ConnectionRefusedError),
     patch.object(state, "COMFY_CLI", "comfy"),
     patch.object(signal, "signal", lambda _, handler: stop.append(handler)),

@@ -10,9 +10,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from tests.fake_telegram import FakeTransport
-from app import main as bot
 from app import translations
 from app.chat import updates
+from app.chat.bot import Bot
+from app.chat.bot.rooms import group_rooms_file
 from app.comfy import state
 from app.messaging import telegram_api
 from app.paths import ASSETS
@@ -80,7 +81,7 @@ class SetupCase(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.telegram)
             ),
             patch.object(
-                bot.Bot,
+                Bot,
                 "open_rooms",
                 lambda group: group.rooms.update(settings={"thread": 55}),
             ),
@@ -137,7 +138,7 @@ class SetupCase(unittest.TestCase):
         return SetupPlan((), {}, self.options)
 
     def create_group(self, chat_id):
-        return bot.Bot("api", chat_id, None, None, SimpleQueue())
+        return Bot("api", chat_id, None, None, SimpleQueue())
 
     def activate(self, group, message, *, retry=False, progress_id=None):
         try:
@@ -253,8 +254,8 @@ class TelegramSetupTest(SetupCase):
         ):
             with (
                 self.subTest(user=user),
-                patch.object(bot.Bot, "open_rooms") as open_rooms,
-                patch.object(bot.Bot, "save_rooms") as save_rooms,
+                patch.object(Bot, "open_rooms") as open_rooms,
+                patch.object(Bot, "save_rooms") as save_rooms,
                 patch.object(self.route, "run_setup") as run_setup,
             ):
                 self.calls.clear()
@@ -268,7 +269,7 @@ class TelegramSetupTest(SetupCase):
                 open_rooms.assert_not_called()
                 save_rooms.assert_not_called()
                 run_setup.assert_not_called()
-                self.assertFalse(bot.group_rooms_file(-101).exists())
+                self.assertFalse(group_rooms_file(-101).exists())
                 self.assertEqual(self.route.offers, offers)
                 self.assertEqual(self.route.panels, panels)
                 self.assertFalse(self.route.waiting)
@@ -279,7 +280,7 @@ class TelegramSetupTest(SetupCase):
             self.methods("sendMessage")[-1]["text"],
             translations.translate("ja", "group_activation_denied"),
         )
-        bot.group_rooms_file(-101).write_text(
+        group_rooms_file(-101).write_text(
             '{"initialized": false, "language": "zh-Hant"}', encoding="utf-8"
         )
         self.start(user=10, **{"from": {"id": 10, "language_code": "ja"}})
@@ -303,7 +304,7 @@ class TelegramSetupTest(SetupCase):
         self.route.tick()
         self.assertIn("SDXL", self.methods("editMessageText")[-1]["text"])
         self.assertNotIn(-101, self.groups)
-        self.assertFalse(bot.group_rooms_file(-101).exists())
+        self.assertFalse(group_rooms_file(-101).exists())
         self.confirm(data)
         self.assertIn("Installing", self.methods("answerCallbackQuery")[-1]["text"])
         self.pending.set()

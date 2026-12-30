@@ -1,11 +1,16 @@
+from contextlib import ExitStack
 from queue import SimpleQueue
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from tests.patches import patch_users
 from tests.test_telegram_setup import SetupCase
-from app import main as bot
 from app import translations
 from app.chat import panels, private_prompts, shared_prompts
+from app.chat.bot import Bot
+from app.chat.bot import panels as bot_panels
+from app.chat.bot import rooms as bot_rooms
+from app.chat.bot.rooms import group_rooms_file
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
     PICK_GROUP,
@@ -27,7 +32,7 @@ RIGHTS = {
     "can_manage_topics": True,
     "can_delete_messages": True,
 }
-OPEN_ROOMS = bot.Bot.open_rooms
+OPEN_ROOMS = Bot.open_rooms
 
 
 class GroupJoinTest(SetupCase):
@@ -64,20 +69,20 @@ class GroupJoinTest(SetupCase):
             languages=self.languages,
         )
         self.private.group_join = self.join
-        tag_workflow_configured = Mock(return_value=False)
-        for patcher in (
-            patch.object(bot.Bot, "open_rooms", OPEN_ROOMS),
-            patch.object(bot, "tag_workflow_configured", tag_workflow_configured),
-            patch.object(
-                telegram_setup, "tag_workflow_configured", tag_workflow_configured
-            ),
-            patch.object(bot, "comfy_queue", return_value=None),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(Bot, "open_rooms", OPEN_ROOMS))
+        stack.enter_context(
+            patch_users(
+                (bot_rooms, telegram_setup),
+                "tag_workflow_configured",
+                return_value=False,
+            )
+        )
+        stack.enter_context(patch.object(bot_panels, "comfy_queue", return_value=None))
 
     def create_group(self, chat_id):
-        return bot.Bot("api", chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
+        return Bot("api", chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
 
     def telegram(self, url, fields=None, **kwargs):
         method = urlsplit(url).path.rsplit("/", 1)[-1]
@@ -205,7 +210,7 @@ class GroupJoinTest(SetupCase):
             self.methods("answerCallbackQuery")[-1]["text"],
             translate("zh-Hant", "group_join_unmanageable"),
         )
-        rooms_file = bot.group_rooms_file(CHAT)
+        rooms_file = group_rooms_file(CHAT)
         self.assertFalse(rooms_file.exists())
         self.group_recheck(actor)
         self.assertEqual(

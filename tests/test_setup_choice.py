@@ -13,8 +13,9 @@ from unittest.mock import patch
 
 from tests.patches import patch_users
 from tests.test_telegram_setup import INSTALLED, TAGGER, UPSCALER, SetupCase, plan
-from app import main as bot
 from app.chat import updates
+from app.chat.bot import Bot
+from app.chat.bot.rooms import group_rooms_file
 from app.comfy import api as comfy_api
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -125,7 +126,7 @@ class SetupChoiceTest(ChoiceCase):
                 self.calls.clear()
                 self.groups.clear()
                 self.install_calls.clear()
-                bot.group_rooms_file(-101).unlink(missing_ok=True)
+                group_rooms_file(-101).unlink(missing_ok=True)
                 found = plan(**BASE)
                 number, shown = self.only(self.check(found, active=False))
                 for toggle in toggles:
@@ -183,7 +184,7 @@ class SetupChoiceTest(ChoiceCase):
         self.admins.discard((-101, 7))
         text = self.press(number, self.button(shown, "i"))
         self.assertIn("Only the Bot owner", text)
-        with patch.object(bot.Bot, "admin_status", return_value=None):
+        with patch.object(Bot, "admin_status", return_value=None):
             text = self.press(number, self.button(shown, "i"))
         self.assertIn("Try again shortly", text)
         self.assertIsNone(self.route.job)
@@ -223,7 +224,7 @@ class SetupChoiceTest(ChoiceCase):
         for state in (self.route.panels, self.route.offers, self.route.waiting):
             state.clear()
         for chat in (-101, -102, -103):
-            bot.group_rooms_file(chat).unlink(missing_ok=True)
+            group_rooms_file(chat).unlink(missing_ok=True)
             self.admins.add((chat, 7))
         for chat in active:
             self.activate_group(chat)
@@ -395,15 +396,15 @@ class NewOptionTest(unittest.TestCase):
             for direct in (None, False, True):
                 with self.subTest(workflow=name, direct=direct):
                     self.workflow.write_text(json.dumps(plain))
-                    bot.group_rooms_file(-101).unlink(missing_ok=True)
-                    group = bot.Bot("", -101, None, None, SimpleQueue())
+                    group_rooms_file(-101).unlink(missing_ok=True)
+                    group = Bot("", -101, None, None, SimpleQueue())
                     self.assertTrue(group.initialize_generation_settings(activate=True))
                     self.assertIsNone(group.generation_settings["direct"])
                     self.assertIsNone(comfy_models.host_upscaler())
                     group.save_generation_settings(direct=direct)
                     self.workflow.write_text(json.dumps(after))
                     # The same after a restart, which reads the saved settings.
-                    for group in (group, bot.Bot("", -101, None, None, SimpleQueue())):
+                    for group in (group, Bot("", -101, None, None, SimpleQueue())):
                         self.assertTrue(group.initialize_generation_settings())
                         self.assertEqual(group.generation_settings["direct"], direct)
                         self.assertEqual(comfy_models.host_upscaler(), "new.pth")
@@ -422,7 +423,7 @@ class NewOptionTest(unittest.TestCase):
         self.workflow.write_text(
             (ASSETS / "examples/text-to-image-hires.json").read_text()
         )
-        group = bot.Bot("", -101, None, None, SimpleQueue())
+        group = Bot("", -101, None, None, SimpleQueue())
         self.assertTrue(group.initialize_generation_settings(activate=True))
         self.assertNotIn("tag_threshold", group.generation_settings)
         self.assertFalse(comfy_tagger.tag_workflow_configured())
