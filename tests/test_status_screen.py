@@ -395,7 +395,10 @@ class BotTerminalTest(TerminalCase):
         self.command("while drawing")
         self.read("warning while drawing")
         self.read()
-        self.assertIn("Generating 45%", self.output.split("warning while drawing")[-1])
+        self.assertIn(
+            "Generating 45%", self.output.split("warning while drawing", 1)[1]
+        )
+        self.read("\033[2G\033[38;2;200;145;20m warning while drawing")
         self.assertNotIn("info while drawing", self.output)
         self.resize(80, 23)
         self.read("@test_bot running\r\n")

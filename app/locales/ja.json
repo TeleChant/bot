@@ -1,4 +1,5 @@
 {
+  "host_status_setup": "Telegram で設定を続けてください",
   "host_status_on": "ComfyUI 稼働中",
   "host_status_off": "ComfyUI 停止中",
   "host_status_finished": "起動後に {count} 枚完了しました",

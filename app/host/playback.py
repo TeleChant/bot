@@ -1,7 +1,6 @@
 """Read the action sheet and choose a frame using the caller's clock."""
 
 import json
-import lzma
 import math
 import random
 from dataclasses import dataclass
@@ -31,6 +30,8 @@ class Actions:
     @classmethod
     def load(cls, path):
         try:
+            import lzma  # Not every Python has it.
+
             with lzma.open(path) as file:
                 return cls(json.loads(file.readline()), file.read())
         except Exception:

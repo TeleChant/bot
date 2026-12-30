@@ -6,7 +6,6 @@ import signal
 import sys
 import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.client import HTTPException
@@ -87,18 +86,7 @@ def main():
                 say("File locking is unsupported in data/. Starting the Bot anyway.\n")
             prepare_data(state.DATA)
             with run_log(state.DATA / "bot.log"):
-                try:
-                    run_bot()
-                except Exception as error:
-                    location = traceback.extract_tb(error.__traceback__)[-1]
-                    logging.error(
-                        "Unhandled %s at %s:%s (%s)",
-                        type(error).__name__,
-                        os.path.basename(location.filename),
-                        location.lineno,
-                        location.name,
-                    )
-                    raise
+                run_bot()
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
 
@@ -283,7 +271,9 @@ def poll_bot(api, idle, workers, *, actor=None, language=None, languages=None):
         jobs = tuple(idle.jobs)
         if (setup_job := host_setup.job) is not None:
             jobs += (setup_job[2],)
-        return state.COMFY_RUNNING, sum(
+        # Before the setup is complete, nothing looks whether ComfyUI runs.
+        running = state.COMFY_RUNNING or (False if comfy_configured() else None)
+        return running, sum(
             not job.done() and (state_name == "stop" or not job.running())
             for job in jobs
         )

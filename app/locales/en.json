@@ -1,4 +1,5 @@
 {
+  "host_status_setup": "Finish the setup in Telegram",
   "host_status_on": "ComfyUI running",
   "host_status_off": "ComfyUI off",
   "host_status_finished": "{count} images finished since startup",

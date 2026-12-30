@@ -293,7 +293,6 @@ class Live:
                 frame, plain, limit, following = view
                 closing = self.closing.is_set()
                 seconds = time.monotonic() - began
-                wall = time.time()
                 over = limit is not None and (closing or seconds >= limit)
                 shown = not over and self.draw(frame, seconds)
                 self.set_drawing(frame, shown)
@@ -314,8 +313,11 @@ class Live:
                     break
                 deadline = self.due if limit is None else min(self.due, limit)
                 delay = max(0, min(POLL, began + deadline - time.monotonic()))
+                # A long wait means that the program was stopped, for example with
+                # Ctrl+Z. This clock also counts while the computer sleeps. A slow
+                # terminal does not count, because the lines are still where they were.
+                wall = time.time()
                 self.wake.wait(delay)
-                # Include time spent writing, and sleep on clocks that stop in suspend.
                 self.paused = time.time() - wall > delay + 3 * FRAME
         except (OSError, ValueError):
             pass  # The terminal is gone.

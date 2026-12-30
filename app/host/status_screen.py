@@ -51,7 +51,7 @@ def status_lines(language, snapshot, running, jobs, now, download_names, columns
 
     shade, note = None, ""
     if state == "idle":
-        text = tr("on" if running else "off")
+        text = tr("setup" if running is None else "on" if running else "off")
     elif state == "done":
         shade, text = GREEN, tr("done")
     elif state == "failed":
@@ -111,6 +111,7 @@ class StatusScreen:
             snapshot,
             current_actor(self.data).character,
             *self.counts(snapshot.state),
+            run_log.recent_warning(),
         )
         return self.inputs
 
@@ -142,7 +143,7 @@ class StatusScreen:
     def __call__(self, seconds, columns, rows):
         if columns < WIDTH or rows < HEIGHT // 2 + 4:
             return Timed(None, math.inf)
-        snapshot, character, running, jobs = self.inputs
+        snapshot, character, running, jobs, warning = self.inputs
         now = monotonic()
         switching = character is not self.character
         frame = (
@@ -168,6 +169,10 @@ class StatusScreen:
         text, note, ink = status_lines(
             self.language, snapshot, running, jobs, now, self.download_names, room
         )
+        hint = None if ink in (RED, YELLOW) else GRAY
+        if warning is not None and hint is not None:  # 24 lines leave no room above.
+            expires, note = warning
+            hint, until = YELLOW, min(until, expires)
         shade = ink or VIOLET
         top, bottom = dialogue_box(
             columns,
@@ -190,7 +195,7 @@ class StatusScreen:
         box = [
             top,
             row(text, ink),
-            row(note, None if ink in (RED, YELLOW) else GRAY),
+            row(note, hint),
             bottom,
         ]
         picture = self.picture(frame.picture)[columns >= WIDTH]

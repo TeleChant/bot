@@ -1,4 +1,5 @@
 {
+  "host_status_setup": "請在 Telegram 完成設定",
   "host_status_on": "ComfyUI 執行中",
   "host_status_off": "ComfyUI 已關閉",
   "host_status_finished": "這次啟動後已完成 {count} 張",
