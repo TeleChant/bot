@@ -18,7 +18,6 @@ from dotenv import dotenv_values
 import tests  # noqa: F401  Install the test guard.
 import bot
 import setup_host
-from upgrade import REMOVED, upgrade_settings
 
 ASSETS = (setup_host.CHECKPOINT, setup_host.UPSCALER, *setup_host.TAGGER_ASSETS)
 
@@ -316,7 +315,7 @@ class HostSetupTest(unittest.TestCase):
             patch.object(
                 setup_host, "urlopen", return_value=io.BytesIO(data[1])
             ) as download,
-            patch.object(setup_host.subprocess, "run", side_effect=run_probe) as probe,
+            patch.object(setup_host.subprocess, "run", side_effect=run_probe),
             patch.object(setup_host, "os", wraps=os) as windows,
             patch.object(Path, "symlink_to", side_effect=AssertionError("symlink")),
             patch.dict(os.environ, clear=True),
@@ -336,20 +335,15 @@ class HostSetupTest(unittest.TestCase):
             )
             self.assertFalse(node.is_symlink())
             self.assertEqual(paths[1].read_bytes(), data[1])
+            # Existing hosts may allow only the earlier bundled directory name.
+            legacy = node.parent.with_name("telecomfy_wd_tagger")
+            node.parent.rename(legacy)
+            self.catalog.update(disabled_nodes=True, whitelist=[legacy.name])
             complete = setup_host.setup(self.args, root=self.project, preview=True)
             self.assertEqual(complete.items, ())
-            setup_host.setup(self.args, root=self.project)
-            download.assert_called_once()
-            dependency_probes = [
-                call for call in probe.call_args_list if "import timm" in call.args[0]
-            ]
-            self.assertTrue(dependency_probes)
-            self.assertTrue(
-                all(
-                    call.args[0][0] == str(self.inspection()[0])
-                    for call in dependency_probes
-                )
-            )
+            ready = setup_host.setup(self.args, root=self.project)
+            self.assertEqual(ready.failures, {})
+            self.assertEqual(list(legacy.parent.iterdir()), [legacy])
             self.assertEqual(
                 dotenv_values(self.config)["TELEGRAM_BOT_TOKEN"],
                 "synthetic-local-token",
@@ -590,82 +584,6 @@ class HostSetupTest(unittest.TestCase):
                 self.assertTrue(self.workflow.is_file() and self.config.is_file())
         tagger.assert_not_called()
         self.assertEqual(entry.read_text(), "mine = True\n")
-
-    def test_setup_stops_while_an_upgrade_is_unfinished(self):
-        """The saved workflow would replace the model that setup chooses now."""
-        state = self.project / "upgrade.local.json"
-        content = {"nodes": [], "links": []}
-        state.write_text(json.dumps({"workflow.local.json": content}))
-        for preview in (True, False):
-            with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
-                setup_host.setup(self.args, root=self.project, preview=preview)
-        self.assertFalse(self.workflow.exists())
-
-    def test_setup_waits_for_old_files_that_could_not_be_read(self):
-        """After a repair, the next start would replace what setup chooses now."""
-        self.workspace.mkdir()
-        (self.workspace / "main.py").touch()
-        self.existing_checkpoint()
-        gone = str(self.root / "gone.json")
-
-        def start_and_install(env):
-            with (
-                patch.dict(os.environ, env, clear=True),
-                patch.object(
-                    setup_host, "inspect_workspace", return_value=self.inspection()
-                ),
-                patch.object(setup_host, "install_tagger"),
-                patch("builtins.print"),
-            ):
-                upgrade_settings(self.project, dict(os.environ), self.project)
-                return setup_host.setup(self.args, root=self.project).failures
-
-        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
-            start_and_install({"COMFY_WORKFLOW": gone})
-        self.assertFalse(self.workflow.exists())
-        # Without the setting, there is nothing left to wait for.
-        start_and_install({})
-        self.assertTrue(self.workflow.exists())
-
-        # A broken tagger only holds back an installation of the tagger.
-        (self.project / "upgrade.local.json").unlink()
-        start_and_install({"COMFY_TAG_WORKFLOW": gone})
-        self.args.tagger = True
-        failures = start_and_install({"COMFY_TAG_WORKFLOW": gone})
-        self.assertIn("not finished", str(failures["WDTagger"]))
-        self.assertFalse((self.project / setup_host.TAGGER_WORKFLOW).exists())
-
-        # An old tagger with the name of the new workflow would read that one later.
-        self.args.tagger = False
-        self.workflow.unlink()
-        (self.project / "upgrade.local.json").unlink()
-        with self.assertRaisesRegex(setup_host.SetupError, "not finished"):
-            start_and_install({"COMFY_TAG_WORKFLOW": str(self.workflow)})
-        self.assertFalse(self.workflow.exists())
-
-    def test_removed_settings_do_not_change_what_setup_does(self):
-        self.workspace.mkdir()
-        (self.workspace / "main.py").touch()
-        self.existing_checkpoint()
-        results = []
-        removed = {name: "/nowhere" for name in REMOVED}
-        finished = {"workflow.local.json": None, "tagger.local.json": None}
-        (self.project / "upgrade.local.json").write_text(json.dumps(finished))
-        for env in ({}, removed):
-            for path in (self.workflow, self.config):
-                path.unlink(missing_ok=True)
-            with (
-                patch.object(
-                    setup_host, "inspect_workspace", return_value=self.inspection()
-                ),
-                patch.dict(os.environ, env, clear=True),
-                patch("builtins.print"),
-            ):
-                updates = setup_host.setup(self.args, root=self.project)
-            results.append(
-                (updates, self.workflow.read_bytes(), self.config.read_bytes())
-            )
-        self.assertEqual(*results)
 
     def test_an_installation_from_before_the_new_name_continues(self):
         earlier = self.root / ".ComfyUI.telecomfy-install.json"

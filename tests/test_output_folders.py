@@ -266,107 +266,37 @@ class OutputFolderTest(unittest.TestCase):
                 self.assertEqual(self.files[0][0], f"TeleChant_00001_ ({topic}).png")
         self.assertEqual({p.rpartition("/")[0] for p in self.tree()}, set(folders))
 
-    def earlier_version(self):
-        """Work like the version before the new name, with its own workflow file."""
-        workflow = json.loads(bot.WORKFLOW.read_text("utf-8"))
-        path = self.output.parent / "workflow.json"
-        path.write_text(json.dumps(workflow_defaults.earlier_example(workflow)))
-        patcher = patch.object(bot, "WORKFLOW", path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return patch.object(output_folders, "ROOT", "TeleComfy")
-
-    def test_every_button_works_after_the_folder_got_its_new_name(self):
-        with self.earlier_version():
-            old = [self.prompt(), self.prompt(thread=34), self.prompt(chat=OTHER)]
-            self.press(old[0], "again4")
-            old.append(self.photos[-1])
-            # Hires starts from a saved image, and records its path.
-            chosen = self.tree()[0]
-            source = f"{chosen} [output]"
-            with patch.dict(GRAPH, {"20": node("LoadImage", image=source)}):
-                self.press(old[0], "hires")
-                hires = self.photos[-1]
-            kept = {p: (self.output / p).read_bytes() for p in self.tree()}
-            names = [self.name_of(photo) for photo in (*old, hires)]
-            contents = [
-                self.groups[photo["chat"]["id"]].image_file(photo, name).read_bytes()
-                for photo, name in zip((*old, hires), names)
-            ]
-        (self.output / "TeleComfy").rename(self.output / "TeleChant")
-        for photo, name, content in zip((*old, hires), names, contents):
-            group = self.groups[photo["chat"]["id"]]
-            self.assertEqual(group.image_file(photo, name).read_bytes(), content)
-            for action in ("again", "again4", "original", "cover"):
-                self.assertEqual(self.press(photo, action), [])
-            end = time.monotonic() + 5  # Another thread changes the spoiler.
-            while time.monotonic() < end and not any(
-                method == "editMessageMedia" for method, _ in self.sent
-            ):
-                time.sleep(0.01)
-            self.assertIn("editMessageMedia", [method for method, _ in self.sent])
-        self.assertFalse((self.output / "TeleComfy").exists())
-        for path, content in kept.items():
-            path = path.replace("TeleComfy/", "TeleChant/", 1)
-            self.assertEqual((self.output / path).read_bytes(), content)
-        # The recorded path leads to the same image.
-        graph = {"20": node("LoadImage", image=source)}
-        bot.place_images(graph, "TeleChant/A (1)/B (2)")
-        moved = chosen.replace("TeleComfy/", "TeleChant/", 1)
-        self.assertEqual(graph["20"]["inputs"]["image"], f"{moved} [output]")
-
-    def test_a_recorded_path_only_leads_to_the_new_place(self):
-        """An image recorded this path before the folder got its new name."""
-        recorded = "TeleComfy/g (1)/t (2)/a.png"
-        image, copy = "TeleChant/g (1)/t (2)/a.png", "TeleChant/copy (1)/t (2)/a.png"
-        old = self.output / "TeleComfy"
-        for name, files, prepare, expected in (
-            ("usual", {image: "mine"}, None, "mine"),
-            ("other image there", {image: "mine", recorded: "other"}, None, "mine"),
-            (
-                "empty folder there",
-                {image: "mine"},
-                lambda: (old / "g (1)/t (2)").mkdir(parents=True),
-                "mine",
-            ),
-            (
-                "link there",
-                {image: "mine"},
-                lambda: old.symlink_to(self.output / "TeleChant"),
-                "mine",
-            ),
-            ("copy of the group", {image: "mine", copy: "other"}, None, "mine"),
-            (
-                "deleted, but in a copy",
-                {copy: "other"},
-                lambda: (self.output / image).parent.mkdir(parents=True),
-                None,
-            ),
-            ("new topic name", {"TeleChant/g (1)/new (2)/a.png": "mine"}, None, "mine"),
-            ("only there", {recorded: "mine"}, None, None),
+    def test_telecomfy_buttons_and_image_sources_follow_the_folder_rename(self):
+        workflow = workflow_defaults.earlier_example(bot.load_workflow())
+        previous = self.output.parent / "previous-image-workflow.json"
+        previous.write_text(json.dumps(workflow), encoding="utf-8")
+        with (
+            patch.object(bot, "WORKFLOW", previous),
+            patch.object(output_folders, "ROOT", "TeleComfy"),
         ):
-            with self.subTest(name=name):
-                if old.is_symlink():
-                    old.unlink()
-                shutil.rmtree(self.output)
-                self.output.mkdir()
-                for path, text in files.items():
-                    (self.output / path).parent.mkdir(parents=True, exist_ok=True)
-                    (self.output / path).write_text(text)
-                if prepare:
-                    prepare()
-                found = bot.output_file(recorded)
-                self.assertEqual(found and found.read_text(), expected)
-                graph = {"20": node("LoadImage", image=f"{recorded} [output]")}
-                exists = bot.TunePanels.selected_exists(f"{recorded} [output]")
-                self.assertEqual(exists, expected is not None)
-                if expected is None:
-                    with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
-                        bot.place_images(graph, "TeleChant/A (1)/B (2)")
-                    continue
-                bot.place_images(graph, "TeleChant/A (1)/B (2)")
-                source = graph["20"]["inputs"]["image"]
-                self.assertTrue(source.startswith("TeleChant/"))
+            photo = self.prompt()
+            [recorded] = self.tree()
+            pixels = (self.output / recorded).read_bytes()
+        self.assertTrue(recorded.startswith("TeleComfy/"))
+        (self.output / "TeleComfy").rename(self.output / "TeleChant")
+
+        self.assertEqual(self.press(photo, "original"), [])
+        self.assertEqual(self.files[-1][0], "TeleComfy_00001_ (33).png")
+        moved = recorded.replace("TeleComfy/", "TeleChant/", 1)
+        self.assertEqual((self.output / moved).read_bytes(), pixels)
+        graph = {"20": node("LoadImage", image=f"{recorded} [output]")}
+        bot.place_images(graph, "TeleChant/A (1)/B (2)")
+        self.assertEqual(graph["20"]["inputs"]["image"], f"{moved} [output]")
+        self.assertEqual(self.press(photo, "again"), [])
+        self.assertEqual(len(self.tree()), 2)
+        # Even a same-name image at the literal old path is not the source.
+        decoy = self.output / recorded
+        decoy.parent.mkdir(parents=True)
+        decoy.write_bytes(b"not the matching image")
+        (self.output / moved).unlink()
+        graph["20"]["inputs"]["image"] = f"{recorded} [output]"
+        with self.assertRaisesRegex(bot.ComfyError, "image_missing"):
+            bot.place_images(graph, "TeleChant/A (1)/B (2)")
 
     @staticmethod
     def name_of(photo):

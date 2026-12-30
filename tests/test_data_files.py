@@ -51,7 +51,7 @@ class DataFilesTest(unittest.TestCase):
         # The installation of ComfyUI and .env are not files of the Bot.
         self.assertEqual(found["root"], [".env", "ComfyUI", "data"], found)
         self.assertEqual(
-            set(found["data"]),
+            set(found["data"]) - {"upgrade.local.json"},
             {
                 "bot.lock",
                 "comfy-folders.local.json",
@@ -63,7 +63,6 @@ class DataFilesTest(unittest.TestCase):
                 "rooms.-100123.json",
                 "tagger.local.json",
                 "topic-sessions.-100123.local.json",
-                "upgrade.local.json",
                 "workflow.local.json",
                 "workflow.old-1.local.json",
             },
@@ -114,12 +113,10 @@ class DataFilesTest(unittest.TestCase):
                     self.assertNotIn(str(self.root), str(raised.exception))
                     with (
                         patch.object(bot, "DATA", place),
-                        patch.object(bot, "upgrade_settings") as upgrade,
                         patch.object(bot, "poll_bot") as poll,
                         self.assertRaisesRegex(SystemExit, "Correct it"),
                     ):
                         bot.main()
-                    upgrade.assert_not_called()
                     poll.assert_not_called()
                     with (
                         patch.object(setup_host, "ROOT", self.root),

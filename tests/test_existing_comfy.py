@@ -154,6 +154,41 @@ class ExistingComfyTest(unittest.TestCase):
                 else:
                     self.assertIsNone(server.poll())
 
+    def test_reported_input_and_output_folders_are_remembered(self):
+        reported = self.root / "reported-input", self.root / "reported-output"
+        stats = {
+            "system": {
+                "argv": [
+                    "main.py",
+                    "--input-directory",
+                    str(reported[0]),
+                    "--output-directory",
+                    str(reported[1]),
+                ]
+            }
+        }
+        with (
+            patch.object(bot, "COMFY_ARGS", ["--cpu"]),
+            patch.object(bot, "COMFY_LISTENER"),
+            patch.object(
+                bot,
+                "request_json",
+                side_effect=[stats, OSError("offline"), OSError("offline")],
+            ),
+        ):
+            bot.COMFY_LISTENER.main.return_value = None
+            bot.use_comfy_folders()
+            self.assertEqual((bot.INPUT, bot.OUTPUT), reported)
+            bot.INPUT = bot.OUTPUT = None
+            bot.use_comfy_folders()
+            self.assertEqual((bot.INPUT, bot.OUTPUT), reported)
+            with patch.object(bot, "COMFY_ARGS", ["--cpu", "--port", "9000"]):
+                bot.use_comfy_folders()
+            self.assertEqual(
+                (bot.INPUT, bot.OUTPUT),
+                (self.workspace / "input", self.workspace / "output"),
+            )
+
     def test_other_workspace_blocks_workflow_and_never_launches(self):
         unrelated = self.root / "other"
         unrelated.mkdir()

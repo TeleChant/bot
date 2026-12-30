@@ -6,7 +6,6 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
-from comfy_cli.workflow_to_api import convert_ui_to_api
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
@@ -387,80 +386,6 @@ class GroupNegativeTest(unittest.TestCase):
         replay = self.jobs.call_args.args[2]
         self.assertEqual(replay[positive]["inputs"]["text"], typed.lower())
         self.assertEqual(replay[negative]["inputs"]["text"], group.default_negative)
-
-    def test_first_start_and_upgrade_seed_defaults_without_resetting_existing_values(
-        self,
-    ):
-        first = self.groups[-101]
-        first.save_rooms(default_negative="", generation_settings={"steps": 37})
-        first = self.open_group(first.chat_id)
-        before = first.rooms_file.read_bytes()
-        with patch.object(Path, "replace", side_effect=PermissionError):
-            first.initialize_generation_settings()
-        self.assertEqual(first.rooms_file.read_bytes(), before)
-        self.assertEqual(first.generation_settings, {"steps": 37})
-        self.assertEqual(first.default_negative, "")
-
-        first.initialize_generation_settings()
-        self.assertEqual(first.generation_settings["steps"], 37)
-        self.assertEqual(first.default_negative, "")
-        self.update(-103, self.image_topic, text="/start")
-        new = self.open_group(-103)
-        self.assertTrue(new.initialized)
-        self.assertEqual(new.default_negative, "shared baseline")
-        self.assertEqual(new.generation_settings["tag_threshold"], 0.35)
-        self.assertNotEqual(new.generation_settings["steps"], 37)
-        self.assertEqual(
-            new.generation_settings["size"], bot.workflow_size(bot.load_workflow())
-        )
-
-    def test_upgrade_keeps_effective_named_model_when_tagger_cannot_be_read(self):
-        first = self.groups[-101]
-        workflow = bot.load_workflow()
-        model = bot.find_node(workflow, "CheckpointLoaderSimple")
-        model["widgets_values"] = ["stale.safetensors"]
-        model["widgets_values_named"] = {"ckpt_name": "effective.safetensors"}
-        self.template.write_text(json.dumps(workflow), encoding="utf-8")
-        self.tagger.write_text("{", encoding="utf-8")
-        schema = {
-            "CheckpointLoaderSimple": {
-                "input": {
-                    "required": {
-                        "ckpt_name": [["stale.safetensors", "effective.safetensors"]]
-                    }
-                },
-                "input_order": {"required": ["ckpt_name"]},
-            }
-        }
-
-        def convert_checkpoint(node):
-            graph = convert_ui_to_api({"nodes": [node], "links": []}, schema)
-            return graph[str(node["id"])]["inputs"]["ckpt_name"]
-
-        self.assertEqual(convert_checkpoint(model), "effective.safetensors")
-        first.initialize_generation_settings()
-        saved = self.open_group(first.chat_id)
-        self.assertEqual(
-            saved.generation_settings["ckpt_name"], "effective.safetensors"
-        )
-        self.assertEqual(saved.default_negative, "shared baseline")
-        self.assertNotIn("tag_threshold", saved.generation_settings)
-        self.assertEqual(
-            convert_checkpoint(
-                bot.find_node(saved.generation_workflow(), "CheckpointLoaderSimple")
-            ),
-            "effective.safetensors",
-        )
-
-        model["widgets_values_named"]["ckpt_name"] = "stale.safetensors"
-        self.template.write_text(json.dumps(workflow), encoding="utf-8")
-        self.tagger.write_bytes(self.tagger_bytes)
-        self.assertEqual(saved.tagging_threshold(), 0.35)
-        saved = self.open_group(first.chat_id)
-        self.assertEqual(saved.generation_settings["tag_threshold"], 0.35)
-        self.assertEqual(
-            saved.generation_settings["ckpt_name"], "effective.safetensors"
-        )
 
     def test_generation_settings_initialize_and_edit_per_group(self):
         first, second = self.groups.values()

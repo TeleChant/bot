@@ -349,7 +349,7 @@ class PtbTransportTest(unittest.TestCase):
             with self.subTest(stop_during_poll=stop_during_poll):
                 self.check_batch_restart(stop_during_poll)
 
-    def check_batch_restart(self, stop_during_poll, old_settings=None):
+    def check_batch_restart(self, stop_during_poll):
         pending = [8, 10, 14]
         delivered, polls = [], []
         phase = "before"
@@ -401,23 +401,11 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "comfy_configured", return_value=False),
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
-            self.assertLogs(level="INFO") as logs,
+            self.assertLogs(level="INFO"),
         ):
             for phase in ("before", "after"):
                 with (
-                    patch.dict(
-                        os.environ,
-                        {
-                            **{
-                                key: value
-                                for key, value in os.environ.items()
-                                if key != "TELECOMFY_TELEGRAM_TRANSPORT"
-                            },
-                            "TELEGRAM_BOT_TOKEN": "TEST",
-                            **(old_settings or {} if phase == "before" else {}),
-                        },
-                        clear=True,
-                    ),
+                    patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
                     patch(
                         "telegram_ptb.PtbTransport",
                         return_value=transport(network, network),
@@ -434,7 +422,6 @@ class PtbTransportTest(unittest.TestCase):
             expected_delivered = [("before", 8), ("before", 10), ("after", 14)]
         self.assertEqual(polls, [*expected_polls, ("after", 0, 25), ("after", 15, 0)])
         self.assertEqual(delivered, expected_delivered)
-        return logs.output
 
     def test_rate_limit_in_group_a_does_not_block_group_b_command_or_button(self):
         chat_a, chat_b, topic = -42, -43, 40
@@ -597,12 +584,3 @@ class PtbTransportTest(unittest.TestCase):
         ):
             bot.run_command_updates(API, updates, threading.Event())
         self.assertEqual(scopes, [-42, -43])
-
-    def test_a_removed_transport_setting_is_ignored_and_reported(self):
-        for value in ("urllib", "ptb", "other", ""):
-            with self.subTest(value=value):
-                logs = self.check_batch_restart(
-                    False, {"TELECOMFY_TELEGRAM_TRANSPORT": value}
-                )
-                [line] = [x for x in logs if "TELECOMFY_TELEGRAM_TRANSPORT" in x]
-                self.assertIn("You can delete them", line)

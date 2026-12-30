@@ -1,6 +1,5 @@
 import io
 import json
-import os
 import tempfile
 import threading
 import unittest
@@ -70,7 +69,6 @@ class SetupCase(unittest.TestCase):
         self.ready_plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
 
         for patcher in (
-            patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "8"}),
             patch.object(bot, "ROOMS_FILE", self.root / "rooms.json"),
             patch.object(
                 bot, "WORKFLOW", bot.DIRECTORY / "examples/text-to-image-hires.json"

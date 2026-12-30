@@ -12,7 +12,6 @@ from unittest.mock import Mock, patch
 from tests.bot_files import bot_files
 import bot
 import owner
-from telegram_setup import StartRequest, TelegramSetup
 from translations import translate
 
 API = "https://telegram.test/api"
@@ -210,36 +209,6 @@ class OwnerRegistrationTest(unittest.TestCase):
         self.path.chmod(0o644)
         self.assertTrue(self.start().is_owner(ALICE))
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
-
-    def test_owner_and_configured_admins_still_need_group_administration(self):
-        self.say(self.codes()[0])
-        setup = TelegramSetup(
-            API,
-            self.request,
-            Mock(),
-            Mock(),
-            self.path.parent,
-            Mock(),
-            self.registration.is_owner,
-        )
-        self.addCleanup(setup.executor.shutdown)
-        group = Mock()
-        for user, admin, allowed in (
-            (ALICE, True, True),
-            (ALICE, False, False),
-            (42, True, False),  # A removed setting has no effect.
-            (42, False, False),
-            (BOB, True, False),
-            (None, True, False),
-        ):
-            group.is_admin.return_value = admin
-            with (
-                self.subTest(user=user, admin=admin),
-                patch.dict(os.environ, {"TELECOMFY_SETUP_ADMINS": "42"}),
-            ):
-                self.assertEqual(
-                    setup.allowed(StartRequest(group, {}, {}, user)), allowed
-                )
 
     def test_poll_loop_registers_once_and_keeps_the_code_out_of_logs(self):
         root, stop, routed, replies, edits = self.path.parent, [], [], [], []
