@@ -417,6 +417,7 @@
   "host_token_offline_again": "Check it, then press Enter",
   "host_token_found": "Found your bot",
   "host_token_saved": "Saved in .env",
+  "host_token_permissions": "This drive cannot enforce private file permissions. Other users on this computer may be able to read the Bot token in .env.",
   "host_token_next": "Next, link the bot…",
   "host_token_keys": "Enter: OK   Ctrl+C: quit",
   "host_token_offline": "Could not reach Telegram",

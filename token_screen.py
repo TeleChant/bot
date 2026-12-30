@@ -4,6 +4,7 @@ The token must not reach a log, an error, or the terminal's history.
 """
 
 import io
+import logging
 import os
 import re
 import select
@@ -15,6 +16,7 @@ from contextlib import contextmanager, suppress
 from dotenv.parser import parse_stream
 from dotenv.variables import parse_variables
 
+from data_files import file_modes_unsupported
 from host_screen import (
     GRAY,
     GREEN,
@@ -436,11 +438,22 @@ def read_env(path):
         writable = os.access(path if original is not None else path.parent, os.W_OK)
         if not writable or not os.access(path.parent, os.W_OK):
             raise PermissionError
-    except OSError:
+    except OSError as error:
+        reason = f" ({error.strerror})" if error.strerror else ""
         raise SystemExit(
-            f"{path} cannot be read or written. Check its access."
+            f"{path} cannot be read or written{reason}. Check its access."
         ) from None
     return original
+
+
+def check_token_permissions(folder, language, interactive):
+    if not file_modes_unsupported(folder):
+        return
+    key = "host_token_permissions"
+    if not interactive:
+        logging.warning("%s", translate(DEFAULT_LANGUAGE, key))
+        return
+    say(readable(translate(language, key), translate(DEFAULT_LANGUAGE, key)) + "\n")
 
 
 _READ_ENV = object()
@@ -473,7 +486,9 @@ def ask_token(
             replace_env(path, original, with_token(data, token))
         except (OSError, SetupError) as error:
             reason = (
-                str(error) if isinstance(error, SetupError) else type(error).__name__
+                str(error)
+                if isinstance(error, SetupError)
+                else error.strerror or type(error).__name__
             )
             raise SystemExit(
                 f"The token works, but it was not saved in {path}. "

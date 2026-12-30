@@ -119,7 +119,7 @@ from setup_host import install_marker, missing_file
 from telegram_setup import TelegramSetup
 from upgrade import DONE, upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
-from token_screen import interactive_terminal
+from token_screen import check_token_permissions, interactive_terminal
 from topic_sessions import (
     TopicSession,
     TopicSessions,
@@ -6888,6 +6888,7 @@ def run_bot():
         interactive=interactive,
     )
     host_language = language or DEFAULT_LANGUAGE
+    check_token_permissions(DIRECTORY, host_language, interactive)
     if interactive:
         say(translate(host_language, "host_setup_hint") + "\n")
     if comfy_configured():

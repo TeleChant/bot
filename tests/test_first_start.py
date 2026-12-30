@@ -4,6 +4,7 @@ import errno
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import unittest
@@ -21,6 +22,7 @@ import os, sys, threading, time
 from contextlib import nullcontext
 from pathlib import Path
 import bot
+import data_files
 import owner_language
 import token_screen
 if os.environ.get("FAIL_LANGUAGE_SAVE"):
@@ -37,7 +39,17 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
+if os.environ.get("LINK_ERROR"):
+    import errno
+    def fail_link(*_):
+        code = getattr(errno, os.environ["LINK_ERROR"])
+        raise OSError(code, os.strerror(code))
+    os.link = fail_link
+if os.environ.get("NO_POSIX_MODES"):
+    data_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
 bot.DIRECTORY = root
+if os.environ.get("EXPECT_OWNER"):
+    bot.load_bot_env(root / ".env")
 bot.DATA = root / "data"
 bot.ROOMS_FILE = bot.DATA / "rooms.json"
 bot.COMFY_DIR = root / "ComfyUI"
@@ -52,6 +64,8 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None):
         next_steps=bot.next_steps, actor=actor, language=language, languages=languages,
     )
     workers.callback(registration.screen.close)
+    if os.environ.get("EXPECT_OWNER"):
+        assert registration.is_owner(42)
     registration.open("test_bot")
     if registration.available and os.environ.get("CLAIM"):
         while not (root / "claim").exists():
@@ -85,6 +99,71 @@ class FirstStartTerminalTest(TerminalCase):
 
     def read_language(self, language):
         self.read(translate(language, "host_language_title"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_first_start_and_restart_without_links_or_posix_modes(self):
+        self.root = folder(self)
+        environment = {
+            "LINK_ERROR": "ENOTSUP",
+            "NO_POSIX_MODES": "1",
+            "LANG": "en_US.UTF-8",
+        }
+        self.launch(environment={**environment, "CLAIM": "1"})
+        self.read_language("en")
+        self.type(b"\n")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read(translate("en", "host_scan"))
+        (self.root / "claim").touch()
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        warning = translate("en", "host_token_permissions")
+        self.assertEqual(self.plain.count(warning), 1)
+        self.assert_true_token_saved()
+        owner = self.root / "data/owner.local.json"
+        self.assertEqual(json.loads(owner.read_bytes()), {"owner_id": 42})
+
+        self.launch(environment={**environment, "EXPECT_OWNER": "1"})
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assertEqual(self.plain.count(warning), 1)
+        self.assert_true_token_saved()
+
+        self.root = folder(self)
+        self.launch(environment=environment)
+        self.read_language("en")
+        self.type(b"\n")
+        self.read("BotFather")
+        env = self.root / ".env"
+        existing = b"TELEGRAM_BOT_TOKEN=external-choice\n"
+        env.write_bytes(existing)
+        self.type(TOKEN_ENTRY)
+        self.read("was not saved")
+        self.assertNotEqual(self.ended(), 0)
+        self.assertEqual(env.read_bytes(), existing)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_first_start_reports_disk_errors_and_keeps_token_private_on_retry(self):
+        self.root = folder(self)
+        self.launch(environment={"LINK_ERROR": "EIO", "LANG": "en_US.UTF-8"})
+        self.read_language("en")
+        self.type(b"\n")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("was not saved")
+        self.assertNotEqual(self.ended(), 0)
+        self.assertIn(os.strerror(errno.EIO), self.plain)
+        env = self.root / ".env"
+        self.assertFalse(env.exists())
+
+        self.launch()
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assert_true_token_saved()
+        self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+        self.assertNotIn(translate("en", "host_token_permissions"), self.plain)
 
     def expect_language(self, owner, language):
         self.assertEqual(

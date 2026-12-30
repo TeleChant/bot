@@ -417,6 +417,7 @@
   "host_token_offline_again": "通信を確認して Enter を押す",
   "host_token_found": "Bot が見つかりました",
   "host_token_saved": ".env に保存しました",
+  "host_token_permissions": "このドライブではファイルを所有者だけが読めるように設定できません。このコンピューターのほかのユーザーが .env 内の Bot トークンを読み取れる可能性があります。",
   "host_token_next": "次は Bot の登録…",
   "host_token_keys": "Enter：決定   Ctrl+C：終了",
   "host_token_offline": "Telegram に接続できません",

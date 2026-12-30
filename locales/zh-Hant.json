@@ -417,6 +417,7 @@
   "host_token_offline_again": "請檢查網路，再按 Enter",
   "host_token_found": "找到 Bot 了",
   "host_token_saved": "已存進 .env",
+  "host_token_permissions": "此磁碟無法將檔案存取權限限制給擁有者。這台電腦上的其他使用者可能可以讀取 .env 裡的 Bot token。",
   "host_token_next": "接著綁定 Bot…",
   "host_token_keys": "Enter：確定   Ctrl+C：離開",
   "host_token_offline": "連不上 Telegram",
