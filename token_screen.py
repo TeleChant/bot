@@ -3,6 +3,7 @@
 The token must not reach a log, an error, or the terminal's history.
 """
 
+import codecs
 import io
 import logging
 import os
@@ -14,7 +15,6 @@ import time
 from contextlib import contextmanager, suppress
 
 from dotenv.parser import parse_stream
-from dotenv.variables import parse_variables
 
 from data_files import file_modes_unsupported
 from host_screen import (
@@ -30,7 +30,7 @@ from host_screen import (
     shared_actor,
 )
 from live import Live, beside, can_draw, in_front, pad, say, terminal_size, width
-from setup_host import SetupError, replace_env
+from setup_host import SetupError, keeps_settings, replace_env
 from translations import DEFAULT_LANGUAGE, translate
 
 BOTFATHER = "https://t.me/BotFather"
@@ -64,7 +64,7 @@ class Entry:
     def __init__(self):
         self.text = ""
 
-    def feed(self, keys, back):
+    def feed(self, keys, back, *, visible=False):
         """Add typed characters up to submission or a return to the previous page."""
         for key in keys:
             if key in "\r\n":
@@ -76,7 +76,11 @@ class Entry:
                 self.text = self.text[:-1]
             elif key == "\x15":
                 self.text = ""
-            elif len(key) == 1 and "!" <= key <= "~" and len(self.text) < LONGEST:
+            elif len(key) == 1 and (
+                key.isprintable()
+                if visible
+                else "!" <= key <= "~" and len(self.text) < LONGEST
+            ):
                 self.text += key
 
     def masked(self, room):
@@ -101,7 +105,11 @@ def keyboard():
                 return {"H": "\033[A", "P": "\033[B"}.get(msvcrt.getwch(), "")
             return typed
 
-        def read():
+        def read(timeout=None):
+            if timeout is not None and not msvcrt.kbhit():
+                time.sleep(timeout)
+                if not msvcrt.kbhit():
+                    return []
             keys = [key()]
             while msvcrt.kbhit():
                 keys.append(key())
@@ -133,13 +141,17 @@ def keyboard():
     def end(number, _):
         raise SystemExit(128 + number)
 
+    decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+
     def read_chunk():
         typed = os.read(terminal, 4096)
         if not typed:
             raise SystemExit("The terminal was closed.")
-        return typed.decode("utf-8", "ignore")
+        return decoder.decode(typed)
 
-    def read():
+    def read(timeout=None):
+        if timeout is not None and not select.select([terminal], [], [], timeout)[0]:
+            return []
         typed = read_chunk()
         # A bare Escape is only known after a short pause. CSI and SS3 keys can
         # arrive in several chunks, including a chunk ending right after Escape.
@@ -152,6 +164,7 @@ def keyboard():
         return KEYS.findall(typed)
 
     def drop():
+        decoder.reset()
         termios.tcflush(terminal, termios.TCIFLUSH)
 
     def restore():
@@ -190,11 +203,12 @@ def readable(text, fallback):
     return text
 
 
-def run_page(screen, keys):
+def run_page(screen, keys, *, refresh=False):
     """Run a terminal page until its key handler returns a result."""
     try:
         read, drop = keys
-        live = Live(sys.stdout, screen.frame, screen.plain)
+        plain = screen.plain
+        live = Live(sys.stdout, screen.frame, plain)
         try:
             drawn = can_draw(sys.stdout, NEEDED) and bool(
                 screen.frame(0, *terminal_size(sys.stdout))
@@ -203,11 +217,43 @@ def run_page(screen, keys):
                 live.start()
         except (OSError, RuntimeError, ValueError):
             drawn = False
+        status = getattr(screen, "plain_status", None) if not drawn else None
+        previous = ""
         try:
             if not drawn:
-                say(screen.plain)
+                say(plain)
             while True:
-                keys = read()
+                if status:
+                    try:
+                        columns = terminal_size(sys.stdout)[0]
+                    except OSError:
+                        columns = 80
+                    line = status(max(2, columns - 1))
+                    if line != previous:
+                        old_rows, rows = previous.split("\n"), line.split("\n")
+                        complete = old_rows[:-1]
+                        if (
+                            len(rows) >= len(old_rows)
+                            and rows[: len(complete)] == complete
+                        ):
+                            first, *rest = rows[len(complete) :]
+                            say(
+                                "\r"
+                                + "\n".join([pad(first, width(old_rows[-1])), *rest])
+                            )
+                        else:
+                            say("\n" + line)
+                        previous = line
+                keys = read(0.1) if refresh else read()
+                if refresh and (updated := screen.plain) != plain:
+                    plain = updated
+                    if drawn:
+                        live.show(screen.frame, plain)
+                    else:
+                        say(("\n" if previous else "") + plain)
+                        previous = ""
+                if not keys:
+                    continue
                 if "\x03" in keys:
                     raise KeyboardInterrupt
                 if "\x04" in keys:
@@ -219,8 +265,32 @@ def run_page(screen, keys):
         finally:
             if drawn:
                 live.close()
+            elif previous:
+                say("\n")
     except KeyboardInterrupt:
         raise SystemExit(130) from None
+
+
+class MenuSelection:
+    def __init__(self, index=0):
+        self.index, self.number = index, ""
+
+    def choose(self, keys, options, *, back=True):
+        for key in keys:
+            if back and key == ESC:
+                return ""
+            if key in ("\r", "\n") and options:
+                return options[self.index]
+            if key in ("\033[A", "\033OA", "\033[B", "\033OB") and options:
+                self.number = ""
+                self.index = (self.index + (-1 if key.endswith("A") else 1)) % len(
+                    options
+                )
+            elif key.isascii() and key.isdecimal():
+                number = self.number + key
+                self.number = number if 1 <= int(number) <= len(options) else key
+                if 1 <= int(self.number) <= len(options):
+                    self.index = int(self.number) - 1
 
 
 class TokenScreen:
@@ -385,58 +455,29 @@ def with_token(data, token):
     appended = text + separator + f"{TOKEN_KEY}={token}" + end
     if empty_count == 1 and position is not None:
         filled = text[:position] + token + text[position:]
-        if keeps_settings(bindings, filled, token):
+        if keeps_settings(bindings, filled, {TOKEN_KEY: token}):
             return filled.encode("utf-8")
-    if keeps_settings(bindings, appended, token):
+    if keeps_settings(bindings, appended, {TOKEN_KEY: token}):
         return appended.encode("utf-8")
     raise SetupError(
         "Could not read the token back without changing other .env settings."
     )
 
 
-def keeps_settings(bindings, updated, token):
-    new_bindings = [
-        (binding.key, binding.value)
-        for binding in parse_stream(io.StringIO(updated))
-        if binding.key is not None
-    ]
-    before = dict(bindings)
-    before[TOKEN_KEY] = token
-    after = dict(new_bindings)
-    # The running process may already have loaded these keys from the old file.
-    # Resolve both versions against the same environment without those copies.
-    environment = {key: value for key, value in os.environ.items() if key not in before}
-
-    def resolved(pairs):
-        values = {}
-        for key, value in pairs:
-            values[key] = (
-                None
-                if value is None
-                else "".join(
-                    atom.resolve(values | environment)
-                    for atom in parse_variables(value)
-                )
-            )
-        return values
-
-    original_values = resolved(bindings)
-    updated_values = resolved(new_bindings)
-    original_values.pop(TOKEN_KEY, None)
-    effective_token = updated_values.pop(TOKEN_KEY, None)
-    return (after, effective_token, updated_values) == (before, token, original_values)
-
-
-def read_env(path):
+def read_env(path, *, writable=True):
     """Return the content of .env, or None. Stop if it could not be written later."""
+    if path.is_symlink() and not writable:
+        return None
     if path.is_symlink() or path.exists() and not path.is_file():
         raise SystemExit(
             f"{path} is not a regular file. Set TELEGRAM_BOT_TOKEN yourself."
         )
     try:
         original = path.read_bytes() if path.exists() else None
-        writable = os.access(path if original is not None else path.parent, os.W_OK)
-        if not writable or not os.access(path.parent, os.W_OK):
+        if writable and (
+            not os.access(path if original is not None else path.parent, os.W_OK)
+            or not os.access(path.parent, os.W_OK)
+        ):
             raise PermissionError
     except OSError as error:
         reason = f" ({error.strerror})" if error.strerror else ""

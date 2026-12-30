@@ -3,6 +3,7 @@
 import argparse
 import ast
 import errno
+import io
 import hashlib
 import json
 import math
@@ -24,6 +25,8 @@ from zipfile import is_zipfile
 
 from dotenv import set_key
 from dotenv.main import DotEnv
+from dotenv.parser import parse_stream
+from dotenv.variables import parse_variables
 
 from data_files import (
     UNSUPPORTED,
@@ -753,16 +756,76 @@ def read_settings(path):
     return {**DotEnv(path, override=False).dict(), **os.environ}
 
 
-def write_env(path, original, updates):
+def keeps_settings(bindings, updated, updates):
+    new_bindings = [
+        (binding.key, binding.value)
+        for binding in parse_stream(io.StringIO(updated))
+        if binding.key is not None
+    ]
+    before = dict(bindings) | updates
+    after = dict(new_bindings)
+    # The running process may already have loaded these keys from the old file.
+    # Resolve both versions against the same environment without those copies.
+    environment = {key: value for key, value in os.environ.items() if key not in before}
+
+    def resolved(pairs):
+        values = {}
+        for key, value in pairs:
+            values[key] = (
+                None
+                if value is None
+                else "".join(
+                    atom.resolve(values | environment)
+                    for atom in parse_variables(value)
+                )
+            )
+        return values
+
+    return after == before and resolved(new_bindings) == (resolved(bindings) | updates)
+
+
+class EnvCaseError(SetupError):
+    """Windows cannot distinguish differently cased environment keys."""
+
+
+def write_env(path, original, updates, *, before_replace=None):
+    updates = {key: str(value) for key, value in updates.items() if value is not None}
+    data = original or b""
+    saved = data
+
     def change(temp):
+        nonlocal saved
         for key, value in updates.items():
-            if value is not None:
-                set_key(str(temp), key, str(value))
+            set_key(str(temp), key, value)
+        if before_replace is None:
+            return
+        saved = temp.read_bytes()
+        try:
+            bindings = [
+                (binding.key, binding.value)
+                for binding in parse_stream(io.StringIO(data.decode("utf-8")))
+                if binding.key is not None
+            ]
+            if platform.system() == "Windows" and any(
+                key.upper() in {"COMFYUI_DIR", "COMFYUI_PORT"} and key != key.upper()
+                for key, _ in bindings
+            ):
+                raise EnvCaseError(
+                    "ComfyUI configuration keys must be uppercase on Windows."
+                )
+            if keeps_settings(bindings, saved.decode("utf-8"), updates):
+                return
+        except UnicodeError:
+            pass
+        raise SetupError(
+            "Could not read the settings back without changing other .env settings."
+        )
 
-    replace_env(path, original, original or b"", change)
+    replace_env(path, original, data, change, before_replace=before_replace)
+    return saved if before_replace is not None else None
 
 
-def replace_env(path, original, data, change=lambda temp: None):
+def replace_env(path, original, data, change=lambda temp: None, *, before_replace=None):
     """Write .env in one step, if it still has the original content."""
     temp = None
     try:
@@ -774,20 +837,23 @@ def replace_env(path, original, data, change=lambda temp: None):
             file.write(data)
         change(temp)
         changed = SetupError(".env changed during setup. Review it and retry.")
-        if path.is_symlink():
-            raise changed
+
+        def check_original():
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise changed
+            if (path.read_bytes() if path.exists() else None) != original:
+                raise changed
+
+        check_original()
+        if before_replace:
+            before_replace()
+            check_original()
         if original is None:
             try:
                 atomic_new(path, lambda file: file.write(temp.read_bytes()))
             except FileExistsError:
                 raise changed from None
         else:
-            try:
-                current = path.read_bytes()
-            except FileNotFoundError:
-                raise changed from None
-            if current != original:
-                raise changed
             temp.replace(path)
     finally:
         if temp is not None:

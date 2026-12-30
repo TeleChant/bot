@@ -10,7 +10,15 @@ from host_screen import VIOLET, YELLOW, Actor, color, fits
 from live import beside, say, width
 from owner import OWNER_RECORD_ERRORS, read_owner
 from owner_language import OwnerLanguage
-from token_screen import MISSING, ask_token, keyboard, read_env, readable, run_page
+from token_screen import (
+    MenuSelection,
+    MISSING,
+    ask_token,
+    keyboard,
+    read_env,
+    readable,
+    run_page,
+)
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 
 LOCK_FILE = "bot.lock"
@@ -126,11 +134,11 @@ def system_language():
     return DEFAULT_LANGUAGE
 
 
-class LanguageScreen:
+class LanguageScreen(MenuSelection):
     def __init__(self, actor, language):
         self.actor = actor
         self.codes = tuple(LANGUAGES)
-        self.index = self.codes.index(language)
+        super().__init__(self.codes.index(language))
 
     @property
     def language(self):
@@ -180,15 +188,7 @@ class LanguageScreen:
         return compact if fits(compact, columns, rows) else None
 
     def handle(self, keys, live, drop):
-        for key in keys:
-            if key in ("\033[A", "\033OA"):
-                self.index = (self.index - 1) % len(self.codes)
-            elif key in ("\033[B", "\033OB"):
-                self.index = (self.index + 1) % len(self.codes)
-            elif key in ("1", "2", "3", "4"):
-                self.index = int(key) - 1
-            elif key in ("\r", "\n"):
-                return self.language
+        return self.choose(keys, self.codes, back=False)
 
 
 def ask_language(actor, language, keys):
@@ -203,7 +203,7 @@ def save_language(languages, owner, language):
     return False
 
 
-def first_start(root, owner_path, token, check, *, interactive):
+def first_start(root, owner_path, token, check, *, interactive, select_comfy):
     """Return the token, actor, host language, and language choices for Telegram."""
     languages = OwnerLanguage(owner_path)
     try:
@@ -232,10 +232,20 @@ def first_start(root, owner_path, token, check, *, interactive):
         return token, actor, language, languages
 
     with keyboard() as keys:
-        if language is None:
-            language = ask_language(actor, language, keys)
-            save_language(languages, owner, language)
-        while not token:
+        choose_language = language is None
+        revisit = False
+        while True:
+            if choose_language:
+                language = ask_language(actor, language, keys)
+                save_language(languages, owner, language)
+            if token:
+                break
+            selection = select_comfy(language, keys, original, revisit=revisit)
+            if selection is False:
+                choose_language = True
+                continue
+            original, updates = selection
+            revisit = updates is not None
             token = ask_token(
                 root,
                 check,
@@ -245,13 +255,13 @@ def first_start(root, owner_path, token, check, *, interactive):
                 keys=keys,
                 original=original,
             )
-            if not token:
-                language = ask_language(actor, language, keys)
-                save_language(languages, owner, language)
+            if token:
+                break
+            choose_language = not revisit
     return token, actor, language, languages
 
 
-def setup_language(owner_path):
+def setup_language(owner_path, root, select_comfy):
     try:
         owner = read_owner(owner_path)
     except OWNER_RECORD_ERRORS:
@@ -260,9 +270,14 @@ def setup_language(owner_path):
         ) from None
     languages = OwnerLanguage(owner_path)
     saved = languages.read(owner) if owner is not None else languages.host_language()
+    original = read_env(root / ".env", writable=False)
     with keyboard() as keys:
-        language = ask_language(Actor(), saved, keys)
-    if not save_language(languages, owner, language):
-        raise SystemExit(1)
+        while True:
+            language = ask_language(Actor(), saved, keys)
+            if not save_language(languages, owner, language):
+                raise SystemExit(1)
+            if select_comfy(language, keys, original, setup=True) is not False:
+                break
+            saved = language
     key = "host_setup_done"
     say(readable(translate(language, key), translate(DEFAULT_LANGUAGE, key)) + "\n")

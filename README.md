@@ -30,13 +30,15 @@ cd bot
 uv run --locked --no-dev bot.py
 ```
 
-From the cloned folder, run `uv run --locked --no-dev bot.py` in a terminal. On the first start, choose a language, paste the token from BotFather, and press Enter. The bot checks the token and saves it in `.env`. Scan the QR code and press **Start** in Telegram to register as the bot owner. The language you choose also applies in Telegram unless you already chose one there.
+From the cloned folder, run `uv run --locked --no-dev bot.py` in a terminal. On the first start, choose a language and, if asked, choose ComfyUI. Then paste the token from BotFather and press Enter. The bot checks the token and saves it in `.env`. Scan the QR code and press **Start** in Telegram to register as the bot owner. The language you choose also applies in Telegram unless you already chose one there.
 
 Use the arrow keys or 1–4, then Enter to confirm. On the token page, press Esc to go back. The native Windows console uses a numbered text menu for language selection and a text prompt for the token. If you can't scan the QR code, open the registration link or send the code in a private chat with the bot.
 
-To change the language later, stop the bot and run `uv run --locked --no-dev bot.py --setup`, then start it as usual. To run without a terminal, first copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, or supply it as an environment variable.
+To change the language or ComfyUI later, stop the bot and run `uv run --locked --no-dev bot.py --setup`, then start it as usual. To run without a terminal, first copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, or supply it as an environment variable.
 
-Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
+Select a running ComfyUI, paste or drag its folder path, or choose a new installation in TeleChant's `ComfyUI/` folder. Review the location and port before saving. The setup command leaves the token alone. If `COMFYUI_DIR` or `COMFYUI_PORT` comes from the environment, change it there.
+
+To configure an existing checkout or Windows Portable bundle manually, set `COMFYUI_DIR`. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 

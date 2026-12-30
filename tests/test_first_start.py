@@ -4,6 +4,7 @@ import errno
 import io
 import json
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from contextlib import nullcontext
 
 from tests.terminal import TerminalCase, folder
 import bot
+from dotenv import dotenv_values
 from translations import translate
 
 PROGRAM = """
@@ -20,6 +22,10 @@ import os, sys, threading, time
 from contextlib import nullcontext
 from pathlib import Path
 import tests
+from tests.guard import allow_port
+import comfy_launch
+import comfy_screen
+import psutil
 import bot
 import data_files
 import owner_language
@@ -47,11 +53,22 @@ if os.environ.get("LINK_ERROR"):
 if os.environ.get("NO_POSIX_MODES"):
     data_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
 bot.DIRECTORY = root
-if os.environ.get("EXPECT_OWNER"):
-    bot.load_bot_env(root / ".env")
+bot.load_bot_env(root / ".env")
 bot.DATA = root / "data"
 bot.ROOMS_FILE = bot.DATA / "rooms.json"
-bot.COMFY_DIR = root / "ComfyUI"
+bot.COMFY_STARTED = bot.DATA / "comfy-process.local.json"
+bot.COMFY_FOLDERS = bot.DATA / comfy_launch.FOLDERS
+default = root / "ComfyUI"
+if not os.environ.get("CHOOSE_COMFY"):
+    default.mkdir(exist_ok=True)
+    (default / "main.py").touch()
+bot.COMFY_DIR = comfy_launch.configured_workspace(root, os.environ.get("COMFYUI_DIR"))
+pid = os.environ.get("FAKE_PID")
+port = os.environ.get("FAKE_PORT")
+comfy_launch.psutil.process_iter = lambda: [psutil.Process(int(pid))] if pid else []
+occupied = comfy_screen.occupied
+comfy_screen.occupied = lambda candidate: candidate == port and occupied(candidate)
+bot.use_comfy_folders = lambda: None
 bot.upgrade_settings = lambda *_: []
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
@@ -80,7 +97,8 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None):
     if os.environ.get("HOLD"):
         threading.Event().wait()
 bot.poll_bot = poll
-bot.cli(sys.argv[2:])
+with allow_port(port, pid=int(pid)) if port else nullcontext():
+    bot.cli(sys.argv[2:])
 """
 TOKEN_ENTRY = b"123456789:" + b"x" * 35 + b"\n"
 
@@ -197,6 +215,166 @@ class FirstStartTerminalTest(TerminalCase):
         self.assert_true_token_saved()
         self.expect_language(42, "zh-Hans")
 
+    def launch_comfy(self, *args, **environment):
+        self.launch(*args, environment={"CHOOSE_COMFY": "1", **environment})
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("Choose ComfyUI")
+
+    def workspace(self, name):
+        path = self.root / name
+        (path / ".venv/bin").mkdir(parents=True)
+        (path / ".venv/bin/python").touch()
+        (path / "main.py").touch()
+        (path / "comfyui_version.py").write_text('__version__ = "1.2.3"\n')
+        return path
+
+    def enter_comfy_path(self, number, text):
+        self.type(f"{number}\r".encode())
+        self.read("Paste or drag")
+        self.type(f"{text}\r".encode())
+
+    def test_first_start_accepts_a_dragged_parent_path(self):
+        self.root = folder(self)
+        workspace = self.workspace('測試 # "space"/Portable/ComfyUI')
+        self.launch_comfy()
+        dragged = (
+            str(workspace.parent)
+            .replace(" ", "\\ ")
+            .replace('"', '\\"')
+            .replace("#", "\\#")
+        )
+        self.enter_comfy_path(1, dragged)
+        self.read("Confirm ComfyUI")
+        self.read("Your existing models and nodes will not be changed.")
+        self.type(b"\r")
+        self.read(translate("en", "host_token_paste"))
+        self.type(TOKEN_ENTRY)
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assert_true_token_saved()
+        settings = dotenv_values(self.root / ".env")
+        self.assertEqual(settings["COMFYUI_DIR"], str(workspace.resolve()))
+        self.assertNotIn("COMFYUI_PORT", settings)
+
+    def test_setup_chooses_a_running_comfyui_on_its_port(self):
+        self.root = folder(self)
+        workspace = self.workspace("Running")
+        script = workspace / "main.py"
+        script.write_text("""
+import tests
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Comfy(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/prompt" else 404)
+        self.end_headers()
+        self.wfile.write(b'{"exec_info":{"queue_remaining":0}}')
+
+server = HTTPServer(("127.0.0.1", 0), Comfy)
+print(server.server_port, flush=True)
+server.serve_forever()
+""")
+        child = subprocess.Popen(
+            [sys.executable, str(script)],
+            stdout=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": os.path.dirname(bot.__file__)},
+        )
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        port = child.stdout.readline().strip()
+        self.assertTrue(port and port != "8188")
+        self.launch_comfy("--setup", FAKE_PID=str(child.pid), FAKE_PORT=port)
+        self.read(f"({port})")
+        self.type(b"2\r")
+        self.read(f"Running on port {port}")
+        self.type(b"\r")
+        self.assertEqual(self.ended(), 0)
+        self.assertEqual(
+            dotenv_values(self.root / ".env"),
+            {"COMFYUI_DIR": str(workspace.resolve()), "COMFYUI_PORT": port},
+        )
+        self.assertIsNone(child.poll())
+
+    def test_setup_keeps_or_changes_location_after_an_invalid_path(self):
+        self.root = folder(self)
+        old = self.workspace("Old")
+        new = self.workspace("New")
+        env = self.root / ".env"
+        original = f"COMFYUI_DIR={old}\nOTHER=keep\n"
+        env.write_text(original)
+        self.launch_comfy("--setup")
+        self.read("Keep the current location")
+        self.type(b"\r")
+        self.assertEqual(self.ended(), 0)
+        self.assertEqual(env.read_text(), original)
+
+        self.launch_comfy("--setup")
+        self.enter_comfy_path(2, self.root / "missing")
+        self.read("The folder does not exist")
+        self.output = ""
+        self.enter_comfy_path(2, new)
+        self.read("Confirm ComfyUI")
+        self.read("Use this location")
+        self.resize(40, 3)
+        self.read("The window is too small")
+        self.type(b"\r")
+        self.read()
+        self.assertEqual(env.read_text(), original)
+        self.output = ""
+        self.resize(80, 24)
+        self.read("Use this location")
+        self.type(b"\r")
+        self.assertEqual(self.ended(), 0)
+        self.assertEqual(
+            dotenv_values(env), {"COMFYUI_DIR": str(new.resolve()), "OTHER": "keep"}
+        )
+
+    def test_configured_token_skips_comfyui_selection(self):
+        self.root = folder(self)
+        data = self.root / "data"
+        data.mkdir()
+        files = {
+            self.root / ".env": b"TELEGRAM_BOT_TOKEN=fixture\nCOMFYUI_DIR=missing\n",
+            data / "owner.local.json": b'{"owner_id":42}\n',
+            data / "bot.lock": b"",
+        }
+        for path, contents in files.items():
+            path.write_bytes(contents)
+        self.launch(environment={"CHOOSE_COMFY": "1"})
+        self.read("POLL")
+        self.assertEqual(self.ended(), 0)
+        self.assertNotIn("Choose ComfyUI", self.output)
+        self.assertNotIn("Choose a language", self.output)
+        self.assertEqual(set(data.iterdir()), set(files) - {self.root / ".env"})
+        for path, contents in files.items():
+            self.assertEqual(path.read_bytes(), contents)
+
+    def test_path_input_does_not_show_an_accidentally_pasted_token(self):
+        for term in ("xterm-256color", "dumb"):
+            with self.subTest(term=term):
+                self.root = folder(self)
+                self.launch_comfy("--setup", TERM=term)
+                secret = secrets.token_urlsafe(25)
+                self.type(b"2\r")
+                self.read("Paste or drag")
+                self.type(f"123456789:{secret}".encode())
+                self.read("******")
+                self.type(b"\r")
+                self.read("This looks like a Bot token")
+                self.type(b"1\r")
+                self.assertEqual(self.ended(), 0)
+                transcript = "".join(self.plain.split())
+                self.assertFalse(
+                    any(
+                        secret[index : index + 6] in transcript
+                        for index in range(len(secret) - 5)
+                    ),
+                    "The terminal output contained part of the token",
+                )
+
     def assert_true_token_saved(self):
         self.assertTrue(
             b"TELEGRAM_BOT_TOKEN=" + TOKEN_ENTRY in (self.root / ".env").read_bytes()
@@ -224,7 +402,14 @@ class FirstStartTest(unittest.TestCase):
                     patch("first_start.ask_language") as ask,
                     patch("first_start.ask_token") as token,
                 ):
-                    first_start(root, path, "configured", None, interactive=True)
+                    first_start(
+                        root,
+                        path,
+                        "configured",
+                        None,
+                        interactive=True,
+                        select_comfy=None,
+                    )
                 ask.assert_not_called()
                 token.assert_not_called()
                 self.assertFalse(path.with_name("owner-language.local.json").exists())
@@ -237,7 +422,14 @@ class FirstStartTest(unittest.TestCase):
             patch("first_start.ask_language") as ask,
             self.assertRaisesRegex(SystemExit, "Set TELEGRAM_BOT_TOKEN"),
         ):
-            first_start(root, root / "owner.local.json", "", None, interactive=False)
+            first_start(
+                root,
+                root / "owner.local.json",
+                "",
+                None,
+                interactive=False,
+                select_comfy=None,
+            )
         ask.assert_not_called()
         path = root / "owner.local.json"
         path.write_text("broken")
@@ -245,7 +437,7 @@ class FirstStartTest(unittest.TestCase):
             patch("first_start.ask_token") as token,
             self.assertRaisesRegex(SystemExit, "owner record"),
         ):
-            first_start(root, path, "", None, interactive=True)
+            first_start(root, path, "", None, interactive=True, select_comfy=None)
         token.assert_not_called()
         env = root / ".env"
         env.write_text("TELEGRAM_BOT_TOKEN=fixture\nOTHER=from-file\n")
@@ -304,7 +496,9 @@ class FirstStartTest(unittest.TestCase):
                 bot.cli([])
                 bot.cli(["--setup"])
                 run.assert_called_once_with()
-                setup.assert_called_once_with(root / "owner.local.json")
+                setup.assert_called_once_with(
+                    root / "owner.local.json", bot.DIRECTORY, bot.select_host_comfy
+                )
                 self.assertEqual(output.getvalue().count("unsupported"), 2)
             for target, error in (
                 ("fcntl.flock", OSError(errno.EIO, "disk error")),
@@ -338,7 +532,7 @@ def run():
     child.wait()
 if sys.argv[2] == "setup":
     bot.interactive_terminal = lambda: True
-    bot.setup_language = lambda _: run()
+    bot.setup_language = lambda *_: run()
     bot.cli(["--setup"])
 else:
     bot.run_bot = run if sys.argv[2] == "hold" else lambda: print("started")
