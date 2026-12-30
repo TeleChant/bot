@@ -3,10 +3,13 @@
 import logging
 from functools import partial
 from http.client import HTTPException
+from itertools import groupby
 from urllib.error import HTTPError
 
-from app.messaging.private_menu import PrivateMenu
-from app.messaging.telegram_api import button, force_reply
+from app.host import mascot
+from app.host.host_screen import change_character, read_selection
+from app.messaging.private_menu import PrivateMenu, discard_message
+from app.messaging.telegram_api import button, force_reply, rows, upload
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
 from app.setup.owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
@@ -14,6 +17,8 @@ from app.setup.owner_language import language_row, picker
 from app.translations import translate, user_language
 from app.workflow.canvas import PROMPT_COMMENT
 from app.workflow.prompts import tidy_prompt
+
+CHARACTER_CALLBACK = "character:"
 
 
 class PrivatePromptSettings:
@@ -48,6 +53,13 @@ class PrivatePromptSettings:
     def cancel_input(self, user_id):
         self.pending.pop(user_id, None)
         self.menu.clean_input(user_id)
+
+    def can_choose_character(self, user_id):
+        return (
+            self.registration is not None
+            and self.registration.owner is not None
+            and self.is_owner(user_id)
+        )
 
     def show_menu(self, user_id, tr, text, reply_markup=None, **options):
         if self.languages and self.languages.unsaved_for(user_id):
@@ -131,7 +143,12 @@ class PrivatePromptSettings:
             if not has_manageable_group:
                 text = tr("group_join_next")
         if self.languages and (owner or linking):
-            keyboard.append(language_row(language))
+            settings = language_row(language)
+            if self.can_choose_character(user_id):
+                settings.append(
+                    button(tr("terminal_character"), CHARACTER_CALLBACK + "choose")
+                )
+            keyboard.append(settings)
         self.show_menu(
             user_id,
             tr,
@@ -172,9 +189,108 @@ class PrivatePromptSettings:
             user_id, tr, text, {"inline_keyboard": keyboard}, message_id=message_id
         )
 
+    def show_character_picker(self, user_id, tr, *, message_id=None, notice=None):
+        data = self.registration.path.parent
+        selected = read_selection(data)
+        catalog = list(enumerate(mascot.characters(), 1))
+        ranges = []
+        for kind, group in groupby(catalog, key=lambda entry: entry[1].kind):
+            numbers = [number for number, _ in group]
+            span = (
+                str(numbers[0]) if len(numbers) == 1 else f"{numbers[0]}–{numbers[-1]}"
+            )
+            ranges.append(f"{span} {tr(f'terminal_character_{kind}')}")
+        text = tr("terminal_character_pick", ranges=", ".join(ranges))
+        if notice:
+            text = f"{tr(notice)}\n\n{text}"
+        keyboard = rows(
+            [
+                button(
+                    str(number),
+                    CHARACTER_CALLBACK + character.id,
+                    character is selected,
+                )
+                for number, character in catalog
+            ],
+            mascot.PREVIEW_COLUMNS,
+        )
+        keyboard.append(
+            [
+                button(
+                    tr("terminal_character_random"),
+                    CHARACTER_CALLBACK + "random",
+                    selected is None,
+                ),
+                button(tr("back"), CHARACTER_CALLBACK + "back"),
+            ]
+        )
+        self.show_menu(
+            user_id,
+            tr,
+            text,
+            {"inline_keyboard": keyboard},
+            message_id=message_id,
+            temporary_view=True,
+        )
+
+    def open_character_picker(self, user_id, tr):
+        self.cancel_input(user_id)
+        try:
+            result = upload(
+                self.api,
+                "sendPhoto",
+                {"chat_id": user_id},
+                "photo",
+                "telechant-characters.png",
+                mascot.preview(),
+                retry=False,
+                limit=10,
+            )
+            self.menu.track_temporary(user_id, result["result"]["message_id"])
+        except Exception as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            logging.warning(
+                "Could not send the character preview (%s)", type(error).__name__
+            )
+        try:
+            self.show_character_picker(user_id, tr)
+        except (OSError, HTTPException):
+            self.menu.clean_input(user_id)
+            raise
+
+    def handle_character_callback(self, user_id, message_id, action, language, tr):
+        # Without a current menu, this one can still be used after a restart.
+        if self.menu.current.setdefault(user_id, message_id) != message_id:
+            discard_message(self.api, telegram_request, user_id, message_id, menu=True)
+            return
+        if not self.can_choose_character(user_id):
+            self.show_groups(user_id, language, message_id=message_id)
+            return
+        if action == "choose":
+            self.open_character_picker(user_id, tr)
+            return
+        if action == "back":
+            self.show_groups(user_id, language, message_id=message_id)
+            return
+        random = action == "random"
+        if not random and mascot.character_by_id(action) is None:
+            return
+        try:
+            change_character(None if random else action, self.registration.path.parent)
+        except OSError:
+            notice = "terminal_character_unsaved"
+        else:
+            notice = (
+                "terminal_character_next_random"
+                if random
+                else "terminal_character_changed"
+            )
+        self.show_character_picker(user_id, tr, message_id=message_id, notice=notice)
+
     def handle_callback(self, user_id, query, language, tr):
         data = query.get("data", "")
-        if not data.startswith(("force:", OWNER_LANGUAGE_CALLBACK)):
+        if not data.startswith(("force:", OWNER_LANGUAGE_CALLBACK, CHARACTER_CALLBACK)):
             return
         message_id = query["message"]["message_id"]
         try:
@@ -184,6 +300,11 @@ class PrivatePromptSettings:
         except OSError as error:
             if isinstance(error, HTTPError):
                 error.close()
+        if data.startswith(CHARACTER_CALLBACK):
+            self.handle_character_callback(
+                user_id, message_id, data.removeprefix(CHARACTER_CALLBACK), language, tr
+            )
+            return
         if data.startswith(OWNER_LANGUAGE_CALLBACK):
             if self.languages is None or not self.languages.can_choose(user_id):
                 return

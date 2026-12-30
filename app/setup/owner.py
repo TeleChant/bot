@@ -52,7 +52,9 @@ class OwnerRegistration:
         self.next_steps = next_steps
         self.languages = languages if languages is not None else OwnerLanguage(path)
         self.host_language = language or self.languages.host_language()
-        self.screen = OwnerScreen(actor, self.host_language or DEFAULT_LANGUAGE)
+        self.screen = OwnerScreen(
+            actor, self.host_language or DEFAULT_LANGUAGE, data=path.parent
+        )
         self.request = request
         self.path = path
         self.lock = self.languages.lock

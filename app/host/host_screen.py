@@ -4,10 +4,12 @@ Without a suitable terminal, only plain text is shown. Nothing here goes to a lo
 """
 
 import functools
+import json
 import logging
 import math
 import os
 import random
+import stat
 import sys
 
 from app.host import live
@@ -23,8 +25,11 @@ from app.host.live import (
     terminal_size,
     width,
 )
+from app.storage.data_files import DATA
+from app.storage.files import write_json
 from app.translations import DEFAULT_LANGUAGE, translate
 
+CHARACTER_FILE = "character.local.json"
 QUIET_ZONE = 4  # Light cells around the code, which a camera needs.
 NEEDED = "▀▄─│╭╮╰╯━┏┓┗┛┃•█繁简日本語"  # A drawing needs all of these characters.
 # Fixed colors, so that the code looks the same on a dark and a light background.
@@ -113,10 +118,12 @@ def draw_code(link):
 
 
 class Actor:
-    """A character, chosen by chance or by its number."""
+    """Draw a character and translate its dialogue."""
 
-    def __init__(self, number=None):
-        self.character = mascot.choose(number)
+    def __init__(self, choice=None):
+        self.character = (
+            choice if isinstance(choice, mascot.Character) else mascot.choose(choice)
+        )
 
     def grid(self, state, step, *, short=False):
         grid = self.character.picture(state, step)
@@ -135,11 +142,52 @@ class Actor:
         return translate(language, f"host_{self.character.kind}_{key}")
 
 
+def read_selection(data=DATA):
+    """Return the saved character, or None for random selection."""
+    path = data / CHARACTER_FILE
+    try:
+        if stat.S_ISREG(path.lstat().st_mode):
+            record = json.loads(path.read_bytes())
+            if (
+                isinstance(record, dict)
+                and record.keys() == {"character"}
+                and isinstance(record["character"], str)
+            ):
+                return mascot.character_by_id(record["character"])
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
 @functools.cache
-def shared_actor():
+def _current_actor(data):
+    return Actor(read_selection(data))
+
+
+def current_actor(data=DATA):
+    """Return the actor shared by the terminal screens in this run."""
+    return _current_actor(data)
+
+
+def change_character(choice, data=DATA):
+    """Save a character choice before changing the shared actor."""
+    actor = current_actor(data)
+    path = data / CHARACTER_FILE
+    if choice is None:
+        path.unlink(missing_ok=True)
+        return
+    character = mascot.character_by_id(choice)
+    if character is None:
+        raise ValueError("Unknown terminal character")
+    write_json(path, {"character": character.id})
+    actor.character = character
+
+
+@functools.cache
+def shared_actor(data=DATA):
     """Return this start's character, or None without enough colors for it."""
     colors = many_colors() or "256color" in os.environ.get("TERM", "")
-    return Actor() if colors else None
+    return current_actor(data) if colors else None
 
 
 def fits(lines, columns, rows):
@@ -168,8 +216,9 @@ def framed(picture, side, seconds):
 class OwnerScreen:
     """Show how to link the bot, until somebody has done it."""
 
-    def __init__(self, actor=None, language=DEFAULT_LANGUAGE):
+    def __init__(self, actor=None, language=DEFAULT_LANGUAGE, *, data=DATA):
         self.live, self.actor, self.language = None, actor, language
+        self.data = data
         self.shows_code = False
 
     def show(self, frame, text):
@@ -200,7 +249,7 @@ class OwnerScreen:
         replaced, self.shows_code = self.shows_code, True
         try:
             picture, side = draw_code(link)
-            self.actor = self.actor or shared_actor()
+            self.actor = self.actor or shared_actor(self.data)
         except Exception as error:
             # The error can contain the link, and with it the code.
             logging.info("Could not draw the QR code (%s)", type(error).__name__)

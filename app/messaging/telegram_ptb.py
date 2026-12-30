@@ -329,12 +329,22 @@ class PtbTransport:
             raise TransportError("Telegram returned no result")
         return payload
 
-    def upload(self, api, method, fields, kind, filename, data):
+    def upload(self, api, method, fields, kind, filename, data, *, limit=None):
         files = {kind: (filename, data, "application/octet-stream")}
         data = BotAPIData(fields, files)
-        return self.read_result(
-            self.run(self.exchange_upload, f"{api}/{method}", data, 300)
-        )
+        url = f"{api}/{method}"
+        if limit is None:
+            return self.read_result(self.run(self.exchange_upload, url, data, 300))
+
+        async def limited_upload():
+            try:
+                return await asyncio.wait_for(
+                    self.exchange_upload(url, data, 300), limit
+                )
+            except asyncio.TimeoutError:
+                raise TransportError("Telegram upload took too long") from None
+
+        return self.read_result(self.run(limited_upload))
 
     def download(self, url):
         return self.run(self.exchange_shared, "api", url, "GET", None, 60)

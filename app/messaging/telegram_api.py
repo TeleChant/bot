@@ -38,13 +38,14 @@ def request(api, method, fields=None, timeout=30):
     return _active_transport.request(api, method, fields, timeout)
 
 
-def upload(api, method, fields, kind, filename, data):
+def upload(api, method, fields, kind, filename, data, *, retry=True, limit=None):
     """Upload a file. A function for `fields` is read again before every attempt."""
     current = fields if callable(fields) else lambda: fields
-    for retry_delay in (*UPLOAD_RETRY_DELAYS, None):
+    options = {} if limit is None else {"limit": limit}
+    for retry_delay in (*UPLOAD_RETRY_DELAYS, None) if retry else (None,):
         try:
             return _active_transport.upload(
-                api, method, current(), kind, filename, data
+                api, method, current(), kind, filename, data, **options
             )
         except RequestNotSent as error:
             if retry_delay is None:
