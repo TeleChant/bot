@@ -3,7 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
@@ -505,6 +505,31 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(timeouts, [30, 30, 5])
             queue.poll_done(*queue.poll_start())()
             self.assertEqual(timeouts, [30, 30, 5, 30])
+
+    def test_stop_releases_last_reply_abandoned_during_waiting_edit(self):
+        queue = delivery.Delivery(polling=True)
+        group = Bot(API, GROUP, self.idle, None, SimpleQueue(), delivery=queue)
+        message = progress.Progress(API, {"chat_id": GROUP}, "Queued", group.tr)
+        future = Future()
+
+        def stop_during_edit(*args, **kwargs):
+            queue.end_polling()
+            queue.stopping = True
+
+        queue.add(group, {}, message, delivery.PreparedReply(text="Tags"), future)
+        with (
+            patch.object(group, "deliver", side_effect=RequestNotSent("offline")),
+            patch.object(message, "show", side_effect=stop_during_edit),
+            patch.object(
+                queue.changed,
+                "wait",
+                side_effect=AssertionError("Worker waited after stopping"),
+            ),
+        ):
+            queue.work()
+
+        self.assertTrue(future.done())
+        self.assertEqual(queue.pending, [])
 
     def test_sigterm_stops_after_the_offline_grace_period(self):
         handlers = {}

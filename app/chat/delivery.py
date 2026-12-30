@@ -219,8 +219,10 @@ class Delivery:
 
     def take(self):
         with self.changed:
-            while self.pending or not self.stopping:
+            while True:
                 self.release_given_up()
+                if self.stopping and not self.pending:
+                    break
                 now = monotonic()
                 for job in self.pending:
                     if job.progress.cancelled:
