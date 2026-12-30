@@ -198,6 +198,7 @@ class StatusTest(unittest.TestCase):
         def comfy_request(url, **kwargs):
             self.assertTrue(url.endswith("/queue"))
             if not running:
+                self.assertIn(self.status.now().state, ("idle", "start"))
                 raise OSError("ComfyUI has not started")
             return {"queue_running": [], "queue_pending": []}
 

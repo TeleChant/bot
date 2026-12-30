@@ -273,7 +273,13 @@ class OwnerRegistrationTest(unittest.TestCase):
                 "handle_update",
                 side_effect=lambda update, *_: routed.append(update["message"]["chat"]),
             ),
-            patch.object(signal, "signal", lambda _, handler: stop.append(handler)),
+            patch.object(
+                signal,
+                "signal",
+                lambda number, handler: (
+                    stop.append(handler) if number == signal.SIGTERM else None
+                ),
+            ),
             contextlib.redirect_stdout(self.host),
             self.assertLogs(level="DEBUG") as logs,
         ):
