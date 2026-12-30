@@ -2,7 +2,7 @@
 
 [English](README.md) · **繁體中文** · [日本語](README.ja.md)
 
-TeleChant（電詠）可從 Telegram 執行本機 ComfyUI 生圖工作流。在話題中傳送提示詞，即可查看進度，並在原訊息下收到生成的圖片。
+TeleChant 可從 Telegram 執行本機 ComfyUI 生圖工作流。在話題中傳送提示詞，即可查看進度，並在原訊息下收到生成的圖片。
 
 - 直接在 Telegram 調整模型、取樣器、步數、CFG、解析度與放大倍率。
 - 可取消工作、再生幾張變化圖，或下載原尺寸 PNG。
