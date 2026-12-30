@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
+from tests.patches import patch_private_prompt_requests
 from app import main as bot
+from app.chat import private_prompts, shared_prompts
 from app.comfy import state
 from app.translations import translate
 
@@ -23,17 +25,15 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.path = self.root / "forced-prompts.local.json"
         stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
         self.sent, self.owner, self.next_id = [], OWNER, 50
-        stack.enter_context(
-            patch.object(bot, "telegram_request", side_effect=self.telegram)
-        )
+        stack.enter_context(patch_private_prompt_requests(side_effect=self.telegram))
         self.admins = {(GROUP, ADMIN), (OTHER, OWNER)}
         self.groups = {}
         for chat in (GROUP, OTHER):
             group = self.groups[chat] = bot.Bot(API, chat, None, None, None)
             group.initialized = True
             group.save_forced_prompts({"negative": f"group {chat}"})
-        self.shared = bot.SharedPrompts(self.path)
-        self.settings = bot.PrivatePromptSettings(
+        self.shared = shared_prompts.SharedPrompts(self.path)
+        self.settings = private_prompts.PrivatePromptSettings(
             API, self.groups, self.shared, lambda user: user == self.owner
         )
 
@@ -109,7 +109,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
                 self.assertIn(translate("zh-Hant", "forced_saved"), screen["text"])
                 self.assertEqual(self.shared.forced_prompts[side], saved)
                 self.assertEqual(
-                    bot.SharedPrompts(self.path).forced_prompts,
+                    shared_prompts.SharedPrompts(self.path).forced_prompts,
                     self.shared.forced_prompts,
                 )
         self.assertEqual(
@@ -177,7 +177,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
         self.assertIn(translate("zh-Hant", "forced_save_failed"), reply["text"])
         self.assertEqual(self.shared.forced_prompts, {"negative": "nsfw"})
         self.assertEqual(
-            bot.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
+            shared_prompts.SharedPrompts(self.path).forced_prompts, {"negative": "nsfw"}
         )
         self.assertEqual(list(self.root.glob(".telechant-*")), [])
 
@@ -199,7 +199,7 @@ class SharedPromptSettingsTest(unittest.TestCase):
             with self.subTest(content=content):
                 self.path.write_bytes(content)
                 with self.assertRaises(SystemExit) as raised:
-                    bot.SharedPrompts(self.path)
+                    shared_prompts.SharedPrompts(self.path)
                 self.assertIn(self.path.name, str(raised.exception))
                 self.assertEqual(self.path.read_bytes(), content)
 

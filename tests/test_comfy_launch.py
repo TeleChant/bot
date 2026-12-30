@@ -12,8 +12,8 @@ import psutil
 from tests.bot_env import without_environment
 from tests.bot_files import bot_files
 from tests.fake_telegram import FakeTransport
-
 from app import main as bot
+from app.chat import updates
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.messaging import telegram_api
@@ -132,7 +132,9 @@ class LaunchTest(unittest.TestCase):
             group.initialized = True
 
             def dispatch(**update):
-                bot.handle_update(update, {chat: group}, None, api, "TestBot", bot_id)
+                updates.handle_update(
+                    update, {chat: group}, None, api, "TestBot", bot_id
+                )
 
             for user in (1, 2):
                 dispatch(

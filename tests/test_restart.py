@@ -11,8 +11,7 @@ from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, Later
 from tests.test_telegram_setup import INSTALLED, plan
-
-from app import main as bot
+from app.chat import updates
 from app.comfy import api as comfy_api
 from app.comfy import process as comfy_process
 from app.comfy import state
@@ -122,7 +121,7 @@ class RestartCase(ChoiceCase):
         self.activate_group(chat)
         self.ready = False
         self.plan, self.ready_plan = TAGGER_ONLY, READY
-        with patch.object(bot, "comfy_configured", return_value=True):
+        with patch.object(updates, "comfy_configured", return_value=True):
             self.start(chat=chat)
         self.route.job[2].result(timeout=3)
         self.route.tick()
@@ -267,7 +266,7 @@ class RestartTest(RestartCase):
         number, shown = self.panel()
         for user in (8, 9):
             self.press(number, self.button(shown, "c"), user=user)
-            with patch.object(bot, "comfy_configured", return_value=True):
+            with patch.object(updates, "comfy_configured", return_value=True):
                 self.start(user=user)
         self.assertEqual(self.panel(), (number, shown))
         self.assertTrue(self.route.restarting)

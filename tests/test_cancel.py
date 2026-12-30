@@ -13,8 +13,8 @@ from PIL import Image
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, updates
 from app.chat import photos as chat_photos
 from app.chat import progress as chat_progress
 from app.comfy import idle as comfy_idle
@@ -62,7 +62,7 @@ class CancelTest(unittest.TestCase):
             renderer.submit.side_effect = self.enqueue
             group = bot.Bot(API, chat, comfy_idle.IdleTimer(5), renderer, SimpleQueue())
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.rooms = {panels.SETTINGS: {"thread": 17}}
             self.groups[chat] = group
 
     def enqueue(self, work, *args):
@@ -90,7 +90,7 @@ class CancelTest(unittest.TestCase):
 
     def submit(self, *, chat=GROUP, **sender):
         """Send a prompt and return its future and progress."""
-        bot.handle_update(
+        updates.handle_update(
             {
                 "message": {
                     "message_id": 5,
@@ -111,7 +111,7 @@ class CancelTest(unittest.TestCase):
     def press(self, progress, user, *, chat=GROUP):
         """Press Cancel and return the text shown to that person."""
         start = len(self.calls)
-        bot.handle_update(
+        updates.handle_update(
             {
                 "callback_query": {
                     "id": "tap",

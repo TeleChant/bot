@@ -15,8 +15,8 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
-
 from app import main as bot
+from app.chat import panels, updates
 from app.chat import covers
 from app.chat import photos as chat_photos
 from app.comfy import idle as comfy_idle
@@ -99,7 +99,7 @@ class CoverTest(unittest.TestCase):
             API, chat, self.idle, self.renderer, SimpleQueue(), covers=self.covers
         )
         group.initialized = True
-        group.rooms = {bot.SETTINGS: {"thread": 17}}
+        group.rooms = {panels.SETTINGS: {"thread": 17}}
         return group
 
     def render(self, workflow, progress):
@@ -192,7 +192,7 @@ class CoverTest(unittest.TestCase):
         return HTTPError(url, code, "", {}, io.BytesIO(json.dumps(body).encode()))
 
     def dispatch(self, update):
-        bot.handle_update(update, self.groups, self.open_group, API, "TestBot", 42)
+        updates.handle_update(update, self.groups, self.open_group, API, "TestBot", 42)
 
     def submit(self, *, chat=GROUP, count=1, text="a cat", **fields):
         """Queue a prompt and return its future and progress message."""

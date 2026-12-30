@@ -9,7 +9,6 @@ from copy import deepcopy
 from unittest.mock import Mock, patch
 
 from tests.test_setup_choice import ChoiceCase, host_setup
-
 from app import main as bot
 from app.comfy import models as comfy_models
 from app.comfy import state

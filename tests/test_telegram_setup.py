@@ -10,9 +10,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from tests.fake_telegram import FakeTransport
-
 from app import main as bot
 from app import translations
+from app.chat import updates
 from app.comfy import state
 from app.messaging import telegram_api
 from app.paths import ASSETS
@@ -150,7 +150,7 @@ class SetupCase(unittest.TestCase):
         return group.initialized
 
     def dispatch(self, update):
-        return bot.handle_update(
+        return updates.handle_update(
             update, self.groups, self.create_group, "api", "qa_bot", 42, self.route
         )
 

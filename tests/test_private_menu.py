@@ -1,12 +1,15 @@
 import tempfile
 import unittest
 from collections import defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 
 import tests  # noqa: F401  Install the test guard.
+from tests.patches import patch_private_prompt_requests
 from app import main as bot
+from app.chat import private_prompts, shared_prompts
 from app.comfy import state
 from app.translations import translate
 
@@ -66,19 +69,17 @@ class PrivateMenuTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         self.telegram = FakeTelegram()
-        for patcher in (
-            patch.object(bot, "telegram_request", self.telegram),
-            patch.object(state, "ROOMS_FILE", root / "rooms.json"),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch_private_prompt_requests(self.telegram))
+        stack.enter_context(patch.object(state, "ROOMS_FILE", root / "rooms.json"))
         self.group = bot.Bot(API, GROUP, None, None, None)
         self.group.initialized = True
-        self.shared = bot.SharedPrompts(root / "shared.local.json")
+        self.shared = shared_prompts.SharedPrompts(root / "shared.local.json")
         self.settings = self.new_settings()
 
     def new_settings(self):
-        return bot.PrivatePromptSettings(
+        return private_prompts.PrivatePromptSettings(
             API, {GROUP: self.group}, self.shared, lambda user: user == ALICE
         )
 

@@ -18,8 +18,8 @@ import httpx
 
 from tests.bot_files import bot_files
 from tests.fake_telegram import form, response, transport
-
 from app import main as bot
+from app.chat import commands
 from app.comfy import state
 from app.messaging import telegram_api
 from app.messaging.errors import RequestNotSent
@@ -588,8 +588,8 @@ class PtbTransportTest(unittest.TestCase):
             return response(True)
 
         updates = SimpleQueue()
-        bot.queue_commands(updates, chat_id=-42)
-        bot.queue_commands(updates, chat_id=-43)
+        commands.queue_commands(updates, chat_id=-42)
+        commands.queue_commands(updates, chat_id=-43)
         updates.put(None)
         with (
             patch(
@@ -599,5 +599,5 @@ class PtbTransportTest(unittest.TestCase):
             telegram_api.telegram_transport(),
             self.assertLogs(level="WARNING"),
         ):
-            bot.run_command_updates(API, updates, threading.Event())
+            commands.run_command_updates(API, updates, threading.Event())
         self.assertEqual(scopes, [-42, -43])

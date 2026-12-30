@@ -16,8 +16,8 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, updates
 from app.chat import photos as chat_photos
 from app.comfy import api as comfy_api
 from app.comfy import idle as comfy_idle
@@ -91,7 +91,7 @@ class OutputFolderTest(unittest.TestCase):
         for chat in (GROUP, OTHER):
             group = self.groups[chat] = self.open_group(chat)
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.rooms = {panels.SETTINGS: {"thread": 17}}
             group.save_rooms()
 
     def open_group(self, chat):
@@ -171,7 +171,7 @@ class OutputFolderTest(unittest.TestCase):
         return {"result": photo}
 
     def dispatch(self, update):
-        bot.handle_update(update, self.groups, self.open_group, API, "TestBot", BOT)
+        updates.handle_update(update, self.groups, self.open_group, API, "TestBot", BOT)
         for job in list(self.idle.jobs):
             job.result(5)
 

@@ -12,8 +12,8 @@ from urllib.error import HTTPError
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, updates
 from app.chat import photos as chat_photos
 from app.comfy import idle as comfy_idle
 from app.comfy import state
@@ -58,7 +58,10 @@ class TemporaryTopicTest(unittest.TestCase):
         }
         for group in self.groups.values():
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": 17}, bot.NEGATIVE: {"thread": 18}}
+            group.rooms = {
+                panels.SETTINGS: {"thread": 17},
+                panels.NEGATIVE: {"thread": 18},
+            }
             group.default_negative = "ordinary negative"
             group.forced_prompts = {"negative": "private group negative"}
             group.save_rooms()
@@ -126,7 +129,7 @@ class TemporaryTopicTest(unittest.TestCase):
         }
 
     def update(self, **event):
-        return bot.handle_update(
+        return updates.handle_update(
             event, self.groups, self.open_group, self.api, "TheBot", self.bot_id
         )
 

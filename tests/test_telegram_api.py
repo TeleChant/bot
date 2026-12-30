@@ -16,7 +16,6 @@ from PIL import Image, PngImagePlugin
 
 from tests.bot_files import bot_files
 from tests.fake_telegram import form, response, transport
-
 from app import main as bot
 from app.chat import photos as chat_photos
 from app.comfy import api as comfy_api

@@ -13,8 +13,8 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, updates
 from app.chat import covers
 from app.chat import covers as chat_covers
 from app.comfy import jobs as comfy_jobs
@@ -53,7 +53,7 @@ class SpoilerTest(unittest.TestCase):
         for chat in (GROUP, OTHER):
             group = self.groups[chat] = self.open_group(chat)
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": SETTINGS}}
+            group.rooms = {panels.SETTINGS: {"thread": SETTINGS}}
             group.save_rooms()
             group.initialize_generation_settings()
 
@@ -88,7 +88,7 @@ class SpoilerTest(unittest.TestCase):
                     "data": data,
                 }
             }
-        bot.handle_update(update, self.groups, self.open_group, API, "TestBot", 42)
+        updates.handle_update(update, self.groups, self.open_group, API, "TestBot", 42)
 
     def topic_button(self, chat, thread, prefix):
         view = self.groups[chat].topic_settings_view(thread)

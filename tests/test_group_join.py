@@ -3,9 +3,9 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from tests.test_telegram_setup import SetupCase
-
 from app import main as bot
 from app import translations
+from app.chat import panels, private_prompts, shared_prompts
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
     PICK_GROUP,
@@ -41,10 +41,10 @@ class GroupJoinTest(SetupCase):
         self.private_messages = {}
         self.reply_keyboard = {}
         self.message_id = 100
-        self.private = bot.PrivatePromptSettings(
+        self.private = private_prompts.PrivatePromptSettings(
             "api",
             self.groups,
-            bot.SharedPrompts(self.root / "prompts.json"),
+            shared_prompts.SharedPrompts(self.root / "prompts.json"),
             self.route.is_owner,
         )
         self.languages = OwnerLanguage(self.root / "owner.local.json")
@@ -71,7 +71,6 @@ class GroupJoinTest(SetupCase):
             patch.object(
                 telegram_setup, "tag_workflow_configured", tag_workflow_configured
             ),
-            patch.object(bot, "comfy_configured", return_value=True),
             patch.object(bot, "comfy_queue", return_value=None),
         ):
             patcher.start()
@@ -148,7 +147,7 @@ class GroupJoinTest(SetupCase):
 
     def assert_activated(self):
         self.assertTrue(self.groups[CHAT].initialized)
-        self.assertCountEqual(self.topics.values(), [bot.SETTINGS, bot.NEGATIVE])
+        self.assertCountEqual(self.topics.values(), [panels.SETTINGS, panels.NEGATIVE])
         self.assertFalse(self.groups[CHAT].start_panel_pending)
 
     def group_recheck(self, actor=OWNER, *, data="group-join:recheck", message_id=123):

@@ -9,10 +9,10 @@ from unittest.mock import patch
 from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests, patch_users
+from tests.patches import patch_comfy_requests, patch_settings_checkpoints, patch_users
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, shared_prompts, updates
 from app.comfy import idle as comfy_idle
 from app.comfy import jobs as comfy_jobs
 from app.comfy import models as comfy_models
@@ -62,9 +62,7 @@ class GroupNegativeTest(unittest.TestCase):
         stack.enter_context(patch.object(state, "INPUT", self.root))
         stack.enter_context(patch.object(bot, "comfy_queue", return_value=None))
         stack.enter_context(
-            patch.object(
-                bot, "checkpoints", return_value={"test": "group-a.safetensors"}
-            )
+            patch_settings_checkpoints(return_value={"test": "group-a.safetensors"})
         )
         self.requests = stack.enter_context(
             patch_comfy_requests(side_effect=self.request)
@@ -81,12 +79,12 @@ class GroupNegativeTest(unittest.TestCase):
                 json.dumps(
                     {
                         "rooms": {
-                            bot.NEGATIVE: {"thread": self.negative_topic},
-                            bot.SETTINGS: {
+                            panels.NEGATIVE: {"thread": self.negative_topic},
+                            panels.SETTINGS: {
                                 "thread": self.settings_topic,
                                 "messages": [42],
                             },
-                            bot.TAGGER: {"thread": self.tagger_topic},
+                            panels.TAGGER: {"thread": self.tagger_topic},
                         },
                         "initialized": True,
                         "forced_prompts": {"negative": f"force {suffix}"},
@@ -132,7 +130,7 @@ class GroupNegativeTest(unittest.TestCase):
                     "data": callback,
                 }
             }
-        bot.handle_update(update, self.groups, self.open_group, self.api, "TestBot")
+        updates.handle_update(update, self.groups, self.open_group, self.api, "TestBot")
 
     def test_new_and_replayed_images_use_request_group_and_topic(self):
         def node(kind, **inputs):
@@ -217,7 +215,7 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertEqual(self.template.read_bytes(), self.template_bytes)
 
     def test_shared_prompts_come_first_and_never_stack_on_replayed_images(self):
-        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        shared = shared_prompts.SharedPrompts(self.root / "forced-prompts.local.json")
         first, second = self.groups.values()
         for group in (first, second):
             group.shared_prompts = shared
@@ -365,7 +363,7 @@ class GroupNegativeTest(unittest.TestCase):
                 self.assertEqual(workflow_defaults.get_widget(prompt, "text"), expected)
 
     def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
-        shared = bot.SharedPrompts(self.root / "forced-prompts.local.json")
+        shared = shared_prompts.SharedPrompts(self.root / "forced-prompts.local.json")
         group = self.groups[-101]
         group.shared_prompts = shared
         group.default_negative = "blurry, nsfw, (nsfw:1.2), hat, hat"
@@ -447,14 +445,14 @@ class GroupNegativeTest(unittest.TestCase):
         )
 
         updated = first.generation_settings.copy()
-        first.rooms[bot.SETTINGS]["messages"].clear()
+        first.rooms[panels.SETTINGS]["messages"].clear()
         first.save_rooms()
         saved = first.rooms_file.read_bytes()
         with patch.object(Path, "replace", side_effect=PermissionError):
             self.update(first.chat_id, self.settings_topic, callback="sampler:euler")
         self.assertEqual(first.rooms_file.read_bytes(), saved)
         self.assertEqual(first.generation_settings, updated)
-        self.assertEqual(first.rooms[bot.SETTINGS]["messages"], [])
+        self.assertEqual(first.rooms[panels.SETTINGS]["messages"], [])
         self.assertIn(
             first.tr("settings_save_failed"), self.requests.call_args.args[1]["text"]
         )

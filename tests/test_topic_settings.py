@@ -6,10 +6,10 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
-from tests.patches import patch_comfy_requests
+from tests.patches import patch_comfy_requests, patch_settings_checkpoints
 from tests.workflows import filled_example
-
 from app import main as bot
+from app.chat import panels, updates
 from app.comfy import state
 from app.messaging import telegram_api
 from app.workflow import canvas as workflow_canvas
@@ -54,7 +54,10 @@ class TopicSettingsTest(unittest.TestCase):
         for chat_id, label in ((self.first_chat, "a"), (self.second_chat, "b")):
             group = self.groups[chat_id] = self.open_group(chat_id)
             group.initialized = True
-            group.rooms = {bot.SETTINGS: {"thread": 17}, bot.NEGATIVE: {"thread": 18}}
+            group.rooms = {
+                panels.SETTINGS: {"thread": 17},
+                panels.NEGATIVE: {"thread": 18},
+            }
             group.default_negative = f"default {label}"
             group.forced_prompts = {"negative": f"private {label}"}
             group.save_rooms()
@@ -113,13 +116,13 @@ class TopicSettingsTest(unittest.TestCase):
                     "id": "test",
                 }
             }
-        return bot.handle_update(
+        return updates.handle_update(
             event, self.groups, self.open_group, self.api, "TeleChantBot"
         )
 
     def click(self, action, *, chat=first_chat, thread=topic, user=admin):
         control, _, value = action.partition(":")
-        field = value if control == "inherit" else bot.TOPIC_CONTROLS.get(control)
+        field = value if control == "inherit" else panels.TOPIC_CONTROLS.get(control)
         if field is not None:
             action += ":" + self.groups[chat].topic_version(thread, field)
         self.update(chat, thread, user=user, callback=f"t:{chat:x}:{thread:x}:{action}")
@@ -410,7 +413,7 @@ class TopicSettingsTest(unittest.TestCase):
         self.click("direct:off")
 
         models = {"choice": "a.safetensors", "other": "b.safetensors"}
-        with patch.object(bot, "checkpoints", return_value=models):
+        with patch_settings_checkpoints(return_value=models):
             for page, field, old, new, expected in (
                 ("model", "ckpt_name", "model:choice", "model:other", "b.safetensors"),
                 ("sampler", "sampler_name", "sampler:heun", "sampler:euler", "euler"),

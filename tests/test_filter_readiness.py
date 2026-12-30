@@ -12,8 +12,8 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
-
 from app import main as bot
+from app.chat import panels
 from app.comfy import api as comfy_api
 from app.comfy import idle as comfy_idle
 from app.comfy import jobs as comfy_jobs
@@ -66,7 +66,7 @@ class FilterReadinessTest(unittest.TestCase):
         for group in (self.group, self.other):
             group.initialized = True
             group.bot_id = 9
-            group.rooms = {bot.SETTINGS: {"thread": 17}}
+            group.rooms = {panels.SETTINGS: {"thread": 17}}
             group.save_generation_settings(content_filter_terms=["cat"])
 
     def load(self, chat=-101):
