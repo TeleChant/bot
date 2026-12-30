@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from tests.fake_telegram import FakeTransport
 from app import main as bot
 from app.paths import ASSETS
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from app.setup import telegram_setup
 from app.setup.setup_host import (
     AssetVerificationError,

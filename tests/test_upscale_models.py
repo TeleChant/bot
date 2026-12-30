@@ -11,7 +11,7 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from app import main as bot
 from app.paths import ASSETS
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 
 
 class UpscaleModelsTest(unittest.TestCase):

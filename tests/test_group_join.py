@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from tests.test_telegram_setup import SetupCase
 from app import main as bot
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
     PICK_GROUP,

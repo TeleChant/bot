@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from tests.workflows import filled_example
-from app.telegram import topic_sessions
+from app.messaging import topic_sessions
 
 QUEUE_JOB = bot.Bot.queue_job
 

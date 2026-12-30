@@ -10,8 +10,8 @@ from app.host.host_screen import OwnerScreen
 from app.host.live import say
 from app.setup.owner_language import OwnerLanguage
 from app.setup.setup_host import atomic_new
-from app.telegram.telegram_api import button
-from app.telegram.topic_sessions import positive_id
+from app.messaging.telegram_api import button
+from app.messaging.topic_sessions import positive_id
 from app.translations import DEFAULT_LANGUAGE, translate, user_language
 
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # Without 0/O and 1/I/L.

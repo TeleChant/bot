@@ -14,7 +14,7 @@ import httpx
 from telegram.error import NetworkError
 from telegram.request import HTTPXRequest
 
-from app.telegram.telegram_api import RequestNotSent
+from app.messaging.telegram_api import RequestNotSent
 
 CONNECT_TIMEOUT = 30
 # More than the threads that send messages and files at the same time.

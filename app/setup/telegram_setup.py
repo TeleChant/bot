@@ -31,8 +31,8 @@ from app.setup.setup_host import (
     file_lock,
     setup,
 )
-from app.telegram.telegram_api import button, telegram_error
-from app.telegram.topic_sessions import positive_id
+from app.messaging.telegram_api import button, telegram_error
+from app.messaging.topic_sessions import positive_id
 from app.translations import translate, user_language
 
 # The bits of a choice in the buttons, with the keys of the texts.

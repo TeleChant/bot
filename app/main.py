@@ -67,7 +67,7 @@ from app.comfy.comfy_launch import (
     select_launch,
     write_json,
 )
-from app.telegram.telegram_api import (
+from app.messaging.telegram_api import (
     button,
     copy_button,
     download,
@@ -114,14 +114,14 @@ from app.setup.owner import OwnerRegistration
 from app.chat.group_join import GroupJoin, join_link, start_reply
 from app.setup.owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
 from app.setup.owner_language import language_row, picker
-from app.telegram.private_menu import PrivateMenu, update_menu
+from app.messaging.private_menu import PrivateMenu, update_menu
 from app.storage.data_files import DATA, DataFolderError, prepare_data
 from app.setup.setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 from app.setup.setup_host import install_marker, missing_file
 from app.setup.telegram_setup import TelegramSetup
 from app.workflow.content_filter import ContentFilter, normalize_term, parse_terms
 from app.setup.token_screen import check_token_permissions, interactive_terminal
-from app.telegram.topic_sessions import (
+from app.messaging.topic_sessions import (
     TopicSession,
     TopicSessions,
     forum_message_link,

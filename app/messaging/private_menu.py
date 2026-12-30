@@ -4,7 +4,7 @@ import logging
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-from app.telegram.telegram_api import telegram_error
+from app.messaging.telegram_api import telegram_error
 
 
 def discard_message(api, request, chat_id, message_id, *, menu=False):

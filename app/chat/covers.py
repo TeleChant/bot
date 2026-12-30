@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from threading import Condition, Thread
 from urllib.error import HTTPError
 
-from app.telegram.telegram_api import button, delivery_uncertain, telegram_error
+from app.messaging.telegram_api import button, delivery_uncertain, telegram_error
 
 EDIT_TIMEOUT = 5
 RETRY_DELAY = 2

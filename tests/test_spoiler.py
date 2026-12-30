@@ -13,9 +13,9 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from app import main as bot
 from app.chat import covers
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from tests.workflows import filled_example
-from app.telegram.telegram_ptb import PtbTransport
+from app.messaging.telegram_ptb import PtbTransport
 
 API = "https://telegram.test/api"
 GROUP, OTHER = -101, -102

@@ -10,7 +10,7 @@ from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError
 
-from app.telegram.telegram_api import delivery_uncertain, telegram_error
+from app.messaging.telegram_api import delivery_uncertain, telegram_error
 
 START_WINDOW = 5 * 60
 IDLE_WINDOW = 5 * 60

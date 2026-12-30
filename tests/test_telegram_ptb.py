@@ -18,9 +18,9 @@ import httpx
 from tests.bot_files import bot_files
 from app import main as bot
 from app.paths import ASSETS
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from tests.fake_telegram import form, response, transport
-from app.telegram.telegram_ptb import PtbTransport, TransportError
+from app.messaging.telegram_ptb import PtbTransport, TransportError
 
 API = "https://api.telegram.org/botTEST"
 # For tests with real connections, which must never reach Telegram.
@@ -69,7 +69,7 @@ class PtbTransportTest(unittest.TestCase):
 
                 with (
                     patch(
-                        "app.telegram.telegram_ptb.PtbTransport",
+                        "app.messaging.telegram_ptb.PtbTransport",
                         return_value=transport(receive),
                     ),
                     telegram_api.telegram_transport(),
@@ -112,7 +112,7 @@ class PtbTransportTest(unittest.TestCase):
 
         with (
             patch(
-                "app.telegram.telegram_ptb.PtbTransport",
+                "app.messaging.telegram_ptb.PtbTransport",
                 return_value=transport(receive),
             ),
             telegram_api.telegram_transport(),
@@ -256,7 +256,7 @@ class PtbTransportTest(unittest.TestCase):
             clean["ALL_PROXY"] = f"socks5://127.0.0.1:{port}"
             with (
                 patch.dict(os.environ, clean, clear=True),
-                patch("app.telegram.telegram_ptb.CONNECT_TIMEOUT", 0.3),
+                patch("app.messaging.telegram_ptb.CONNECT_TIMEOUT", 0.3),
             ):
                 yield mode, seen
 
@@ -320,7 +320,7 @@ class PtbTransportTest(unittest.TestCase):
             patch.object(bot, "handle_update", side_effect=dispatch),
             patch.object(bot.signal, "signal", register),
             patch(
-                "app.telegram.telegram_ptb.PtbTransport",
+                "app.messaging.telegram_ptb.PtbTransport",
                 return_value=transport(api, poll),
             ),
             patch.object(bot.time, "sleep") as sleep,
@@ -417,7 +417,7 @@ class PtbTransportTest(unittest.TestCase):
                 with (
                     patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "TEST"}),
                     patch(
-                        "app.telegram.telegram_ptb.PtbTransport",
+                        "app.messaging.telegram_ptb.PtbTransport",
                         return_value=transport(network, network),
                     ),
                 ):
@@ -551,7 +551,7 @@ class PtbTransportTest(unittest.TestCase):
                 patch.object(bot, "comfy_configured", return_value=False),
                 patch.object(bot.signal, "signal", register),
                 patch(
-                    "app.telegram.telegram_ptb.PtbTransport",
+                    "app.messaging.telegram_ptb.PtbTransport",
                     return_value=transport(bot_api, poll),
                 ),
                 self.assertLogs(level="INFO"),
@@ -589,7 +589,7 @@ class PtbTransportTest(unittest.TestCase):
         updates.put(None)
         with (
             patch(
-                "app.telegram.telegram_ptb.PtbTransport",
+                "app.messaging.telegram_ptb.PtbTransport",
                 return_value=transport(receive),
             ),
             telegram_api.telegram_transport(),

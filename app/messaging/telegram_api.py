@@ -17,7 +17,7 @@ _active_transport = None
 
 @contextmanager
 def telegram_transport():
-    from app.telegram.telegram_ptb import PtbTransport
+    from app.messaging.telegram_ptb import PtbTransport
 
     global _active_transport
     try:

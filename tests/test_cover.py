@@ -17,7 +17,7 @@ from tests.fake_telegram import FakeTransport
 from app import main as bot
 from app.paths import ASSETS
 from app.chat import covers
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33

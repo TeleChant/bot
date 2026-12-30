@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from tests.workflows import filled_example
 
 

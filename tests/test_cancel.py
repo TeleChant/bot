@@ -12,7 +12,7 @@ from PIL import Image
 
 from tests.fake_telegram import FakeTransport
 from app import main as bot
-from app.telegram import telegram_api
+from app.messaging import telegram_api
 from tests.workflows import filled_example
 
 API = "https://telegram.test/api"

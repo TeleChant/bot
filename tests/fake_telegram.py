@@ -4,7 +4,7 @@ from urllib.parse import parse_qs
 
 import httpx
 
-from app.telegram.telegram_ptb import PtbTransport
+from app.messaging.telegram_ptb import PtbTransport
 
 
 def response(result):

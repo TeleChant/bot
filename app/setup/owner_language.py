@@ -7,8 +7,8 @@ from collections import OrderedDict
 from contextlib import suppress
 
 from app.comfy.comfy_launch import write_json
-from app.telegram.telegram_api import button
-from app.telegram.topic_sessions import positive_id
+from app.messaging.telegram_api import button
+from app.messaging.topic_sessions import positive_id
 from app.translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 
 FILE = "owner-language.local.json"

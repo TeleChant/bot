@@ -8,8 +8,8 @@ from functools import partial
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-from app.telegram.telegram_api import button, reply_target, target, telegram_error
-from app.telegram.topic_sessions import positive_id
+from app.messaging.telegram_api import button, reply_target, target, telegram_error
+from app.messaging.topic_sessions import positive_id
 from app.translations import LANGUAGES, translate
 
 GROUP_REQUEST_ID = 51952
