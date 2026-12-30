@@ -50,6 +50,7 @@ class SetupCase(unittest.TestCase):
         self.calls = []
         self.groups = {}
         self.admins = {(-101, 7), (-101, 8), (-102, 7)}
+        self.creators = set()
         self.fail_progress = {}
         self.install_begun = threading.Event()
         self.pending = threading.Event()
@@ -96,9 +97,6 @@ class SetupCase(unittest.TestCase):
     def telegram(self, url, fields=None, **kwargs):
         method = url.rsplit("/", 1)[-1]
         self.calls.append((method, deepcopy(fields)))
-        if method == "getChatMember":
-            admin = (fields["chat_id"], fields["user_id"]) in self.admins
-            return {"result": {"status": "administrator" if admin else "member"}}
         if method in self.fail_progress:
             code = self.fail_progress.pop(method)
             if isinstance(code, Exception):
@@ -107,6 +105,15 @@ class SetupCase(unittest.TestCase):
             raise HTTPError(
                 url, code, "retry", {}, io.BytesIO(json.dumps(body).encode())
             )
+        if method == "getChatMember":
+            member = fields["chat_id"], fields["user_id"]
+            if member in self.creators:
+                return {"result": {"status": "creator"}}
+            return {
+                "result": {
+                    "status": "administrator" if member in self.admins else "member"
+                }
+            }
         return {"result": {"message_id": 1000 + len(self.calls)}}
 
     def setup_host(
@@ -218,6 +225,112 @@ class SetupCase(unittest.TestCase):
 
 
 class TelegramSetupTest(SetupCase):
+    def test_group_activation_accepts_administrator_roles(self):
+        self.ready = True
+        self.creators.add((-103, 10))
+        for chat, user, extra in (
+            (-103, 10, {}),
+            (-101, 8, {}),
+            (-104, 1087968824, {"sender_chat": {"id": -104}}),
+        ):
+            with self.subTest(chat=chat):
+                self.calls.clear()
+                self.start(chat=chat, user=user, **extra)
+                checks = [{"chat_id": chat, "user_id": user}] if not extra else []
+                self.assertEqual(self.methods("getChatMember"), checks)
+                if user == 8:
+                    self.admins.remove((chat, user))
+                self.tick_after_job()
+                self.assertTrue(self.groups[chat].initialized)
+                # The language panel still checks whether to show the launch button.
+                self.assertEqual(self.methods("getChatMember"), checks * 2)
+        self.assertFalse(self.install_calls)
+
+    def test_group_activation_requires_an_administrator(self):
+        self.offer()
+        offers = self.route.offers.copy()
+        panels = self.route.panels.copy()
+        self.route.initial_language = lambda user: "ja"
+        for user, extra in (
+            (10, {}),
+            (7, {"sender_chat": {"id": -303}, "is_automatic_forward": True}),
+        ):
+            with (
+                self.subTest(user=user),
+                patch.object(bot.Bot, "open_rooms") as open_rooms,
+                patch.object(bot.Bot, "save_rooms") as save_rooms,
+                patch.object(self.route, "run_setup") as run_setup,
+            ):
+                self.calls.clear()
+                self.start(user=user, **extra)
+                replies = self.methods("sendMessage")
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0]["reply_parameters"]["message_id"], 31)
+                self.assertIn("group administrator", replies[0]["text"])
+                self.assertEqual(len(self.methods("getChatMember")), int(not extra))
+                self.assertFalse(self.groups)
+                open_rooms.assert_not_called()
+                save_rooms.assert_not_called()
+                run_setup.assert_not_called()
+                self.assertFalse(bot.group_rooms_file(-101).exists())
+                self.assertEqual(self.route.offers, offers)
+                self.assertEqual(self.route.panels, panels)
+                self.assertFalse(self.route.waiting)
+                self.assertIsNone(self.route.job)
+
+        self.start(user=10, **{"from": {"id": 10, "language_code": "ja"}})
+        self.assertEqual(
+            self.methods("sendMessage")[-1]["text"],
+            bot.translate("ja", "group_activation_denied"),
+        )
+        bot.group_rooms_file(-101).write_text(
+            '{"initialized": false, "language": "zh-Hant"}', encoding="utf-8"
+        )
+        self.start(user=10, **{"from": {"id": 10, "language_code": "ja"}})
+        self.assertEqual(
+            self.methods("sendMessage")[-1]["text"],
+            bot.translate("zh-Hant", "group_activation_denied"),
+        )
+
+    def test_group_activation_can_retry_an_unavailable_administrator_check(self):
+        self.ready = True
+        for error in (TimeoutError(), 429, 500):
+            with self.subTest(error=error), self.assertLogs(level="WARNING"):
+                self.fail_progress["getChatMember"] = error
+                self.start()
+                self.assertIn(
+                    "try again shortly", self.methods("sendMessage")[-1]["text"]
+                )
+                self.assertIsNone(self.route.job)
+                self.assertFalse(bot.group_rooms_file(-101).exists())
+        self.start()
+        self.tick_after_job()
+        self.assertTrue(self.groups[-101].initialized)
+
+    def test_initialized_group_keeps_its_start_lookup(self):
+        group = self.groups[-101] = self.create_group(-101)
+        group.initialized = True
+        with patch.object(bot, "comfy_configured", return_value=True):
+            self.start(user=8)
+        self.assertEqual(
+            self.methods("getChatMember"), [{"chat_id": -101, "user_id": 8}]
+        )
+        self.assertEqual(
+            self.methods("sendMessage")[-1]["text"], group.tr("already_started")
+        )
+        self.assertIsNone(self.route.job)
+        for pending, configured in ((True, True), (False, False)):
+            with (
+                self.subTest(pending=pending),
+                patch.object(bot, "comfy_configured", return_value=configured),
+                patch.object(self.route, "begin") as begin,
+            ):
+                self.calls.clear()
+                group.start_panel_pending = pending
+                self.start(user=10)
+                begin.assert_called_once()
+                self.assertFalse(self.methods("getChatMember"))
+
     def test_non_general_install_edits_one_panel_and_only_deletes_that_panel(self):
         data = self.offer(thread=83)
         panel = self.route.panels[-101]
@@ -256,7 +369,7 @@ class TelegramSetupTest(SetupCase):
         self.assertIsNone(self.route.job)
 
     def test_confirmation_requires_both_roles_and_exact_general_panel(self):
-        for user, extra in ((8, {}), (9, {}), (7, {"sender_chat": {"id": -101}})):
+        for user, extra in ((8, {}), (7, {"sender_chat": {"id": -101}})):
             self.start(user=user, **extra)
             self.tick_after_job()
             self.assertFalse(self.route.offers)
@@ -337,7 +450,7 @@ class TelegramSetupTest(SetupCase):
 
     def test_existing_ready_host_activates_without_install_access(self):
         self.ready = True
-        self.start(user=10)
+        self.start(user=8)
         self.tick_after_job()
         self.assertTrue(self.groups[-101].initialized)
         self.assertFalse(self.route.offers)
@@ -425,7 +538,10 @@ class TelegramSetupTest(SetupCase):
                 ):
                     self.start(user=user, **extra)
                     owner = user in (7, 9) and not extra
-                    self.assertEqual(self.route.job is None, active and not owner)
+                    eligible = user in (7, 8) or bool(extra)
+                    self.assertEqual(
+                        self.route.job is None, not (owner if active else eligible)
+                    )
                     if self.route.job is not None:
                         self.route.job[2].exception(timeout=3)
                         with self.assertLogs(level="WARNING"):
@@ -445,7 +561,10 @@ class TelegramSetupTest(SetupCase):
                     elif allowed:
                         self.assertIn(detail, texts[-1])
                     else:
-                        self.assertIn("Only the Bot owner", texts[-1])
+                        expected = (
+                            "Only the Bot owner" if eligible else "group administrator"
+                        )
+                        self.assertIn(expected, texts[-1])
                         self.assertNotIn(detail, texts[-1])
 
     def test_a_private_chat_never_checks_the_host(self):

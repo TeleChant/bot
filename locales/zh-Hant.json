@@ -250,6 +250,8 @@
   "owner_save_failed": "無法儲存主人紀錄，請檢查主機。新的驗證碼已印在主機畫面。",
   "setup_checking": "正在檢查主機的 ComfyUI 與首圖所需項目。",
   "setup_busy": "主機正在檢查或安裝中，請稍後再送出 /start。",
+  "group_activation_denied": "請由群組管理員啟用此群組。",
+  "group_activation_try_again": "目前無法向 Telegram 確認你的管理員身分，請稍後再試。",
   "setup_denied": "只有 Bot 主人可以安裝，且必須是此群組的管理員。請聯絡 Bot 主人。",
   "setup_confirm": "在主機安裝",
   "setup_needs_owner": "還沒有登記 Bot 主人。請到主機查看 Bot 的畫面，照上面的說明私訊 Bot 完成登記，再送出 /start。",

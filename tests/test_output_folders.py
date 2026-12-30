@@ -140,6 +140,7 @@ class OutputFolderTest(unittest.TestCase):
         )
         self.photos, self.sent, self.files, self.next_id = [], [], [], 100
         self.title_error = None
+        self.admins = set()
         self.idle = bot.IdleTimer(5)
         self.renderer = stack.enter_context(ThreadPoolExecutor(1))
         self.groups = {}
@@ -161,7 +162,8 @@ class OutputFolderTest(unittest.TestCase):
                 raise self.title_error
             return {"result": {"title": TITLES[fields["chat_id"]]}}
         if method == "getChatMember":
-            return {"result": {"status": "member"}}
+            admin = (fields["chat_id"], fields["user_id"]) in self.admins
+            return {"result": {"status": "administrator" if admin else "member"}}
         self.sent.append((method, fields))
         self.next_id += 1
         return {"result": {"message_id": self.next_id}}
@@ -991,6 +993,7 @@ class OutputFolderTest(unittest.TestCase):
             "reply_to_message": {"forum_topic_created": {"name": "Secret"}},
         }
         setup = Mock()
+        self.admins.add((chat, ALICE))
         before = sorted(self.output.parent.iterdir())
         update = {"message": message}
         bot.handle_update(
