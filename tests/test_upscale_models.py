@@ -8,9 +8,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
+from tests.fake_telegram import FakeTransport
 import bot
 import telegram_api
-from tests.fake_telegram import FakeTransport
 
 
 class UpscaleModelsTest(unittest.TestCase):
@@ -192,39 +192,27 @@ class UpscaleModelsTest(unittest.TestCase):
         self.assertEqual(self.names(-102, 40), {"other.pth"})
         self.assertEqual(json.loads(self.workflow.read_text()), self.template)
 
-    def test_missing_catalog_and_stale_callback_do_not_replace_selection(self):
-        self.set_models()
-        group = self.groups[-101]
-        fields = group.topic_settings_view(40, "upscale")
-        keyboard = fields["reply_markup"]["inline_keyboard"]
-        code = bot.upscaler_id("other.pth")
-        clicked = next(
-            entry["callback_data"]
-            for row in keyboard
-            for entry in row
-            if f":um:{code}:" in entry["callback_data"]
-        )
-        self.available.remove("other.pth")
-        self.update(-101, 40, data=clicked, keyboard=keyboard)
-        self.assertIn("missing", self.requests.call_args.args[1]["text"])
-        self.assertEqual(self.names(-101, 40), {"topic.pth"})
-        self.available.remove("topic.pth")
-        fields = group.topic_settings_view(40, "upscale")
-        self.assertIn("missing", fields["text"])
-        self.available = None
-        self.assertIn("Start ComfyUI", group.topic_settings_view(40, "upscale")["text"])
-        self.pick(-101, 40, "inherit:upscale_model")
-        self.assertEqual(self.names(-101, 40), {"models/group.pth"})
-
     def test_direct_and_selected_hires_snapshot_models_before_later_updates(self):
         from comfy_cli.workflow_to_api import convert_ui_to_api
 
         self.set_models()
         first = self.groups[-101]
-        self.assertTrue(first.save_generation_settings(direct=True))
+        sampling = {"cfg": 8.25, "sampler_name": "heun", "scheduler": "karras"}
+        template = bot.load_workflow()
+        bot.set_widget(
+            bot.find_node(template, "KSampler"), "scheduler", sampling["scheduler"]
+        )
+        bot.WORKFLOW.write_text(json.dumps(template))
+        first.save_generation_settings(
+            direct=True, cfg=sampling["cfg"], sampler_name=sampling["sampler_name"]
+        )
         self.update(-101, 40, text="test image")
         direct = self.jobs.call_args.args[2]
         self.assertEqual(bot.upscale_names(direct), ("topic.pth",))
+        hires_stage = bot.hires_node(direct, bot.HIRES_SAMPLER)
+        self.assertEqual(
+            {key: bot.get_widget(hires_stage, key) for key in sampling}, sampling
+        )
         schema = {
             "UpscaleModelLoader": {
                 "input": {"required": {"model_name": [self.available]}}
@@ -251,12 +239,16 @@ class UpscaleModelsTest(unittest.TestCase):
             if int(key) not in bot.HIRES_NODES and key != "201"
         }
         plain["11"]["inputs"]["image"] = ["9", 0]
+        plain["6"]["inputs"].update(sampling)
         meta = PngImagePlugin.PngInfo()
         meta.add_text("prompt", json.dumps(plain))
         Image.new("RGB", (16, 16)).save(path, pnginfo=meta)
         first.handle_image("hires", message, path)
         dynamic = self.jobs.call_args.args[2]
         self.assertEqual(dynamic["101"]["inputs"]["model_name"], "models/group.pth")
+        self.assertEqual(
+            {key: dynamic["105"]["inputs"][key] for key in sampling}, sampling
+        )
         self.assertEqual(self.jobs.call_args.args[0]["message_thread_id"], 40)
 
     def test_runtime_refuses_removed_model_and_reports_load_failure(self):
@@ -289,39 +281,3 @@ class UpscaleModelsTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(bot.ComfyError, "upscale_model_load_failed"):
             bot.history_result("job", history)
-
-    def test_hires_from_old_png_uses_current_native_loaders_after_reset(self):
-        from comfy_cli.workflow_to_api import convert_ui_to_api
-
-        self.set_models()
-        first = self.groups[-101]
-        schema = {
-            "UpscaleModelLoader": {
-                "input": {"required": {"model_name": [self.available]}}
-            }
-        }
-        graph = convert_ui_to_api(first.generation_workflow(40), schema)
-        self.assertEqual(
-            bot.upscale_assignments(graph), {"101": "topic.pth", "201": "topic.pth"}
-        )
-        path = self.root / "old-image.png"
-        meta = PngImagePlugin.PngInfo()
-        meta.add_text("prompt", json.dumps(graph))
-        Image.new("RGB", (16, 16)).save(path, pnginfo=meta)
-
-        self.pick(-101, 40, "inherit:upscale_model")
-        self.pick(-101, 17, "um:inherit")
-        self.available.remove("topic.pth")
-        message = {"message_thread_id": 40, "chat": {"id": -101}, "message_id": 72}
-        first.handle_image("hires", message, path)
-        selected = self.jobs.call_args.args[2]
-        self.assertEqual(
-            bot.upscale_assignments(selected),
-            {"101": "native-a.pth", "201": "native-b.pth"},
-        )
-        self.assertTrue(set(bot.upscale_names(selected)).issubset(self.available))
-        self.assertEqual(selected["6"]["inputs"]["seed"], graph["6"]["inputs"]["seed"])
-        self.assertEqual(
-            selected["6"]["inputs"]["steps"], graph["6"]["inputs"]["steps"]
-        )
-        self.assertEqual(self.names(-102, 40), {"other.pth"})

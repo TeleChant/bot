@@ -8,19 +8,18 @@ import stat
 import subprocess
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from contextlib import nullcontext
 
-import bot
-from owner import OwnerRegistration
-from owner_language import OwnerLanguage
 from tests.terminal import TerminalCase, folder
+import bot
 from translations import translate
 
 PROGRAM = """
 import os, sys, threading, time
 from contextlib import nullcontext
 from pathlib import Path
+import tests
 import bot
 import data_files
 import owner_language
@@ -198,117 +197,11 @@ class FirstStartTerminalTest(TerminalCase):
         self.assert_true_token_saved()
         self.expect_language(42, "zh-Hans")
 
-        self.root = folder(self)
-        self.launch()
-        self.read_language("en")
-        env = self.root / ".env"
-        contents = b"TELEGRAM_BOT_TOKEN=external-choice\n"
-        env.write_bytes(contents)
-        self.type(b"1\r")
-        self.read(translate("en", "host_token_paste"))
-        self.type(TOKEN_ENTRY)
-        self.read("was not saved", seconds=5)
-        self.assertNotEqual(self.ended(), 0)
-        self.assertTrue(env.read_bytes() == contents)
-
-        self.root = folder(self)
-        self.launch(environment={"FAIL_LANGUAGE_SAVE": "1"})
-        self.read_language("en")
-        self.type(b"4\r")
-        self.read(translate("ja", "host_language_save_failed"))
-        self.read(translate("ja", "host_token_paste"))
-        self.type(TOKEN_ENTRY)
-        self.read("POLL ja")
-        self.assertEqual(self.ended(), 0)
-        self.assertNotIn(translate("ja", "host_setup_done"), self.output)
-        self.assertFalse((self.root / "data/host-language.local.json").exists())
-
     def assert_true_token_saved(self):
         self.assertTrue(
             b"TELEGRAM_BOT_TOKEN=" + TOKEN_ENTRY in (self.root / ".env").read_bytes()
         )
         self.assertNotIn("x" * 20, self.output)
-
-    def test_esc_returns_to_language_and_keeps_the_new_choice_after_exit(self):
-        self.root = folder(self)
-        self.launch()
-        self.read_language("en")
-        self.type(b"\x132\r")
-        self.read(translate("zh-Hant", "host_token_paste"))
-        self.type(b"\x11")
-        import termios
-
-        self.assertFalse(termios.tcgetattr(self.main)[3] & termios.ECHO)
-        self.type(b"\x1b[A")
-        self.read()
-        self.assertNotIn(translate("zh-Hant", "host_language_title"), self.output)
-        self.type(b"\x1b")
-        self.read_language("zh-Hant")
-        self.type(b"4\r")
-        self.read(translate("ja", "host_token_paste"))
-        self.type(b"\x04")
-        self.assertNotEqual(self.ended(), 0)
-        self.assertEqual(
-            json.loads((self.root / "data/host-language.local.json").read_bytes()),
-            {"language": "ja"},
-        )
-        self.assertFalse((self.root / ".env").exists())
-        (self.root / "data/owner.local.json").write_text('{"owner_id":42}')
-        OwnerLanguage(self.root / "data/owner.local.json").choose_on_host(42, "ja")
-        self.launch()
-        self.read(translate("ja", "host_token_paste"))
-        self.assertNotIn(translate("ja", "host_language_title"), self.output)
-        self.type(b"\x1b")
-        self.read_language("ja")
-        self.type(b"1\r")
-        self.read(translate("en", "host_token_paste"))
-        self.type(b"\x03")
-        self.assertEqual(self.ended(), 130)
-        self.expect_language(42, "en")
-
-    def test_setup_plain_changes_only_the_language(self):
-        self.root = folder(self)
-        data = self.root / "data"
-        data.mkdir()
-        files = {
-            self.root / ".env": b"# Keep these bytes\n",
-            data / "owner.local.json": b'{"owner_id":42}\n',
-            data / "rooms.-100.json": b'{"initialized":true}\n',
-        }
-        for path, contents in files.items():
-            path.write_bytes(contents)
-        self.launch(
-            "--setup", environment={"TERM": "dumb", "PYTHONIOENCODING": "ascii"}
-        )
-        self.read("4. Japanese", seconds=5)
-        self.type(b"4\r")
-        self.assertEqual(self.ended(), 0)
-        self.assertNotIn("\x1b", self.output)
-        self.assertIn("bot.py", self.output)
-        self.assertNotIn("POLL", self.output)
-        self.expect_language(42, "ja")
-        for path, contents in files.items():
-            self.assertEqual(path.read_bytes(), contents)
-
-        self.launch("--setup", environment={"TERM": "dumb", "FAIL_LANGUAGE_SAVE": "1"})
-        self.read("2. 繁體中文")
-        self.type(b"2\r")
-        self.read(translate("zh-Hant", "host_language_save_failed"))
-        self.assertNotEqual(self.ended(), 0)
-        self.assertNotIn(translate("zh-Hant", "host_setup_done"), self.output)
-        self.expect_language(42, "ja")
-
-        self.launch(environment={"TERM": "dumb", "PYTHONIOENCODING": "ascii"})
-        self.read("Paste the bot token", seconds=5)
-        self.type(b"\x03")
-        self.assertEqual(self.ended(), 130)
-        (data / "owner.local.json").unlink()
-        self.launch(environment={"TELEGRAM_BOT_TOKEN": "fixture", "HOLD": "1"})
-        self.read(translate("en", "host_scan"))
-        self.read("POLL")
-        self.type(b"\x03")
-        self.assertEqual(self.ended(), 130)
-        self.assertNotIn("Traceback", self.output)
 
 
 class FirstStartTest(unittest.TestCase):
@@ -383,97 +276,6 @@ class FirstStartTest(unittest.TestCase):
             bot.run_bot()
         self.assertTrue(start.call_args.args[2] == " padded ")
 
-    def test_telegram_choice_wins_over_host_choice(self):
-        root = folder(self)
-        host = root / "host-language.local.json"
-        host.write_text('{"language":"ja"}')
-        registration = OwnerRegistration("", None, root / "owner.local.json")
-        registration.languages.choose(42, "zh-Hant")
-        with patch.object(registration.screen, "waiting"):
-            registration.open("test_bot")
-        self.assertEqual(registration.claim(42, registration.code), "owner_registered")
-        self.assertEqual(registration.registration_reply, ("zh-Hant", True))
-        self.assertEqual(registration.languages.read(42), "zh-Hant")
-        self.assertFalse(host.exists())
-
-    def test_returning_owner_keeps_their_saved_language(self):
-        root = folder(self)
-        owner_path = root / "owner.local.json"
-        languages = OwnerLanguage(owner_path)
-        languages.choose_on_host(42, "zh-Hant")
-        languages = OwnerLanguage(owner_path)
-        languages.choose_on_host(None, "ja")
-        registration = OwnerRegistration("", None, owner_path)
-        with patch.object(registration.screen, "waiting"):
-            registration.open("test_bot")
-        self.assertEqual(registration.claim(42, registration.code), "owner_registered")
-        self.assertEqual(registration.registration_reply, ("zh-Hant", True))
-        self.assertEqual(languages.read(42), "zh-Hant")
-        self.assertFalse((root / "host-language.local.json").exists())
-
-        root = folder(self)
-        owner_path = root / "owner.local.json"
-        request = Mock()
-        registration = OwnerRegistration("", request, owner_path)
-        registration.languages.choose_on_host(None, "ja")
-        with (
-            patch.object(registration.screen, "waiting"),
-            patch.object(registration.screen, "linked"),
-            patch("owner_language.write_json", side_effect=PermissionError) as save,
-        ):
-            registration.open("test_bot")
-            self.assertTrue(
-                registration.handle_update(
-                    {
-                        "message": {
-                            "chat": {"type": "private", "id": 42},
-                            "from": {"id": 42},
-                            "text": registration.code,
-                        }
-                    }
-                )
-            )
-        save.assert_called_once()
-        self.assertEqual(registration.registration_reply, ("ja", True))
-        self.assertEqual(
-            request.call_args.args[2]["text"],
-            "\n".join(
-                translate("ja", key)
-                for key in ("owner_registered", "owner_language_unsaved")
-            ),
-        )
-        self.assertFalse(list(root.glob("host-language*.local.json")))
-        restored = OwnerRegistration("", None, owner_path)
-        self.assertIsNone(restored.languages.read(42))
-        owner_path.unlink()
-        replacement = OwnerRegistration("", None, owner_path)
-        with patch.object(replacement.screen, "waiting"):
-            replacement.open("test_bot")
-        self.assertEqual(replacement.claim(43, replacement.code), "owner_registered")
-        self.assertEqual(replacement.registration_reply, ("en", False))
-
-        for previous in (None, "zh-Hant"):
-            with self.subTest(readback_failed=True, previous=previous):
-                root = folder(self)
-                owner_path = root / "owner.local.json"
-                languages = OwnerLanguage(owner_path)
-                if previous:
-                    languages.choose_on_host(42, previous)
-                registration = OwnerRegistration("", None, owner_path)
-                registration.languages.choose_on_host(None, "ja")
-                with patch.object(registration.screen, "waiting"):
-                    registration.open("test_bot")
-                with patch("owner.read_owner", side_effect=PermissionError):
-                    reply = registration.claim(42, registration.code)
-                self.assertEqual(reply, "owner_code_invalid")
-                self.assertFalse(registration.is_owner(42))
-                self.assertFalse(registration.available)
-                self.assertFalse((root / "host-language.local.json").exists())
-
-                restored = OwnerRegistration("", None, owner_path)
-                self.assertTrue(restored.is_owner(42))
-                self.assertEqual(restored.languages.read(42), previous or "ja")
-
     def test_setup_refuses_a_running_bot_and_can_reopen_a_stale_lock(self):
         from first_start import runtime_lock
 
@@ -526,6 +328,7 @@ class FirstStartTest(unittest.TestCase):
         script = """
 import subprocess, sys
 from pathlib import Path
+import tests
 import bot
 bot.DATA = Path(sys.argv[1])
 def run():

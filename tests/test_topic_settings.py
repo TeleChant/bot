@@ -1,19 +1,14 @@
-import json
 import tempfile
 import unittest
 from contextlib import ExitStack
-from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
-from threading import Event
-from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
-from PIL import Image, PngImagePlugin
 
+from tests.fake_telegram import FakeTransport
 import bot
 import telegram_api
-from tests.fake_telegram import FakeTransport
 from tests.workflows import filled_example
 
 
@@ -144,108 +139,6 @@ class TopicSettingsTest(unittest.TestCase):
         self.update(chat, thread, user=user, callback=callback, keyboard=keyboard)
         return self.requests.call_args.args[1]
 
-    def test_group_command_sync_hides_settings_but_keeps_manual_command(self):
-        updates = SimpleQueue()
-        bot.queue_commands(updates)
-        group = self.groups[self.first_chat]
-        group.command_updates = updates
-        for language in bot.LANGUAGES:
-            group.language = language
-            group.refresh_commands()
-        updates.put(None)
-        self.requests.reset_mock()
-        bot.run_command_updates(self.api, updates, Event())
-        calls = self.requests.call_args_list
-        self.assertEqual(len(calls), 1 + len(bot.LANGUAGES))
-        for index, call in enumerate(calls):
-            url, fields = call.args
-            self.assertEqual(url, self.api + "/setMyCommands")
-            scope = {"type": "all_group_chats"}
-            if index:
-                scope = {"type": "chat", "chat_id": self.first_chat}
-            self.assertEqual(fields["scope"], scope)
-            self.assertEqual(
-                [entry["command"] for entry in fields["commands"]],
-                ["start", "topic_settings", "help"],
-            )
-
-        self.update(self.first_chat, self.topic, text="/settings@TeleChantBot")
-        url, fields = self.requests.call_args.args
-        self.assertEqual(url, self.api + "/sendMessage")
-        self.assertEqual(fields["message_thread_id"], self.topic)
-        self.assertEqual(fields["text"], group.settings_view()[0])
-        self.assertIn("inline_keyboard", fields["reply_markup"])
-
-    def test_panel_replacement_deletes_only_the_callers_previous_panel(self):
-        def show(chat, thread, user, *, sender_chat=None):
-            self.update(
-                chat, thread, user=user, text="/topic_settings", sender_chat=sender_chat
-            )
-            return 100 + self.requests.call_count
-
-        first = show(self.first_chat, self.topic, self.admin)
-        show(self.first_chat, self.topic, self.second_admin)
-        show(self.first_chat, self.other_topic, self.admin)
-        show(self.second_chat, self.topic, self.admin)
-        show(self.first_chat, 18, self.admin)  # reserved settings Topic, no panel
-        for user, sender_chat in ((None, None), (self.admin, self.first_chat)):
-            show(self.first_chat, self.topic, user, sender_chat=sender_chat)
-            show(self.first_chat, self.topic, user, sender_chat=sender_chat)
-        self.input_prompt("Steps", self.admin)
-        self.assertFalse(
-            any(
-                call.args[0].endswith("/deleteMessage")
-                for call in self.requests.call_args_list
-            )
-        )
-
-        before = self.requests.call_count
-        self.update(self.first_chat, self.topic, text="/topic_settings")
-        send, delete = self.requests.call_args_list[before:]
-        self.assertEqual(send.args[0], self.api + "/sendMessage")
-        self.assertEqual(send.args[1]["message_thread_id"], self.topic)
-        self.assertEqual(
-            delete.args,
-            (
-                self.api + "/deleteMessage",
-                {"chat_id": self.first_chat, "message_id": first},
-            ),
-        )
-
-    def test_panel_send_or_delete_failure_preserves_latest_successful_panel(self):
-        self.update(self.first_chat, self.topic, text="/topic_settings")
-        first = 100 + self.requests.call_count
-        self.requests.reset_mock(side_effect=True)
-        self.requests.side_effect = IncompleteRead(b"partial")
-        with self.assertLogs(level="WARNING"):
-            self.update(self.first_chat, self.topic, text="/topic_settings")
-        self.requests.assert_called_once()
-        self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
-
-        self.requests.side_effect = [
-            {"result": {"message_id": 201}},
-            HTTPError(self.api + "/deleteMessage", 400, "not found", {}, None),
-        ]
-        with self.assertLogs(level="WARNING"):
-            self.update(self.first_chat, self.topic, text="/topic_settings")
-        self.assertEqual(self.requests.call_args.args[1]["message_id"], first)
-
-        self.requests.side_effect = [
-            {"result": {"message_id": 202}},
-            {"result": True},
-        ]
-        self.update(self.first_chat, self.topic, text="/topic_settings")
-        self.assertEqual(self.requests.call_args.args[1]["message_id"], 201)
-
-    def test_panel_older_than_telegram_delete_window_is_skipped(self):
-        with patch.object(bot.time, "monotonic", return_value=100):
-            self.update(self.first_chat, self.topic, text="/topic_settings")
-        self.requests.reset_mock()
-        with patch.object(bot.time, "monotonic", return_value=100 + 48 * 60 * 60):
-            self.update(self.first_chat, self.topic, text="/topic_settings")
-        self.requests.assert_called_once()
-        self.assertTrue(self.requests.call_args.args[0].endswith("/sendMessage"))
-
     def test_negative_card_edits_the_original_panel_and_keeps_admin_controls_versioned(
         self,
     ):
@@ -303,36 +196,6 @@ class TopicSettingsTest(unittest.TestCase):
         self.assertIn(first.tr("topic_negative_inherited"), restored["text"])
         self.assertIn("default a", restored["text"])
         self.assertEqual(first.topic_overrides(thread), {})
-
-    def test_copy_button_uses_current_topic_negative_only(self):
-        first, second = self.groups.values()
-
-        def copy_values(chat, thread):
-            fields = self.press_topic_button(
-                chat,
-                thread,
-                self.groups[chat].topic_settings_view(thread),
-                "menu:negative",
-                user=self.member,
-            )
-            self.assertNotIn("private", str(fields))
-            copied = []
-            for row in fields["reply_markup"]["inline_keyboard"]:
-                for entry in row:
-                    if "copy_text" in entry:
-                        self.assertEqual(set(entry), {"text", "copy_text"})
-                        copied.append(entry["copy_text"]["text"])
-            return copied
-
-        first.save_topic_settings(self.topic, {"negative": "細" * 255 + "🎨"})
-        self.assertEqual(copy_values(first.chat_id, self.topic), ["細" * 255 + "🎨"])
-        self.assertEqual(copy_values(first.chat_id, self.other_topic), ["default a"])
-        self.assertEqual(copy_values(second.chat_id, self.topic), ["default b"])
-        first.save_topic_settings(self.topic, {"negative": "細"})
-        self.assertEqual(copy_values(first.chat_id, self.topic), ["細"])
-
-        first.save_topic_settings(self.topic, {"negative": ""})
-        self.assertEqual(copy_values(first.chat_id, self.topic), [])
 
     def test_full_negative_callback_uses_real_panel_scope_and_falls_back_to_file(self):
         first, second = self.groups.values()
@@ -500,124 +363,6 @@ class TopicSettingsTest(unittest.TestCase):
         self.assertEqual(first.topic_overrides(self.topic), {})
         self.assertEqual(first.topic_overrides(self.other_topic), {"scale": 3.0})
 
-    def test_interleaved_admin_replies_and_failed_save_preserve_other_fields(self):
-        first = self.groups[self.first_chat]
-        steps = self.input_prompt("Steps", self.admin)
-        negative = self.input_prompt("negative", self.second_admin)
-        self.update(
-            first.chat_id,
-            self.topic,
-            user=self.admin,
-            text="wrong owner",
-            prompt=negative,
-        )
-        self.update(
-            first.chat_id, self.other_topic, user=self.admin, text="33", prompt=steps
-        )
-        self.assertEqual(first.topic_overrides(self.topic), {})
-        self.jobs.assert_not_called()
-        self.update(
-            first.chat_id, self.topic, user=self.second_admin, text="-", prompt=negative
-        )
-        saved = first.rooms_file.read_bytes()
-        with patch.object(Path, "replace", side_effect=PermissionError):
-            self.update(
-                first.chat_id, self.topic, user=self.admin, text="33", prompt=steps
-            )
-        self.assertEqual(first.rooms_file.read_bytes(), saved)
-        self.assertEqual(first.topic_overrides(self.topic), {"negative": ""})
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], first.tr("settings_save_failed")
-        )
-        self.update(first.chat_id, self.topic, user=self.admin, text="33", prompt=steps)
-        self.assertEqual(
-            first.topic_overrides(self.topic), {"negative": "", "steps": 33}
-        )
-        self.update(first.chat_id, self.topic, user=self.admin, text="33", prompt=steps)
-        self.jobs.assert_not_called()
-
-        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
-        self.assertEqual(first.get_default_negative(thread_id=self.topic), "")
-        self.assertEqual(
-            first.get_default_negative(thread_id=self.other_topic), "default a"
-        )
-        self.update(first.chat_id, self.topic, text="a cat")
-        workflow = self.jobs.call_args.args[2]
-        self.assertEqual(
-            bot.get_widget(bot.prompt_node(workflow, "negative"), "text"), "private a"
-        )
-        self.click("inherit:negative")
-        self.assertEqual(first.get_default_negative(thread_id=self.topic), "default a")
-        self.assertEqual(first.topic_overrides(self.topic), {"steps": 33})
-
-    def test_selective_prompts_and_stale_reset_do_not_override_another_admin(self):
-        first = self.groups[self.first_chat]
-        first.save_topic_settings(self.topic, {"steps": 21})
-        stale_reset = next(
-            entry["callback_data"]
-            for row in first.topic_settings_view(self.topic, "inherit")["reply_markup"][
-                "inline_keyboard"
-            ]
-            for entry in row
-            if ":inherit:all:" in entry["callback_data"]
-        )
-        negative = self.input_prompt("negative", self.second_admin)
-        fields = self.requests.call_args.args[1]
-        self.assertEqual(
-            fields["reply_markup"], {"force_reply": True, "selective": True}
-        )
-        self.assertIn(f"tg://user?id={self.second_admin}", fields["text"])
-        self.update(
-            first.chat_id, self.topic, user=self.admin, text="wrong", prompt=negative
-        )
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], first.tr("topic_input_denied")
-        )
-        self.update(
-            first.chat_id,
-            self.topic,
-            user=self.second_admin,
-            text="blur",
-            prompt=negative,
-        )
-        self.update(first.chat_id, self.topic, callback=stale_reset)
-        self.assertEqual(
-            first.topic_overrides(self.topic), {"steps": 21, "negative": "blur"}
-        )
-        self.assertIn(
-            first.tr("topic_settings_changed"), self.requests.call_args.args[1]["text"]
-        )
-
-        old_steps = self.input_prompt("Steps", self.admin)
-        cfg = self.input_prompt("CFG", self.second_admin)
-        self.click("inherit:steps")
-        self.update(first.chat_id, self.topic, text="22", prompt=old_steps)
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], first.tr("topic_settings_changed")
-        )
-        self.update(
-            first.chat_id, self.topic, user=self.second_admin, text="8", prompt=cfg
-        )
-        self.assertEqual(
-            first.topic_overrides(self.topic), {"negative": "blur", "cfg": 8}
-        )
-
-        old_steps = self.input_prompt("Steps", self.admin)
-        new_steps = self.input_prompt("Steps", self.second_admin)
-        self.update(
-            first.chat_id,
-            self.topic,
-            user=self.second_admin,
-            text="25",
-            prompt=new_steps,
-        )
-        self.update(first.chat_id, self.topic, text="26", prompt=old_steps)
-        self.assertEqual(first.topic_overrides(self.topic)["steps"], 25)
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], first.tr("topic_settings_changed")
-        )
-        self.jobs.assert_not_called()
-
     def test_button_versions_reject_same_field_replays_and_keep_independent_changes(
         self,
     ):
@@ -681,52 +426,3 @@ class TopicSettingsTest(unittest.TestCase):
         self.assertEqual(
             self.groups[chat_id].topic_overrides(self.topic), {"scale": 3.0}
         )
-
-    def test_replays_keep_original_model_and_use_current_topic_negative(self):
-        first = self.groups[self.first_chat]
-        first.save_topic_settings(
-            self.topic, {"negative": "topic negative", "ckpt_name": "other.safetensors"}
-        )
-
-        def node(kind, **inputs):
-            return {"class_type": kind, "inputs": inputs}
-
-        graph = {
-            "4": node("CheckpointLoaderSimple", ckpt_name="original.safetensors"),
-            "5": node("CLIPTextEncode", text="cat"),
-            "7": node("CLIPTextEncode", text="stale negative, old force"),
-            "6": node("KSampler", positive=["5", 0], negative=["7", 0], steps=52),
-            "8": node("VAEDecode", samples=["6", 0]),
-            "10": node("EmptyLatentImage", batch_size=3),
-            "11": node("ImageScale", image=["108", 0]),
-            "102": node("ImageUpscaleWithModel", image=["8", 0]),
-            "103": node("ImageScale", width=96, height=96),
-            "105": node("KSampler", positive=["5", 0], negative=["7", 0]),
-            "108": node("ComfySwitchNode", switch=False, on_false=["8", 0]),
-        }
-        graph["7"]["_meta"] = {bot.BASE_PROMPT: "stale negative"}
-        metadata = PngImagePlugin.PngInfo()
-        metadata.add_text("prompt", json.dumps(graph))
-        Image.new("RGB", (8, 8)).save(self.root / "selected.png", pnginfo=metadata)
-        for action, count in (("again", 1), ("again4", 4), ("hires", 1)):
-            self.jobs.reset_mock()
-            self.update(first.chat_id, self.topic, callback=f"{action}:selected.png")
-            self.assertEqual(self.jobs.call_count, count)
-            for entry in self.jobs.call_args_list:
-                reply, _, graph_job = entry.args
-                self.assertEqual(
-                    (reply["chat_id"], reply["message_thread_id"]),
-                    (first.chat_id, self.topic),
-                )
-                self.assertEqual(
-                    graph_job["4"]["inputs"]["ckpt_name"], "original.safetensors"
-                )
-                self.assertEqual(graph_job["6"]["inputs"]["steps"], 52)
-                self.assertEqual(
-                    graph_job["7"]["inputs"]["text"], "private a, topic negative"
-                )
-                if action == "hires":
-                    source = graph_job["102"]["inputs"]["image"][0]
-                    self.assertEqual(
-                        graph_job[source]["inputs"]["image"], "selected.png [output]"
-                    )

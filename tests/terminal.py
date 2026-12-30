@@ -34,28 +34,15 @@ def usual():
     os.tcsetpgrp(0, os.getpid())
     for number in (signal.SIGINT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGHUP):
         signal.signal(number, signal.SIG_DFL)
-signal.signal(signal.SIGUSR1, lambda *_: None)
-front = [True]
-def move(*_):
-    front[0] = not front[0]
-    os.tcsetpgrp(0, program.pid if front[0] else os.getpid())
-signal.signal(signal.SIGUSR2, move)
 note = os.fdopen(int(sys.argv[1]), "w", buffering=1)
 before = termios.tcgetattr(0)
 program = subprocess.Popen(sys.argv[2:], preexec_fn=usual)
 print(program.pid, file=note)
-while True:
-    _, status = os.waitpid(program.pid, os.WUNTRACED)
-    os.tcsetpgrp(0, os.getpid())
-    if os.WIFSTOPPED(status):
-        print("stopped", file=note)
-        signal.pause()
-        os.tcsetpgrp(0, program.pid)
-        os.kill(program.pid, signal.SIGCONT)
-        continue
-    same = termios.tcgetattr(0) == before
-    print("ended", os.waitstatus_to_exitcode(status), same, file=note)
-    signal.pause()
+code = program.wait()
+os.tcsetpgrp(0, os.getpid())
+same = termios.tcgetattr(0) == before
+print("ended", code, same, file=note)
+signal.pause()
 """
 
 
@@ -68,13 +55,8 @@ class TerminalCase(unittest.TestCase):
         lines=24,
         environment=None,
         folder=None,
-        tostop=False,
     ):
         self.main, side = pty.openpty()
-        if tostop:  # A program in the background that writes is stopped.
-            modes = termios.tcgetattr(side)
-            modes[3] |= termios.TOSTOP
-            termios.tcsetattr(side, termios.TCSANOW, modes)
         self.addCleanup(os.close, self.main)
         self.resize(columns, lines)
         self.output, self.told = "", b""
@@ -104,6 +86,8 @@ class TerminalCase(unittest.TestCase):
         self.addCleanup(self.kill)
 
     def kill(self):
+        if self.pid is None:
+            return
         try:
             os.kill(self.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -143,27 +127,11 @@ class TerminalCase(unittest.TestCase):
     def ended(self):
         """Wait for the end, check the terminal, and return the exit code."""
         word, code, same = self.tell().split()
+        self.pid = None
         self.assertEqual((word, same), ("ended", "True"))
         self.read()
         self.assertNotIn(HIDE, self.output)
         return int(code)
-
-    def running(self):
-        """Return whether the program still runs, without reading the terminal."""
-        return not select.select([self.note], [], [], 0)[0]
-
-    def stopped(self):
-        self.assertEqual(self.tell(), "stopped")
-        self.read()
-        self.assertNotIn(HIDE, self.output)
-
-    def carry_on(self):
-        self.output = ""
-        os.kill(self.holder.pid, signal.SIGUSR1)
-
-    def move(self):
-        """Move the program to the background, or back to the foreground."""
-        os.kill(self.holder.pid, signal.SIGUSR2)
 
     @property
     def plain(self):

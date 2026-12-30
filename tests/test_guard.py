@@ -5,9 +5,10 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
-import bot
 from tests import guard
+import bot
 
 
 class GuardTest(unittest.TestCase):
@@ -34,6 +35,25 @@ class GuardTest(unittest.TestCase):
         server = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(server.close)
         socket.create_connection(server.getsockname()).close()
+
+    def test_real_config_is_hidden_even_through_an_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            data = root / "data"
+            data.mkdir()
+            env, owner = root / ".env", data / "owner.local.json"
+            env.write_text("TELEGRAM_BOT_TOKEN=fixture")
+            owner.write_text('{"owner_id": 42}')
+            alias = root / "alias"
+            alias.symlink_to(owner)
+            with patch.multiple(guard, DATA=data, ENV=env):
+                for path in (env, owner, alias):
+                    with (
+                        self.subTest(path=path.name),
+                        self.assertRaisesRegex(FileNotFoundError, "Real Bot settings"),
+                    ):
+                        path.read_text()
+            self.assertEqual(owner.read_text(), '{"owner_id": 42}')
 
     def test_nothing_changes_the_files_of_this_checkout(self):
         data = Path(bot.__file__).parent / "data"

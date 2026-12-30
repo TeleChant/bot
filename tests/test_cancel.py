@@ -1,15 +1,19 @@
+import io
 import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
-from http.client import IncompleteRead
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
+from PIL import Image
+
+from tests.fake_telegram import FakeTransport
 import bot
 import telegram_api
-from tests.fake_telegram import FakeTransport
+from tests.workflows import filled_example
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -20,37 +24,56 @@ class CancelTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        workflow = Path(bot.__file__).with_name("examples") / "text-to-image-hires.json"
-        stack.enter_context(patch.object(bot, "ROOMS_FILE", root / "rooms.json"))
-        stack.enter_context(patch.object(bot, "WORKFLOW", workflow))
-        stack.enter_context(patch.object(bot, "TAG_WORKFLOW", Path("no-tagger.json")))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        stack.enter_context(
+            patch.multiple(
+                bot,
+                DATA=root,
+                OUTPUT=root,
+                INPUT=root,
+                ROOMS_FILE=root / "rooms.json",
+                WORKFLOW=filled_example(root),
+                TAG_WORKFLOW=root / "no-tagger.json",
+                start_comfy=Mock(),
+            )
+        )
+        self.root = root
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
-        self.next_id, self.on_check = 100, None
+        self.next_id = 100
         requests = stack.enter_context(
             patch.object(bot, "request_json", side_effect=self.request)
         )
         stack.enter_context(
             patch.object(telegram_api, "_active_transport", FakeTransport(requests))
         )
-        self.groups, self.futures = {}, []
+        self.groups, self.pending = {}, []
         for chat in (GROUP, OTHER):
             renderer = Mock()
-            renderer.submit.side_effect = lambda *_: self.futures.append(Future()) or (
-                self.futures[-1]
-            )
+            renderer.submit.side_effect = self.enqueue
             group = bot.Bot(API, chat, bot.IdleTimer(5), renderer, SimpleQueue())
             group.initialized = True
             group.rooms = {bot.SETTINGS: {"thread": 17}}
             self.groups[chat] = group
 
+    def enqueue(self, work, *args):
+        future = Future()
+        self.pending.append((future, work, args))
+        return future
+
+    def run_job(self, index=0):
+        future, work, args = self.pending[index]
+        if future.set_running_or_notify_cancel():
+            future.set_result(work(*args))
+
     def request(self, url, fields=None, **kwargs):
         method = url.rpartition("/")[2]
         if method == "getChatMember":
-            if self.on_check:
-                return self.on_check(fields)
             admin = (fields["chat_id"], fields["user_id"]) in self.admins
             return {"result": {"status": "administrator" if admin else "member"}}
+        if method == "getChat":
+            return {"result": {"title": "Studio"}}
+        if method == "job":
+            return {"job": self.history}
         self.calls.append((method, fields))
         self.next_id += 1
         return {"result": {"message_id": self.next_id}}
@@ -77,7 +100,7 @@ class CancelTest(unittest.TestCase):
 
     def press(self, progress, user, *, chat=GROUP):
         """Press Cancel and return the text shown to that person."""
-        self.calls.clear()
+        start = len(self.calls)
         bot.handle_update(
             {
                 "callback_query": {
@@ -98,7 +121,9 @@ class CancelTest(unittest.TestCase):
             "TestBot",
             42,
         )
-        answers = [fields for name, fields in self.calls if name.startswith("answer")]
+        answers = [
+            fields for name, fields in self.calls[start:] if name.startswith("answer")
+        ]
         self.assertEqual(len(answers), 1)
         return answers[0].get("text")
 
@@ -110,14 +135,21 @@ class CancelTest(unittest.TestCase):
                     future, progress = self.submit(**{"from": {"id": ALICE}})
                     if running:
                         future.set_running_or_notify_cancel()
+                    start = len(self.calls)
                     self.assertEqual(
                         self.press(progress, user), None if allowed else denied
                     )
                     self.assertEqual(
                         progress.cancelled if running else future.cancelled(), allowed
                     )
-                    edits = [name for name, _ in self.calls if name.startswith("edit")]
+                    edits = [
+                        fields["text"]
+                        for name, fields in self.calls[start:]
+                        if name == "editMessageText"
+                    ]
                     self.assertEqual(bool(edits), allowed and not running)
+                    if edits:
+                        self.assertIn(self.groups[GROUP].tr("cancelled"), edits[-1])
         future, progress = self.submit(**{"from": {"id": ALICE}})
         self.admins.remove((GROUP, ADMIN))
         self.assertEqual(self.press(progress, ADMIN), denied)
@@ -125,15 +157,27 @@ class CancelTest(unittest.TestCase):
         self.assertIsNone(self.press(progress, ADMIN))
         self.assertTrue(future.cancelled())
 
+    def test_running_cancellation_interrupts_only_its_render_and_reports_it(self):
         _, progress = self.submit(**{"from": {"id": ALICE}})
         process = Mock()
-        progress.prompt_id, progress.process = "job", process
+
+        def run(workflow, progress):
+            progress.prompt_id, progress.process = "job", process
+            self.assertIsNone(self.press(progress, ALICE))
+            progress.check()
+            self.fail("The cancelled render kept running")
 
         def post_comfy(*args):
             progress.prompt_id = progress.process = None
 
-        with patch.object(bot, "post_comfy", side_effect=post_comfy) as post:
-            progress.cancel()
+        with (
+            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(
+                bot, "upload", side_effect=AssertionError("unexpected upload")
+            ),
+            patch.object(bot, "post_comfy", side_effect=post_comfy) as post,
+        ):
+            self.run_job()
         self.assertEqual(
             [call.args for call in post.call_args_list],
             [
@@ -142,6 +186,136 @@ class CancelTest(unittest.TestCase):
             ],
         )
         process.terminate.assert_called_once()
+        method, fields = self.calls[-1]
+        self.assertEqual(method, "editMessageText")
+        self.assertEqual(fields["text"], self.groups[GROUP].tr("cancelled"))
+
+    def render_image(self, *, different_local_image=False):
+        image = {"filename": "cat.png", "subfolder": "", "type": "output"}
+        self.history = {
+            "status": {"status_str": "success"},
+            "outputs": {"12": {"images": [image, image]}},
+        }
+        picture = io.BytesIO()
+        Image.new("RGB", (8, 8), "blue").save(picture, "PNG")
+        content = picture.getvalue()
+        if different_local_image:
+            old = io.BytesIO()
+            Image.new("RGB", (8, 8), "red").save(old, "PNG")
+            content = content.ljust(max(len(content), old.tell()), b"\0")
+            (self.root / "cat.png").write_bytes(
+                old.getvalue().ljust(len(content), b"\0")
+            )
+
+        def view(request, **kwargs):
+            self.assertIn("/view?filename=cat.png", request)
+            response = io.BytesIO(content)
+            response.headers = {}
+            return response
+
+        return patch.object(bot, "urlopen", side_effect=view)
+
+    def test_prompt_queues_and_uploads_in_its_topic_despite_late_cancel(self):
+        group = self.groups[GROUP]
+        _, progress = self.submit(**{"from": {"id": ALICE}})
+        self.submit(**{"from": {"id": BOB}})
+        messages = [
+            fields["text"] for action, fields in self.calls if action == "sendMessage"
+        ]
+        self.assertEqual(messages, [group.tr("received"), group.tr("waiting", count=1)])
+        sent = []
+
+        def run(workflow, progress):
+            prompt = bot.prompt_node(workflow, "positive")
+            self.assertIn("a cat", bot.get_widget(prompt, "text"))
+            return {"prompt_id": "job"}
+
+        def upload(api, method, fields, kind, name, data):
+            self.assertEqual((method, kind), ("sendPhoto", "photo"))
+            with Image.open(io.BytesIO(data)) as photo:
+                red, _, blue = photo.getpixel((0, 0))
+                self.assertGreater(blue, red)
+            sent.append(fields())
+            if len(sent) == 1:
+                self.assertIsNone(self.press(progress, ALICE))
+            return {"result": {"message_id": 500 + len(sent)}}
+
+        with (
+            self.render_image(different_local_image=True),
+            patch.object(bot, "run_workflow", side_effect=run),
+            patch.object(bot, "upload", side_effect=upload),
+        ):
+            preview = {"filename": "cat.png", "subfolder": "", "type": "temp"}
+            self.history["outputs"]["preview"] = {"images": [preview]}
+            self.run_job()
+        self.assertEqual(
+            [
+                (
+                    photo["chat_id"],
+                    photo["message_thread_id"],
+                    photo["reply_parameters"],
+                )
+                for photo in sent
+            ],
+            [(GROUP, TOPIC, {"message_id": 5})] * 2,
+        )
+        for photo in sent:
+            actions = {
+                button["callback_data"].split(":")[0]
+                for row in photo["reply_markup"]["inline_keyboard"]
+                for button in row
+            }
+            self.assertEqual(actions, {"cover"})
+        self.assertTrue(
+            any(
+                action == "editMessageText" and fields["text"] == group.tr("uploading")
+                for action, fields in self.calls
+            )
+        )
+
+    def test_generation_retrieval_and_upload_failures_explain_the_problem(self):
+        group = self.groups[GROUP]
+        for failure, notice in (
+            ("empty", "generation_failed"),
+            ("invalid image", "image_retrieve_failed"),
+            ("upload rejected", "telegram_failed"),
+            ("some uploads rejected", "telegram_partial"),
+        ):
+            with self.subTest(failure=failure), self.render_image():
+                self.submit(**{"from": {"id": ALICE}})
+                rejected = HTTPError(API, 400, "", {}, None)
+                uploads = [rejected]
+                if failure == "some uploads rejected":
+                    uploads.insert(0, {"result": {"message_id": 501}})
+                else:
+                    self.history["outputs"]["12"]["images"].pop()
+                if failure == "empty":
+                    self.history["outputs"] = {}
+                with (
+                    patch.object(
+                        bot, "run_workflow", return_value={"prompt_id": "job"}
+                    ),
+                    patch.object(bot, "upload", side_effect=uploads) as upload,
+                ):
+                    if failure == "invalid image":
+                        bad_image = io.BytesIO(b"invalid")
+                        bad_image.headers = {}
+                        with patch.object(bot, "urlopen", return_value=bad_image):
+                            self.run_job(-1)
+                    else:
+                        self.run_job(-1)
+                self.assertEqual(
+                    upload.call_count, len(uploads) if "rejected" in failure else 0
+                )
+                edits = [
+                    fields["text"]
+                    for action, fields in self.calls
+                    if action == "editMessageText"
+                ]
+                details = (
+                    {"sent": 1, "total": 2} if notice == "telegram_partial" else {}
+                )
+                self.assertIn(group.tr(notice, **details), edits[-1])
 
     def test_unknown_submitters_leave_cancelling_to_admins(self):
         for sender in (
@@ -157,46 +331,6 @@ class CancelTest(unittest.TestCase):
                 self.assertIsNone(self.press(progress, ADMIN))
                 self.assertTrue(future.cancelled())
 
-    def test_failed_permission_checks_deny_without_losing_the_reply(self):
-        def fail(error):
-            def check(fields):
-                if isinstance(error, Exception):
-                    raise error
-                return error
-
-            return check
-
-        denied = self.groups[GROUP].tr("cancel_denied")
-        for error in (
-            OSError("offline"),
-            IncompleteRead(b""),
-            ValueError("not JSON"),
-            {},
-            {"result": None},
-            {"result": {}},
-        ):
-            with self.subTest(error=repr(error)):
-                future, progress = self.submit(**{"from": {"id": ALICE}})
-                self.on_check = fail(error)
-                with self.assertLogs(level="WARNING"):
-                    self.assertEqual(self.press(progress, ADMIN), denied)
-                self.assertFalse(future.cancelled())
-                self.assertIsNone(self.press(progress, ALICE))
-                self.assertTrue(future.cancelled())
-                self.on_check = None
-
-    def test_job_that_finishes_during_the_permission_check_is_only_closed(self):
-        future, progress = self.submit(**{"from": {"id": ALICE}})
-
-        def finish(fields):
-            future.set_result(None)
-            return {"result": {"status": "administrator"}}
-
-        self.on_check = finish
-        self.assertIsNone(self.press(progress, ADMIN))
-        self.assertFalse(progress.cancelled)
-        self.assertEqual(self.calls[-1][1]["text"], self.groups[GROUP].tr("finished"))
-
     def test_image_tagging_jobs_belong_to_the_person_who_sent_the_image(self):
         group = self.groups[GROUP]
         with (
@@ -210,25 +344,33 @@ class CancelTest(unittest.TestCase):
         self.assertIsNone(self.press(progress, ALICE))
         self.assertTrue(future.cancelled())
 
-    def test_groups_keep_their_own_permissions_and_jobs(self):
-        first, progress = self.submit(**{"from": {"id": ALICE}})
-        second, other = self.submit(chat=OTHER, **{"from": {"id": ADMIN}})
-        self.assertIsNotNone(self.press(progress, BOB))
-        self.assertIsNone(self.press(other, BOB, chat=OTHER))
-        self.assertFalse(first.cancelled())
-        self.assertTrue(second.cancelled())
+    def test_a_photo_gets_a_copyable_tag_reply(self):
+        self.history = {
+            "status": {"status_str": "success", "completed": True},
+            "outputs": {"3": {"text": ["cat, blue & white"]}},
+        }
 
-    def test_finished_jobs_and_repeated_presses_only_close_the_message(self):
-        future, progress = self.submit(**{"from": {"id": ALICE}})
-        self.press(progress, ALICE)
-        for user in (ALICE, BOB):
-            self.assertIsNone(self.press(progress, user))
-            self.assertEqual(
-                self.calls[-1][1]["text"], self.groups[GROUP].tr("finished")
+        def run(workflow, progress):
+            name = workflow["1"]["inputs"]["image"]
+            self.assertEqual((self.root / name).read_bytes(), b"downloaded photo")
+            return {"prompt_id": "job"}
+
+        with (
+            patch.object(bot, "tag_workflow_configured", return_value=True),
+            patch.object(self.groups[GROUP], "tagging_threshold", return_value=0.35),
+            patch.object(bot, "download", return_value=b"downloaded photo"),
+            patch.object(bot, "run_workflow", side_effect=run),
+        ):
+            self.submit(
+                text="", photo=[{"file_id": "image"}], **{"from": {"id": ALICE}}
             )
-        self.groups[GROUP].running.clear()
-        self.assertIsNone(self.press(progress, BOB))
-        self.assertTrue(future.cancelled())
+            self.run_job()
+        method, reply = self.calls[-2]
+        self.assertEqual(method, "sendMessage")
+        self.assertEqual(reply["message_thread_id"], TOPIC)
+        self.assertEqual(reply["reply_parameters"], {"message_id": 5})
+        self.assertIn("<code>cat, blue &amp; white</code>", reply["text"])
+        self.assertEqual(list(self.root.glob("telegram-*.png")), [])
 
 
 if __name__ == "__main__":

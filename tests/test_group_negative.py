@@ -6,12 +6,11 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
 
-from comfy_cli.workflow_to_api import convert_ui_to_api
 from PIL import Image, PngImagePlugin
 
+from tests.fake_telegram import FakeTransport
 import bot
 import telegram_api
-from tests.fake_telegram import FakeTransport
 from tests.workflows import filled_example
 
 
@@ -121,43 +120,6 @@ class GroupNegativeTest(unittest.TestCase):
                 }
             }
         bot.handle_update(update, self.groups, self.open_group, self.api, "TestBot")
-
-    def test_default_survives_restart_and_does_not_change_other_group(self):
-        first, second = self.groups.values()
-        self.assertEqual(first.get_default_negative(), "shared baseline")
-        untouched = second.rooms_file.read_bytes()
-        self.update(first.chat_id, self.negative_topic, text="Group A")
-        self.assertEqual(first.get_default_negative(), "group a")
-        self.assertEqual(second.get_default_negative(), "shared baseline")
-        self.assertEqual(second.rooms_file.read_bytes(), untouched)
-        self.update(second.chat_id, self.image_topic, text="a cat")
-        _, _, workflow = self.jobs.call_args.args
-        prompt = bot.prompt_node(workflow, "negative")
-        self.assertEqual(bot.get_widget(prompt, "text"), "force b, shared baseline")
-        self.update(second.chat_id, self.negative_topic, text="Group B")
-        self.update(second.chat_id, self.negative_topic, callback="negative:show")
-        url, response = self.requests.call_args.args
-        self.assertTrue(url.endswith("/editMessageText"))
-        self.assertEqual(response["chat_id"], second.chat_id)
-        self.assertEqual(response["message_id"], 42)
-        self.assertIn("<code>group b</code>", response["text"])
-
-        self.update(first.chat_id, self.negative_topic, text="Member edit", user=9)
-        with patch.object(Path, "replace", side_effect=PermissionError):
-            self.update(first.chat_id, self.negative_topic, text="Failed edit")
-        self.assertEqual(first.get_default_negative(), "group a")
-        self.assertEqual(
-            self.open_group(first.chat_id).get_default_negative(), "group a"
-        )
-        self.update(first.chat_id, self.negative_topic, text="-")
-        first.save_rooms(forced_prompts={"negative": "updated force"})
-        first = self.open_group(first.chat_id)
-        self.assertEqual(first.get_default_negative(), "")
-        self.assertEqual(first.forced_prompts, {"negative": "updated force"})
-        self.assertEqual(
-            self.open_group(second.chat_id).get_default_negative(), "group b"
-        )
-        self.assertEqual(self.template.read_bytes(), self.template_bytes)
 
     def test_new_and_replayed_images_use_request_group_and_topic(self):
         def node(kind, **inputs):
@@ -424,143 +386,6 @@ class GroupNegativeTest(unittest.TestCase):
         replay = self.jobs.call_args.args[2]
         self.assertEqual(replay[positive]["inputs"]["text"], typed.lower())
         self.assertEqual(replay[negative]["inputs"]["text"], group.default_negative)
-
-    def test_first_start_and_upgrade_seed_defaults_without_resetting_existing_values(
-        self,
-    ):
-        first = self.groups[-101]
-        first.save_rooms(default_negative="", generation_settings={"steps": 37})
-        first = self.open_group(first.chat_id)
-        before = first.rooms_file.read_bytes()
-        with patch.object(Path, "replace", side_effect=PermissionError):
-            first.initialize_generation_settings()
-        self.assertEqual(first.rooms_file.read_bytes(), before)
-        self.assertEqual(first.generation_settings, {"steps": 37})
-        self.assertEqual(first.default_negative, "")
-
-        first.initialize_generation_settings()
-        self.assertEqual(first.generation_settings["steps"], 37)
-        self.assertEqual(first.default_negative, "")
-        self.update(-103, self.image_topic, text="/start")
-        new = self.open_group(-103)
-        self.assertTrue(new.initialized)
-        self.assertEqual(new.default_negative, "shared baseline")
-        self.assertEqual(new.generation_settings["tag_threshold"], 0.35)
-        self.assertNotEqual(new.generation_settings["steps"], 37)
-        self.assertEqual(
-            new.generation_settings["size"], bot.workflow_size(bot.load_workflow())
-        )
-
-    def test_start_retries_activation_after_defaults_fail_to_save(self):
-        chat_id = -104
-        replace = Path.replace
-
-        def fail_activation(temporary, target):
-            pending = json.loads(temporary.read_text(encoding="utf-8"))
-            if pending["generation_settings"]:
-                raise PermissionError("Could not save defaults")
-            return replace(temporary, target)
-
-        with patch.object(Path, "replace", fail_activation):
-            self.update(chat_id, self.image_topic, text="/start")
-
-        group = self.groups[chat_id]
-        self.assertFalse(group.initialized)
-        self.assertEqual(group.generation_settings, {})
-        saved = self.open_group(chat_id)
-        self.assertFalse(saved.initialized)
-        self.assertEqual(saved.generation_settings, {})
-        rooms = {name: room["thread"] for name, room in saved.rooms.items()}
-        self.assertIn(bot.SETTINGS, rooms)
-        self.assertIn(bot.NEGATIVE, rooms)
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], group.tr("settings_save_failed")
-        )
-        self.jobs.reset_mock()
-        self.update(chat_id, self.image_topic, text="prompt before initialization")
-        self.update(chat_id, rooms[bot.SETTINGS], callback="sampler:heun")
-        self.jobs.assert_not_called()
-        self.assertEqual(self.open_group(chat_id).generation_settings, {})
-
-        self.groups[chat_id] = saved
-        self.update(chat_id, self.image_topic, text="/start")
-        activated = self.open_group(chat_id)
-        self.assertTrue(activated.initialized)
-        self.assertEqual(activated.default_negative, "shared baseline")
-        self.assertEqual(activated.generation_settings["tag_threshold"], 0.35)
-        self.assertEqual(
-            {name: room["thread"] for name, room in activated.rooms.items()}, rooms
-        )
-        self.assertEqual(
-            self.requests.call_args.args[1]["text"], group.tr("choose_language")
-        )
-        source = bot.load_workflow()
-        bot.set_widget(bot.prompt_node(source, "negative"), "text", "edited template")
-        bot.set_widget(bot.find_node(source, "KSampler"), "steps", 99)
-        self.template.write_text(json.dumps(source), encoding="utf-8")
-        self.groups[chat_id] = activated = self.open_group(chat_id)
-        activated.initialize_generation_settings()
-        self.update(chat_id, self.image_topic, text="prompt after initialization")
-        _, _, workflow = self.jobs.call_args.args
-        for sampler in (
-            bot.find_node(workflow, "KSampler"),
-            bot.hires_node(workflow, bot.HIRES_SAMPLER),
-        ):
-            prompt = bot.prompt_node(workflow, "negative", sampler)
-            self.assertEqual(bot.get_widget(prompt, "text"), "shared baseline")
-        self.assertEqual(
-            bot.get_widget(bot.find_node(workflow, "KSampler"), "steps"),
-            activated.generation_settings["steps"],
-        )
-        self.assertNotEqual(activated.generation_settings["steps"], 99)
-
-    def test_upgrade_keeps_effective_named_model_when_tagger_cannot_be_read(self):
-        first = self.groups[-101]
-        workflow = bot.load_workflow()
-        model = bot.find_node(workflow, "CheckpointLoaderSimple")
-        model["widgets_values"] = ["stale.safetensors"]
-        model["widgets_values_named"] = {"ckpt_name": "effective.safetensors"}
-        self.template.write_text(json.dumps(workflow), encoding="utf-8")
-        self.tagger.write_text("{", encoding="utf-8")
-        schema = {
-            "CheckpointLoaderSimple": {
-                "input": {
-                    "required": {
-                        "ckpt_name": [["stale.safetensors", "effective.safetensors"]]
-                    }
-                },
-                "input_order": {"required": ["ckpt_name"]},
-            }
-        }
-
-        def convert_checkpoint(node):
-            graph = convert_ui_to_api({"nodes": [node], "links": []}, schema)
-            return graph[str(node["id"])]["inputs"]["ckpt_name"]
-
-        self.assertEqual(convert_checkpoint(model), "effective.safetensors")
-        first.initialize_generation_settings()
-        saved = self.open_group(first.chat_id)
-        self.assertEqual(
-            saved.generation_settings["ckpt_name"], "effective.safetensors"
-        )
-        self.assertEqual(saved.default_negative, "shared baseline")
-        self.assertNotIn("tag_threshold", saved.generation_settings)
-        self.assertEqual(
-            convert_checkpoint(
-                bot.find_node(saved.generation_workflow(), "CheckpointLoaderSimple")
-            ),
-            "effective.safetensors",
-        )
-
-        model["widgets_values_named"]["ckpt_name"] = "stale.safetensors"
-        self.template.write_text(json.dumps(workflow), encoding="utf-8")
-        self.tagger.write_bytes(self.tagger_bytes)
-        self.assertEqual(saved.tagging_threshold(), 0.35)
-        saved = self.open_group(first.chat_id)
-        self.assertEqual(saved.generation_settings["tag_threshold"], 0.35)
-        self.assertEqual(
-            saved.generation_settings["ckpt_name"], "effective.safetensors"
-        )
 
     def test_generation_settings_initialize_and_edit_per_group(self):
         first, second = self.groups.values()

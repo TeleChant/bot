@@ -11,8 +11,11 @@ import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakSet
 
-DATA = Path(__file__).resolve().parents[1] / "data"
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data"
+ENV = ROOT / ".env"
 LOCAL = ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::", "")
 WRITES = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 CHANGES = {
@@ -21,6 +24,8 @@ CHANGES = {
 }
 found = []  # What was stopped since the last test.
 ports = set()  # Servers that belong to a test.
+servers = WeakSet()
+listener_pids = {}
 
 
 class Blocked(BaseException):
@@ -33,35 +38,62 @@ def block(text):
 
 
 @contextmanager
-def allow_port(port):
+def allow_port(port, *, pid=None):
     """Let a test reach a server that it started in another process."""
-    ports.add(int(port))
+    port = int(port)
+    if port == 8188:
+        block("A test tried to allow port 8188")
+    ports.add(port)
+    if pid is not None:
+        listener_pids[port] = pid
     try:
         yield
     finally:
-        ports.discard(int(port))
+        ports.discard(port)
+        listener_pids.pop(port, None)
+
+
+def permitted_port(port):
+    return port != 8188 and (
+        port in ports
+        or any(
+            server.fileno() != -1 and server.getsockname()[1] == port
+            for server in list(servers)
+        )
+    )
 
 
 def check(address):
     if not isinstance(address, tuple):
         return  # Such as a Unix socket.
     host, port = address[:2]
-    if host not in LOCAL or int(port) not in ports:
+    if host not in LOCAL or not permitted_port(int(port)):
         block(f"A test connected to {host}:{port}")
 
 
-def within_data(path):
+def protected_path(path, *, resolve=False, directory=True):
     try:
-        path = os.path.abspath(os.fsdecode(path))
-    except (TypeError, ValueError):  # A file that is open already.
+        path = Path(os.path.abspath(os.fsdecode(path)))
+        if resolve:
+            path = path.resolve()
+    except (TypeError, ValueError, OSError, RuntimeError):
         return False
-    return path == str(DATA) or path.startswith(str(DATA) + os.sep)
+    return path == ENV or (path.is_relative_to(DATA) and (directory or path != DATA))
 
 
 def audit(event, args):
     if event == "open":
         path, _, flags = args
-        paths = (path,) if (flags or 0) & WRITES else ()
+        writing = bool((flags or 0) & WRITES)
+        protected = protected_path(path, directory=writing) or protected_path(
+            path, resolve=True, directory=writing
+        )
+        if not protected:
+            return
+        if writing:
+            block("A test opened real Bot settings for writing")
+        # Product startup has a normal path for absent settings.
+        raise FileNotFoundError("Real Bot settings are hidden from tests")
     elif event in CHANGES:
         paths = [path for path in args[:2] if isinstance(path, (str, bytes, Path))]
         if args[-1] != -1 and isinstance(args[-1], int):
@@ -70,20 +102,25 @@ def audit(event, args):
     else:
         return
     for path in paths:
-        if within_data(path):
+        if protected_path(path) or protected_path(path, resolve=True):
             block(f"A test changed data/ of this checkout ({event})")
 
 
 def install():
     import comfy_launch
+    import psutil
+
+    for key in list(os.environ):
+        if key.startswith(("COMFY", "TELEGRAM_", "TELECOMFY_", "TELECHANT_")):
+            del os.environ[key]
 
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
     bind, find, run = socket.socket.bind, socket.getaddrinfo, unittest.TestCase.run
-    listener = comfy_launch.listener_process
 
     def guarded_listener(port):
-        # A mocked API reply can use the default port. Only inspect test listeners.
-        return listener(port) if port in ports else None
+        # Fixtures declare who owns their server. Never enumerate host listeners.
+        pid = listener_pids.get(port)
+        return psutil.Process(pid) if pid is not None else None
 
     def guarded_connect(self, address):
         check(address)
@@ -94,9 +131,13 @@ def install():
         return connect_ex(self, address)
 
     def guarded_bind(self, address):
+        if isinstance(address, tuple):
+            host, port = address[:2]
+            if host not in ("127.0.0.1", "::1", "localhost") or int(port) == 8188:
+                block(f"A test tried to bind to {host}:{port}")
         result = bind(self, address)
         if isinstance(address, tuple):
-            ports.add(self.getsockname()[1])
+            servers.add(self)
         return result
 
     def guarded_find(host, *args, **kwargs):

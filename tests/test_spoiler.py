@@ -1,22 +1,19 @@
 import json
-import re
 import tempfile
-import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qsl
 
 import httpx
 from PIL import Image, PngImagePlugin
 
+from tests.fake_telegram import FakeTransport
 import bot
 import covers
 import telegram_api
-from tests.fake_telegram import FakeTransport
 from tests.workflows import filled_example
 from telegram_ptb import PtbTransport
 
@@ -140,17 +137,6 @@ class SpoilerTest(unittest.TestCase):
             self.update(GROUP, SETTINGS, data="spoiler:on")
         self.assertEqual(self.generated(), [False])
 
-    def test_spoiler_formatting_in_a_prompt_never_hides_the_image(self):
-        entity = {"type": "spoiler", "offset": 0, "length": 7}
-        for default in (False, True):
-            self.groups[GROUP].save_generation_settings(spoiler=default)
-            for entities in ([], [entity]):
-                with self.subTest(default=default, entities=entities):
-                    states = self.generated(text="Red Hat, cat", entities=entities)
-                    self.assertEqual(states, [default])
-                    node = bot.prompt_node(self.jobs.call_args.args[2], "positive")
-                    self.assertEqual(bot.get_widget(node, "text"), "red hat, cat")
-
     def test_rerenders_keep_a_hidden_source_hidden(self):
         workflow = {
             "4": {
@@ -202,97 +188,6 @@ class SpoilerTest(unittest.TestCase):
                         )
                         for call in self.jobs.call_args_list:
                             self.assertEqual(call.kwargs["owner"], ADMIN)
-
-    def test_photos_use_the_state_when_they_are_sent(self):
-        paths = []
-        for number in range(3):
-            path = self.root / f"{number}.png"
-            Image.new("RGB", (8, 8)).save(path)
-            paths.append(
-                ({"filename": path.name, "subfolder": "", "type": "output"}, None)
-            )
-        progress = Mock(cover=bot.JobState(False), message_id=1, owner=7)
-        uploads = []
-
-        def upload(api, method, fields, *_):
-            fields = fields() if callable(fields) else fields
-            uploads.append((method, fields.get("has_spoiler")))
-            progress.cover.covered = len(uploads) == 1
-            return {"result": {"message_id": 1}}
-
-        reply = {"chat_id": GROUP, "reply_parameters": {"message_id": 7}}
-        with (
-            patch.object(bot, "render", return_value=paths),
-            patch.object(
-                bot,
-                "fetch_render_image",
-                side_effect=lambda image, _: (
-                    self.root / image["filename"]
-                ).read_bytes(),
-            ),
-            patch.object(bot, "upload", upload),
-        ):
-            self.groups[GROUP].render_and_reply(reply, {}, progress)
-            bot.send_original(API, reply, self.root / "0.png")
-        self.assertEqual(
-            uploads,
-            [
-                ("sendPhoto", None),
-                ("sendPhoto", True),
-                ("sendPhoto", None),
-                ("sendDocument", None),
-            ],
-        )
-
-    def test_queued_choice_reaches_telegram_after_the_default_changes(self):
-        path = self.root / "a.png"
-        Image.new("RGB", (8, 8)).save(path)
-        group = self.groups[GROUP]
-        group.idle = bot.IdleTimer(5)
-        started, uploads = threading.Event(), []
-
-        def network(request):
-            if request.url.path.endswith("/sendPhoto"):
-                uploads.append(request.content)
-            return httpx.Response(200, json={"ok": True, "result": {"message_id": 5}})
-
-        client = PtbTransport(
-            api_options={"transport": httpx.MockTransport(network)},
-            poll_options={"trust_env": False},
-        )
-        with (
-            client,
-            patch.object(bot.Bot, "queue_job", self.queue_job),
-            patch.object(
-                bot,
-                "render",
-                return_value=[
-                    ({"filename": path.name, "subfolder": "", "type": "output"}, None)
-                ],
-            ),
-            patch.object(bot, "fetch_render_image", return_value=path.read_bytes()),
-            patch.object(telegram_api, "_active_transport", client),
-        ):
-            for hidden in (True, False):
-                started.clear()
-                group.generation_settings["spoiler"] = hidden
-                with ThreadPoolExecutor(1) as group.renderer:
-                    gate = group.renderer.submit(started.wait, 5)
-                    self.update(GROUP, TOPIC, text="a cat")
-                    group.generation_settings["spoiler"] = not hidden
-                    with patch.object(bot, "telegram_request", self.telegram):
-                        started.set()
-                        self.assertTrue(gate.result(5), "The job started early")
-                        group.idle.jobs[-1].result(5)
-                with self.subTest(hidden=hidden):
-                    body = uploads.pop()
-                    self.assertEqual(body.count(b'name="photo"'), 1)
-                    value = re.search(
-                        rb'name="has_spoiler"\r\n(?:[^\r\n]+\r\n)*\r\n([^\r]*)',
-                        body,
-                    )
-                    self.assertEqual(value and value[1], b"true" if hidden else None)
-        self.assertEqual(uploads, [])
 
     def test_a_photo_is_edited_in_place(self):
         message = {

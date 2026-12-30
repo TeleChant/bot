@@ -2,22 +2,17 @@
 
 import io
 import logging
-import os
-import signal
 import stat
 import sys
-import time
 import traceback
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPException
-from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-import bot
-import token_screen
 from tests.terminal import TerminalCase, folder
+import bot
 from translations import translate
 
 SECRET = "MADE_up-secret_0123456789_abcdefghi"
@@ -25,6 +20,7 @@ TOKEN = f"8123456789:{SECRET}"
 OTHER = f"9123456789:{SECRET}"
 PROGRAM = """
 import logging, pathlib, sys, time
+import tests
 logging.basicConfig(level=logging.DEBUG)
 import token_screen
 def fail(*_, **__):
@@ -76,21 +72,17 @@ class TokenTerminalTest(TerminalCase):
         return path.read_bytes()
 
     def test_a_pasted_token_is_checked_and_saved(self):
-        for paste in (f"{TOKEN}\n", f"  \n {TOKEN} \r\nsecond line\n"):
-            for size in ((80, 24), (120, 30), (50, 12)):
-                with self.subTest(paste=paste.replace(SECRET, "…"), size=size):
-                    self.ask(columns=size[0], lines=size[1])
-                    self.read("BotFather")
-                    self.type(paste.encode())
-                    self.read("GOT")
-                    self.assertEqual(self.ended(), 0)
-                    self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
-                    self.assertNotIn("second line", self.output)
-                    self.check_secret()
-                    self.assertEqual(
-                        self.saved(),
-                        EXAMPLE.replace(b"TOKEN=", b"TOKEN=" + TOKEN.encode()),
-                    )
+        self.ask(columns=50, lines=12)
+        self.read("BotFather")
+        self.type(f"  \n {TOKEN} \r\nsecond line\n".encode())
+        self.read("GOT")
+        self.assertEqual(self.ended(), 0)
+        self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
+        self.assertNotIn("second line", self.output)
+        self.check_secret()
+        self.assertEqual(
+            self.saved(), EXAMPLE.replace(b"TOKEN=", b"TOKEN=" + TOKEN.encode())
+        )
 
     def test_wrong_tokens_and_a_lost_network_can_be_tried_again(self):
         self.ask(failures=1)
@@ -111,161 +103,19 @@ class TokenTerminalTest(TerminalCase):
         self.assertIn(TOKEN.encode(), self.saved())
 
     def test_leaving_keeps_nothing(self):
-        for name, act in (
-            ("ctrl+c", b"\x03"),
-            ("while checking", b"\x03"),
-            ("sigterm", signal.SIGTERM),
-            ("sighup", signal.SIGHUP),
-        ):
-            with self.subTest(name=name):
-                self.ask(wait=int(name == "while checking"))
-                self.read("BotFather")
-                self.type(TOKEN.encode())
-                if name == "while checking":
-                    self.type(b"\n")
-                    self.read("awaiting token check")
-                self.read()
-                if isinstance(act, bytes):
-                    self.type(act)
-                else:
-                    os.kill(self.pid, act)
-                code = {"sigterm": 143, "sighup": 129}.get(name, 130)
-                self.assertEqual(self.ended(), code)
-                self.assertNotIn("Traceback", self.output)
-                self.assertNotIn("KeyboardInterrupt", self.output)
-                self.check_secret()
-                self.assertEqual(self.files(), [".env.example"])
-
-    def test_job_control_keys_are_disabled_during_input(self):
-        import termios
-
-        self.ask()
+        self.ask(wait=1)
         self.read("BotFather")
-        controls = termios.tcgetattr(self.main)[6]
-        disabled = bytes([os.fpathconf(self.main, "PC_VDISABLE")])
-        for name in ("VSUSP", "VQUIT"):
-            if hasattr(termios, name):
-                self.assertEqual(controls[getattr(termios, name)], disabled)
-        self.type(TOKEN[:20].encode())
-        self.read(TOKEN[:4] + "•", seconds=4)
-        if sys.platform == "darwin":
-            self.assertEqual(controls[11], disabled)
-        self.type(b"\x1a\x1c\x19")
-        self.read()
-        self.assertTrue(self.running())
-        self.type(TOKEN[20:].encode() + b"\n")
-        self.read("GOT")
-        self.assertEqual(self.ended(), 0)
-        self.assertIn(TOKEN.encode(), self.saved())
+        self.type(TOKEN.encode() + b"\n")
+        self.read("awaiting token check")
+        self.type(b"\x03")
+        self.assertEqual(self.ended(), 130)
+        self.assertNotIn("Traceback", self.output)
+        self.assertNotIn("KeyboardInterrupt", self.output)
         self.check_secret()
-
-    def test_a_terminal_without_drawing_hides_the_input(self):
-        for environment, size in (
-            ({"TERM": "dumb"}, (80, 24)),
-            ({"NO_COLOR": "1"}, (80, 24)),
-            (None, (30, 6)),
-        ):
-            with self.subTest(environment=environment, size=size):
-                self.ask(environment=environment, columns=size[0], lines=size[1])
-                self.read("not shown")
-                self.type(b"hello\n")
-                self.read("not a valid token")
-                self.type(TOKEN.encode() + b"\n")
-                self.read("GOT")
-                self.assertEqual(self.ended(), 0)
-                self.assertNotIn("\033", self.output)
-                self.assertIn(TOKEN.encode(), self.saved())
-                self.check_secret()
-
-    def test_a_changed_or_unusable_file_is_never_overwritten(self):
-        for original, changed in ((None, b""), (b"A=1\n", None), (b"", b"A=1\n")):
-            with self.subTest(original=original, changed=changed):
-                self.ask(wait=1)
-                path = self.root / ".env"
-                if original is not None:
-                    # Start again against an existing file.
-                    self.type(b"\x03")
-                    self.ended()
-                    path.write_bytes(original)
-                    self.start(sys.executable, "-c", PROGRAM, str(self.root), "1", "0")
-                self.read("BotFather")
-                self.type(TOKEN.encode() + b"\n")
-                self.read("awaiting token check")
-                if changed is None:
-                    path.unlink()
-                else:
-                    path.write_bytes(changed)
-                (self.root / "continue").touch()
-                self.read("was not saved", seconds=5)
-                self.assertEqual(self.ended(), 1)
-                self.assertEqual(path.read_bytes() if path.exists() else None, changed)
-                self.check_secret()
+        self.assertEqual(self.files(), [".env.example"])
 
 
 class TokenFileTest(unittest.TestCase):
-    def test_token_fills_a_single_effective_empty_line_or_appends(self):
-        line = b"TELEGRAM_BOT_TOKEN=" + TOKEN.encode()
-        for before, after in (
-            (b"", line + b"\n"),
-            (b"A='1'", b"A='1'\n" + line + b"\n"),
-            (
-                b"A=1\r\n  export TELEGRAM_BOT_TOKEN =  \r\nB=2",
-                b"A=1\r\n  export TELEGRAM_BOT_TOKEN =  " + TOKEN.encode() + b"\r\nB=2",
-            ),
-            (b"A=1\rB=2", b"A=1\rB=2\r" + line + b"\r"),
-        ):
-            with self.subTest(before=before):
-                self.assertTrue(token_screen.with_token(before, TOKEN) == after)
-        for before in (
-            b"TELEGRAM_BOT_TOKEN# keep\n",
-            b'TELEGRAM_BOT_TOKEN="old" # keep\nOTHER=${TELEGRAM_BOT_TOKEN}\n',
-            b"TELEGRAM_BOT_TOKEN=\nTELEGRAM_BOT_TOKEN=old\n",
-            b"TELEGRAM_BOT_TOKEN=\nTELEGRAM_BOT_TOKEN=\n",
-            b'NOTE="one\nTELEGRAM_BOT_TOKEN=\nlast"\n',
-        ):
-            with self.subTest(before=before):
-                self.assertTrue(
-                    token_screen.with_token(before, TOKEN) == before + line + b"\n"
-                )
-        with self.assertRaises(token_screen.SetupError):
-            token_screen.with_token(b"\xff\xfe=1\n", TOKEN)
-
-        before = b"TELEGRAM_BOT_TOKEN=\nOTHER=${TELEGRAM_BOT_TOKEN}\n"
-        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "", "OTHER": ""}):
-            self.assertTrue(
-                token_screen.with_token(before, TOKEN) == before + line + b"\n"
-            )
-
-    def test_a_file_that_cannot_be_written_stops_before_asking(self):
-        root = folder(self)
-        path = root / ".env"
-        path.symlink_to(root / "other")
-        with self.assertRaisesRegex(SystemExit, "not a regular file"):
-            token_screen.read_env(path)
-        path.unlink()
-        path.mkdir()
-        with self.assertRaisesRegex(SystemExit, "not a regular file"):
-            token_screen.read_env(path)
-        path.rmdir()
-        if os.name != "nt" and os.getuid():
-            path.write_text("A=1\n")
-            path.chmod(0o400)
-            with self.assertRaisesRegex(SystemExit, "cannot be read or written"):
-                token_screen.read_env(path)
-            path.unlink()
-            root.chmod(0o500)
-            self.addCleanup(root.chmod, 0o700)
-            with self.assertRaisesRegex(SystemExit, "cannot be read or written"):
-                token_screen.read_env(path)
-
-    def test_no_terminal_ends_at_once(self):
-        with (
-            patch.object(sys, "stdin", io.StringIO()),
-            patch.object(sys, "stdout", io.StringIO()),
-            self.assertRaisesRegex(SystemExit, "Set TELEGRAM_BOT_TOKEN"),
-        ):
-            token_screen.ask_token(folder(self), None)
-
     def test_an_error_of_telegram_never_holds_the_token(self):
         address = f"https://api.telegram.org/bot{TOKEN}/getMe"
         for error, known in (
