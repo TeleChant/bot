@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 
 from app.host import mascot
 from app.host.host_screen import change_character, read_selection
-from app.messaging.private_menu import PrivateMenu
+from app.messaging.private_menu import PrivateMenu, discard_message
 from app.messaging.telegram_api import button, force_reply, rows, upload
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
@@ -262,6 +262,7 @@ class PrivatePromptSettings:
     def handle_character_callback(self, user_id, message_id, action, language, tr):
         # Without a current menu, this one can still be used after a restart.
         if self.menu.current.setdefault(user_id, message_id) != message_id:
+            discard_message(self.api, telegram_request, user_id, message_id, menu=True)
             return
         if not self.can_choose_character(user_id):
             self.show_groups(user_id, language, message_id=message_id)
