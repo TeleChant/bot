@@ -12,17 +12,7 @@ TeleChant 可從 Telegram 執行本機 ComfyUI 生圖工作流。在話題中傳
 
 ## 快速開始
 
-請安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)，並透過 [BotFather](https://t.me/BotFather) 取得 Bot token。主機設定可沿用既有 ComfyUI，或在新工作區安裝固定版本。
-
-### 存取權限與本機 GPU 使用
-
-可使用 Bot 的群組成員都能把工作送到你的本機 ComfyUI，使用 GPU 並共用佇列。請只將 Bot 加入你信任的群組。
-
-在 [BotFather Mini App](https://t.me/BotFather) 選擇你的 Bot，開啟 **Access**，啟用 **Restrict bot usage**，再從 **Allowed users** 加入可使用的帳號。這項設定由 Telegram 管理，與 TeleChant 的群組擁有者及管理員權限分開。TeleChant 本身沒有逐人設定生圖允許名單。要在群組使用這項限制前，請用獨立測試 Bot，分別以名單內、外的帳號測試群組提示詞和圖片按鈕。
-
-部署 Bot、生成或分享圖片時，請遵守適用的法律。
-
-### 安裝與執行
+先安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/) 與 [Git](https://git-scm.com/downloads)，再開啟終端機貼上：
 
 ```sh
 git clone https://github.com/TeleChant/bot.git
@@ -30,27 +20,64 @@ cd bot
 uv run --locked --no-dev bot.py
 ```
 
-在下載的資料夾內，用終端機執行 `uv run --locked --no-dev bot.py`。第一次啟動時，先選語言，依提示選擇 ComfyUI，再貼上 BotFather 給的 token 並按 Enter。Bot 確認有效後會存進 `.env`。接著掃描 QR code，在 Telegram 按 **Start** 登記為 Bot 主人。如果已在 Telegram 選過語言，就優先使用那裡的選擇，否則沿用主機選的語言。
+中途離開後重新執行最後一行，會從沒完成的步驟繼續。
 
-用方向鍵或數字 1–4 選擇語言，再按 Enter 確定。輸入 token 時可按 Esc 回到上一頁。Windows 原生主控台使用文字版，請依提示輸入編號及貼上 token。無法掃碼時，可以開啟登記連結，或私訊 Bot 輸入驗證碼。
+### 1. 選擇語言
 
-日後要更改語言或 ComfyUI，請停止 Bot，執行 `uv run --locked --no-dev bot.py --setup`，選完後照常啟動。要在沒有終端機的環境執行，請先將 `.env.example` 複製成 `.env`，並填入 `TELEGRAM_BOT_TOKEN`，或直接設定同名的環境變數。
+<img src="docs/images/1-language.zh.gif" width="830" alt="在終端機用上下鍵選擇語言，再按 Enter 確定">
 
-可以選擇正在執行的 ComfyUI、貼上或拖放資料夾路徑，或選擇在 TeleChant 的 `ComfyUI/` 安裝新的。確認位置與連接埠後才會儲存。設定時不會詢問 token。如果 `COMFYUI_DIR` 或 `COMFYUI_PORT` 由外部環境變數指定，請從該處更改。
+### 2. 選擇 ComfyUI
 
-首次啟動與設定時，只有 macOS 可以用**選擇資料夾**開啟視窗。按 Esc 可以取消。其他系統或透過 SSH 時，請貼上或拖放資料夾路徑。
+<img src="docs/images/2-comfyui.zh.gif" width="830" alt="在清單選「輸入路徑」，貼上裡面有 main.py 的 ComfyUI 資料夾路徑並按 Enter。確認位置、版本與圖片存放位置後，選「使用這個位置」">
 
-也可以手動設定 `COMFYUI_DIR`，沿用既有 ComfyUI 或 Windows Portable。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
+已經有 ComfyUI 就先開著，會出現在清單上。沒有就選「安裝新的 ComfyUI」。目前還不能選 ComfyUI Desktop。
 
-重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
+### 3. 貼上 Bot token
 
-登記後，在 Bot 私訊按**新增群組**，或使用**把 Bot 加入群組**的連結。在群組開啟話題，並授予 Bot **管理話題**與**刪除訊息**權限。補齊後按**再檢查一次**，或在 General 傳送 `/start`。環境已就緒時直接啟用群組。缺少元件時，Bot 主人在 General 的選裝畫面核對要安裝的套件、模型與需要的空間，勾選**高清放大**或**圖片轉標籤**後按「在主機安裝」。不勾選也能只安裝基礎生圖。安裝在背景執行，Bot 會更新進度，完成後列出結果，沒裝好的項目可以按「重試」。失敗時可再送出 `/start`，已下載完成的項目不會重新下載。群組啟用後選擇語言，再建立話題輸入第一個提示詞。
+用手機掃描，向 Telegram 官方的 BotFather 申請：
 
-內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `uv run --locked --no-dev bot.py --install --upscale` 或 `--tagger` 補裝。TeleChant 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `uv run --locked --no-dev bot.py --install`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+<a href="https://t.me/BotFather"><img src="docs/images/botfather-qr.png" width="240" alt="開啟 BotFather 的 QR Code，在手機上可以直接點"></a>
 
-預設工作流 `data/workflow.local.json` 不見、讀不出來，或缺少 Bot 需要的節點時，Bot 主人送出 `/start` 就能重建。工作流的模型不見或損壞時，可在同一則訊息改選已安裝的模型，或下載預設模型。原本的檔案會依編號保留，例如 `data/workflow.old-1.local.json`。群組與話題的設定不變，正常的工作流不會被改動。
+<img src="docs/images/3-botfather.zh.gif" width="830" alt="在 BotFather 按「開始」，按左下角的 Open，再按 Create a New Bot。填 Bot Name 與結尾是 bot 的英文帳號，按 Create Bot，最後按 Copy 複製 token">
 
-TeleChant 產生的檔案都放在 `data/`，例如群組與話題的設定、工作流與 Bot 主人。備份或搬到另一台電腦時，先停止 Bot，再複製 `data/` 與 `.env`。在 macOS 和 Linux，只有你的使用者帳號能讀取這個資料夾。要把 Bot 的輸出寫成檔案時，請用 `data/bot.log`，第一次啟動前先建立這個資料夾。
+回到電腦，看到輸入框後再貼上。Token 等於 Bot 的鑰匙，不要傳給別人。
+
+<img src="docs/images/3-token.zh.gif" width="830" alt="在終端機的輸入框貼上 token 並按 Enter，畫面只顯示遮蔽後的內容，接著顯示「找到 Bot 了」">
+
+### 4. 成為主人
+
+掃描你自己的終端機上顯示的 QR code。
+
+<img src="docs/images/4-owner.zh.gif" width="830" alt="用手機掃描終端機上的 QR code，在 Telegram 按 Start，電腦顯示「綁定完成！」。不能掃描時，把畫面上的驗證碼傳給 Bot">
+
+### 5. 新增群組
+
+1. 在 Telegram 建立群組，並在群組資訊的「編輯」開啟「話題」。
+2. 在 Bot 的私訊按「把 Bot 加入群組」，保留「管理話題」與「刪除訊息」權限。
+3. 照群組 General 的提示，按「在主機安裝」。內建的模型約 6.94 GB。
+4. 建立一個話題，傳送想畫的內容，例如 `a cat sitting by the window`。
+
+群組成員都能使用你的電腦生圖，請只加入信任的群組。也可以[限制誰能使用](#存取權限與本機-gpu-使用)。
+
+### 之後啟動
+
+```sh
+uv run --locked --no-dev bot.py
+```
+
+要更改語言或 ComfyUI，先按 Ctrl+C 停止，再加上 `--setup` 執行。
+
+<details>
+<summary>遇到問題</summary>
+
+- **Bot 沒有回應？** 電腦重新開機或關掉終端機後，Bot 就會停止。回到下載的 `bot` 資料夾重新啟動，使用時讓終端機保持開啟。
+- **清單裡沒有你的 ComfyUI？** 等它完全啟動，按 Esc 返回後再進來一次。
+- **還沒出現輸入框就貼上 token？** 終端機可能已經把它顯示出來。擔心被看到時，到 BotFather 按 **Revoke** 換一個新的。
+- **放在外接硬碟裝不起來？** 請改放電腦的內建磁碟。Mac 的 exFAT 或 FAT32 外接硬碟[需要另外設定](#外接硬碟)。
+
+</details>
+
+## 群組與權限
 
 每個群組只需啟用一次。各群組有自己的控制話題及生圖和標籤設定，用 `/settings` 即可變更語言。ComfyUI 執行引擎、工作佇列及手動啟停由所有群組共用。
 
@@ -61,6 +88,14 @@ TeleChant 產生的檔案都放在 `data/`，例如群組與話題的設定、�
 切換前已提交的工作會繼續執行並回傳結果。純聊天期間，這些訊息上的按鈕按下後也不會有任何回應。
 
 在可生圖的自建話題用 `/topic_settings` 查看生效預設。群組管理員可逐欄修改或恢復繼承群組設定。將話題負向提示詞設為 `-` 可明確清空，群組強制詞仍會套用。
+
+### 存取權限與本機 GPU 使用
+
+可使用 Bot 的群組成員都能把工作送到你的本機 ComfyUI，使用 GPU 並共用佇列。
+
+在 [BotFather Mini App](https://t.me/BotFather) 選擇你的 Bot，開啟 **Access**，啟用 **Restrict bot usage**，再從 **Allowed users** 加入可使用的帳號。這項設定由 Telegram 管理，與 TeleChant 的群組擁有者及管理員權限分開。TeleChant 本身沒有逐人設定生圖允許名單。要在群組使用這項限制前，請用獨立測試 Bot，分別以名單內、外的帳號測試群組提示詞和圖片按鈕。
+
+部署 Bot、生成或分享圖片時，請遵守適用的法律。
 
 ### Bot 主人
 
@@ -135,6 +170,39 @@ uv run --locked --no-dev bot.py --install --tagger
 管理員可直接在群組的 `settings` 話題從面板進入「內容過濾」，傳送一般文字可刷新面板。可用[過濾清單範例](app/examples/content-filter.txt)起步，加入要阻擋的字詞。點「顯示過濾詞」可查看並複製完整清單。清單及圖轉標籤門檻各群組獨立，工作在入列時固定當下的規則。
 
 「提示詞過濾」會在生圖前檢查生效的正向提示詞。檢查範圍是經由 Bot 進入的內容，包括 Telegram 輸入、微調輸入與強制詞，並以實際送出的文字為準。只保證標準工作流，也就是只有一條出圖路徑、使用本文件支援節點的工作流，包含直出高清，例如[這份範例](app/examples/text-to-image-hires.json)。自行改過的工作流由主機擁有者負責。需要檢查成品時，請同時啟用產圖後審核。「產圖後審核」會逐張檢查產圖的標籤。先完成圖轉標籤安裝，再點「驗證 WDTagger 並啟用產圖後審核」。Bot 實跑測試成功後才會開啟。若啟用的檢查命中清單或未完成，本次產出的圖片都不會送出。
+
+## 進階設定
+
+### 啟動與環境
+
+如果已在 Telegram 選過語言，就優先使用那裡的選擇，否則沿用主機選的語言。Windows 原生主控台使用文字版畫面，請依提示輸入編號及貼上 token。
+
+要在沒有終端機的環境執行，請先將 `.env.example` 複製成 `.env`，並填入 `TELEGRAM_BOT_TOKEN`，或直接設定同名的環境變數。如果 `COMFYUI_DIR` 或 `COMFYUI_PORT` 由外部環境變數指定，請從該處更改。只有 macOS 可以用「選擇資料夾」開啟視窗，其他系統或透過 SSH 時請貼上或拖放資料夾路徑。
+
+### 安裝與模型
+
+也可以手動設定 `COMFYUI_DIR`，沿用既有 ComfyUI 或 Windows Portable。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。
+
+內建 SDXL checkpoint 約 6.94 GB，主機須有足夠記憶體執行 SDXL。群組啟用後，Bot 主人隨時可以再送 `/start` 補裝高清放大（約 67 MB）或圖片轉標籤（約 1.26 GB），都已安裝時不會顯示選裝畫面。磁碟空間不足時會列出還缺多少，而且不會開始下載。選配沒有裝好時，仍可正常生圖。也可以在主機執行 `uv run --locked --no-dev bot.py --install --upscale` 或 `--tagger` 補裝。TeleChant 需要 Python 3.10 以上，由 `uv` 自動準備。安裝程式會另外替新裝的 ComfyUI 準備 Python 3.13。安裝未完成的資料夾如果已有環境，支援 Python 3.10 到 3.14，版本不合時會停下並說明要移除哪個資料夾。沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。新裝支援 Apple Silicon、Linux AMD／NVIDIA 及 Windows NVIDIA。Windows AMD 請以 `COMFYUI_DIR` 指定官方 ROCm Portable。無法自動識別時，請在主機執行 `uv run --locked --no-dev bot.py --install`，以 `--backend` 指定適用的 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+
+預設工作流 `data/workflow.local.json` 不見、讀不出來，或缺少 Bot 需要的節點時，Bot 主人送出 `/start` 就能重建。工作流的模型不見或損壞時，可在同一則訊息改選已安裝的模型，或下載預設模型。原本的檔案會依編號保留，例如 `data/workflow.old-1.local.json`。群組與話題的設定不變，正常的工作流不會被改動。
+
+### 重新啟動與備份
+
+重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。
+
+TeleChant 產生的檔案都放在 `data/`，例如群組與話題的設定、工作流與 Bot 主人。備份或搬到另一台電腦時，先停止 Bot，再複製 `data/` 與 `.env`。在 macOS 和 Linux，只有你的使用者帳號能讀取這個資料夾。要把 Bot 的輸出寫成檔案時，請用 `data/bot.log`，第一次啟動前先建立這個資料夾。`data/` 是 Bot 專用的資料夾，不要放自己的檔案，同名的檔案可能會被覆寫。
+
+### 外接硬碟
+
+以下只在 macOS 驗證過。exFAT 或 FAT32 格式的外接硬碟裝不起 Python 環境與 ComfyUI，所以這兩樣仍要放在內建磁碟：
+
+1. 把 TeleChant 下載到外接硬碟。
+2. 每次啟動前先執行 `export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/telechant"`。
+3. 在 `.env` 把 `COMFYUI_DIR` 設成內建磁碟的路徑，並先建立它的上一層資料夾。
+4. 執行 `uv run --locked --no-dev bot.py`。
+
+這類磁碟無法限制檔案權限，同一台電腦的其他使用者可能讀得到 token，Bot 啟動時會提醒。
 
 ## 開發
 

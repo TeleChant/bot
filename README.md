@@ -12,17 +12,7 @@ TeleChant is an independent project. It is not affiliated with ComfyUI or Telegr
 
 ## Quick start
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and create a bot token in [BotFather](https://t.me/BotFather). Host setup can reuse an existing ComfyUI installation or install a pinned version into a new workspace.
-
-### Access and local GPU use
-
-Members who can use the bot can submit jobs to your local ComfyUI, consuming GPU time and sharing the queue. Add the bot only to groups you trust.
-
-In the [BotFather Mini App](https://t.me/BotFather), select your bot, open **Access**, turn on **Restrict bot usage**, and add the intended accounts under **Allowed users**. Telegram manages this setting separately from TeleChant's group owner and administrator permissions. TeleChant does not maintain a per-user allowlist for image generation. Before relying on the Telegram setting in groups, use a separate test bot and check both group prompts and image buttons with an allowed account and an account outside the list.
-
-Follow applicable laws when deploying the bot and when generating or sharing images.
-
-### Install and run
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/downloads), then open a terminal and paste:
 
 ```sh
 git clone https://github.com/TeleChant/bot.git
@@ -30,27 +20,64 @@ cd bot
 uv run --locked --no-dev bot.py
 ```
 
-From the cloned folder, run `uv run --locked --no-dev bot.py` in a terminal. On the first start, choose a language and, if asked, choose ComfyUI. Then paste the token from BotFather and press Enter. The bot checks the token and saves it in `.env`. Scan the QR code and press **Start** in Telegram to register as the bot owner. The language you choose also applies in Telegram unless you already chose one there.
+If you leave before the end, run the last line again to continue with the first step that is not finished.
 
-Use the arrow keys or 1–4, then Enter to confirm. On the token page, press Esc to go back. The native Windows console uses a numbered text menu for language selection and a text prompt for the token. If you can't scan the QR code, open the registration link or send the code in a private chat with the bot.
+### 1. Choose a language
 
-To change the language or ComfyUI later, stop the bot and run `uv run --locked --no-dev bot.py --setup`, then start it as usual. To run without a terminal, first copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, or supply it as an environment variable.
+<img src="docs/images/1-language.en.gif" width="830" alt="In the terminal, pick a language with the arrow keys and press Enter">
 
-Select a running ComfyUI, paste or drag its folder path, or choose a new installation in TeleChant's `ComfyUI/` folder. Review the location and port before saving. The setup command leaves the token alone. If `COMFYUI_DIR` or `COMFYUI_PORT` comes from the environment, change it there.
+### 2. Choose ComfyUI
 
-On macOS, use **Choose a folder** on first start or in setup. Press Esc to cancel. On other systems or over SSH, paste or drag the folder path.
+<img src="docs/images/2-comfyui.en.gif" width="830" alt="Select Enter a path in the list, paste the path of the ComfyUI folder that contains main.py, and press Enter. Check the location, the version and the image folder, then select Use this location">
 
-To configure an existing checkout or Windows Portable bundle manually, set `COMFYUI_DIR`. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
+If you already have ComfyUI, open it first and it appears in the list. If not, select **Install a new ComfyUI**. ComfyUI Desktop cannot be selected yet.
 
-Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
+### 3. Paste the bot token
 
-After registering, tap **Add group** in the bot's private chat or use the **Add Bot to a group** link. Enable Topics in the group and give the bot the **Manage Topics** and **Delete Messages** permissions. Once those are in place, tap **Check again** or send `/start` in General. A ready installation goes straight to group activation. If components are missing, the Bot owner gets a list in General with the packages, the models, and the disk space they need. Select **Hires upscaling** or **Image to tags** if you want them, then press **Install on host**. Without a selection, only image generation is installed. The installation runs in the background, the bot updates its progress, and lists the result at the end. Anything that could not be installed has a **Try again** button. On failure, send `/start` again. Finished downloads are kept. Pick a language after activation, then create a topic and send a prompt.
+Scan this with your phone to get a token from BotFather, Telegram's own bot:
 
-The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. In an active group, the Bot owner can send `/start` again at any time to add hires upscaling (about 67 MB) or image to tags (about 1.26 GB). Nothing is shown if both are installed. If the disk is too full, the bot says how much space is missing and does not start a download. If an optional component could not be installed, images still work. On the host, `uv run --locked --no-dev bot.py --install --upscale` or `--tagger` installs the same components. TeleChant needs Python 3.10 or later, which `uv` provides. Setup gives a fresh ComfyUI its own Python 3.13. If an unfinished installation already has an environment, Python 3.10 to 3.14 works. With another version, setup stops and names the folder to remove. For an existing ComfyUI, its authors recommend Python 3.12 to 3.14. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `uv run --locked --no-dev bot.py --install` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
+<a href="https://t.me/BotFather"><img src="docs/images/botfather-qr.png" width="240" alt="QR code that opens BotFather. On a phone, tap it"></a>
 
-If the default workflow `data/workflow.local.json` is missing, cannot be read, or lacks nodes that the bot needs, the Bot owner sends `/start` and can rebuild it. If a model of the workflow is missing or damaged, the same message offers the installed models and the default model. The old file is kept as `data/workflow.old-1.local.json`, with the next free number. The settings of groups and topics stay the same. A workflow that works is never changed.
+<img src="docs/images/3-botfather.en.gif" width="830" alt="In BotFather, tap Start, tap Open at the bottom left, then Create a New Bot. Fill in Bot Name and a username that ends in bot, tap Create Bot, and tap Copy to copy the token">
 
-TeleChant keeps everything that it writes in `data/`, such as the settings of groups and topics, the workflows, and the Bot owner. To back it up or move it to another computer, stop the bot and copy `data/` and `.env`. Only your own user account can read the folder on macOS and Linux. If you write the output of the bot to a file, use `data/bot.log`, and create the folder before the first start.
+Back on the computer, paste it after the input box appears. The token is the key to your bot, so do not share it.
+
+<img src="docs/images/3-token.en.gif" width="830" alt="Paste the token into the input box in the terminal and press Enter. Most of it stays hidden, and then Found your bot appears">
+
+### 4. Become the owner
+
+Scan the QR code shown in your own terminal.
+
+<img src="docs/images/4-owner.en.gif" width="830" alt="Scan the QR code in the terminal with a phone and press Start in Telegram. The computer then shows Linked! If you cannot scan it, send the code on the screen to the bot">
+
+### 5. Add a group
+
+1. Create a group in Telegram, and turn on **Topics** under **Edit** in the group's info.
+2. In your private chat with the bot, tap **Add Bot to a group**. Keep the **Manage Topics** and **Delete Messages** permissions.
+3. Follow the message in the group's General topic and tap **Install on host**. The included model is about 6.94 GB.
+4. Create a topic and send what you want to see, such as `a cat sitting by the window`.
+
+Every member of the group can use your computer to make images, so add the bot only to groups you trust. You can also [limit who can use it](#access-and-local-gpu-use).
+
+### Start it again
+
+```sh
+uv run --locked --no-dev bot.py
+```
+
+To change the language or ComfyUI, stop the bot with Ctrl+C and run the same line with `--setup` at the end.
+
+<details>
+<summary>Problems</summary>
+
+- **The bot does not answer?** It stops when you restart the computer or close the terminal. Go to the `bot` folder that you downloaded and start it again. Keep the terminal open while you use it.
+- **Your ComfyUI is not in the list?** Wait until it has fully started, press Esc, and open the page again.
+- **You pasted the token before the input box appeared?** The terminal may have shown it. If someone could have seen it, tap **Revoke** in BotFather to get a new one.
+- **It cannot be installed on an external disk?** Use the computer's internal disk. On a Mac, external disks formatted as exFAT or FAT32 [need extra setup](#external-disks).
+
+</details>
+
+## Groups and permissions
 
 Each group only needs to be activated once. Use `/settings` to change its language later. Each group has its own control topics and saved generation and tagging settings. The ComfyUI engine, queue, and start and stop controls are shared across groups.
 
@@ -61,6 +88,14 @@ Group owners and administrators can toggle **Chat-only mode** in the temporary s
 Jobs submitted before the switch still finish and post their results. The bot silently ignores button presses on those messages while chat-only mode is active.
 
 Open `/topic_settings` in a topic used for generation to see its defaults. Group administrators can change individual fields or restore inheritance from the group. Enter `-` for the topic negative prompt to use an empty value. Group forced prompts still apply.
+
+### Access and local GPU use
+
+Members who can use the bot can submit jobs to your local ComfyUI, consuming GPU time and sharing the queue.
+
+In the [BotFather Mini App](https://t.me/BotFather), select your bot, open **Access**, turn on **Restrict bot usage**, and add the intended accounts under **Allowed users**. Telegram manages this setting separately from TeleChant's group owner and administrator permissions. TeleChant does not maintain a per-user allowlist for image generation. Before relying on the Telegram setting in groups, use a separate test bot and check both group prompts and image buttons with an allowed account and an account outside the list.
+
+Follow applicable laws when deploying the bot and when generating or sharing images.
 
 ### Bot owner
 
@@ -135,6 +170,39 @@ Give the bot the **Delete Messages** administrator permission if you want it to 
 Administrators can open **Content filter** directly from the panel in the group's `settings` topic. Send ordinary text there to refresh the panel. Add literal words or phrases using the [example list](app/examples/content-filter.txt). Select **Show blocked terms** to view and copy the full saved list. Each group has its own list and image-tagging threshold. Jobs keep the rules that were in effect when they entered the queue.
 
 **Prompt filtering** checks the effective positive prompt before generation. This covers text that goes through the bot: prompts from Telegram, tuned prompts, and forced prompts, exactly as they are sent. This is guaranteed only for standard workflows, which have one image path and use the nodes that this README supports, such as [this example with optional hires](app/examples/text-to-image-hires.json). If you change a workflow, you are responsible for what it sends. To check the finished images, also enable generated-image review. **Generated-image review** also checks each generated image's tags. Install Image-to-Tag first, then select **Check WDTagger and enable image review**. The bot must complete a test Image-to-Tag job before it enables the setting. If an enabled check matches a blocked term or cannot be completed, the bot sends no images from the job.
+
+## Advanced setup
+
+### Starting and environment
+
+The language you choose on the computer also applies in Telegram unless you already chose one there. The native Windows console uses text pages. Follow the prompts to enter a number and paste the token.
+
+To run without a terminal, first copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, or supply it as an environment variable. If `COMFYUI_DIR` or `COMFYUI_PORT` comes from the environment, change it there. **Choose a folder** opens a window only on macOS. On other systems or over SSH, paste or drag the folder path.
+
+### Installation and models
+
+To configure an existing checkout or Windows Portable bundle manually, set `COMFYUI_DIR`. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group.
+
+The bundled SDXL checkpoint is about 6.94 GB and requires enough memory to run SDXL. In an active group, the Bot owner can send `/start` again at any time to add hires upscaling (about 67 MB) or image to tags (about 1.26 GB). Nothing is shown if both are installed. If the disk is too full, the bot says how much space is missing and does not start a download. If an optional component could not be installed, images still work. On the host, `uv run --locked --no-dev bot.py --install --upscale` or `--tagger` installs the same components. TeleChant needs Python 3.10 or later, which `uv` provides. Setup gives a fresh ComfyUI its own Python 3.13. If an unfinished installation already has an environment, Python 3.10 to 3.14 works. With another version, setup stops and names the folder to remove. For an existing ComfyUI, its authors recommend Python 3.12 to 3.14. Fresh installations support Apple Silicon, Linux AMD/NVIDIA, and Windows NVIDIA. For Windows AMD, set `COMFYUI_DIR` to an official ROCm Portable bundle. If automatic detection cannot choose a backend, run `uv run --locked --no-dev bot.py --install` on the host with `--backend mac`, `nvidia`, `amd`, or `cpu` as appropriate. CPU generation can be slow.
+
+If the default workflow `data/workflow.local.json` is missing, cannot be read, or lacks nodes that the bot needs, the Bot owner sends `/start` and can rebuild it. If a model of the workflow is missing or damaged, the same message offers the installed models and the default model. The old file is kept as `data/workflow.old-1.local.json`, with the next free number. The settings of groups and topics stay the same. A workflow that works is never changed.
+
+### Restart and backup
+
+Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
+
+TeleChant keeps everything that it writes in `data/`, such as the settings of groups and topics, the workflows, and the Bot owner. To back it up or move it to another computer, stop the bot and copy `data/` and `.env`. Only your own user account can read the folder on macOS and Linux. If you write the output of the bot to a file, use `data/bot.log`, and create the folder before the first start. `data/` belongs to the bot. Do not keep your own files in it, because a file with the same name can be overwritten.
+
+### External disks
+
+This was only checked on macOS. Python environments and ComfyUI cannot be installed on an external disk formatted as exFAT or FAT32, so keep both on the internal disk:
+
+1. Download TeleChant to the external disk.
+2. Before every start, run `export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/telechant"`.
+3. In `.env`, set `COMFYUI_DIR` to a path on the internal disk, and create its parent folder first.
+4. Run `uv run --locked --no-dev bot.py`.
+
+These disks cannot limit who reads a file, so other users of the same computer may be able to read the token. The bot warns you when it starts.
 
 ## Development
 
