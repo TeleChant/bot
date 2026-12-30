@@ -955,9 +955,8 @@ def keep_copy(path, original):
 
 def replace_workflow(path, value, original):
     """Write a workflow and keep the previous file."""
-    kept = keep_copy(path, original)
+    keep_copy(path, original)
     json_replace(path, value, original)
-    return kept
 
 
 def defines_tagger(path):
@@ -1416,8 +1415,6 @@ def asset_label(asset):
 
 
 def setup(args, root=ROOT, *, preview=False, progress=None):
-    from upgrade import unfinished_upgrade
-
     place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else None
@@ -1426,13 +1423,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
         port = configured_port(values.get("COMFYUI_PORT"))
     except ValueError as error:
         raise SetupError(str(error)) from None
-    # The next start would replace what is chosen here.
-    unfinished = SetupError(
-        "The upgrade is not finished. Correct or remove the old workflow settings "
-        "that TeleChant named at its start, then restart it."
-    )
-    if unfinished_upgrade(place, values, (WORKFLOW,)):
-        raise unfinished
     configured = values.get("COMFYUI_DIR")
     requested = args.workspace or configured
     if not requested or requested == "/path/to/ComfyUI":
@@ -1727,8 +1717,6 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
 
     def plan_wd_tagger():
         nonlocal tagger, bundled
-        if unfinished_upgrade(place, values, (TAGGER_WORKFLOW,)):
-            raise unfinished
         tagger, bundled = plan_tagger(catalog)
         if not bundled:
             return []
@@ -2002,13 +1990,10 @@ def main():
         help="Confirm the advertised host installation (automation)",
     )
     args = parser.parse_args()
-    from upgrade import upgrade_settings
 
     try:
         with file_lock(HOST_LOCK, timeout=0):
-            files = prepare_data(data_folder(ROOT))
-            for message in upgrade_settings(ROOT, read_settings(ROOT / ".env"), files):
-                say(message)
+            prepare_data(data_folder(ROOT))
             failures = setup(args).failures
     except DataFolderError as error:
         raise SystemExit(f"Setup failed: {error}") from None

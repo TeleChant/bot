@@ -12,7 +12,6 @@ from pathlib import Path
 from textwrap import wrap
 
 from comfy_launch import (
-    DEFAULT_PORT,
     LaunchError,
     interpreter,
     names_workspace,

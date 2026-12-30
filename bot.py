@@ -118,7 +118,6 @@ from data_files import DATA, DataFolderError, prepare_data
 from setup_host import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 from setup_host import install_marker, missing_file
 from telegram_setup import TelegramSetup
-from upgrade import DONE, upgrade_settings
 from content_filter import ContentFilter, normalize_term, parse_terms
 from token_screen import check_token_permissions, interactive_terminal
 from topic_sessions import (
@@ -6933,9 +6932,6 @@ def select_host_comfy(language, keys, original, *, setup=False, revisit=False):
 
 def run_bot():
     interactive = interactive_terminal()
-    used_before = (DATA / DONE).exists()  # The next step creates it.
-    for message in upgrade_settings(DIRECTORY, os.environ, DATA):
-        logging.warning("%s", message)
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     token, actor, language, languages = first_start(
         DIRECTORY,
@@ -6954,9 +6950,6 @@ def run_bot():
     stage = setup_stage()
     if steps := next_steps(host_language):
         say("\n".join(steps) + "\n")
-        known = (DATA / "owner.local.json", *ROOMS_FILE.parent.glob("rooms*.json"))
-        if used_before and not any(path.exists() for path in known):
-            say(translate(host_language, "host_step_check") + "\n")
     try:
         issues = startup_issues(stage)
     except Exception as error:

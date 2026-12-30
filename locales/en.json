@@ -406,7 +406,6 @@
   "host_butler_offline": "Telegram does not answer.",
   "host_butler_ok": "Splendid. Let us chant.",
   "host_step_register": "Link this bot. The code for it appears here as soon as the bot is connected to Telegram.",
-  "host_step_check": "If you have used this bot before, stop it and check that data/ is complete.",
   "host_token_none": "No bot token yet",
   "host_token_open": "1. Open @BotFather in Telegram",
   "host_token_new": "2. Send /newbot, pick a name",

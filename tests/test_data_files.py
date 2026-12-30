@@ -51,7 +51,7 @@ class DataFilesTest(unittest.TestCase):
         # The installation of ComfyUI and .env are not files of the Bot.
         self.assertEqual(found["root"], [".env", "ComfyUI", "data"], found)
         self.assertEqual(
-            set(found["data"]) - {"upgrade.local.json"},
+            set(found["data"]),
             {
                 "bot.lock",
                 "comfy-folders.local.json",

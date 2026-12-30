@@ -406,7 +406,6 @@
   "host_butler_offline": "Telegram 没有回应。",
   "host_butler_ok": "非常好，开始咏唱吧。",
   "host_step_register": "绑定这个 Bot。Bot 连上 Telegram 后，这里会显示验证码。",
-  "host_step_check": "如果你以前用过这个 Bot，请先停止它，确认 data/ 是否完整。",
   "host_token_none": "还没有 Bot token",
   "host_token_open": "1. 在 Telegram 打开 @BotFather",
   "host_token_new": "2. 发送 /newbot，按提示取名",
