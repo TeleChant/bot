@@ -731,20 +731,41 @@ def read_settings(path):
 
 
 def write_env(path, original, updates):
-    temp = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, delete=False) as file:
-            temp = Path(file.name)
-            file.write(original)
+    def change(temp):
         for key, value in updates.items():
             if value is not None:
                 set_key(str(temp), key, str(value))
-        if path.exists():
-            if path.is_symlink() or path.read_bytes() != original:
-                raise SetupError(".env changed during setup. Review it and retry.")
-            temp.replace(path)
+
+    replace_env(path, original, original or b"", change)
+
+
+def replace_env(path, original, data, change=lambda temp: None):
+    """Write .env in one step, if it still has the original content."""
+    temp = None
+    try:
+        # Git ignores this name, because a copy that stays behind has the token.
+        with NamedTemporaryFile(
+            dir=path.parent, prefix=".telechant-", delete=False
+        ) as file:
+            temp = Path(file.name)
+            file.write(data)
+        change(temp)
+        changed = SetupError(".env changed during setup. Review it and retry.")
+        if path.is_symlink():
+            raise changed
+        if original is None:
+            try:
+                atomic_new(path, lambda file: file.write(temp.read_bytes()))
+            except FileExistsError:
+                raise changed from None
         else:
-            atomic_new(path, lambda file: file.write(temp.read_bytes()))
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                raise changed from None
+            if current != original:
+                raise changed
+            temp.replace(path)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
@@ -1307,7 +1328,7 @@ def setup(args, root=ROOT, *, preview=False, progress=None):
 
     place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
-    original = config.read_bytes() if config.is_file() else b""
+    original = config.read_bytes() if config.is_file() else None
     values = read_settings(config)
     try:
         port = configured_port(values.get("COMFYUI_PORT"))

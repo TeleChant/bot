@@ -4,6 +4,7 @@ import json
 import stat
 import threading
 from collections import OrderedDict
+from contextlib import suppress
 
 from comfy_launch import write_json
 from telegram_api import button
@@ -11,6 +12,7 @@ from topic_sessions import positive_id
 from translations import DEFAULT_LANGUAGE, LANGUAGES, translate, user_language
 
 FILE = "owner-language.local.json"
+HOST_FILE = "host-language.local.json"
 CALLBACK = "owner-language:"
 MAX_VISITORS = 500
 
@@ -35,15 +37,16 @@ def language_row(language):
 class OwnerLanguage:
     def __init__(self, owner_path):
         self.path = owner_path.with_name(FILE)
+        self.host_path = owner_path.with_name(HOST_FILE)
         self.lock = threading.RLock()
         self.visitors = OrderedDict()
         self.owner, self.preferred = None, None
+        self.host_choice = None
         self.unsaved = False
 
     def read(self, owner):
         record = self.load(self.path)
         bound, language = record.get("owner_id"), record.get("language")
-        # A null owner is reserved for the host's pre-registration preference.
         if (
             record.keys() == {"owner_id", "language"}
             and positive_id(bound)
@@ -52,6 +55,27 @@ class OwnerLanguage:
             and language in LANGUAGES
         ):
             return language
+
+    def host_language(self):
+        with self.lock:
+            if self.host_choice is not None:
+                return self.host_choice
+            language = self.load(self.host_path).get("language")
+            if isinstance(language, str) and language in LANGUAGES:
+                return language
+
+    def choose_on_host(self, owner, language):
+        with self.lock:
+            if owner is None:
+                self.host_choice = language
+                try:
+                    write_json(self.host_path, {"language": language})
+                except OSError:
+                    return False
+                return True
+            self.owner, self.preferred = owner, language
+            self._save(owner, language)
+            return not self.unsaved
 
     @staticmethod
     def load(path):
@@ -113,12 +137,16 @@ class OwnerLanguage:
 
     def registered(self, user, fallback):
         with self.lock:
-            choice = self.visitors.get(user)
+            self.preferred = self.preferred or self.read(user)
+            choice = self.visitors.get(user) or self.preferred or self.host_language()
             self.visitors.clear()
-            if choice is not None:
-                self.preferred = choice
+            if choice is not None and choice != self.preferred:
                 self._save(user, choice)
-            return self.preferred or fallback, self.preferred is not None
+            self.preferred = choice
+            self.host_choice = None
+            with suppress(OSError):
+                self.host_path.unlink(missing_ok=True)
+            return choice or fallback, choice is not None
 
     def for_group(self, user):
         with self.lock:

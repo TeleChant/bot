@@ -27,13 +27,14 @@ Follow applicable laws when deploying the bot and when generating or sharing ima
 ```sh
 git clone https://github.com/TeleChant/bot.git
 cd bot
-```
-
-Copy `.env.example` to `.env`, and enter your token as `TELEGRAM_BOT_TOKEN`. Then start the bot:
-
-```sh
 uv run --locked --no-dev bot.py
 ```
+
+From the cloned folder, run `uv run --locked --no-dev bot.py` in a terminal. On the first start, choose a language, paste the token from BotFather, and press Enter. The bot checks the token and saves it in `.env`. Scan the QR code and press **Start** in Telegram to register as the bot owner. The language you choose also applies in Telegram unless you already chose one there.
+
+Use the arrow keys or 1–4, then Enter to confirm. On the token page, press Esc to go back. The native Windows console uses a numbered text menu for language selection and a text prompt for the token. If you can't scan the QR code, open the registration link or send the code in a private chat with the bot.
+
+To change the language later, stop the bot and run `uv run --locked --no-dev bot.py --setup`, then start it as usual. To run without a terminal, first copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, or supply it as an environment variable.
 
 Set `COMFYUI_DIR` to reuse an existing ComfyUI checkout or Windows Portable bundle. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
 

@@ -12,22 +12,49 @@ from owner_language import OwnerLanguage
 from setup_host import atomic_new
 from telegram_api import button
 from topic_sessions import positive_id
-from translations import translate, user_language
+from translations import DEFAULT_LANGUAGE, translate, user_language
 
 ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # Without 0/O and 1/I/L.
 CODE_LENGTH = 8
 CODE_MINUTES = 10
 MAX_FAILURES = 5
+OWNER_RECORD_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError)
+
+
+def read_owner(path, *, secure=False):
+    """Return the owner's ID or None for a missing record. Invalid records raise."""
+    try:
+        if secure and os.name != "nt" and path.stat().st_mode & 0o077:
+            path.chmod(0o600)
+        owner = json.loads(path.read_bytes())["owner_id"]
+    except FileNotFoundError:
+        if not path.is_symlink():
+            return None
+        raise
+    if not positive_id(owner):
+        raise ValueError("Invalid owner ID")
+    return owner
 
 
 class OwnerRegistration:
-    def __init__(self, api, request, path, *, next_steps=lambda language: []):
+    def __init__(
+        self,
+        api,
+        request,
+        path,
+        *,
+        next_steps=lambda language: [],
+        actor=None,
+        language=None,
+        languages=None,
+    ):
         self.api = api
         self.next_steps = next_steps
-        self.screen = OwnerScreen()
+        self.languages = languages if languages is not None else OwnerLanguage(path)
+        self.host_language = language or self.languages.host_language()
+        self.screen = OwnerScreen(actor, self.host_language or DEFAULT_LANGUAGE)
         self.request = request
         self.path = path
-        self.languages = OwnerLanguage(path)
         self.lock = self.languages.lock
         self.registration_reply = None
         self.username = None
@@ -41,20 +68,12 @@ class OwnerRegistration:
         self.owner = None
         self.available = False
         try:
-            if os.name != "nt" and self.path.stat().st_mode & 0o077:
-                self.path.chmod(0o600)
-            owner = json.loads(self.path.read_bytes())["owner_id"]
-            if not positive_id(owner):
-                raise ValueError("Invalid owner ID")
-        except FileNotFoundError:
-            if not self.path.is_symlink():
-                self.available = True
-                self.languages.sync_owner(None)
-                return
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            owner = read_owner(self.path, secure=True)
+        except OWNER_RECORD_ERRORS:
             pass
         else:
             self.owner = owner
+            self.available = owner is None
             self.languages.sync_owner(owner, registered=owner == registering)
             return
         self.languages.sync_owner(None)
@@ -137,12 +156,16 @@ class OwnerRegistration:
                 # This never replaces an existing record, even from another process.
                 atomic_new(self.path, lambda file: file.write(record))
             except OSError as error:
+                created = False
                 logging.warning(
                     "Could not finish saving the Bot owner (%s)", type(error).__name__
                 )
+            else:
+                created = True
             self.load(registering=user_id)
-            if self.is_owner(user_id):
+            if created or self.is_owner(user_id):
                 self.registration_reply = self.languages.registered(user_id, fallback)
+            if self.is_owner(user_id):
                 return "owner_registered"
             if not self.available:
                 return "owner_code_invalid"
@@ -203,7 +226,10 @@ class OwnerRegistration:
             self.request(self.api, "sendMessage", fields)
         finally:
             if key == "owner_registered":
-                self.screen.linked(self.username, language, self.next_steps(language))
+                host_language = self.host_language or language
+                self.screen.linked(
+                    self.username, host_language, self.next_steps(host_language)
+                )
             elif not self.available:
                 self.screen.give_up()  # Another process registered an owner.
         if key == "owner_registered" and on_registered is not None:

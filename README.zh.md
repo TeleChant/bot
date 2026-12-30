@@ -27,13 +27,14 @@ TeleChant（電詠）可從 Telegram 執行本機 ComfyUI 生圖工作流。在�
 ```sh
 git clone https://github.com/TeleChant/bot.git
 cd bot
-```
-
-複製 `.env.example` 為 `.env`，在 `TELEGRAM_BOT_TOKEN` 填入 token，再啟動 Bot：
-
-```sh
 uv run --locked --no-dev bot.py
 ```
+
+在下載的資料夾內，用終端機執行 `uv run --locked --no-dev bot.py`。第一次啟動時，先選語言，再貼上 BotFather 給的 token 並按 Enter。Bot 確認有效後會存進 `.env`。接著掃描 QR code，在 Telegram 按 **Start** 登記為 Bot 主人。如果已在 Telegram 選過語言，就優先使用那裡的選擇，否則沿用主機選的語言。
+
+用方向鍵或數字 1–4 選擇語言，再按 Enter 確定。輸入 token 時可按 Esc 回到語言頁。Windows 原生主控台使用文字版，請輸入語言編號，再依提示貼上 token。無法掃碼時，可以開啟登記連結，或私訊 Bot 輸入驗證碼。
+
+日後要更改語言，請停止 Bot，執行 `uv run --locked --no-dev bot.py --setup`，選完後照常啟動。要在沒有終端機的環境執行，請先將 `.env.example` 複製成 `.env`，並填入 `TELEGRAM_BOT_TOKEN`，或直接設定同名的環境變數。
 
 如要沿用既有 ComfyUI 或 Windows Portable，請填入 `COMFYUI_DIR`。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
 

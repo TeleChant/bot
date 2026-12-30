@@ -14,7 +14,7 @@ import live
 import mascot
 import still_screen
 from live import RESET, Live, beside, can_draw, extent, say, terminal_size, width
-from translations import LANGUAGES, translate
+from translations import DEFAULT_LANGUAGE, translate
 
 QUIET_ZONE = 4  # Light cells around the code, which a camera needs.
 NEEDED = "▀▄─│╭╮╰╯━┏┓┗┛┃•█繁简日本語"  # A drawing needs all of these characters.
@@ -27,7 +27,6 @@ VIOLET, RED, GREEN, YELLOW = (
     (200, 145, 20),
 )
 GRAY, DIM = (125, 125, 135), (110, 95, 150)
-LANGUAGE_SECONDS = 4
 STEP = 0.17  # Seconds for each picture of a character.
 # In a window of 80 by 24, the character is shown to the waist, without its margin.
 SHORT, MARGIN = 20, 4
@@ -134,11 +133,6 @@ def shared_actor():
     return Actor() if colors else None
 
 
-def spoken(seconds):
-    """Return the language to show now. All of them take turns."""
-    return list(LANGUAGES)[int(seconds // LANGUAGE_SECONDS) % len(LANGUAGES)]
-
-
 def fits(lines, columns, rows):
     """The last column stays free, because terminals differ in when they wrap."""
     return len(lines) <= rows and max(map(extent, lines)) < columns
@@ -165,8 +159,8 @@ def framed(picture, side, seconds):
 class OwnerScreen:
     """Show how to link the bot, until somebody has done it."""
 
-    def __init__(self, actor=None):
-        self.live, self.actor = None, actor
+    def __init__(self, actor=None, language=DEFAULT_LANGUAGE):
+        self.live, self.actor, self.language = None, actor, language
         self.shows_code = False
 
     def show(self, frame, text):
@@ -205,7 +199,7 @@ class OwnerScreen:
             return
 
         def frame(seconds, columns, rows):
-            language, left = spoken(seconds), max(0, seconds_left())
+            language, left = self.language, max(0, seconds_left())
 
             def tr(key):
                 return translate(language, f"host_{key}")
@@ -239,7 +233,11 @@ class OwnerScreen:
                         return drawn
                 below = [
                     [(1, color(tr("owner"), YELLOW)), (30, state)],
-                    f"1. {tr('scan')}   2. {tr('press')}",
+                    (
+                        color(tr("replaced"), GRAY)
+                        if replaced
+                        else f"1. {tr('scan')}   2. {tr('press')}"
+                    ),
                     f"{color(tr('or_send'), GRAY)} @{username}: {color(secret, GREEN)}",
                     link,
                 ]

@@ -53,6 +53,7 @@ class DataFilesTest(unittest.TestCase):
         self.assertEqual(
             set(found["data"]),
             {
+                "bot.lock",
                 "comfy-folders.local.json",
                 "comfy-process.local.json",
                 "comfyui-launch.log",
