@@ -26,7 +26,6 @@ from app.host.live import (
     beside,
     clusters,
     fitting_groups,
-    printable,
     say,
     terminal_size,
     width,
@@ -86,7 +85,7 @@ def home_relative(path):
 
 
 def display(path):
-    return printable(str(home_relative(path)))
+    return "".join(c for c in str(home_relative(path)) if c.isprintable())
 
 
 def path_lines(text, columns):
@@ -112,7 +111,9 @@ def path_lines(text, columns):
 
 
 def full_path(path, columns, suffix=""):
-    text = printable(str(home_relative(path)), lambda char: repr(char)[1:-1])
+    text = "".join(
+        c if c.isprintable() else repr(c)[1:-1] for c in str(home_relative(path))
+    )
     lines = list(wrapped(text, columns, literal=True))
     if not lines:
         return [suffix]

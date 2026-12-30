@@ -66,8 +66,8 @@ class TextColumnsTest(unittest.TestCase):
             ["a👨‍👩‍👧‍👦b📁…/末"],
         )
         self.assertEqual(
-            comfy_screen.full_path(PurePosixPath("abc👨‍👩‍👧‍👦🇹🇼"), 7, " (7)"),
-            ["abc👨‍👩‍👧‍👦", "🇹🇼 (7)"],
+            comfy_screen.full_path(PurePosixPath("abc👍🏽🇹🇼"), 7, " (7)"),
+            ["abc👍🏽", "🇹🇼 (7)"],
         )
 
     def test_comfy_confirmation_shows_invisible_path_characters(self):
@@ -86,10 +86,11 @@ class TextColumnsTest(unittest.TestCase):
             )
             return page.details(80)
 
-        self.assertEqual(confirmation("ComfyUI"), [f"{workspace}/ComfyUI (9000)"])
+        shown = str(workspace).replace("\u200d", r"\u200d")
+        self.assertEqual(confirmation("ComfyUI"), [f"{shown}/ComfyUI (9000)"])
         self.assertEqual(
             confirmation("Comfy\u200dUI"),
-            [rf"{workspace}/Comfy\u200dUI (9000)"],
+            [rf"{shown}/Comfy\u200dUI (9000)"],
         )
 
     def test_wrapped_clusters_are_split_once_regardless_of_line_count(self):

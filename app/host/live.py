@@ -46,23 +46,6 @@ def emoji_format(char):
     return char == JOINER or "\U000e0020" <= char <= "\U000e007f"
 
 
-def printable(text, replace=lambda char: ""):
-    """Replace what cannot be seen, except between two parts of an emoji.
-
-    Otherwise two different names could look the same.
-    """
-    shown = ""
-    for group in clusters(text):
-        previous = None
-        for part in group.split(JOINER):
-            emoji = category(part[:1] or " ") == "So" and group_width(part) == 2
-            if previous is not None:
-                shown += JOINER if previous and emoji else replace(JOINER)
-            shown += "".join(c if c.isprintable() else replace(c) for c in part)
-            previous = emoji
-    return shown
-
-
 def regional_indicator(char):
     return "🇦" <= char <= "🇿"
 
@@ -138,7 +121,7 @@ def fitting_groups(groups, columns):
 def line_end(groups, start, columns, *, words=False, literal=False, closing=()):
     """Return where the line from `start` ends and where the next one starts."""
     total = len(groups)
-    end = start + fitting_groups(islice(groups, start, None), columns)
+    end = start + fitting_groups((groups[n] for n in range(start, total)), columns)
     if end == total:
         return end, end
     if end == start:
