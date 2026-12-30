@@ -31,6 +31,7 @@ from app.comfy.process import start_comfy
 from app.comfy.tagger import describe, tag_image
 from app.messaging.telegram_api import download, reply_target
 from app.messaging.telegram_api import request as telegram_request
+from app.status import status
 from app.storage.output_folders import (
     IMAGE_CODE,
     LOCATION_RECORD,
@@ -113,6 +114,7 @@ class Jobs:
         verified_positive=(),
         spoiler=False,
         owner=None,
+        detail=False,
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -142,13 +144,18 @@ class Jobs:
             job,
             spoiler=spoiler,
             owner=owner,
+            detail=detail,
         )
         return True
 
-    def queue_image_reply(self, reply, workflow, job, *, spoiler=False, **submission):
+    def queue_image_reply(
+        self, reply, workflow, job, *, spoiler=False, detail=False, **submission
+    ):
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow) or host_upscaler():
             job = partial(job, can_upscale=True)
+        if detail:
+            job = partial(job, detail=True)
         self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
     def queue_job(self, reply, job, argument, **submission):
@@ -289,6 +296,7 @@ class Jobs:
                     verified_positive=verified,
                     spoiler=spoiler,
                     owner=user_id,
+                    detail=True,
                 )
             else:
                 try:
@@ -320,7 +328,14 @@ class Jobs:
             )
 
     def render_and_reply(
-        self, reply, workflow, progress, *, can_upscale=False, content_filter=None
+        self,
+        reply,
+        workflow,
+        progress,
+        *,
+        can_upscale=False,
+        content_filter=None,
+        detail=False,
     ):
         def work():
             start_comfy(progress)
@@ -404,6 +419,7 @@ class Jobs:
                     )
                 else:
                     sent += 1
+                    status.delivered()
                     self.covers.add_photo(self, message, progress.cover, covered)
                     if (
                         image["type"] == "output"
@@ -432,13 +448,15 @@ class Jobs:
                 finally:
                     del content
             if not sent:
-                return self.tr(
-                    "image_retrieve_failed" if unavailable else "telegram_failed"
-                )
+                key = "image_retrieve_failed" if unavailable else "telegram_failed"
+                status.failed(key)
+                return self.tr(key)
             if sent < len(images):
+                status.failed("telegram_failed")
                 return self.tr("telegram_partial", sent=sent, total=len(images))
 
-        self.finish(work, reply, progress)
+        with status.doing("detail" if detail else "paint"):
+            self.finish(work, reply, progress)
 
     def describe_and_reply(self, reply, request, progress):
         def work():
@@ -467,15 +485,19 @@ class Jobs:
                 "Replied to Telegram message %s",
                 reply["reply_parameters"]["message_id"],
             )
+            status.finished()
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
         except ComfyError as error:
+            status.failed("job_failed" if error.values else str(error))
             text = self.tr(str(error), **error.values)
             progress.show(f"❌ {text}", final=True)
         except HTTPError as error:
+            status.failed("telegram_failed")
             logging.error("Telegram upload failed (HTTP %s)", error.code)
             progress.show(self.tr("telegram_failed"), final=True)
         except Exception as error:  # 執行緒內的例外不記錄就會消失
+            status.failed("job_failed")
             logging.error("Job failed (%s)", type(error).__name__)
             progress.show(self.tr("job_failed"), final=True)
 

@@ -31,6 +31,7 @@ from app.comfy.comfy_launch import (
     write_json,
 )
 from app.comfy.folders import use_comfy_folders
+from app.status import status
 
 
 def comfy(*args, timeout=120, progress=None, environment=None):
@@ -112,47 +113,48 @@ def ensure_comfy():
         )
     except LaunchError as error:
         raise ComfyError(str(error)) from None
-    logging.info("Starting ComfyUI")
-    settings, pid = comfy_settings(), None
-    if plan.environment is not None:
-        envelope = comfy(
-            "--json",
-            "launch",
-            "--background",
-            "--",
-            *plan.args,
-            timeout=300,
-            environment=plan.environment,
-        )
-        if not envelope["ok"]:
-            error = envelope["error"].get("code")
-            if error not in ("server_already_running", "port_in_use"):
-                logging.error("ComfyUI failed to start (%s)", error)
-                raise ComfyError("boot_failed")
+    with status.doing("start"):
+        logging.info("Starting ComfyUI")
+        settings, pid = comfy_settings(), None
+        if plan.environment is not None:
+            envelope = comfy(
+                "--json",
+                "launch",
+                "--background",
+                "--",
+                *plan.args,
+                timeout=300,
+                environment=plan.environment,
+            )
+            if not envelope["ok"]:
+                error = envelope["error"].get("code")
+                if error not in ("server_already_running", "port_in_use"):
+                    logging.error("ComfyUI failed to start (%s)", error)
+                    raise ComfyError("boot_failed")
+            else:
+                pid = (envelope.get("data") or {}).get("pid")
+            process = None
         else:
-            pid = (envelope.get("data") or {}).get("pid")
-        process = None
-    else:
-        cwd, command = plan.direct_command()
-        try:
-            with (state.DATA / "comfyui-launch.log").open("ab") as log:
-                process = subprocess.Popen(
-                    command,
-                    cwd=cwd,
-                    env=launch_environment(os.environ),
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    creationflags=subprocess.DETACHED_PROCESS
-                    | subprocess.CREATE_NEW_PROCESS_GROUP,
-                )
-        except OSError:
-            raise ComfyError("boot_failed") from None
-        state.COMFY_DIRECT_PROCESS = process
-        pid = process.pid
-    if pid is not None:
-        remember_process(pid, settings)
-    wait_for_comfy(process)
+            cwd, command = plan.direct_command()
+            try:
+                with (state.DATA / "comfyui-launch.log").open("ab") as log:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=cwd,
+                        env=launch_environment(os.environ),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        creationflags=subprocess.DETACHED_PROCESS
+                        | subprocess.CREATE_NEW_PROCESS_GROUP,
+                    )
+            except OSError:
+                raise ComfyError("boot_failed") from None
+            state.COMFY_DIRECT_PROCESS = process
+            pid = process.pid
+        if pid is not None:
+            remember_process(pid, settings)
+        wait_for_comfy(process)
 
 
 def wait_for_comfy(process=None):
@@ -468,24 +470,25 @@ def restart_comfy(allowed, commit):
         return "ready" if engine_status == "off" else engine_status
     if not commit():
         return "unknown"
-    logging.info("Restarting ComfyUI")
-    if not stop_owned_comfy(saved):
-        return "external"
-    deadline = time.monotonic() + 30
-    while engine_state() != "off":  # Another one cannot use its port before that.
-        if time.monotonic() >= deadline:
-            logging.error("ComfyUI still answers after it was stopped")
-            raise ComfyError("stop_failed")
-        time.sleep(0.5)
-    ensure_comfy()
-    for _ in range(5):
-        if (loaded := tagger_loaded()) is not None:
-            break
-        time.sleep(1)
-    if not loaded:
-        raise ComfyError("setup_restart_unloaded")
-    logging.info("Restarted ComfyUI")
-    return "ready"
+    with status.doing("start"):
+        logging.info("Restarting ComfyUI")
+        if not stop_owned_comfy(saved):
+            return "external"
+        deadline = time.monotonic() + 30
+        while engine_state() != "off":  # Another one cannot use its port before that.
+            if time.monotonic() >= deadline:
+                logging.error("ComfyUI still answers after it was stopped")
+                raise ComfyError("stop_failed")
+            time.sleep(0.5)
+        ensure_comfy()
+        for _ in range(5):
+            if (loaded := tagger_loaded()) is not None:
+                break
+            time.sleep(1)
+        if not loaded:
+            raise ComfyError("setup_restart_unloaded")
+        logging.info("Restarted ComfyUI")
+        return "ready"
 
 
 def start_comfy(progress):

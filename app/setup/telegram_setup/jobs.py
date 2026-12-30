@@ -11,6 +11,7 @@ from app.setup.repair import RepairNeeded, WorkflowAccessError
 from app.setup.setup_host import failure_text
 from app.setup.telegram_setup.host_run import SetupDenied, failure_reason, host_setup
 from app.setup.telegram_setup.texts import OFFER_SECONDS, chosen_names
+from app.status import status
 from app.storage.files import SetupError
 from app.workflow.settings import workflow_works
 
@@ -224,11 +225,16 @@ class SetupJobs:
                     return  # Try again when the current images are done.
             except Exception as error:  # Do not try again on every tick.
                 logging.error("Could not apply host setup (%s)", type(error).__name__)
+                if installed:
+                    status.failed("setup_failed")
                 self.job = None
                 self.discard_offer(start)
                 self.show_failure(start, installed, "setup_failed")
                 return
         self.job = None
+        if installed and plan.failures:
+            reason, values = failure_reason(next(iter(plan.failures.values())))
+            status.failed("setup_failed" if values else reason)
         if not installed:
             if start.optional:
                 self.show_offer(start, plan)
@@ -280,6 +286,8 @@ class SetupJobs:
             detail = f"HTTP {error.code} from installer"
         logging.warning("Host setup failed (%s)", detail)
         reason, values = failure_reason(error)
+        if (installed or not start.quiet) and reason != "setup_denied":
+            status.failed("setup_failed" if values else reason)
         if start.quiet:
             # Nobody asked for this check. Only a problem that stops images matters.
             if not isinstance(error, WorkflowAccessError) or not self.allowed(start):
