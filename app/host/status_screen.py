@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from time import monotonic
+from time import monotonic, time
 
 from app.host import run_log
 from app.host.host_screen import (
@@ -19,12 +19,56 @@ from app.host.host_screen import (
 )
 from app.host.mascot import Character
 from app.host.live import Timed, pad, split_line, text_page, width
-from app.host.playback import Actions, HEIGHT, PICTURE, Playback, WIDTH
+from app.host.playback import Actions, Changes, Frame, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS
 from app.status import Snapshot, status
 from app.translations import DEFAULT_LANGUAGE, translate
 
 ACTIONS = ASSETS / "host" / "actions"
+CHANGE = ASSETS / "host" / "change.xz"
+
+
+def picture_renderer(pixels, palette):
+    @lru_cache(maxsize=96)
+    def picture(number):
+        start = number * PICTURE
+        grid = [
+            [palette[value] for value in pixels[offset : offset + WIDTH]]
+            for offset in range(start, start + PICTURE, WIDTH)
+        ]
+        left = halves([row[:-1] for row in grid])
+        right = halves([row[-1:] for row in grid])
+        return left, [[(1, line), (WIDTH, edge)] for line, edge in zip(left, right)]
+
+    return picture
+
+
+class Changing:
+    def __init__(self, sheet, old, new):
+        self.clips = sheet.between(old, new)
+        self.goal = new.id
+        self.pixels, self.interval = sheet.pixels, sheet.interval
+        self.end = -math.inf
+
+    def frame(self, character, now):
+        if character.id != self.goal:
+            self.clips = iter(())
+        if now >= self.end:
+            clip = next(self.clips, None)
+            if clip is None:
+                return None
+            self.pictures, palette = clip
+            self.picture = picture_renderer(self.pixels, palette)
+            duration = len(self.pictures) * self.interval
+            self.began, self.end, self.wall_end = now, now + duration, time() + duration
+        index = min(
+            int((now - self.began) / self.interval + 1e-9), len(self.pictures) - 1
+        )
+        until = self.began + (index + 1) * self.interval
+        return Frame("", "change", index, self.pictures[index], until)
+
+    def expired(self):
+        return monotonic() >= self.end or time() >= self.wall_end
 
 
 def shorten(text, columns, *, words=False):
@@ -125,9 +169,11 @@ class StatusScreen:
         self.download_names = download_names or {}
         self.identity = lambda: (name, language)
         self.source = source
-        self.character = self.player = self.picture = None
+        self.character = self.player = self.picture = self.change = None
 
     def drawing(self, shown):
+        if not shown:
+            self.select(None)
         if self.source is None:
             run_log.drawing(shown)
 
@@ -173,27 +219,15 @@ class StatusScreen:
     def resume(self):
         if self.player is not None:
             self.player.last = None
+        if self.change is not None and self.change.expired():
+            self.select(None)
 
     def select(self, character):
         self.character = character
-        self.player = self.picture = None
-        if (actions := Actions.load(ACTIONS / f"{character.id}.xz")) is None:
-            return
-        self.player = Playback(actions)
-        pixels, palette = actions.pixels, actions.colors
-
-        @lru_cache(maxsize=96)
-        def picture(number):
-            start = number * PICTURE
-            grid = [
-                [palette[value] for value in pixels[offset : offset + WIDTH]]
-                for offset in range(start, start + PICTURE, WIDTH)
-            ]
-            left = halves([row[:-1] for row in grid])
-            right = halves([row[-1:] for row in grid])
-            return left, [[(1, line), (WIDTH, edge)] for line, edge in zip(left, right)]
-
-        self.picture = picture
+        self.player = self.picture = self.change = None
+        if character and (actions := Actions.load(ACTIONS / f"{character.id}.xz")):
+            self.player = Playback(actions)
+            self.picture = picture_renderer(actions.pixels, actions.colors)
 
     def __call__(self, seconds, columns, rows):
         try:
@@ -211,13 +245,15 @@ class StatusScreen:
             self.view.warning,
         )
         if snapshot is None:
-            self.character = self.player = self.picture = None
+            self.select(None)
             return Timed(text_page((*self.text(0), self.keys), columns, rows), math.inf)
         now = monotonic()
         until = math.inf
         if snapshot.state == "offline":
             until = snapshot.started + int(now - snapshot.started) + 1
         if columns < WIDTH or rows < HEIGHT // 2 + 4:
+            if self.change is not None or character is not self.character:
+                self.select(None)
             self.resume()  # Return to the current activity when there is room again.
             frame = None
         else:
@@ -230,15 +266,29 @@ class StatusScreen:
         return self.draw(seconds, columns, now, min(until, frame.until), frame)
 
     def animation(self, snapshot, character, now):
-        switching = character is not self.character
-        frame = (
-            self.player.frame(snapshot, now, leave=switching) if self.player else None
-        )
-        if frame is None and switching:
-            self.select(character)
-            if self.player is not None:
-                frame = self.player.frame(snapshot, now)
-        return frame
+        stopping = snapshot.state == "stop"
+        if self.change is None:
+            old = self.character
+            if old is not None and old.id == character.id:
+                return self.player.frame(snapshot, now) if self.player else None
+            if (
+                not stopping
+                and self.player is not None
+                and not self.player.interrupted(now)
+            ):
+                if (frame := self.player.frame(snapshot, now, leave=True)) is not None:
+                    return frame
+                if old.kind != character.kind or old.kind == "girl":
+                    if (sheet := Changes.load(CHANGE)) is not None:
+                        self.change = Changing(sheet, old, character)
+        if self.change is not None and not stopping:
+            try:
+                if (frame := self.change.frame(character, now)) is not None:
+                    return frame
+            except (ArithmeticError, LookupError, TypeError, ValueError):
+                pass  # An unusable change clip should not hide the status screen.
+        self.select(character)
+        return self.player.frame(snapshot, now) if self.player else None
 
     def details(self, now, columns=None):
         view = self.view
@@ -255,12 +305,14 @@ class StatusScreen:
     def draw(self, seconds, columns, now, until, frame):
         view = self.view
         warning = view.warning
-        try:
-            speech = translate(
-                self.language, f"host_{self.character.kind}_status_{frame.state}"
-            )
-        except KeyError:
-            speech = ""
+        speech = ""
+        if self.change is None:
+            try:
+                speech = translate(
+                    self.language, f"host_{self.character.kind}_status_{frame.state}"
+                )
+            except KeyError:
+                pass
         columns = min(columns - 1, 100)
         room = columns - 4
         text, note, ink = self.details(now, room)
@@ -293,5 +345,6 @@ class StatusScreen:
             row(note, hint),
             bottom,
         ]
-        picture = self.picture(frame.picture)[columns >= WIDTH]
+        render = self.change.picture if self.change is not None else self.picture
+        picture = render(frame.picture)[columns >= WIDTH]
         return Timed([*picture, *box], seconds + until - now)

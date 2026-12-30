@@ -682,6 +682,200 @@ def watch_record(now):
     )
 
 
+class CharacterChangeTest(unittest.TestCase):
+    def setUp(self):
+        root = folder(self)
+        self.path = root / status_file.FILE
+        for number, actor in enumerate(mascot.characters()):
+            action_sheet(root / f"{actor.id}.xz", 40 + number)
+        patcher = patch.object(status_screen, "ACTIONS", root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_screen(self):
+        self.screen = status_screen.StatusScreen(
+            source=lambda: status_file.read_status(self.path, "en")
+        )
+
+    def show(self, actor, now, state="paint", *, size=(100, 30), stopped=False):
+        self.path.write_text(
+            json.dumps(
+                watch_record(now) | dict(character=actor, state=state, stopped=stopped)
+            )
+        )
+        with (
+            patch.object(status_file, "monotonic", return_value=now),
+            patch.object(status_screen, "monotonic", return_value=now),
+        ):
+            self.screen.watch()
+            return self.screen(now, *size).lines
+
+    def switching(self, old, new):
+        self.start_screen()
+        self.show(old, 10)
+        self.show(old, 10.21)
+        self.show(new, 10.22)
+
+    def test_change_clips_use_both_looks_and_finish_on_latest_status(self):
+        with lzma.open(status_screen.CHANGE) as sheet:
+            header = json.loads(sheet.readline())
+            pixels = sheet.read()
+        interval = header["ms"] / 1000
+        cases = [
+            ("girl-1", "girl-6", [("girl_dye", dict(old="girl-1", new="girl-6"))]),
+            (
+                "girl-4",
+                "butler-2",
+                [("butler_on", dict(girl="girl-4", butler="butler-2"))],
+            ),
+            (
+                "butler-3",
+                "girl-5",
+                [("butler_off", dict(girl="girl-5", butler="butler-3"))],
+            ),
+            (
+                "cat-1",
+                "butler-1",
+                [
+                    ("cat_off.tabby", dict(girl="girl-3", cat="cat-1")),
+                    ("butler_on", dict(girl="girl-3", butler="butler-1")),
+                ],
+            ),
+            (
+                "butler-2",
+                "cat-5",
+                [
+                    ("butler_off", dict(girl="girl-3", butler="butler-2")),
+                    ("cat_on.tuxedo", dict(girl="girl-3", cat="cat-5")),
+                ],
+            ),
+            ("cat-1", "cat-2", []),
+            ("butler-1", "butler-2", []),
+        ]
+        for cat, pattern in header["patterns"].items():
+            cases.extend(
+                [
+                    (
+                        "girl-2",
+                        cat,
+                        [(f"cat_on.{pattern}", dict(girl="girl-2", cat=cat))],
+                    ),
+                    (
+                        cat,
+                        "girl-6",
+                        [(f"cat_off.{pattern}", dict(girl="girl-6", cat=cat))],
+                    ),
+                ]
+            )
+
+        for old, new, clips in cases:
+            with self.subTest(old=old, new=new):
+                self.switching(old, new)
+                if not clips:
+                    self.assertEqual(self.screen.character.id, old)
+                    self.assertEqual(self.screen.player.segment, "out")
+                    lines = self.show(new, 10.34)
+                    standing = self.screen.player.actions.standing
+                    self.assertEqual(lines[:20], self.screen.picture(standing)[1])
+                began = 10.43
+                for clip, roles in clips:
+                    pictures = header["clips"][clip]
+                    for index in (0, len(pictures) // 2, len(pictures) - 1):
+                        with patch.dict(
+                            CATALOGS["en"],
+                            {
+                                f"host_{old.split('-')[0]}_status_download": "A line of speech"
+                            },
+                        ):
+                            lines = self.show(new, began + index * interval, "download")
+                        start = pictures[index] * 3200
+                        colors = []
+                        for value in pixels[start : start + 3200]:
+                            ink = header["inks"][value - 1] if value else None
+                            if isinstance(ink, list):
+                                group, key = ink
+                                ink = header["looks"][roles[group]][key]
+                            colors.append(tuple(bytes.fromhex(ink)) if ink else None)
+                        grid = [colors[i : i + 80] for i in range(0, 3200, 80)]
+                        self.assertEqual(
+                            [dict(line)[1] for line in lines[:20]],
+                            host_screen.halves([row[:79] for row in grid]),
+                        )
+                        self.assertNotIn("A line of speech", lines[20])
+                        self.assertIn(
+                            "Downloading 45%", live.CONTROL.sub("", dict(lines[21])[2])
+                        )
+                    began += len(pictures) * interval
+                lines = self.show(new, began, "failed")
+                self.assertIsNone(self.screen.change)
+                self.assertEqual(self.screen.character.id, new)
+                self.assertIn("Failed", live.CONTROL.sub("", dict(lines[21])[2]))
+                if clips:
+                    self.assertEqual(self.screen.player.state, "failed")
+                    self.assertEqual(self.screen.player.began, began)
+                self.show(new, began + 0.43, "failed")
+                self.assertEqual(self.screen.player.state, "failed")
+
+    def test_changes_cancel_or_skip_at_the_right_time(self):
+        old, new, latest = "cat-1", "butler-2", "girl-5"
+        for event in ("retarget", "stop", "resize", "resume", "unavailable", "first"):
+            with self.subTest(event=event):
+                if event == "first":
+                    self.start_screen()
+                    with patch.object(status_screen.Changes, "load") as load:
+                        self.show(new, 10)
+                        load.assert_not_called()
+                    latest_choice = new
+                else:
+                    self.switching(old, new)
+                    if event == "unavailable":
+                        with patch.object(
+                            status_screen, "CHANGE", self.path.parent / "missing.xz"
+                        ):
+                            self.show(new, 10.43)
+                        latest_choice = new
+                    else:
+                        self.show(new, 10.43)
+                        self.assertIsNotNone(self.screen.change)
+                        if event == "retarget":
+                            clip = self.screen.change
+                            self.show("cat-2", 10.6)
+                            self.show(latest, 10.7)
+                            self.assertIs(self.screen.change, clip)
+                            self.show(latest, clip.end - 0.01)
+                            self.assertIs(self.screen.change, clip)
+                            self.show(latest, clip.end)
+                        elif event == "stop":
+                            self.show(latest, 10.6, "stop")
+                            self.assertEqual(self.screen.player.state, "stop")
+                        elif event == "resize":
+                            lines = self.show(latest, 10.6, size=(79, 30))
+                            self.assertEqual(lines[0], "Generating 45%")
+                            self.assertIsNone(self.screen.change)
+                            self.show(latest, 10.7)
+                        elif event == "resume":
+                            with (
+                                patch.object(
+                                    status_screen, "monotonic", return_value=10.6
+                                ),
+                                patch.object(
+                                    status_screen,
+                                    "time",
+                                    return_value=self.screen.change.wall_end,
+                                ),
+                            ):
+                                self.screen.resume()
+                            self.show(latest, 10.6)
+                        latest_choice = latest
+                self.assertIsNone(self.screen.change)
+                self.assertEqual(self.screen.character.id, latest_choice)
+
+        self.show(latest, 20, stopped=True)
+        self.show(old, 21)
+        self.assertIsNone(self.screen.change)
+        self.assertEqual(self.screen.character.id, old)
+
+
 class WatchTerminalTest(TerminalCase):
     def test_quit_interrupt_and_closed_terminal(self):
         root = folder(self)

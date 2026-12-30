@@ -302,6 +302,8 @@
   "terminal_character_girl": "Girls",
   "terminal_character_cat": "Cats",
   "terminal_character_butler": "Butlers",
+  "terminal_character_changed_butler": "Menswear????? …Just for today, okay?",
+  "terminal_character_changed_cat": "A mascot suit… It's so hot in here.",
   "terminal_character_random": "Random",
   "terminal_character_changed": "Terminal character changed.",
   "terminal_character_next_random": "A random character will be chosen from the next startup. The current character stays for this run.",

@@ -302,6 +302,8 @@
   "terminal_character_girl": "女の子",
   "terminal_character_cat": "猫",
   "terminal_character_butler": "執事",
+  "terminal_character_changed_butler": "男装ですか？？？？？……今日だけですからね。",
+  "terminal_character_changed_cat": "着ぐるみ……中、すごく暑いです。",
   "terminal_character_random": "ランダム",
   "terminal_character_changed": "ターミナルのキャラクターを変更しました。",
   "terminal_character_next_random": "次回の起動からランダムに選ばれます。今回は現在のキャラクターを使います。",
