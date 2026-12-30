@@ -12,9 +12,10 @@ from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import psutil  # Installed by comfy-cli.
+
+from app.storage.files import write_file, write_json
 
 DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
 DEFAULT_PORT = "8188"
@@ -419,28 +420,6 @@ def load_profile(path):
     if not isinstance(value, str) or value not in PROFILE_LABELS:
         raise LaunchError("launch_profile_invalid")
     return value
-
-
-def write_file(path, write):
-    temp = None
-    try:
-        with NamedTemporaryFile(
-            mode="w",
-            dir=path.parent,
-            prefix=".telechant-",
-            encoding="utf-8",
-            delete=False,
-        ) as file:
-            temp = Path(file.name)
-            write(file)
-        temp.replace(path)
-    finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
-
-
-def write_json(path, value):
-    write_file(path, lambda file: json.dump(value, file))
 
 
 def save_profile(path, value):

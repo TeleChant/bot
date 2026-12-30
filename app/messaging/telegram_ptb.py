@@ -329,11 +329,11 @@ class PtbTransport:
             raise TransportError("Telegram returned no result")
         return payload
 
-    def upload(self, api, method, fields, kind, filename, data):
+    def upload(self, api, method, fields, kind, filename, data, *, timeout=300):
         files = {kind: (filename, data, "application/octet-stream")}
         data = BotAPIData(fields, files)
         return self.read_result(
-            self.run(self.exchange_upload, f"{api}/{method}", data, 300)
+            self.run(self.exchange_upload, f"{api}/{method}", data, timeout)
         )
 
     def download(self, url):

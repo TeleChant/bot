@@ -2,6 +2,7 @@
 
 import errno
 import io
+import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,6 +15,29 @@ from app.storage.data_files import UNSUPPORTED, file_modes_unsupported
 
 class SetupError(RuntimeError):
     pass
+
+
+def write_file(path, write):
+    """Replace a text file atomically with a private file on the same filesystem."""
+    temp = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            dir=path.parent,
+            prefix=".telechant-",
+            encoding="utf-8",
+            delete=False,
+        ) as file:
+            temp = Path(file.name)
+            write(file)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def write_json(path, value):
+    write_file(path, lambda file: json.dump(value, file))
 
 
 def atomic_new(target, write):

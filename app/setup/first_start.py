@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 from app.comfy.comfy_launch import child_environment
 from app.storage.data_files import DataFolderError
-from app.host.host_screen import VIOLET, YELLOW, Actor, color, fits
+from app.host.host_screen import VIOLET, YELLOW, color, current_actor, fits
 from app.host.live import beside, say, width
 from app.setup.owner import OWNER_RECORD_ERRORS, read_owner
 from app.setup.owner_language import OwnerLanguage
@@ -251,7 +251,7 @@ def first_start(root, owner_path, token, check, *, interactive, select_comfy):
     if not interactive or (token and any(owner_path.parent.glob("rooms*.json"))):
         return token, None, saved, languages
 
-    actor = Actor()
+    actor = current_actor(owner_path.parent)
     language = saved
     if token and language is not None:
         return token, actor, language, languages
@@ -298,7 +298,7 @@ def setup_language(owner_path, root, select_comfy):
     languages = OwnerLanguage(owner_path)
     saved = languages.read(owner) if owner is not None else languages.host_language()
     original = read_env(root / ".env", writable=False)
-    actor = Actor()
+    actor = current_actor(owner_path.parent)
     with keyboard() as keys:
         while True:
             language = ask_language(actor, saved, keys)

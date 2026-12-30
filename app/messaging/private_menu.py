@@ -58,7 +58,11 @@ class PrivateMenu:
         self.request = request
         self.current = {}
         self.temporary = {}
+        self.temporary_view = {}
         self.keyboards = {}
+
+    def track_temporary(self, user_id, message_id):
+        self.temporary.setdefault(user_id, []).append(message_id)
 
     def send(self, user_id, text, reply_markup=None, *, temporary=False):
         fields = {"chat_id": user_id, "text": text}
@@ -66,12 +70,21 @@ class PrivateMenu:
             fields["reply_markup"] = reply_markup
         message = self.request(self.api, "sendMessage", fields)["result"]
         if temporary:
-            self.temporary.setdefault(user_id, []).append(message["message_id"])
+            self.track_temporary(user_id, message["message_id"])
         return message
 
     def show(
-        self, user_id, text, reply_markup=None, *, message_id=None, replace_old=False
+        self,
+        user_id,
+        text,
+        reply_markup=None,
+        *,
+        message_id=None,
+        replace_old=False,
+        temporary_view=False,
     ):
+        if not temporary_view and user_id in self.temporary_view:
+            self.clean_input(user_id)
         markup = {"inline_keyboard": []} if reply_markup is None else reply_markup
         if message_id is None:
             current = self.send(user_id, text, reply_markup)["message_id"]
@@ -86,6 +99,8 @@ class PrivateMenu:
             discard_message(self.api, self.request, user_id, message_id, menu=True)
         previous = self.current.get(user_id)
         self.current[user_id] = current
+        if temporary_view:
+            self.temporary_view[user_id] = current
         if previous is not None and previous not in (current, message_id):
             discard_message(self.api, self.request, user_id, previous, menu=True)
 
@@ -95,6 +110,7 @@ class PrivateMenu:
         self.keyboards[user_id] = closed
 
     def clean_input(self, user_id, *, reply_id=None):
+        self.temporary_view.pop(user_id, None)
         if user_id in self.keyboards:
             closed = self.keyboards[user_id]
             try:
