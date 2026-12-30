@@ -12,19 +12,23 @@ import select
 import signal
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager, suppress
 
 from dotenv.parser import parse_stream
 
 from app.host.host_screen import (
+    DARK,
     GRAY,
     GREEN,
+    LIGHT,
     NEEDED,
     RED,
+    STEP,
     VIOLET,
     YELLOW,
     color,
-    draw_code,
+    halves,
     fits,
     shared_actor,
 )
@@ -46,6 +50,11 @@ BOTFATHER = "https://t.me/BotFather"
 TOKEN = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,100}")
 LONGEST = 128
 TEXT = 30  # Columns of the words beside the character.
+CALM_SECONDS = 3 * 60
+STEP_SECONDS = 2.4
+WIDE_COLUMNS = 113
+PHONE_ROWS = 20
+QR_MARGIN = 2
 DONE_SECONDS = 1.6
 MISSING = (
     "Set TELEGRAM_BOT_TOKEN in .env, or start the bot in a terminal to enter the token."
@@ -58,6 +67,109 @@ KEYS = re.compile(r"\033(?:\[[0-?]*[ -/]*[@-~]|O.|.)?|.", re.DOTALL)
 ESC = "\x1b"
 ESC_PREFIX = re.compile(r"\033(?:\[[0-?]*[ -/]*|O)?")
 ESC_WAIT = 0.15
+
+PHONE_STEPS = (
+    (
+        (
+            "<    BotFather",
+            "────────────────────",
+            "",
+            "",
+            "╭──────────────────╮",
+            "│ Create new bots  │",
+            "│ and manage them. │",
+            "╰──────────────────╯",
+            "",
+            "",
+            "",
+            "",
+            "╭──────────────────╮",
+            "│      START       │",
+            "╰──────────────────╯",
+        ),
+        (12, 14, 0, 19),
+    ),
+    (
+        (
+            "<    BotFather",
+            "────────────────────",
+            "",
+            " /newbot",
+            " /mybots",
+            " /token",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "────────────────────",
+            "╭──────╮ ╭─────────╮",
+            "│ Open │ │ Message │",
+            "╰──────╯ ╰─────────╯",
+        ),
+        (12, 14, 0, 7),
+    ),
+    (
+        (
+            "x",
+            "────────────────────",
+            "      ( o_o )",
+            "     BotFather",
+            "",
+            "╭──────────────────╮",
+            "│ Search           │",
+            "╰──────────────────╯",
+            "",
+            " My bots",
+            "",
+            "╭──────────────────╮",
+            "│ +Create a New Bot│",
+            "╰──────────────────╯",
+            "",
+        ),
+        (11, 13, 0, 19),
+    ),
+    (
+        (
+            "< Back",
+            "────────────────────",
+            "      New bot",
+            "╭──────────────────╮",
+            "│ My Bot           │",
+            "╰──────────────────╯",
+            "╭──────────────────╮",
+            "│ About            │",
+            "╰──────────────────╯",
+            "╭──────────────────╮",
+            "│ t.me/your_bot    │",
+            "╰──────────────────╯",
+            "╭──────────────────╮",
+            "│    Create Bot    │",
+            "╰──────────────────╯",
+        ),
+        (12, 14, 0, 19),
+    ),
+    (
+        (
+            "< Back",
+            "────────────────────",
+            "       ( My )",
+            "       My Bot",
+            "",
+            "",
+            "╭──────────────────╮",
+            "│ key :.::.:.:.    │",
+            "╰──────────────────╯",
+            "",
+            "╭───────╮ ╭────────╮",
+            "│ Copy  │ │ Revoke │",
+            "╰───────╯ ╰────────╯",
+            "",
+            "",
+        ),
+        (10, 12, 0, 8),
+    ),
+)
 
 
 def interactive_terminal():
@@ -302,6 +414,53 @@ class MenuSelection:
                     self.index = int(self.number) - 1
 
 
+def small_actor(grid):
+    """Keep dark outlines when downsampling each square of four pixels."""
+    reduced = []
+    for upper, lower in zip(grid[::2], grid[1::2]):
+        row = []
+        for x in range(0, len(upper), 2):
+            square = upper[x : x + 2] + lower[x : x + 2]
+            opaque = [pixel for pixel in square if pixel is not None]
+            dark = [pixel for pixel in opaque if sum(pixel) < 200]
+            common, count = Counter(square).most_common(1)[0]
+            row.append(
+                dark[0]
+                if len(dark) >= 2
+                else common if count > 1 else next(iter(opaque), None)
+            )
+        reduced.append(row)
+    return reduced
+
+
+def botfather_code():
+    import segno
+
+    matrix = segno.make(BOTFATHER, error="l", micro=False).matrix
+    edge = [LIGHT] * QR_MARGIN
+    side = len(matrix) + 2 * QR_MARGIN
+    blank = [LIGHT] * side
+    grid = (
+        [blank] * QR_MARGIN
+        + [edge + [DARK if cell else LIGHT for cell in row] + edge for row in matrix]
+        + [blank] * QR_MARGIN
+    )
+    if side % 2:
+        grid.append([None] * side)
+    return halves(grid), side
+
+
+def phone_step(step):
+    rows, (top, bottom, left, right) = PHONE_STEPS[step]
+    lines = ["╭" + "─" * 20 + "╮", "│       ━━━━━━       │"]
+    for number, row in enumerate(rows):
+        row = pad(row, 20)
+        if top <= number <= bottom:
+            row = row[:left] + color(row[left : right + 1], YELLOW) + row[right + 1 :]
+        lines.append("│" + row + "│")
+    return [*lines, "╰───────━━━━━━───────╯"]
+
+
 class TokenScreen:
     """Ask for the token. `check` returns the bot's name, or None for a wrong token."""
 
@@ -312,61 +471,140 @@ class TokenScreen:
         self.language = language
         self.back = back
         self.entry, self.state, self.name = Entry(), "wait", None
+        self.idle_since = 0
         try:
-            self.code = draw_code(BOTFATHER)
+            self.code = botfather_code()
         except ImportError:
             self.code = None
 
-    def words(self, language, seconds):
+    def words(self, state, language, seconds):
         """Return the color, what the character says, and the lines beside it."""
 
         def tr(key):
             return translate(language, f"host_token_{key}")
 
-        if self.state == "bad":
+        if state == "bad":
             return RED, "bad", [tr("bad"), tr("bad_copy"), tr("again")]
-        if self.state == "offline":
+        if state == "offline":
             return RED, "offline", [tr("offline"), tr("offline_again")]
-        if self.state == "ok":
+        if state == "ok":
             name = f"@{self.name}"
             name = name if len(name) <= TEXT else name[: TEXT - 1] + "…"
             return GREEN, "ok", [tr("found"), name, tr("saved"), tr("next")]
-        if self.state == "check":
+        if state == "check":
             return VIOLET, "typing", [tr("checking")]
-        steps = [tr("none"), tr("open"), tr("new"), tr("paste")]
+        steps = [
+            f"{n}/5 {tr(f'step_{n}')} — {tr(f'step_{n}_detail')}"
+            for n in range(1, len(PHONE_STEPS) + 1)
+        ]
         if self.entry.text:
             return VIOLET, "typing", steps
-        return VIOLET, "hurry" if seconds // 2 % 2 else "hey", steps
+        if seconds < CALM_SECONDS:
+            return VIOLET, "calm", steps
+        return VIOLET, "hurry" if (seconds - CALM_SECONDS) // 2 % 2 else "hey", steps
 
     def frame(self, seconds, columns, rows):
-        language = self.language
-        shade, mood, words = self.words(language, seconds)
-        words = [color(words[0], YELLOW), *words[1:], "", color(BOTFATHER, GRAY)]
-        box = self.box(language, shade, seconds, min(columns - 1, 100))
-        looks = {"bad": "bad", "offline": "bad", "ok": "ok"}.get(self.state, "wait")
-        layouts = []
+        state, idle_since = self.state, self.idle_since
+        if columns < 10:
+            return None
+        if idle_since is None:
+            self.idle_since = idle_since = seconds
+        elapsed = seconds - idle_since
+        shade, mood, words = self.words(state, self.language, elapsed)
+        text = [color(words[0], YELLOW), *words[1:]]
+        link = ["", color(BOTFATHER, GRAY)] if state not in ("check", "ok") else []
+        full = text + link
+        text_layouts = [full]
+        if state == "wait":
+            compact = [line.split(" — ", 1)[0] for line in text]
+            text_layouts.extend((compact + link, compact))
+
+        box_width = min(columns - 1, 100)
+        plain_box = self.box(state, self.language, shade, seconds, box_width)
+        layouts = [(text_layouts, plain_box)]
         if self.actor:
-            words = [color(self.actor.says(language, mood), shade), "", *words]
-            for short in (False, True):
-                picture = self.actor.block(looks, seconds, short=short)
-                if self.code and self.state in ("wait", "check"):
-                    layouts.append(beside(picture, (words, TEXT), self.code))
-                layouts.append(beside(picture, (words, TEXT), gap=1))
-        layouts.append(words)
-        for drawn in layouts:
-            if fits([*drawn, *box], columns, rows):
-                return [*drawn, *box]
+            speech = self.actor.says(self.language, mood)
+            box = self.box(state, self.language, shade, seconds, box_width, speech)
+            pictures = self.actor_layouts(
+                state, seconds, elapsed, mood, columns, rows - len(box), [full]
+            )
+            layouts.insert(0, (pictures, box))
+        for bodies, box in layouts:
+            for body in bodies:
+                drawn = body + box
+                if fits(drawn, columns, rows):
+                    return drawn
         return None
 
-    def box(self, language, shade, seconds, columns):
+    def actor_layouts(self, state, seconds, elapsed, mood, columns, rows, options):
+        looks = {"bad": "bad", "offline": "bad", "ok": "ok"}.get(
+            state, "wait" if mood in ("hey", "hurry") else "scan"
+        )
+        wide = columns >= WIDE_COLUMNS
+        sizes = (True, False) if state in ("bad", "offline", "ok") else (wide,)
+        for short in sizes:
+            if short:
+                picture = self.actor.block(looks, seconds, short=True)
+            else:
+                grid = small_actor(self.actor.grid(looks, int(seconds / STEP)))
+                picture = halves(grid), len(grid[0])
+            if rows >= PHONE_ROWS:
+                if state == "wait":
+                    yield from self.phone_layouts(picture, elapsed, wide)
+                elif state == "check":
+                    art, side = picture
+                    picture = [""] * (PHONE_ROWS - len(art)) + art, side
+            for lines in options:
+                yield beside(picture, (lines, max(map(width, lines))), gap=1)
+
+    def phone_layouts(self, picture, elapsed, wide):
+        step = (
+            len(PHONE_STEPS) - 1
+            if self.entry.text
+            else int(elapsed / STEP_SECONDS) % len(PHONE_STEPS)
+        )
+        key = f"host_token_step_{step + 1}"
+        heading = [
+            color(f"{step + 1}/5", YELLOW) + " " + translate(self.language, key),
+            "    " + color(translate(self.language, key + "_detail"), GRAY),
+        ]
+        heading = [pad(line, TEXT) for line in heading]
+        phone = phone_step(step)
+        art, actor_width = picture
+        bottom = [""] * (PHONE_ROWS - len(art)) + art
+        if self.code:
+            qr, side = self.code
+            if wide:
+                scan = translate(self.language, "host_token_qr")
+                middle = ([scan, "", "", *qr, "", ""], side + 1)
+                guide = (heading + ["   " + line for line in phone], TEXT)
+                yield beside((bottom, actor_width + 1), middle, guide, gap=0)
+            else:
+                middle = (["", "", "", *qr, "", ""], side + 2)
+                right = beside(middle, (["", "", *phone], 22), gap=0)
+                right[:2] = heading
+                yield beside((bottom, actor_width), (right, side + 24), gap=0)
+        yield beside((bottom, actor_width), (heading + phone, TEXT), gap=1)
+
+    def box(self, state, language, shade, seconds, columns, speech=""):
         inner = columns - 2
         keys = f" {self.instructions} "
+        label = f" {speech} " if speech and inner >= 5 else ""
+        if label and width(label) > inner - 2:
+            while width(label) > inner - 4:
+                label = label[:-1]
+            label = label.rstrip() + "… "
+        if width(keys) > inner - 1:
+            keys = " " + self.keys(language).split("   ", 1)[0] + " "
+            if width(keys) > inner - 1:
+                keys = ""
+        title = "─" + label if label else ""
         typed = f" > {self.entry.masked(inner - 6)}"
-        if self.state in ("wait", "bad", "offline") and int(seconds * 2) % 2 == 0:
+        if state in ("wait", "bad", "offline") and int(seconds * 2) % 2 == 0:
             typed += "█"
         side = color("│", shade)
         return [
-            color("╭" + "─" * inner + "╮", shade),
+            color("╭" + title + "─" * (inner - width(title)) + "╮", shade),
             [(1, side), (2, color(pad(typed, inner), GREEN)), (columns, side)],
             color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
         ]
@@ -421,7 +659,10 @@ class TokenScreen:
     def handle(self, keys, live, drop):
         if self.state == "offline" and any(key.strip() for key in keys):
             self.entry.text = ""  # Only Enter tries the same token again.
+        previous = self.entry.text
         action = self.entry.feed(keys, self.back)
+        if previous or self.entry.text or self.state != "wait":
+            self.idle_since = None
         if action == ESC:
             return ""
         if action is None:

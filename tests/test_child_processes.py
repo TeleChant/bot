@@ -12,7 +12,7 @@ from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.setup import setup_host
+from app.setup import first_start, setup_host
 
 ROOT = PROJECT
 
@@ -53,6 +53,7 @@ class ChildProcessTest(unittest.TestCase):
                 sys.executable, root, os.environ
             ),
             "version": lambda: setup_host.python_version(sys.executable),
+            "macOS language": first_start.mac_language,
             "graphics card": lambda: setup_host.host_backend("Windows", "AMD64", None),
         }
         with (

@@ -6,7 +6,7 @@ DEFAULT_LANGUAGE = "en"
 LOCALES_DIR = ASSETS / "locales"
 CATALOGS = {
     code: json.loads((LOCALES_DIR / f"{code}.json").read_text(encoding="utf-8"))
-    for code in ("en", "zh-Hant", "zh-Hans", "ja")
+    for code in ("en", "ja", "zh-Hant", "zh-Hans")
 }
 LANGUAGES = {code: catalog["language_name"] for code, catalog in CATALOGS.items()}
 
