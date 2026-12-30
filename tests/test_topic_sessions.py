@@ -409,10 +409,58 @@ class TemporaryTopicTest(unittest.TestCase):
             }
         )
         self.assertEqual(group.rooms_file.read_bytes(), before)
+        for error in (self.error(503), TimeoutError("getChatMember timed out")):
+            with self.subTest(error=type(error).__name__):
+                self.failures["getChatMember"] = [error]
+                self.update(
+                    callback_query={
+                        "id": "unverified-admin",
+                        "from": {"id": self.alice},
+                        "message": panel,
+                        "data": enable_generation["callback_data"],
+                    }
+                )
+                self.assertEqual(group.rooms_file.read_bytes(), before)
         self.assertIn(f"{group.tr('topic_chat_mode')}: {group.tr('on')}", panel["text"])
         messages = self.messages.copy()
         say_without_running_comfy("owl is still only chat")
         self.assertEqual(self.messages, messages)
+
+        from PIL import Image, PngImagePlugin
+
+        from tests.test_tuning import graph
+
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(graph()))
+        Image.new("RGB", (8, 8)).save(self.root / "prior.png", pnginfo=metadata)
+        actions = ("again", "again4", "hires", "original", "tune")
+        buttons = [bot.button(action, f"{action}:prior.png") for action in actions]
+        buttons[-1]["callback_data"] = "tune:12:0:1"
+        photo = {
+            **self.make_message(self.chat, self.source, self.bot_id, 100),
+            "photo": [{"file_id": "prior"}],
+            "reply_markup": {"inline_keyboard": [buttons]},
+        }
+        group.transfers = Mock(submit=lambda send, *args: send(*args))
+        with (
+            patch.multiple(bot, DATA=self.root, OUTPUT=self.root),
+            patch.object(bot, "upload") as upload,
+        ):
+            for entry in buttons:
+                data = entry["callback_data"]
+                with self.subTest(button=data):
+                    event_count = len(self.events)
+                    self.update(
+                        callback_query={
+                            "id": data,
+                            "from": {"id": self.alice},
+                            "message": photo,
+                            "data": data,
+                        }
+                    )
+                    self.assertEqual(self.events[event_count:], [])
+                    self.jobs.assert_not_called()
+                    upload.assert_not_called()
 
         self.manage = True
         session = self.start(command="/topic_settings@TheBot")

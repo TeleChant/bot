@@ -138,6 +138,7 @@ class HostSetupTest(unittest.TestCase):
         )
         custom = self.project / "examples" / "text-to-image-hires.json"
         shutil.copyfile(custom, self.workflow)
+        original = self.workflow.read_bytes()
 
         with (
             patch.object(
@@ -157,6 +158,13 @@ class HostSetupTest(unittest.TestCase):
         loader["widgets_values"] = [chosen]
         loader["widgets_values_named"]["ckpt_name"] = chosen
         self.assertEqual(bot.load_workflow(self.workflow), expected)
+        self.assertEqual(
+            [
+                file.read_bytes()
+                for file in self.project.glob("workflow.old-*.local.json")
+            ],
+            [original],
+        )
         config = dotenv_values(self.config)
         self.assertEqual(set(config), {"TELEGRAM_BOT_TOKEN", "COMFYUI_DIR"})
         self.assertEqual(config["TELEGRAM_BOT_TOKEN"], "fake-local-token")

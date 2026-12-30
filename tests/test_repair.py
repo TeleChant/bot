@@ -294,6 +294,9 @@ class RepairTest(RepairCase):
 
     def test_a_missing_checkpoint_can_be_replaced(self):
         original = custom()["numbers"]
+        previous = self.project / "workflow.old-1.local.json"
+        previous.write_bytes(encoded(example(checkpoint="previous.ckpt")))
+        previous_bytes = previous.read_bytes()
         self.workflow.write_bytes(encoded(original))
         self.model("mine.pth", "upscale_models")
         for name in ("a.ckpt", "good.ckpt", "b/z.ckpt"):
@@ -320,8 +323,13 @@ class RepairTest(RepairCase):
                     changed = deepcopy(original)
                     fill_models(changed, checkpoint=expected, missing=("mine.ckpt",))
                     self.assertEqual(self.now(), changed)
-                    self.assertEqual(self.kept()[0].read_bytes(), encoded(original))
-                    self.assertEqual(len(self.kept()), 1)
+                    self.assertEqual(
+                        {path.name: path.read_bytes() for path in self.kept()},
+                        {
+                            "workflow.old-1.local.json": previous_bytes,
+                            "workflow.old-2.local.json": encoded(original),
+                        },
+                    )
         self.assertEqual((self.models / "checkpoints/mine.ckpt").read_bytes(), b"")
         self.assertEqual(self.downloads, [DEFAULT] * 2)
 
