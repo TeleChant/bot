@@ -470,7 +470,12 @@ def interpreter(workspace, system, env):
 
 def child_environment(env):
     """Return the variables for a child process. Only the Bot needs its token."""
-    return {key: value for key, value in env.items() if key != "TELEGRAM_BOT_TOKEN"}
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    return {
+        key: value
+        for key, value in env.items()
+        if key != "TELEGRAM_BOT_TOKEN" and not (token and token in value)
+    }
 
 
 def launch_environment(env, environment=None):

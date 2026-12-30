@@ -38,6 +38,8 @@ To change the language or ComfyUI later, stop the bot and run `uv run --locked -
 
 Select a running ComfyUI, paste or drag its folder path, or choose a new installation in TeleChant's `ComfyUI/` folder. Review the location and port before saving. The setup command leaves the token alone. If `COMFYUI_DIR` or `COMFYUI_PORT` comes from the environment, change it there.
 
+On macOS, use **Choose a folder** on first start or in setup. Press Esc to cancel. On other systems or over SSH, paste or drag the folder path.
+
 To configure an existing checkout or Windows Portable bundle manually, set `COMFYUI_DIR`. When this variable is unset, a fresh installation uses the `ComfyUI/` directory inside TeleChant. Only the [bot owner](#bot-owner) can install host components from Telegram, and also needs administrator access in the requesting group. Register the owner before the first installation.
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.

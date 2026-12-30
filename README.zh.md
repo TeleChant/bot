@@ -38,6 +38,8 @@ uv run --locked --no-dev bot.py
 
 可以選擇正在執行的 ComfyUI、貼上或拖放資料夾路徑，或選擇在 TeleChant 的 `ComfyUI/` 安裝新的。確認位置與連接埠後才會儲存。設定時不會詢問 token。如果 `COMFYUI_DIR` 或 `COMFYUI_PORT` 由外部環境變數指定，請從該處更改。
 
+首次啟動與設定時，只有 macOS 可以用**選擇資料夾**開啟視窗。按 Esc 可以取消。其他系統或透過 SSH 時，請貼上或拖放資料夾路徑。
+
 也可以手動設定 `COMFYUI_DIR`，沿用既有 ComfyUI 或 Windows Portable。未設定時，新安裝會放在 TeleChant 內的 `ComfyUI/`。只有 [Bot 主人](#bot-主人)可在 Telegram 執行主機安裝，而且必須是發起群組的管理員。第一次安裝前請先登記主人。
 
 重啟時，請正常停止目前的 Bot，等程序退出後再用同一個 token 啟動。若 Bot 已處理更新、卻在確認前崩潰，Telegram 可能再次送出該更新。

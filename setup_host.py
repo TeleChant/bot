@@ -801,9 +801,11 @@ def write_env(path, original, updates, *, before_replace=None):
             return
         saved = temp.read_bytes()
         try:
+            # Match the universal newline handling used when loading .env.
+            old_text = io.StringIO(data.decode("utf-8"), newline=None)
             bindings = [
                 (binding.key, binding.value)
-                for binding in parse_stream(io.StringIO(data.decode("utf-8")))
+                for binding in parse_stream(old_text)
                 if binding.key is not None
             ]
             if platform.system() == "Windows" and any(
@@ -813,7 +815,8 @@ def write_env(path, original, updates, *, before_replace=None):
                 raise EnvCaseError(
                     "ComfyUI configuration keys must be uppercase on Windows."
                 )
-            if keeps_settings(bindings, saved.decode("utf-8"), updates):
+            new_text = io.StringIO(saved.decode("utf-8"), newline=None).read()
+            if keeps_settings(bindings, new_text, updates):
                 return
         except UnicodeError:
             pass
