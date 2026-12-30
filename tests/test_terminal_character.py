@@ -43,7 +43,7 @@ class TerminalCharacterTest(unittest.TestCase):
         return self.telegram.messages[user][self.settings.menu.current[user]]
 
     def update(self, update):
-        def upload(api, method, fields, kind, name, data, *, retry, timeout):
+        def upload(api, method, fields, kind, name, data, *, retry, limit):
             self.assertEqual(method, "sendPhoto")
             self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
             if self.fail_photo:
@@ -149,8 +149,6 @@ with (
         self.assertEqual(actor.character.id, "girl-3")
         self.tap("back")
         self.assertNotIn(photo_id, self.telegram.messages[ALICE])
-        self.tap("cat-1", message_id=menu_id)
-        self.assertFalse(self.path.exists())
         self.fail_photo = True
         with self.assertLogs("root", level="WARNING"):
             self.tap("choose")

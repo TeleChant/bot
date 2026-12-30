@@ -244,7 +244,7 @@ class PrivatePromptSettings:
                 "telechant-characters.png",
                 mascot.preview(),
                 retry=False,
-                timeout=10,
+                limit=10,
             )
             self.menu.track_temporary(user_id, result["result"]["message_id"])
         except Exception as error:
@@ -260,15 +260,14 @@ class PrivatePromptSettings:
             raise
 
     def handle_character_callback(self, user_id, message_id, action, language, tr):
-        if (
-            not self.can_choose_character(user_id)
-            or self.menu.current.get(user_id) != message_id
-        ):
+        # Without a current menu, this one can still be used after a restart.
+        if self.menu.current.setdefault(user_id, message_id) != message_id:
             return
-        active = self.menu.temporary_view.get(user_id) == message_id
-        if action == "choose" and not active:
+        if not self.can_choose_character(user_id):
+            self.show_groups(user_id, language, message_id=message_id)
+            return
+        if action == "choose":
             self.open_character_picker(user_id, tr)
-        if not active:
             return
         if action == "back":
             self.show_groups(user_id, language, message_id=message_id)
