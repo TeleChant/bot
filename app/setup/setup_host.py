@@ -13,7 +13,7 @@ from tempfile import gettempdir
 from time import monotonic
 
 from app.cli import BotArguments
-from app.setup import portable_git
+from app.setup import gpus, portable_git
 from app.comfy.comfy_launch import (
     comfy_folders,
     configured_port,
@@ -44,6 +44,7 @@ from app.setup.engine import (
     COMFY_VERSION,
     ENGINE_SPACE,
     GPU_FLAGS,
+    GPUChoiceRequired,
     WorkspaceStartError,
     choose_environment,
     git_value,
@@ -232,6 +233,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     offered = None  # The downloads that were confirmed before installing ComfyUI.
     confirmed = args.yes
     cpu_flag = False
+    selected_gpu = None
 
     def check_start():
         if tracker is not None:
@@ -243,7 +245,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             + " "
             + translate(language, "setup_startup_cancel")
         )
-        check_workspace_start(workspace, flags)
+        check_workspace_start(workspace, flags, data=place)
 
     if marker.exists() or is_link(marker) or not (workspace / "main.py").is_file():
         if is_link(marker) or (marker.exists() and not marker.is_file()):
@@ -268,7 +270,21 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                     "Unexpected setup marker. Review the destination before retrying."
                 )
         else:
-            backend = host_backend(platform.system(), platform.machine(), args.backend)
+            gpu_id = getattr(args, "gpu", None)
+            try:
+                backend = host_backend(
+                    platform.system(),
+                    platform.machine(),
+                    args.backend,
+                    data=place,
+                    gpu_id=gpu_id,
+                )
+            except GPUChoiceRequired as error:
+                if gpu_id is None:
+                    raise
+                card = error.select(gpu_id)
+                selected_gpu = error.result, card
+                backend = card.vendor
         if workspace.exists() and (
             not restore
             or git_value(workspace, "config", "--get", "remote.origin.url", git=git)
@@ -398,6 +414,8 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             )
             confirmed = True
             workspace.parent.mkdir(parents=True, exist_ok=True)
+            if selected_gpu is not None:
+                gpus.remember_choice(place, *selected_gpu)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
             if rebuild:
@@ -434,7 +452,9 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             if tracker is not None:
                 tracker.engine_done = True
 
-    python, cwd, process_env, catalog = inspect_workspace(workspace, flags, port)
+    python, cwd, process_env, catalog = inspect_workspace(
+        workspace, flags, port, data=place
+    )
     models = Path(catalog["models"])
     loaders = catalog["loaders"]
 
@@ -813,11 +833,13 @@ def main(argv=None):
     parser.add_argument(
         "--workspace", help="An existing ComfyUI workspace or a new installation path"
     )
-    parser.add_argument(
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument(
         "--backend",
         choices=GPU_FLAGS,
         help="Override GPU detection for a new installation",
     )
+    device.add_argument("--gpu", help="Select a graphics card by its listed ID")
     parser.add_argument(
         "--checkpoint", help="Select an installed checkpoint by its ComfyUI loader name"
     )

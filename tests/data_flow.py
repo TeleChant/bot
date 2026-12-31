@@ -58,7 +58,7 @@ sent, clicks, queue = [], 0, []
 registration = None
 
 
-def catalog(workspace, flags, port):
+def catalog(workspace, flags, port, *, data=None):
     def models(kind):
         folder = WORKSPACE / "models" / kind
         return {path.name: str(path) for path in folder.glob("*")}
@@ -193,7 +193,10 @@ def steps():
         comfy_folders.use_comfy_folders()
     # ComfyUI of a Windows bundle starts without comfy-cli.
     plan = types.SimpleNamespace(
-        environment=None, args=(), direct_command=lambda: (ROOT, ["x"])
+        environment=None,
+        args=(),
+        gpu_environment={},
+        direct_command=lambda: (ROOT, ["x"]),
     )
     with (
         patch.object(comfy_process, "select_launch", return_value=plan),

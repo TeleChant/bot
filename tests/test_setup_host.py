@@ -9,7 +9,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from subprocess import DEVNULL, CalledProcessError, CompletedProcess, TimeoutExpired
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
@@ -21,7 +21,7 @@ from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
-from app.setup import setup_host, space, tagger_node
+from app.setup import gpus, setup_host, space, tagger_node
 from app.setup.telegram_setup.host_run import failure_reason
 from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
@@ -32,111 +32,39 @@ ASSETS = (model_assets.CHECKPOINT, model_assets.UPSCALER, *model_assets.TAGGER_A
 
 
 class HostBackendTest(unittest.TestCase):
-    def test_git_and_powershell_require_absolute_path_entries(self):
+    def test_git_requires_absolute_path_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            system = root / "system"
-            system.mkdir()
-            active_bin = root / ".venv" / "Scripts"
-            active_bin.mkdir(parents=True)
-            git = "git.exe" if os.name == "nt" else "git"
-            for directory in (root, system, active_bin):
-                for name in (git, "powershell.exe"):
-                    candidate = directory / name
-                    candidate.touch()
-                    candidate.chmod(0o755)
-            cwd = Path.cwd()
-            try:
-                os.chdir(root)
-                with (
-                    patch.dict(
-                        os.environ, {"PATH": ".", "VIRTUAL_ENV": str(root / ".venv")}
-                    ),
-                    patch.object(setup_engine.subprocess, "check_output") as run,
-                ):
-                    with self.assertRaises(FileNotFoundError):
-                        setup_engine.git_value(root, "rev-parse", "HEAD", git=())
-                    with self.assertRaises(SetupError):
-                        setup_engine.host_backend("Windows", "AMD64", None)
-                    run.assert_not_called()
-                    os.environ["PATH"] = os.pathsep.join(
-                        (".", str(active_bin), str(system))
-                    )
-                    run.side_effect = ["revision\n", "PCI\\VEN_10DE"]
-                    self.assertEqual(
-                        setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
-                        "revision",
-                    )
-                    self.assertEqual(
-                        setup_engine.host_backend("Windows", "AMD64", None), "nvidia"
-                    )
-                    self.assertEqual(
-                        [call.args[0][0] for call in run.call_args_list],
-                        [str(system / git), str(system / "powershell.exe")],
-                    )
-            finally:
-                os.chdir(cwd)
-
-    def test_wsl_nvidia_fallback(self):
-        command = ["/usr/lib/wsl/lib/nvidia-smi", "-L"]
-        for vendor, dxg, smi, output, expected in (
-            (None, True, True, b"GPU 0: NVIDIA GeForce\n", "nvidia"),
-            (None, True, True, b"No devices were found\n", None),
-            (None, True, True, CalledProcessError(1, command), None),
-            (None, True, True, TimeoutExpired(command, 10), None),
-            (None, True, False, None, None),
-            (None, False, True, None, None),
-            ("0x1002", True, True, None, "amd"),
-            ("0x10de", True, True, None, "nvidia"),
-        ):
+            root = Path(tmp).resolve()
+            trusted = root / "system"
+            trusted.mkdir()
+            name = "git.exe" if os.name == "nt" else "git"
+            for folder in (root, trusted):
+                candidate = folder / name
+                candidate.touch()
+                candidate.chmod(0o755)
             with (
-                self.subTest(vendor=vendor, dxg=dxg, smi=smi, output=output),
-                patch.object(
-                    Path,
-                    "glob",
-                    return_value=(
-                        [Mock(**{"read_text.return_value": vendor})] if vendor else []
-                    ),
-                ),
-                patch.object(
-                    Path,
-                    "exists",
-                    autospec=True,
-                    side_effect=lambda path: path == Path("/dev/dxg") and dxg,
-                ),
-                patch.object(
-                    Path,
-                    "is_file",
-                    autospec=True,
-                    side_effect=lambda path: path == Path(command[0]) and smi,
-                ),
-                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture-token"}),
-                patch.object(setup_engine.subprocess, "check_output") as probe,
+                patch.dict(os.environ, {"PATH": "."}),
+                patch.object(setup_engine.subprocess, "check_output") as run,
             ):
-                if isinstance(output, Exception):
-                    probe.side_effect = output
-                else:
-                    probe.return_value = output
-                if expected is None:
-                    with self.assertRaisesRegex(
-                        SetupError, "Could not identify one supported GPU"
-                    ):
-                        setup_engine.host_backend("Linux", "x86_64", None)
-                else:
-                    self.assertEqual(
-                        setup_engine.host_backend("Linux", "x86_64", None), expected
-                    )
-                if output is None:
-                    probe.assert_not_called()
-                else:
-                    probe.assert_called_once()
-                    executable, flag = probe.call_args.args[0]
-                    self.assertEqual((Path(executable), flag), (Path(command[0]), "-L"))
-                    self.assertEqual(probe.call_args.kwargs["timeout"], 10)
-                    self.assertEqual(probe.call_args.kwargs["stderr"], DEVNULL)
-                    self.assertNotIn(
-                        "TELEGRAM_BOT_TOKEN", probe.call_args.kwargs["env"]
-                    )
+                with self.assertRaises(FileNotFoundError):
+                    setup_engine.git_value(root, "rev-parse", "HEAD", git=())
+                run.assert_not_called()
+                os.environ["PATH"] = os.pathsep.join((".", str(trusted)))
+                run.return_value = "revision\n"
+                self.assertEqual(
+                    setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
+                    "revision",
+                )
+                self.assertEqual(run.call_args.args[0][0], str(trusted / name))
+
+    def test_backend_override_skips_detection(self):
+        with patch.object(gpus, "query_gpus") as scan:
+            self.assertEqual(
+                setup_engine.host_backend("Windows", "AMD64", "cpu"), "cpu"
+            )
+            with self.assertRaises(SetupError):
+                setup_engine.host_backend("Windows", "AMD64", "amd")
+            scan.assert_not_called()
 
 
 class HostSetupTest(unittest.TestCase):
@@ -215,7 +143,7 @@ class HostSetupTest(unittest.TestCase):
             patch.object(
                 setup_host,
                 "inspect_workspace",
-                side_effect=lambda *_: self.inspection(),
+                return_value=self.inspection(),
             ),
             patch("builtins.print"),
         ):
@@ -299,6 +227,41 @@ class HostSetupTest(unittest.TestCase):
         self.assertEqual(config["TELEGRAM_BOT_TOKEN"], "fake-local-token")
         self.assertNotIn("fake-local-token", str(console.call_args_list))
 
+    def test_gpu_selection_is_saved_after_confirmation_and_resume_uses_marker(self):
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        cards = gpus.GPUResult(
+            (
+                gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", id=identifier),
+                gpus.GPU("amd", "AMD Radeon", id="GPU-0102030405060708"),
+            )
+        )
+        self.args.backend = None
+        self.args.gpu = identifier
+        choice = self.project / gpus.GPU_FILE
+        marker = setup_engine.install_marker(self.workspace)
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(gpus, "query_gpus", return_value=cards) as query,
+            patch.object(setup_host, "confirm") as confirm,
+            patch.object(
+                setup_host, "install_comfy", side_effect=SetupError("interrupted")
+            ) as install,
+        ):
+            self.apply(preview=True)
+            self.assertFalse(choice.exists())
+            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.apply()
+            confirm.assert_called_once()
+            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            self.assertEqual(json.loads(marker.read_text())["backend"], "nvidia")
+            query.reset_mock()
+            self.args.gpu = cards.cards[1].id
+            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.apply()
+            query.assert_not_called()
+            self.assertEqual(install.call_args.args[1], "nvidia")
+            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+
     def test_fresh_install_can_prepare_first_workflow_without_hires(self):
         def install(workspace, backend, environment, *, restore):
             self.assertEqual(workspace, self.workspace)
@@ -340,7 +303,7 @@ class HostSetupTest(unittest.TestCase):
                 for call in console.call_args_list
             )
         )
-        check.assert_called_once_with(self.workspace, ["--cpu"])
+        check.assert_called_once_with(self.workspace, ["--cpu"], data=self.project)
         self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
         self.assertTrue(
             any("Ctrl+C" in call.args[0] for call in console.call_args_list)
@@ -633,7 +596,7 @@ class HostSetupTest(unittest.TestCase):
         edited = b"# user edit\nTELEGRAM_BOT_TOKEN=new-token\n"
         self.config.write_bytes(original)
 
-        def inspect(*args):
+        def inspect(*args, **kwargs):
             self.config.write_bytes(edited)
             return self.inspection()
 

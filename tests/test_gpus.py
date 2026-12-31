@@ -1,0 +1,558 @@
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Barrier, Event
+from unittest.mock import Mock, patch
+
+from app.comfy import comfy_launch, state
+from app.comfy import process as comfy_process
+from app.setup import engine, gpus
+from app.storage.files import SetupError
+from tests.bot_files import bot_files
+
+NVIDIA_ID = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+SECOND_ID = "GPU-55931b17-b7e2-204b-62af-7a76d68d2f5b"
+AMD_ID = "GPU-0102030405060708"
+NVIDIA_LINE = f"{NVIDIA_ID}, NVIDIA GeForce RTX 3060, 12288, 00000000:01:00.0\n"
+NVIDIA = gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", 12 * gpus.GIB, NVIDIA_ID)
+AMD = gpus.GPU("amd", "AMD Radeon", 8 * gpus.GIB, AMD_ID)
+
+
+def output(stdout=b"", stderr=b"", code=0):
+    return subprocess.CompletedProcess([], code, stdout, stderr)
+
+
+def windows_card(vendor, name, bus=None, memory=None):
+    return {
+        "PNPDeviceID": rf"PCI\VEN_{vendor}&DEV_2487&SUBSYS_40101458",
+        "Name": name,
+        "Bus": bus,
+        "Memory": memory,
+    }
+
+
+class DetectionTest(unittest.TestCase):
+    def test_nvidia_query_formats(self):
+        args = [
+            "/trusted/nvidia-smi",
+            "--query-gpu=uuid,name,memory.total,pci.bus_id",
+            "--format=csv,noheader,nounits",
+        ]
+        two = NVIDIA_LINE + NVIDIA_LINE.replace(NVIDIA_ID, SECOND_ID).replace(
+            ":01:", ":02:"
+        )
+        cp950 = NVIDIA_LINE.replace("GeForce RTX 3060", "專業顯示卡").encode("cp950")
+        unusual = (
+            f'{NVIDIA_ID}, "NVIDIA RTX \x1b商用, '
+            + "a" * 150
+            + '", [N/A], 00000000:01:00.0\r\n'
+        )
+        for sample, ids, reason in (
+            (output(NVIDIA_LINE.encode()), [NVIDIA_ID], None),
+            (output(two.encode()), [NVIDIA_ID, SECOND_ID], None),
+            (output(unusual.encode()), [NVIDIA_ID], None),
+            (output(cp950), [NVIDIA_ID], None),
+            (output(b"No devices were found\r\n", code=6), [], None),
+            (
+                output(
+                    stderr=b"NVIDIA-SMI has failed because it couldn't communicate with "
+                    b"the NVIDIA driver. Make sure that the latest NVIDIA driver is installed and running.",
+                    code=9,
+                ),
+                [],
+                "driver",
+            ),
+            (output(stderr="無法初始化裝置".encode("cp950"), code=255), [], "failed"),
+            (output(b"unexpected output\n"), [], "failed"),
+            (subprocess.TimeoutExpired(args, 30), [], "timeout"),
+        ):
+            with (
+                self.subTest(sample=sample),
+                patch.object(gpus, "program", return_value=args[0]),
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture-token"}),
+                patch.object(subprocess, "run") as run,
+            ):
+                if isinstance(sample, Exception):
+                    run.side_effect = sample
+                else:
+                    run.return_value = sample
+                result = gpus.query_gpus("Windows", vendor="nvidia")
+                self.assertEqual([card.id for card in result.cards], ids)
+                self.assertEqual(result.reason, reason)
+                self.assertEqual(run.call_args.args[0], args)
+                self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                self.assertNotIn("TELEGRAM_BOT_TOKEN", run.call_args.kwargs["env"])
+                if len(result.cards) == 2:
+                    self.assertEqual(result.cards[0].name, result.cards[1].name)
+                if ids and sample.stdout == cp950:
+                    self.assertEqual(result.cards[0].name, "NVIDIA 專業顯示卡")
+                if ids and sample.stdout.startswith(unusual.encode()):
+                    card = result.cards[0]
+                    self.assertIn("商用, ", card.name)
+                    self.assertNotIn("\x1b", card.name)
+                    self.assertEqual(len(card.name), 120)
+                    self.assertIsNone(card.memory)
+        self.assertEqual(NVIDIA.label, "NVIDIA GeForce RTX 3060（12 GB）")
+        self.assertEqual(gpus.GPU("amd", "AMD", 3 * gpus.GIB // 2).label, "AMD（2 GB）")
+
+    def test_program_lookup_ignores_current_directory_and_prefers_system32(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            trusted = root / "PATH"
+            system32 = root / "System32"
+            trusted.mkdir()
+            system32.mkdir()
+            for folder in (root, trusted, system32):
+                candidate = folder / "nvidia-smi.exe"
+                candidate.touch()
+                candidate.chmod(0o755)
+            with (
+                patch.object(Path, "cwd", return_value=root),
+                patch.dict(
+                    os.environ,
+                    {"PATH": os.pathsep.join((".", str(root), str(trusted)))},
+                ),
+            ):
+                preferred = system32 / "nvidia-smi.exe"
+                self.assertEqual(
+                    gpus.program(preferred.name, preferred), str(preferred)
+                )
+                preferred.unlink()
+                self.assertEqual(
+                    gpus.program(preferred.name, preferred),
+                    str(trusted / preferred.name),
+                )
+                (trusted / preferred.name).unlink()
+                self.assertIsNone(gpus.program(preferred.name, preferred))
+
+    def test_wsl_prefers_its_nvidia_smi(self):
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(gpus, "program", return_value=None) as program,
+        ):
+            self.assertEqual(gpus.query_gpus("Linux", vendor="nvidia").reason, "driver")
+            program.assert_called_once_with(
+                "nvidia-smi", Path("/usr/lib/wsl/lib/nvidia-smi")
+            )
+
+    def test_windows_combinations_and_timeouts(self):
+        intel = windows_card("8086", "Intel 中文顯示卡")
+        amd = windows_card("1002", "AMD Radeon 780M", memory=8 * gpus.GIB)
+        nvidia = windows_card("10DE", "NVIDIA GeForce RTX 3060", "0000:01:00.0")
+        virtual = {"Name": "Remote display", "PNPDeviceID": "ROOT\\VEN_10DE&DEV_1234"}
+        cases = (
+            (
+                [intel, nvidia, virtual],
+                NVIDIA_LINE,
+                ["nvidia", "intel"],
+                "nvidia",
+                None,
+            ),
+            ([amd, nvidia], NVIDIA_LINE, ["nvidia", "amd"], "nvidia", None),
+            ([amd], None, ["amd"], None, "AMD on Windows"),
+            ([virtual], None, [], None, "No graphics cards"),
+            ([nvidia], None, ["nvidia"], None, "Install the NVIDIA driver"),
+            ([nvidia], "driver", ["nvidia"], None, "Install the NVIDIA driver"),
+            (None, NVIDIA_LINE, ["nvidia"], "nvidia", None),
+            (None, None, [], None, "timed out"),
+        )
+        for rows, smi, vendors, backend, reason in cases:
+            with self.subTest(rows=rows, smi=smi):
+
+                def program(name, preferred=None):
+                    return None if not smi and name == "nvidia-smi.exe" else name
+
+                def run(command, **kwargs):
+                    if command[0] == "powershell.exe":
+                        if rows is None:
+                            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                        self.assertEqual(kwargs["timeout"], 30)
+                        return output(json.dumps(rows, ensure_ascii=False).encode())
+                    if smi == "driver":
+                        return output(
+                            stderr=b"couldn't communicate with the NVIDIA driver",
+                            code=9,
+                        )
+                    return output(smi.encode())
+
+                with (
+                    patch.object(gpus, "program", side_effect=program),
+                    patch.object(subprocess, "run", side_effect=run),
+                ):
+                    result = gpus.query_gpus("Windows")
+                    self.assertEqual([card.vendor for card in result.cards], vendors)
+                    if rows is None and smi:
+                        self.assertTrue(result.incomplete)
+                    for card in result.cards:
+                        if card.vendor == "intel":
+                            self.assertEqual(card.name, intel["Name"])
+                            self.assertIsNone(card.memory)
+                        if card.vendor == "amd":
+                            self.assertEqual(card.memory, amd["Memory"])
+                    if reason:
+                        with self.assertRaisesRegex(SetupError, reason):
+                            engine.host_backend("Windows", "AMD64", None)
+                    else:
+                        self.assertEqual(
+                            engine.host_backend("Windows", "AMD64", None), backend
+                        )
+
+    def test_queries_overlap_and_subprocess_timeout_kills(self):
+        barrier = Barrier(2, timeout=5)
+
+        def run(*_):
+            barrier.wait()
+            return gpus.GPUResult()
+
+        with (
+            patch.object(gpus, "nvidia", side_effect=run),
+            patch.object(gpus, "windows_cards", side_effect=run),
+        ):
+            self.assertEqual(gpus.query_gpus("Windows"), gpus.GPUResult())
+
+        with patch.object(subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.communicate.side_effect = [
+                subprocess.TimeoutExpired(["fixture"], 30),
+                (b"", b""),
+            ]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gpus.run_query(["fixture"])
+            process.kill.assert_called_once()
+
+    def test_linux_sysfs_and_partial_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sys = Path(directory)
+            for number, address, vendor in (
+                (0, "0001:02:03.1", "0x1002"),
+                (1, "0000:01:00.0", "0x10de"),
+                (2, "0000:03:00.0", "0x8086"),
+            ):
+                pci = sys / "devices" / address
+                pci.mkdir(parents=True)
+                card = sys / "class/drm" / f"card{number}"
+                card.mkdir(parents=True)
+                try:
+                    (card / "device").symlink_to(pci, target_is_directory=True)
+                except OSError as error:
+                    self.skipTest(
+                        f"Cannot create fixture symlink ({type(error).__name__})"
+                    )
+                (pci / "vendor").write_text(vendor)
+                if number == 0:
+                    (pci / "mem_info_vram_total").write_text(str(8 * gpus.GIB))
+
+            node = sys / "class/kfd/kfd/topology/nodes/1"
+            node.mkdir(parents=True)
+            (node / "properties").write_text(
+                f"domain 1\nlocation_id 537\nunique_id {int(AMD_ID[4:], 16)}\n"
+            )
+            with (
+                patch.object(gpus, "program", return_value="/trusted/nvidia-smi"),
+                patch.object(
+                    subprocess, "run", return_value=output(NVIDIA_LINE.encode())
+                ) as run,
+            ):
+                result = gpus.query_gpus("Linux", sys=sys)
+                self.assertEqual(
+                    [card.vendor for card in result.cards], ["nvidia", "amd", "intel"]
+                )
+                self.assertEqual(result.usable[1].id, AMD_ID)
+                self.assertEqual(result.usable[1].label, "AMD（8 GB）")
+                run.reset_mock()
+                self.assertEqual(
+                    gpus.query_gpus("Linux", vendor="amd", sys=sys).usable,
+                    result.usable[1:],
+                )
+                run.assert_not_called()
+
+            with (
+                patch.object(gpus, "nvidia", return_value=result),
+                patch.object(gpus, "linux_cards", side_effect=PermissionError),
+            ):
+                result = gpus.query_gpus("Linux", sys=sys)
+                self.assertTrue(result.incomplete)
+                self.assertEqual(result.reason, "failed")
+
+    def test_linux_sysfs_timeout_does_not_discard_nvidia(self):
+        release = Event()
+        try:
+            with (
+                patch.object(gpus, "TIMEOUT", 0.01),
+                patch.object(
+                    gpus, "linux_cards", side_effect=lambda *_: release.wait(5)
+                ),
+                patch.object(gpus, "nvidia", return_value=gpus.GPUResult((NVIDIA,))),
+            ):
+                result = gpus.query_gpus("Linux")
+            self.assertEqual(result.usable, (NVIDIA,))
+            self.assertTrue(result.incomplete)
+            self.assertEqual(result.reason, "timeout")
+        finally:
+            release.set()
+
+
+class SelectionTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.path = self.data / gpus.GPU_FILE
+        self.result = gpus.GPUResult((NVIDIA, AMD))
+
+    def test_choice_is_required_and_only_explicit_choices_are_saved(self):
+        with patch.object(gpus, "query_gpus", return_value=self.result):
+            with self.assertRaisesRegex(engine.GPUChoiceRequired, "--gpu") as required:
+                engine.host_backend("Linux", "x86_64", None)
+            self.assertIs(required.exception.result, self.result)
+            self.assertIn(NVIDIA.label, str(required.exception))
+            self.assertIn(AMD_ID, str(required.exception))
+            self.assertFalse(self.path.exists())
+            gpus.remember_choice(self.data, gpus.GPUResult((NVIDIA,)), NVIDIA)
+            self.assertFalse(self.path.exists())
+            gpus.remember_choice(
+                self.data, self.result, required.exception.select(AMD_ID)
+            )
+            self.assertEqual(
+                engine.host_backend("Linux", "x86_64", None, data=self.data), "amd"
+            )
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(
+            json.loads(self.path.read_text()),
+            {"vendor": "amd", "id": AMD_ID, "name": AMD.name},
+        )
+
+    def test_invalid_or_missing_choice_warns_without_file_details(self):
+        for value in (
+            None,
+            b"\xff",
+            b"[]",
+            b"[" * 2000,
+            b'{"vendor":[],"name":"SECRET","id":"SECRET"}',
+            b'{"vendor":"nvidia","name":"SECRET","id":"0"}',
+        ):
+            with self.subTest(value=value), self.assertLogs(level="WARNING") as logs:
+                if value is not None:
+                    self.path.write_bytes(value)
+                self.assertIsNone(gpus.read_choice(self.data))
+                self.assertEqual(len(logs.output), 1)
+                self.assertNotIn(str(self.path), logs.output[0])
+                self.assertNotIn("SECRET", logs.output[0])
+        self.path.unlink()
+        target = self.root / "other.json"
+        target.write_text(json.dumps({"vendor": "amd", "id": AMD_ID, "name": AMD.name}))
+        try:
+            self.path.symlink_to(target)
+        except OSError as error:
+            self.skipTest(f"Cannot create fixture symlink ({type(error).__name__})")
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNone(gpus.read_choice(self.data))
+
+    def test_saved_choice_skips_overrides_and_handles_missing_and_failed_queries(self):
+        gpus.remember_choice(self.data, self.result, NVIDIA)
+        with patch.object(gpus, "query_gpus") as query:
+            for flag in (
+                "--cuda-device",
+                "--default-device=0",
+                "--cpu",
+                "--directml=0",
+            ):
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(self.data, [flag], {}, "Linux"),
+                    ({}, None),
+                )
+            for variable in (
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+            ):
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(
+                        self.data, [], {variable: ""}, "Linux"
+                    ),
+                    ({}, None),
+                )
+            query.assert_not_called()
+
+            query.return_value = gpus.GPUResult()
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(self.data, [], {}, "Linux"),
+                    ({}, "gpu_missing"),
+                )
+            query.assert_called_once_with("Linux", vendor="nvidia")
+            self.assertTrue(self.path.is_file())
+            for reason in ("failed", "timeout"):
+                query.return_value = gpus.GPUResult(reason=reason)
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(self.data, [], {}, "Linux"),
+                    ({"CUDA_VISIBLE_DEVICES": NVIDIA_ID}, None),
+                )
+
+    def test_no_choice_preserves_probe_command_and_environment(self):
+        workspace = self.root / "ComfyUI"
+        python = workspace / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.touch()
+        args = ("--listen", "127.0.0.1")
+        env = {"PATH": "/fixture/bin", "CONDA_PREFIX": "/fixture/conda"}
+        with (
+            patch.object(subprocess, "run", return_value=output(b'"nvidia"\n')) as run,
+            patch.object(gpus, "query_gpus") as query,
+            self.assertLogs(level="WARNING"),
+        ):
+            plan = comfy_launch.select_launch(
+                workspace,
+                "auto",
+                args,
+                "8188",
+                data=self.data,
+                system="Linux",
+                machine="x86_64",
+                env=env,
+            )
+        query.assert_not_called()
+        run.assert_called_once_with(
+            [str(python), "-s", "-c", comfy_launch.PROBE],
+            cwd=workspace,
+            env={"PATH": "/fixture/bin", "VIRTUAL_ENV": str(python.parent.parent)},
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        self.assertEqual(plan.args, (*args, "--port", "8188"))
+        self.assertEqual(plan.gpu_environment, {})
+
+    def test_pytorch_mismatch_retries_probe_without_selection(self):
+        gpus.remember_choice(self.data, self.result, AMD)
+        with (
+            patch.object(
+                gpus, "query_gpus", return_value=gpus.GPUResult((AMD,))
+            ) as query,
+            patch.object(
+                comfy_launch, "probe_backend", side_effect=[None, "nvidia"]
+            ) as probe,
+            self.assertLogs(level="WARNING"),
+        ):
+            env = {"PATH": "/fixture"}
+            result = comfy_launch.probe_launch_backend(
+                "python", self.root, (), env, self.data, "Linux"
+            )
+            self.assertEqual(result, ("nvidia", {}, "gpu_backend_mismatch"))
+            self.assertEqual(
+                probe.call_args_list[0].args[-1], env | {"ROCR_VISIBLE_DEVICES": AMD_ID}
+            )
+            self.assertEqual(probe.call_args_list[1].args[-1], env)
+            self.assertNotIn("ROCR_VISIBLE_DEVICES", env)
+            query.assert_called_once_with("Linux", vendor="amd")
+
+    def test_setup_startup_check_and_workspace_probe_use_selection(self):
+        gpus.remember_choice(self.data, self.result, NVIDIA)
+        env = self.root / ".venv"
+        python = env / "bin/python"
+        with (
+            patch.object(engine.platform, "system", return_value="Linux"),
+            patch.object(engine, "environments", return_value=[(env, python)]),
+            patch.object(engine, "interpreter", return_value=(python, env, False)),
+            patch.object(engine, "running_workspace", return_value=False),
+            patch.object(
+                gpus, "query_gpus", return_value=gpus.GPUResult((NVIDIA,))
+            ) as query,
+            patch.object(comfy_launch, "probe_backend", return_value="nvidia") as probe,
+            patch.object(engine, "run_install_command", return_value=output()) as start,
+            patch.object(subprocess, "run", return_value=output(b"{}")) as catalog,
+            patch.dict(os.environ, {"PATH": "/fixture"}, clear=True),
+        ):
+            engine.check_workspace_start(self.root, (), data=self.data)
+            engine.inspect_workspace(self.root, (), data=self.data)
+            for call in probe.call_args_list:
+                self.assertEqual(call.args[-1]["CUDA_VISIBLE_DEVICES"], NVIDIA_ID)
+            self.assertEqual(
+                start.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], NVIDIA_ID
+            )
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", catalog.call_args.kwargs["env"])
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)
+            self.assertEqual(query.call_count, 2)
+
+    def test_bot_launch_child_arguments_and_environment(self):
+        workspace = self.root / "ComfyUI"
+        workspace.mkdir()
+        args = ("--listen", "127.0.0.1", "--port", "8188")
+        python = self.root / "python.exe"
+        cli = self.root / "bin" / "comfy"
+        for portable, environment, visibility in (
+            (True, None, {}),
+            (True, None, {"CUDA_VISIBLE_DEVICES": NVIDIA_ID}),
+            (False, None, {"ROCR_VISIBLE_DEVICES": AMD_ID}),
+            (False, self.root / ".venv", {}),
+            (False, self.root / ".venv", {"CUDA_VISIBLE_DEVICES": NVIDIA_ID}),
+        ):
+            plan = comfy_launch.LaunchPlan(
+                workspace, python, environment, portable, args, visibility
+            )
+            process = Mock(pid=11)
+            process.__enter__ = Mock(return_value=process)
+            process.__exit__ = Mock(return_value=False)
+            process.stdout = ['{"ok":true,"data":{}}']
+            with (
+                self.subTest(
+                    portable=portable, environment=environment, visibility=visibility
+                ),
+                bot_files(self.root),
+                patch.dict(os.environ, {"PATH": "/fixture"}, clear=True),
+                patch.object(state, "COMFY_DIR", workspace),
+                patch.object(state, "COMFY_CLI", str(cli)),
+                patch.object(state, "COMFY_DIRECT_PROCESS", None),
+                patch.object(comfy_process, "comfy_queue", return_value=None),
+                patch.object(comfy_process, "active_process_record", return_value=None),
+                patch.object(comfy_process, "select_launch", return_value=plan),
+                patch.object(comfy_process, "comfy_settings"),
+                patch.object(comfy_process, "remember_process"),
+                patch.object(comfy_process, "wait_for_comfy"),
+                patch.object(
+                    comfy_process,
+                    "comfy_cli_environment",
+                    side_effect=lambda env, _: env,
+                ),
+                patch.object(subprocess, "DETACHED_PROCESS", 8, create=True),
+                patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
+                patch.object(subprocess, "Popen", return_value=process) as popen,
+            ):
+                comfy_process.ensure_comfy()
+                if environment is None:
+                    expected_args = [
+                        str(python),
+                        *(["-s"] if portable else []),
+                        str(workspace / "main.py"),
+                        *args,
+                    ]
+                    expected_env = comfy_launch.python_output_environment(
+                        {"PATH": "/fixture"}
+                    )
+                else:
+                    expected_args = [
+                        str(cli),
+                        "--skip-prompt",
+                        "--here",
+                        "--json",
+                        "launch",
+                        "--background",
+                        "--",
+                        *args,
+                    ]
+                    expected_env = {
+                        "PATH": os.pathsep.join((str(cli.parent), "/fixture")),
+                        "VIRTUAL_ENV": str(environment),
+                    }
+                self.assertEqual(popen.call_args.args[0], expected_args)
+                self.assertEqual(
+                    popen.call_args.kwargs["env"], expected_env | visibility
+                )
+                self.assertEqual(dict(os.environ), {"PATH": "/fixture"})
