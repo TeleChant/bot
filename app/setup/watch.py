@@ -6,7 +6,7 @@ import sys
 from contextlib import ExitStack, suppress
 from time import monotonic, sleep
 
-from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 
 from app.host import live as terminal
 from app.host.host_screen import NEEDED
@@ -24,9 +24,14 @@ def main():
         raise KeyboardInterrupt
 
     if "TELECHANT_TEXT" not in os.environ:
-        with suppress(OSError):
-            if dotenv_values(HOME / ".env").get("TELECHANT_TEXT") == "1":
-                os.environ["TELECHANT_TEXT"] = "1"
+        with suppress(OSError, UnicodeError):
+            with (HOME / ".env").open(encoding="utf-8") as settings:
+                text = None
+                for binding in parse_stream(settings):
+                    if binding.key == "TELECHANT_TEXT":
+                        text = binding.value
+                if text == "1":
+                    os.environ["TELECHANT_TEXT"] = "1"
 
     language = system_language()
     screen = StatusScreen(source=lambda: read_status(DATA / FILE, language))
@@ -45,8 +50,12 @@ def main():
                 live = Live(sys.stdout, screen).start()
                 if live is not None:
                     stack.callback(live.close)
-            while live is None or live.text_only or live.thread.is_alive():
-                if (live is None or live.text_only) and (
+            while (
+                live is None
+                or (terminal.WINDOWS and live.text_only)
+                or live.thread.is_alive()
+            ):
+                if (live is None or (terminal.WINDOWS and live.text_only)) and (
                     view := screen.watch()
                 ) != previous:
                     previous = view

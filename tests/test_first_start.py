@@ -1717,7 +1717,7 @@ sys.modules["msvcrt"] = SimpleNamespace(
     kbhit=kbhit, getwch=getwch, get_osfhandle=lambda fd: handle_base + fd,
 )
 ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(
-    GetConsoleMode=get_mode, SetConsoleMode=set_mode,
+    GetConsoleWindow=lambda: 0, GetConsoleMode=get_mode, SetConsoleMode=set_mode,
 ))
 
 def forbidden(*_):

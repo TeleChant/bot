@@ -234,11 +234,13 @@ class OwnerScreen:
                     keyboard=keyboard,
                 )
                 try:
-                    self.live = self.live.start()
+                    result = self.live.start()
+                    if live.WINDOWS:
+                        self.live = result
                 except BaseException:
                     self.live = None
                     raise
-                if self.live is not None:
+                if not live.WINDOWS or self.live is not None:
                     return
         except Exception as error:
             logging.info("Could not draw on the screen (%s)", type(error).__name__)
@@ -257,7 +259,12 @@ class OwnerScreen:
         replaced,
         renew,
     ):
-        if self.live is not None and self.live.text_only and not self.live.ended:
+        if (
+            live.WINDOWS
+            and self.live is not None
+            and self.live.text_only
+            and not self.live.ended
+        ):
             self.live.show(lambda *_: None, text)
             return
         if not live.draws():

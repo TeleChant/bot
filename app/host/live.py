@@ -256,9 +256,31 @@ def finish():
 
 
 def draws():
-    return os.environ.get("TELECHANT_TEXT") != "1" and (
-        not WINDOWS or (not _windows_text and bool(os.environ.get("WT_SESSION")))
-    )
+    if os.environ.get("TELECHANT_TEXT") == "1":
+        return False
+    if not WINDOWS:
+        return True
+    if _windows_text or not os.environ.get("WT_SESSION"):
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        window = ctypes.windll.kernel32.GetConsoleWindow
+        window.argtypes = ()
+        window.restype = wintypes.HWND
+        handle = window()
+        if not handle:
+            return True
+
+        name = ctypes.windll.user32.GetClassNameW
+        name.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        name.restype = ctypes.c_int
+        buffer = ctypes.create_unicode_buffer(256)
+        count = name(handle, buffer, len(buffer))
+        return 0 < count < len(buffer) - 1 and buffer.value != "ConsoleWindowClass"
+    except Exception:
+        return False
 
 
 def windows_fallback(error):
@@ -355,15 +377,16 @@ def release_output(fd):
 def can_draw(stream, text=""):
     """Return whether changing lines with this text can be shown."""
     try:
-        if not draws():
-            return False
         if WINDOWS:
-            return stream.isatty() and not (
-                os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb"
+            return (
+                draws()
+                and stream.isatty()
+                and not (os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb")
             )
         text.encode(stream.encoding or "ascii")
         return (
-            stream.isatty()
+            draws()
+            and stream.isatty()
             and in_front(stream)
             and understands_colors(stream)
             and has_other_screen()
@@ -669,7 +692,11 @@ class Live:
                     if not shown or (enter is None and not WINDOWS):
                         self.keyboard.restore()
                     elif (
-                        self.poll_keys()
+                        (
+                            self.poll_keys()
+                            if WINDOWS
+                            else self.keyboard.poll(self.accepts_keys)
+                        )
                         and enter is not None
                         and self.view is request
                         and self.accepts_keys()
@@ -677,7 +704,7 @@ class Live:
                     ):
                         self.keyboard.restore()
                         shown = False
-                    if self.text_only:
+                    if WINDOWS and self.text_only:
                         self.keyboard.restore()
                         shown = False
                 self.set_drawing(frame, shown)
@@ -685,14 +712,20 @@ class Live:
                     text = "" if told else plain
                     if following is None:
                         break
-                    self.output_plain(text)
+                    if WINDOWS:
+                        self.output_plain(text)
+                    else:
+                        self.output(text, [])
                     text = ""
                     view = (*following, None, None)
                     began, told = time.monotonic(), False
                     self.reset_frame()
                     continue
                 if not shown:
-                    self.output_plain("" if told else plain)
+                    if WINDOWS:
+                        self.output_plain("" if told else plain)
+                    else:
+                        self.output("" if told else plain, [])
                     told = True
                 if closing:
                     break
@@ -707,11 +740,15 @@ class Live:
                 self.resumed |= (
                     time.monotonic() - begin > late or time.time() - wall > late
                 )
+        except (OSError, ValueError) as error:
+            if WINDOWS:
+                self.fail_drawing(error)
+                text = "" if told else plain
         except Exception as error:
             if WINDOWS:
                 self.fail_drawing(error)
                 text = "" if told else plain
-            elif not isinstance(error, (OSError, ValueError)):
+            else:
                 text = f"Could not draw ({type(error).__name__})\n{plain}"
         finally:
             self.stop_keys()
@@ -725,9 +762,10 @@ class Live:
             self.release()
             with suppress(Exception):
                 self.output("", [])
-            if self.fd is not None:
+            if WINDOWS:
+                self.restore_console()
+            else:
                 os.close(self.fd)
-            self.restore_console()
             self.suspended.set()
 
     def fail_drawing(self, error):
@@ -750,7 +788,7 @@ class Live:
             self.restore_console()
 
     def draw(self, frame, seconds):
-        if self.failed or self.text_only:
+        if self.failed or (WINDOWS and self.text_only):
             self.due = seconds + POLL
             return False
         try:
@@ -778,25 +816,25 @@ class Live:
                 resized
                 or self.cached is not self.lines
                 or self.waiting
-                or self.pending_text
-                or self.pending_flush
+                or (WINDOWS and (self.pending_text or self.pending_flush))
             ):
                 if self.keyboard is not None and hasattr(frame, "enter"):
                     self.keyboard.prepare(self.accepts_keys)
                 self.output("", self.cached, clear=resized)
             return bool(self.cached)
-        except WindowsWriteError as error:
-            if not self.drawing:
-                self.fail_drawing(error.__cause__)
-            else:
-                self.due = seconds + POLL
-                return bool(self.cached)
+        except OSError as error:
+            if WINDOWS:
+                if isinstance(error, WindowsWriteError) and self.drawing:
+                    self.due = seconds + POLL
+                    return bool(self.cached)
+                self.fail_drawing(
+                    error.__cause__ if isinstance(error, WindowsWriteError) else error
+                )
+            elif not self.stream.isatty():
+                raise
         except Exception as error:
             if WINDOWS:
                 self.fail_drawing(error)
-            elif isinstance(error, OSError):
-                if not self.stream.isatty():
-                    raise
             else:
                 self.write(f"Could not draw ({type(error).__name__})\n")
                 self.failed = True

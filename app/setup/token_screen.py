@@ -289,7 +289,9 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
         try:
             drawn = page_can_draw()
             if drawn:
-                drawn = live.start() is not None
+                result = live.start()
+                if host_live.WINDOWS:
+                    drawn = result is not None
         except (OSError, RuntimeError, ValueError):
             drawn = False
         started = drawn
@@ -357,7 +359,7 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                             portrait.leave(live)
                     return result
         finally:
-            if started:
+            if drawn or (host_live.WINDOWS and started):
                 live.close()
                 if leaving:
                     drop()  # Those keys were not for a page that nobody saw.

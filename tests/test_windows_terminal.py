@@ -1,0 +1,398 @@
+"""Exercise the real Windows console APIs in a ConPTY without contacting services."""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import contextmanager
+from importlib.util import find_spec
+from pathlib import Path
+from textwrap import dedent
+
+from dotenv import dotenv_values
+
+from app.host.live import CONTROL
+from app.paths import PROJECT
+from app.translations import LANGUAGES, translate
+
+if sys.platform == "win32" and find_spec("winpty") and find_spec("pyte"):
+    import pyte
+    import winpty
+else:
+    winpty = None
+
+TOKEN = "123456789:" + "aB1_2-zY" * 12
+
+BOT = r"""
+import ctypes
+import os
+import subprocess
+import sys
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+from dotenv import dotenv_values
+from app.host import live
+
+root, page, failure, token = sys.argv[1:]
+root = Path(root)
+subprocess.run(
+    [os.environ["COMSPEC"], "/d", "/c", "chcp", page], check=True, timeout=10
+)
+kernel = ctypes.windll.kernel32
+assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == int(page)
+
+import tests  # Install the network and process guard before importing the Bot.
+from app import main as bot
+from app.comfy import state
+from app.host import owner_screen
+from app.setup import comfy_screen
+from app.setup.first_start import LanguageScreen
+from app.setup.owner import OwnerRegistration
+
+state.DIRECTORY = root
+state.DATA = root / "data"
+state.ROOMS_FILE = state.DATA / "rooms.json"
+state.COMFY_STARTED = state.DATA / "comfy-process.local.json"
+state.COMFY_FOLDERS = state.DATA / "comfy-folders.local.json"
+state.COMFY_DIR = root / "ComfyUI"
+state.load_bot_env(root / ".env")
+comfy_screen.running_workspaces = lambda *_: None
+comfy_screen.occupied = lambda _: False
+bot.use_comfy_folders = lambda: None
+bot.comfy_configured = lambda: False
+bot.startup_issues = lambda *_: []
+bot.close_terminal_comfy = lambda **_: None
+bot.next_steps = lambda *_: []
+bot.telegram_transport = nullcontext
+owner_screen.SUCCESS_SECONDS = 0
+
+def telegram(api, method, fields, **kwargs):
+    assert api == "https://api.telegram.org/bot" + token, "Pasted token changed"
+    if method == "getMe":
+        return {"result": {"username": "test_bot", "first_name": "Test Bot"}}
+    if method == "setMySettings":
+        return {"result": True}
+    raise AssertionError(method)
+
+bot.telegram_request = telegram
+
+def poll(api, idle, workers, *, actor, language, languages, screen, **kwargs):
+    assert dotenv_values(root / ".env")["TELEGRAM_BOT_TOKEN"] == token
+    registration = OwnerRegistration(
+        api, lambda *_: None, state.DATA / "owner.local.json",
+        next_steps=lambda _: [], actor=actor, language=language, languages=languages,
+    )
+    screen.identity = lambda: ("@test_bot", language)
+    screen.counts = lambda _: (False, 0)
+    registration.running_screen = lambda *_: (screen, "Bot status in text\n")
+    workers.callback(registration.screen.close)
+    registration.open("test_bot")
+    while not (root / "claim").exists():
+        time.sleep(0.025)
+    assert registration.handle_update({"message": {
+        "chat": {"type": "private", "id": 42},
+        "from": {"id": 42},
+        "text": "/start " + registration.code,
+    }})
+    while True:
+        time.sleep(0.025)
+
+bot.poll_bot = poll
+
+# Seed modes that exercise both changes, even if the ConPTY defaults vary.
+live.change_console_mode(sys.stdin, enable=live.VT_INPUT)
+live.change_console_mode(sys.stdout, enable=0x0001, disable=0x0004)
+def modes():
+    return tuple(live.console_mode(stream)[2] for stream in (sys.stdin, sys.stdout))
+
+before = modes()
+print(f"MODES BEFORE {before[0]} {before[1]}", flush=True)
+
+if failure == "frame":
+    def draw(*_):
+        raise RuntimeError("private failure detail")
+    LanguageScreen.__call__ = draw
+elif failure == "write":
+    class Stream:
+        remaining = 3
+
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def write(self, text):
+            if live.ENTER in text and self.remaining:
+                self.remaining -= 1
+                raise OSError("private failure detail")
+            return self.stream.write(text)
+
+    sys.stdout = Stream(sys.stdout)
+elif failure == "input":
+    change = live.change_console_mode
+    def fail_input(stream, **kwargs):
+        if stream is sys.stdin:
+            raise OSError("private failure detail")
+        return change(stream, **kwargs)
+    live.change_console_mode = fail_input
+
+try:
+    bot.cli([])
+except SystemExit as error:
+    assert error.code == 130, error.code
+else:
+    raise AssertionError("Expected Ctrl+C")
+finally:
+    after = modes()
+    print(f"MODES AFTER {after[0]} {after[1]}", flush=True)
+
+assert after == before
+subprocess.run(
+    [sys.executable, "-c", 'print("REUSE READY", flush=True); print("READ", input(), flush=True)'],
+    check=True, timeout=12,
+)
+"""
+
+if winpty is not None:
+
+    class ConsoleScreen(pyte.Screen):
+        """Track the alternate buffer, which pyte's default Screen does not model."""
+
+        alternate = False
+        enters = 0
+        leaves = 0
+
+        def set_mode(self, *modes, **options):
+            if options.get("private") and 1049 in modes:
+                self.alternate = True
+                self.enters += 1
+                self.erase_in_display(2)
+                self.cursor_position()
+            super().set_mode(*modes, **options)
+
+        def reset_mode(self, *modes, **options):
+            if options.get("private") and 1049 in modes:
+                self.alternate = False
+                self.leaves += 1
+                self.erase_in_display(2)
+                self.cursor_position()
+            super().reset_mode(*modes, **options)
+
+
+@unittest.skipIf(winpty is None, "Requires Windows, pywinpty and pyte")
+class WindowsTerminalTest(unittest.TestCase):
+    @contextmanager
+    def session(self, *, page=65001, language="en", wt=True, text=False, failure=""):
+        with tempfile.TemporaryDirectory() as directory:
+            self.root = Path(directory)
+            if text:
+                (self.root / ".env").write_text("TELECHANT_TEXT=1\n", encoding="utf-8")
+            script = self.root / "bot-fixture.py"
+            script.write_text(dedent(BOT), encoding="utf-8")
+            env = dict(os.environ)
+            for name in ("WT_SESSION", "NO_COLOR", "PYTHONLEGACYWINDOWSSTDIO"):
+                env.pop(name, None)
+            env.update(LC_ALL=language, TERM="xterm-256color")
+            env["PYTHONPATH"] = os.pathsep.join(
+                filter(None, (str(PROJECT), env.get("PYTHONPATH")))
+            )
+            if wt:
+                env["WT_SESSION"] = "test-conpty"
+            self.terminal = winpty.PTY(100, 30, backend=winpty.Backend.ConPTY)
+            self.screen = ConsoleScreen(100, 30)
+            self.screen.write_process_input = self.type
+            self.stream = pyte.Stream(self.screen)
+            self.output = ""
+            self.deadline = time.monotonic() + 90
+            spawned = False
+            try:
+                args = [str(script), str(self.root), str(page), failure, TOKEN]
+                spawned = self.terminal.spawn(
+                    sys.executable,
+                    cmdline=" " + subprocess.list2cmdline(args),
+                    cwd=str(self.root),
+                    env="\0".join(f"{key}={value}" for key, value in env.items())
+                    + "\0",
+                )
+                self.assertTrue(spawned)
+                yield
+            finally:
+                terminal, self.terminal = self.terminal, None
+                if spawned and terminal.isalive():
+                    try:
+                        os.kill(terminal.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                del terminal
+
+    @property
+    def visible(self):
+        return "\n".join(self.screen.display)
+
+    def wait_for(self, condition, description):
+        end = min(self.deadline, time.monotonic() + 18)
+        while time.monotonic() < end:
+            try:
+                chunk = self.terminal.read(blocking=False)
+            except winpty.WinptyError:
+                if self.terminal.isalive():
+                    raise
+                chunk = ""
+            if chunk:
+                self.output += chunk
+                self.stream.feed(chunk)
+                recent = self.output[-(len(chunk) + 4096) :]
+                self.assertNotIn(TOKEN, "".join(CONTROL.sub("", recent).split()))
+                self.assertNotIn(
+                    TOKEN, "".join(line.rstrip() for line in self.screen.display)
+                )
+            if condition():
+                return
+            if not self.terminal.isalive() and not chunk:
+                break
+            if not chunk:
+                time.sleep(0.025)
+        self.fail(f"Did not see {description}. Screen:\n{self.visible}")
+
+    def see(self, key, language="en"):
+        value = translate(language, key)
+        self.wait_for(lambda: value in self.visible, value)
+
+    def type(self, text):
+        self.terminal.write(text)
+
+    def stop_and_reuse(self, animated=False):
+        self.type("\x03")
+        self.wait_for(lambda: "REUSE READY" in self.visible, "second process")
+        self.assertFalse(self.screen.alternate)
+        self.assertFalse(self.screen.cursor.hidden)
+        if animated:
+            self.assertGreater(self.screen.leaves, 0)
+        self.type("fresh input\r")
+        self.wait_for(lambda: "READ fresh input" in self.visible, "reused input")
+        self.wait_for(lambda: not self.terminal.isalive(), "exit")
+        self.assertEqual(self.terminal.get_exitstatus(), 0)
+        before = re.search(r"MODES BEFORE (\d+ \d+)", self.output)
+        after = re.search(r"MODES AFTER (\d+ \d+)", self.output)
+        self.assertIsNotNone(before)
+        self.assertIsNotNone(after)
+        self.assertEqual(before[1], after[1])
+
+    def test_traditional_chinese_at_both_code_pages(self):
+        for page in (950, 65001):
+            with self.subTest(page=page), self.session(page=page, language="zh-TW"):
+                self.see("host_language_title", "zh-Hant")
+                self.wait_for(
+                    lambda: self.screen.alternate
+                    and any(c in self.visible for c in "▀▄"),
+                    "alternate screen with character art",
+                )
+                self.assertNotIn("\ufffd", self.output)
+                self.stop_and_reuse(animated=True)
+
+    def test_first_run_keys_paste_resize_and_shutdown(self):
+        with self.session():
+            workspace = self.root / "測試 空間"
+            (workspace / ".venv/Scripts").mkdir(parents=True)
+            (workspace / ".venv/Scripts/python.exe").touch()
+            (workspace / "main.py").touch()
+            (workspace / "comfyui_version.py").write_text(
+                '__version__ = "1.2.3"\n', encoding="utf-8"
+            )
+            self.see("host_language_title")
+            self.type("\x1b[B")
+            self.see(
+                "host_language_title", next(code for code in LANGUAGES if code != "en")
+            )
+            self.type("\x1b[A\r")
+            self.see("host_comfy_title")
+            self.type("1\r")
+            self.see("host_comfy_paste")
+            self.type("\x1b")
+            self.see("host_comfy_title")
+            self.type("1\r")
+            self.see("host_comfy_paste")
+            self.type(str(workspace) + "\r")
+            self.see("host_comfy_confirm")
+            self.type("\r")
+            self.see("host_token_step_1")
+            self.type(TOKEN + "\r")
+            self.see("host_private_title")
+            self.type("\t")
+            self.see("host_private_ask1")
+            self.type("1\r")
+            self.see("host_private_limit")
+            self.see("host_private_step_2")
+            self.type("\r")
+            self.see("host_scan")
+            (self.root / "claim").touch()
+            self.see("host_status_off")
+            count = len(self.output)
+            self.screen.resize(lines=12, columns=32)
+            self.terminal.set_size(32, 12)
+            self.wait_for(
+                lambda: len(self.output) > count
+                and "ComfyUI off" in self.visible
+                and not any(c in self.visible for c in "▀▄"),
+                "compact status after resize",
+            )
+            self.stop_and_reuse(animated=True)
+            saved = dotenv_values(self.root / ".env")
+            self.assertEqual(saved["COMFYUI_DIR"], str(workspace.resolve()))
+            self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], TOKEN)
+            self.assertEqual(
+                json.loads((self.root / "data/owner.local.json").read_bytes()),
+                {"owner_id": 42},
+            )
+
+    def test_text_mode(self):
+        for options in ({"wt": False}, {"text": True}):
+            with self.subTest(options=options), self.session(**options):
+                self.see("host_language_title")
+                self.stop_and_reuse()
+                self.assertEqual(self.screen.enters, 0)
+
+    def test_failures_finish_setup_in_text_mode(self):
+        for failure in ("frame", "write", "input"):
+            with self.subTest(failure=failure), self.session(failure=failure):
+                (self.root / "ComfyUI").mkdir()
+                (self.root / "ComfyUI/main.py").touch()
+                self.see("host_language_title")
+                self.wait_for(
+                    lambda: "Could not draw (" in self.output,
+                    "sanitized fallback diagnostic",
+                )
+                self.type("\r")
+                self.see("host_token_step_1")
+                self.type(TOKEN + "\r")
+                self.see("host_private_title")
+                self.type("\t")
+                self.see("host_private_ask1")
+                self.type("1\r")
+                # In text mode the guide prints all steps after the No reaction.
+                self.wait_for(
+                    lambda: self.output.count(translate("en", "host_private_title"))
+                    >= 2,
+                    "private guide after No",
+                )
+                self.type("\r")
+                self.wait_for(
+                    lambda: "Bot owner code" in self.output
+                    or "Become the owner" in self.visible,
+                    "owner registration in text mode",
+                )
+                (self.root / "claim").touch()
+                self.wait_for(
+                    lambda: "Bot status in text" in self.output, "text status"
+                )
+                self.stop_and_reuse()
+                self.assertEqual(self.screen.enters, 0)
+                self.assertNotIn("private failure detail", self.output)

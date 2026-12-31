@@ -1,5 +1,6 @@
 """The drawing at the bottom of a real terminal, run by a real program."""
 
+import ctypes
 import os
 import re
 import signal
@@ -7,13 +8,60 @@ import sys
 import textwrap
 import time
 import unittest
+from ctypes import wintypes
 from pathlib import PurePosixPath
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import psutil
 
 from tests.terminal import TerminalCase, folder
 from app.host import live
+
+
+class TerminalPolicyTest(unittest.TestCase):
+    def test_windows_terminal_requires_wt_session_and_rejects_legacy_console(self):
+        window, name = Mock(return_value=0), Mock()
+
+        def class_name(value):
+            def read_name(handle, buffer, size):
+                self.assertEqual(handle, 1 << 40)
+                buffer.value = value
+                return len(value)
+
+            return read_name
+
+        libraries = SimpleNamespace(
+            kernel32=SimpleNamespace(GetConsoleWindow=window),
+            user32=SimpleNamespace(GetClassNameW=name),
+        )
+        with (
+            patch.object(live, "WINDOWS", True),
+            patch.object(live, "_windows_text", False),
+            patch.object(ctypes, "windll", libraries, create=True),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            self.assertFalse(live.draws())
+            window.assert_not_called()
+            os.environ["WT_SESSION"] = "test"
+            self.assertTrue(live.draws())
+            self.assertEqual(window.argtypes, ())
+            self.assertIs(window.restype, wintypes.HWND)
+            name.assert_not_called()
+
+            window.return_value = 1 << 40
+            name.side_effect = class_name("ConsoleWindowClass")
+            self.assertFalse(live.draws())
+            self.assertIs(name.argtypes[0], wintypes.HWND)
+            self.assertIs(name.restype, ctypes.c_int)
+            name.side_effect = lambda handle, buffer, size: 0
+            self.assertFalse(live.draws())
+            name.side_effect = OSError
+            self.assertFalse(live.draws())
+            name.side_effect = class_name("PseudoConsoleWindow")
+            self.assertTrue(live.draws())
+            os.environ["TELECHANT_TEXT"] = "1"
+            self.assertFalse(live.draws())
 
 
 class TextColumnsTest(unittest.TestCase):
