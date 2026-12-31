@@ -52,9 +52,7 @@ Python や Git を先に入れる必要はなく、管理者権限も不要で�
 
 ### 3. Bot トークンを貼り付ける
 
-スマートフォンで読み取り、Telegram 公式の BotFather でトークンを取得します。
-
-<a href="https://t.me/BotFather"><img src="docs/images/botfather-qr.png" width="240" alt="BotFather を開く QR コード。スマートフォンではタップして開けます"></a>
+Telegram 公式の [BotFather](https://t.me/BotFather) でトークンを取得します。アニメーション内の QR コードをスマートフォンで読み取って開くこともできます。
 
 <img src="docs/images/3-token.ja.gif" width="830" alt="BotFather で「開始」、左下の Open、Create a New Bot の順に押します。Bot Name と、末尾が bot の英字ユーザー名を入力します。Create Bot を押してから Copy でトークンをコピーし、ターミナルの入力欄に貼り付けて Enter を押します">
 

@@ -52,9 +52,7 @@ telechant
 
 ### 3. 貼上 Bot token
 
-用手機掃描，向 Telegram 官方的 BotFather 申請：
-
-<a href="https://t.me/BotFather"><img src="docs/images/botfather-qr.png" width="240" alt="開啟 BotFather 的 QR Code，在手機上可以直接點"></a>
+向 Telegram 官方的 [BotFather](https://t.me/BotFather) 申請，也可以用手機掃描動畫裡的 QR code：
 
 <img src="docs/images/3-token.zh.gif" width="830" alt="在 BotFather 按「開始」，按左下角的 Open，再按 Create a New Bot。填 Bot Name 與結尾是 bot 的英文帳號，按 Create Bot，最後按 Copy 複製 token。回到終端機的輸入框貼上並按 Enter">
 

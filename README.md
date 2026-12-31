@@ -52,9 +52,7 @@ If you already have ComfyUI, keep it running so it appears in the list. Otherwis
 
 ### 3. Paste your Bot token
 
-Scan with your phone to get a token from Telegram’s official BotFather.
-
-<a href="https://t.me/BotFather"><img src="docs/images/botfather-qr.png" width="240" alt="QR code for opening BotFather. On a phone, tap it to open the link"></a>
+Get a token from Telegram’s official [BotFather](https://t.me/BotFather). You can also scan the QR code in the animation with your phone.
 
 <img src="docs/images/3-token.en.gif" width="830" alt="In BotFather, tap START, then Open at the bottom left and Create a New Bot. Enter a Bot Name and a username ending in bot, using English letters. Tap Create Bot, then Copy to copy the token. Paste it into the terminal input field and press Enter">
 

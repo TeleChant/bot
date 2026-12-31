@@ -7,8 +7,9 @@
 インストールコマンドは TeleChant のインストールだけを行います。キーボード入力や管理者権限は不要で、完了後に Bot が起動することもありません。
 
 1. [uv](https://docs.astral.sh/uv/) がなければ、公式インストーラーでインストールします。
-2. 最新のリリースをダウンロードし、uv で Python 3.13 と必要なパッケージを用意して、起動できることを確認します。
-3. `telechant` コマンドを作成します。必要に応じて、そのフォルダーを PATH に追加します。
+2. uv で Python 3.13 を用意します。パソコンにもともと入っている Python は使わず、変更もしません。
+3. 最新のリリースをダウンロードし、必要なパッケージを入れて、起動できることを確認します。
+4. `telechant` コマンドを作成します。必要に応じて、そのフォルダーを PATH に追加します。
 
 先に内容を確認したい場合は、ダウンロードしてから実行します。
 
@@ -33,6 +34,8 @@ Get-Content -Raw install.ps1 | iex
 | `~/TeleChant/ComfyUI/` | TeleChant がインストールした ComfyUI |
 | `~/TeleChant/tools/` | TeleChant 専用の Git。ダウンロードした場合だけ作成されます |
 | `~/.local/bin/telechant` | 起動コマンド。Windows では `telechant.cmd` です |
+
+`versions/` と `tools/` には自分のファイルを置かないでください。更新や再インストールのときに削除されることがあります。
 
 Windows の `~` は `C:\Users\ユーザー名` です。別の場所に入れるには、インストール前に環境変数 `TELECHANT_HOME` を設定します。
 
@@ -166,7 +169,7 @@ Telegram で言語を選んでいる場合は、その設定が優先されま�
 1. `~/TeleChant/` と起動コマンドを削除します。macOS と Linux では次のコマンドを実行します。
 
    ```sh
-   rm -r ~/TeleChant ~/.local/bin/telechant
+   rm -rf ~/TeleChant ~/.local/bin/telechant
    ```
 
    Windows（PowerShell）では次のコマンドを実行します。

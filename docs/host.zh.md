@@ -7,8 +7,9 @@
 安裝指令只負責安裝，不讀取鍵盤輸入、不要求權限，完成後也不會啟動 Bot。
 
 1. 沒有 [uv](https://docs.astral.sh/uv/) 時，用官方安裝程式安裝。
-2. 下載最新的發布版本，用 uv 準備 Python 3.13 與所需套件，確認可以啟動。
-3. 建立 `telechant` 指令。需要時把它所在的資料夾加入 PATH。
+2. 用 uv 準備 Python 3.13，不會使用或更動電腦原有的 Python。
+3. 下載最新的發布版本，安裝所需套件，確認可以啟動。
+4. 建立 `telechant` 指令。需要時把它所在的資料夾加入 PATH。
 
 想先看內容，下載後再執行：
 
@@ -33,6 +34,8 @@ Get-Content -Raw install.ps1 | iex
 | `~/TeleChant/ComfyUI/` | 由 TeleChant 安裝的 ComfyUI |
 | `~/TeleChant/tools/` | 只給 TeleChant 用的 Git，有下載時才會出現 |
 | `~/.local/bin/telechant` | 啟動指令，Windows 是 `telechant.cmd` |
+
+不要把自己的檔案放進 `versions/` 與 `tools/`，更新或重新安裝時可能會刪除。
 
 Windows 的 `~` 是 `C:\Users\你的名稱`。安裝前設定環境變數 `TELECHANT_HOME` 可以改放在其他位置。
 
@@ -166,7 +169,7 @@ TeleChant 產生的檔案都放在 `~/TeleChant/data/`，例如群組與話題�
 1. 刪除 `~/TeleChant/` 與啟動指令。macOS、Linux：
 
    ```sh
-   rm -r ~/TeleChant ~/.local/bin/telechant
+   rm -rf ~/TeleChant ~/.local/bin/telechant
    ```
 
    Windows（PowerShell）：

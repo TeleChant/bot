@@ -7,8 +7,9 @@
 The install command only installs TeleChant. It runs without keyboard input or elevated permissions and leaves the Bot stopped.
 
 1. If [uv](https://docs.astral.sh/uv/) is missing, install it with the official installer.
-2. Download the latest release, use uv to set up Python 3.13 and the required packages, and check that TeleChant can start.
-3. Create the `telechant` command. Add its folder to PATH if needed.
+2. Use uv to set up Python 3.13. Any Python already on your computer is neither used nor changed.
+3. Download the latest release, install the required packages, and check that TeleChant can start.
+4. Create the `telechant` command. Add its folder to PATH if needed.
 
 To review the script first, download it before running it.
 
@@ -33,6 +34,8 @@ The script downloads and runs `https://telechant.com/install.py`, which is the s
 | `~/TeleChant/ComfyUI/` | ComfyUI installed by TeleChant |
 | `~/TeleChant/tools/` | A copy of Git only for TeleChant, if downloaded |
 | `~/.local/bin/telechant` | The launcher, named `telechant.cmd` on Windows |
+
+Do not keep your own files in `versions/` or `tools/`. An update or reinstallation may delete them.
 
 On Windows, `~` is `C:\Users\your-name`. To install somewhere else, set the `TELECHANT_HOME` environment variable before running the installer.
 
@@ -166,7 +169,7 @@ Stop the Bot and back up anything you want to keep. `~/TeleChant/` contains sett
 1. Delete `~/TeleChant/` and its launcher. On macOS and Linux, run:
 
    ```sh
-   rm -r ~/TeleChant ~/.local/bin/telechant
+   rm -rf ~/TeleChant ~/.local/bin/telechant
    ```
 
    On Windows (PowerShell), run:
