@@ -38,10 +38,17 @@ elif args == ['tool', 'update-shell']:
         sys.exit(2)
     if path_file := os.environ.get('TEST_PATH_FILE'):
         pathlib.Path(path_file).write_text(os.environ['TEST_UV_BIN'])
-elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
-    assert 'VIRTUAL_ENV' not in os.environ
-    assert 'UV_PROJECT_ENVIRONMENT' not in os.environ
-    assert 'UV_PYTHON' not in os.environ
+elif args[:2] == ['python', 'install']:
+    assert args[2:] == ['--no-config', '--no-bin', '3.13']
+    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG') for name in os.environ)
+    assert not any(name in os.environ for name in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONHOME', 'PYTHONPATH'))
+elif args[:2] == ['python', 'find']:
+    assert args[2:] == ['--no-config', '--no-project', '--system', '--managed-python', '3.13']
+    sys.stdout.reconfigure(encoding='utf-8')
+    print(sys.executable)
+elif args == ['sync', '--locked', '--no-dev', '--managed-python', '--python', sys.executable]:
+    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG') for name in os.environ)
+    assert not any(name in os.environ for name in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONHOME', 'PYTHONPATH'))
     assert pathlib.Path.cwd().parent.name == 'versions'
     print('simulated uv progress', file=sys.stderr, flush=True)
     if os.environ.get('TEST_BLOCK') == 'sync':
@@ -61,8 +68,6 @@ elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
         python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
     python.chmod(0o755)
     pathlib.Path('.venv/package').touch()
-elif args[:5] == ['run', '--no-project', '--no-config', '--python', '3.13']:
-    os.execv(sys.executable, [sys.executable, args[5]])
 else:
     sys.exit('unexpected uv arguments')
 """
@@ -193,8 +198,25 @@ class InstallTest(unittest.TestCase):
         self.launcher = self.bin / "telechant"
         self.log = self.root / "uv.log"
         self.uv = self.root / "uv"
-        self.uv.write_text(f"#!{sys.executable}\n" + FAKE_UV)
+        self.uv.write_text(f"#!{sys.executable} -I\n" + FAKE_UV)
         self.uv.chmod(0o755)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        for name in (
+            "sh",
+            "uname",
+            "mktemp",
+            "rm",
+            "env",
+            "sed",
+            "cat",
+            "curl",
+            "mkdir",
+            "cp",
+        ):
+            executable = shutil.which(name)
+            if executable:
+                (self.tools / name).symlink_to(executable)
         self.source = self.archive("initial")
         self.env = {
             **os.environ,
@@ -210,7 +232,7 @@ class InstallTest(unittest.TestCase):
             "VIRTUAL_ENV": str(self.root / "wrong"),
             "TEST_UV_BIN": str(self.bin),
             "TEST_UV_LOG": str(self.log),
-            "PATH": str(self.root) + os.pathsep + os.defpath,
+            "PATH": os.pathsep.join((str(self.root), str(self.tools))),
         }
 
     def archive(self, name, extra=None, version=None, *, full=False, data_format=1):
@@ -258,11 +280,11 @@ class InstallTest(unittest.TestCase):
         info.size = len(contents)
         tar.addfile(info, io.BytesIO(contents))
 
-    def execute(self, command, **overrides):
+    def execute(self, command, *, cwd=None, **overrides):
         return subprocess.run(
             command,
             env={**self.env, **overrides},
-            cwd=self.root,
+            cwd=cwd or self.root,
             stdin=subprocess.DEVNULL,
             encoding="utf-8",
             capture_output=True,
@@ -912,7 +934,7 @@ sys.exit(releases.main())
         local = self.root / "relative"
         local.mkdir()
         shutil.copy2(self.uv, local / "uv")
-        path = os.pathsep.join(("", ".", "relative", str(absolute), os.defpath))
+        path = os.pathsep.join(("", ".", "relative", str(absolute), str(self.tools)))
         with patch.dict(os.environ, {**self.env, "UV": "./uv", "PATH": path}):
             self.assertEqual(releases.find_uv(), trusted)
         sh = shutil.which("dash") or shutil.which("sh")
@@ -920,6 +942,56 @@ sys.exit(releases.main())
             [sh, PROJECT / "install/install.sh"], PATH=path, UV="./uv"
         )
         self.assert_installed(result)
+
+    @needs_installer
+    def test_install_rerun_start_and_update_never_execute_project_or_path_tools(self):
+        parent = self.root / "project"
+        cwd = parent / "sub"
+        cwd.mkdir(parents=True)
+        traps = self.root / "untrusted path"
+        traps.mkdir()
+        calls = self.root / "unexpected calls"
+        for directory in (parent, cwd, traps):
+            targets = [directory]
+            if directory != traps:
+                targets.append(directory / ".venv/bin")
+            for target in targets:
+                target.mkdir(parents=True, exist_ok=True)
+                for name in ("python", "python3", "python3.13", "git", "uv"):
+                    if target == traps and name == "uv":
+                        continue
+                    executable = target / name
+                    executable.write_text(
+                        '#!/bin/sh\nprintf "%s\\n" "$0" >>"$TEST_CALLS"\nexit 99\n'
+                    )
+                    executable.chmod(0o755)
+        environment = {
+            "PATH": os.pathsep.join((str(traps), self.env["PATH"])),
+            "TEST_CALLS": str(calls),
+            "CONDA_PREFIX": str(cwd / ".venv"),
+            "VIRTUAL_ENV": str(parent / ".venv"),
+            "PYTHONHOME": str(parent / ".venv"),
+            "PYTHONPATH": str(parent),
+            "UV_PYTHON": str(traps / "python"),
+            "UV_NO_MANAGED_PYTHON": "1",
+            "UV_PYTHON_INSTALL_DIR": str(parent / ".venv"),
+        }
+        self.env["TELECHANT_SOURCE"] = str(self.archive("probe-original", full=True))
+        bootstrap = ["/bin/sh", PROJECT / "install/install.sh"]
+        self.assert_installed(self.execute(bootstrap, cwd=cwd, **environment))
+        self.assert_installed(self.execute(bootstrap, cwd=cwd, **environment))
+        version = self.execute([self.launcher, "--version"], cwd=cwd, **environment)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        newer = self.archive("probe-update", full=True)
+        self.assert_installed(
+            self.execute(
+                [self.launcher, "update"],
+                cwd=cwd,
+                TELECHANT_SOURCE=str(newer),
+                **environment,
+            )
+        )
+        self.assertFalse(calls.exists())
 
     @needs_installer
     def test_bootstrap_dash(self):
@@ -934,8 +1006,10 @@ sys.exit(releases.main())
             1,
         )
         self.assert_installed(self.execute([sh, script]))
+        self.assertIn("python install --no-config --no-bin 3.13", self.log.read_text())
         self.assertIn(
-            "run --no-project --no-config --python 3.13", self.log.read_text()
+            "python find --no-config --no-project --system --managed-python 3.13",
+            self.log.read_text(),
         )
         failed = self.execute(
             [sh, script],
@@ -970,12 +1044,20 @@ esac
 """)
         curl.chmod(0o755)
         self.uv.write_text("""#!/bin/sh
+case "$2" in
+    install) [ "$FAIL_STEP" != python_install ]; exit $? ;;
+    find) [ "$FAIL_STEP" != python_find ] || exit 1; printf '%s\\n' "$FAKE_PYTHON" ;;
+esac
+""")
+        fake_python = self.root / "managed-python"
+        fake_python.write_text("""#!/bin/sh
 if [ "$FAIL_STEP" = explained ]; then
     printf 'Shared installer explained the failure.\n' >&2
     : > "$TELECHANT_INSTALL_STATUS"
 fi
 exit 17
 """)
+        fake_python.chmod(0o755)
         self.env.pop("TELECHANT_INSTALLER")
         sh = shutil.which("dash") or shutil.which("sh")
         script = PROJECT / "install/install.sh"
@@ -986,14 +1068,20 @@ exit 17
                 "installer_download",
                 "Could not download the TeleChant installer from telechant.com.",
             ),
-            ("installer_run", "Could not run the TeleChant installer."),
+            ("python_install", "Could not install Python 3.13 with uv."),
+            ("python_find", "Could not locate uv-managed Python 3.13."),
+            (
+                "installer_run",
+                "Could not run the TeleChant installer with Python 3.13.",
+            ),
             ("explained", "Shared installer explained the failure."),
         ):
             with self.subTest(step=step):
                 result = self.execute(
                     [sh, script],
-                    PATH=str(fake_bin) + os.pathsep + os.defpath,
+                    PATH=os.pathsep.join((str(fake_bin), str(self.tools))),
                     FAKE_UV=str(self.uv),
+                    FAKE_PYTHON=str(fake_python),
                     FAIL_STEP=step,
                 )
                 self.assertEqual(
@@ -1002,8 +1090,10 @@ exit 17
                 )
                 self.assertTrue(result.stderr.startswith(line), result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
-                if step != "explained":
-                    self.assertIn("run the same command again", result.stderr)
+                if step in ("python_install", "python_find"):
+                    self.assertIn("update uv", result.stderr.lower())
+                elif step != "explained":
+                    self.assertIn("run the same command again", result.stderr.lower())
 
     def test_checkout_and_installed_paths(self):
         checkout = self.root / "checkout" / "versions" / "test-checkout"

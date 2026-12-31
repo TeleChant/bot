@@ -22,6 +22,7 @@ from app.comfy.comfy_launch import (
 )
 from app.host.run_log import installer_output
 from app.setup import portable_git
+from app.setup.releases import uv_environment
 from app.setup.assets import missing_file
 from app.setup.space import GIB
 from app.storage.files import SetupError
@@ -82,9 +83,22 @@ constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
 def chosen_environment(workspace):
     found = resolve_python._get_python_binary(folder)
     if not os.path.isfile(found):
+        uv = [sys.executable, "-I", "-m", "uv"]
+        env = {**os.environ, "UV_PYTHON_INSTALL_DIR": os.path.join(workspace, ".uv-python")}
+        flags = ["--no-config", "--no-bin"]
+        if os.name == "nt":
+            flags.append("--no-registry")
+        subprocess.run([*uv, "python", "install", *flags, python], env=env, check=True)
+        interpreter = subprocess.check_output(
+            [*uv, "python", "find", "--no-config", "--no-project", "--system", "--managed-python", python],
+            env=env, encoding="utf-8",
+        ).strip()
+        if not os.path.isabs(interpreter) or not os.path.isfile(interpreter):
+            raise RuntimeError("uv did not return an absolute path to managed Python 3.13.")
         subprocess.run(
-            [sys.executable, "-m", "uv", "venv", "--no-project", "--seed", "--python", python, folder],
-            env={**os.environ, "UV_PYTHON_INSTALL_DIR": os.path.join(workspace, ".uv-python")},
+            [*uv, "venv", "--no-config", "--no-project",
+             "--managed-python", "--seed", "--python", interpreter, folder],
+            env=env,
             check=True,
         )
     return found
@@ -233,7 +247,7 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
-    env = launch_environment(os.environ)
+    env = uv_environment(launch_environment(os.environ))
     if git is not None:
         package, home = git
         env = package.environment(env, package.destination(home))
@@ -244,6 +258,7 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
         subprocess.run(
             [
                 sys.executable,
+                "-I",
                 "-c",
                 INSTALL,
                 config,

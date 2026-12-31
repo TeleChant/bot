@@ -697,13 +697,18 @@ def run(arguments, *, live=False, timeout=None, **options):
     return (stdout or "").rstrip("\r\n")
 
 
-def release_environment():
-    env = {
+def uv_environment(source):
+    return {
         key: value
-        for key, value in os.environ.items()
-        if not key.startswith("UV_")
-        and key not in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH")
+        for key, value in source.items()
+        if (not key.upper().startswith("UV_") or key.upper() == "UV_CACHE_DIR")
+        and key.upper()
+        not in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH")
     }
+
+
+def release_environment():
+    env = uv_environment(os.environ)
     env.update(UV_NO_CONFIG="1", PYTHONIOENCODING="utf-8", LC_ALL="en")
     return env
 
@@ -711,9 +716,52 @@ def release_environment():
 START_ERRORS = (InstallError, OSError, subprocess.TimeoutExpired)
 
 
-def sync_packages(uv, directory, env):
+def managed_python(uv, home, env):
+    try:
+        run(
+            [
+                uv,
+                "python",
+                "install",
+                "--no-config",
+                "--no-bin",
+                *(["--no-registry"] if WINDOWS else []),
+                "3.13",
+            ],
+            cwd=home,
+            env=env,
+            live=True,
+        )
+        python = Path(
+            run(
+                [
+                    uv,
+                    "python",
+                    "find",
+                    "--no-config",
+                    "--no-project",
+                    "--system",
+                    "--managed-python",
+                    "3.13",
+                ],
+                cwd=home,
+                env=env,
+            )
+        )
+    except InstallError as error:
+        raise InstallError(
+            f"{error}\nCheck your connection, or update uv from astral.sh and retry."
+        ) from None
+    if not python.is_absolute() or not python.is_file():
+        raise InstallError(
+            "uv did not return an absolute path to managed Python 3.13. Update uv and retry."
+        )
+    return python
+
+
+def sync_packages(uv, directory, env, python):
     run(
-        [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
+        [uv, "sync", "--locked", "--no-dev", "--managed-python", "--python", python],
         cwd=directory,
         env=env,
         live=True,
@@ -725,12 +773,13 @@ def build_environment(uv, directory, release, home):
     venv = directory / ".venv"
     if is_link(venv):
         raise InstallError(message("occupied", path=venv))
+    python = managed_python(uv, home, env)
     existed = venv.exists()
     for attempt in range(2):
         print(message("packages"), flush=True)
         try:
             synced = False
-            sync_packages(uv, directory, env)
+            sync_packages(uv, directory, env, python)
             synced = True
             print(message("checking"), flush=True)
             check_start(directory, release, home, env)
@@ -799,7 +848,7 @@ esac
 folder=$home/versions/$version
 [ -f "$folder/.complete" ] && [ -x "$folder/.venv/bin/python" ] &&
     [ -f "$folder/bot.py" ] || missing
-exec "$folder/.venv/bin/python" -B "$folder/bot.py" "$@"
+exec "$folder/.venv/bin/python" -E -B "$folder/bot.py" "$@"
 """
 
 WINDOWS_LAUNCHER = r"""@echo off
@@ -826,7 +875,7 @@ set "folder=%root%\versions\%version%"
 if not exist "%folder%\.complete" goto missing
 if not exist "%folder%\.venv\Scripts\python.exe" goto missing
 if not exist "%folder%\bot.py" goto missing
-endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%folder%\.venv\Scripts\python.exe" -B "%folder%\bot.py" %*
+endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%folder%\.venv\Scripts\python.exe" -E -B "%folder%\bot.py" %*
 :missing
 echo TeleChant could not start. Reinstall TeleChant. 1>&2
 exit /b 1

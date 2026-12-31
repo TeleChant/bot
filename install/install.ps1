@@ -67,22 +67,57 @@ function Install-TeleChant {
             $failure = 'Could not download the TeleChant installer from telechant.com. Check your connection, then run the same command again.'
             Invoke-WebRequest -UseBasicParsing 'https://telechant.com/install.py' -OutFile $installer -TimeoutSec 60
         }
-        $failure = 'Could not run the TeleChant installer. Check that uv can run Python 3.13, then run the same command again.'
+        function Invoke-InstallerProcess($file, $arguments, [switch]$cleanUv, [switch]$capture) {
+            $process = New-Object System.Diagnostics.Process
+            try {
+                $process.StartInfo.FileName = $file
+                $process.StartInfo.Arguments = $arguments
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardInput = $true
+                if ($capture) {
+                    $process.StartInfo.RedirectStandardOutput = $true
+                    $process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+                }
+                $environment = $process.StartInfo.EnvironmentVariables
+                if ($cleanUv) {
+                    $process.StartInfo.WorkingDirectory = $temp
+                    foreach ($name in @($environment.Keys)) {
+                        if (($name -like 'UV_*' -and $name -ne 'UV_CACHE_DIR') -or
+                            $name -in 'VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONHOME', 'PYTHONPATH') {
+                            $environment.Remove($name)
+                        }
+                    }
+                } else {
+                    $environment['UV'] = $uv
+                }
+                [void]$process.Start()
+                $process.StandardInput.Close()
+                $output = if ($capture) { $process.StandardOutput.ReadToEnd() }
+                $process.WaitForExit()
+                return @{ Code = $process.ExitCode; Output = $output }
+            } finally {
+                $process.Dispose()
+            }
+        }
+
+        $failure = 'Could not install Python 3.13 with uv. Check your connection or update uv from astral.sh, then try again.'
+        $result = Invoke-InstallerProcess $uv 'python install --no-config --no-bin --no-registry 3.13' -cleanUv
+        if ($result.Code -ne 0) { $exitCode = $result.Code; throw $failure }
+
+        $failure = 'Could not locate uv-managed Python 3.13. Update uv from astral.sh, then try again.'
+        $result = Invoke-InstallerProcess $uv 'python find --no-config --no-project --system --managed-python 3.13' -cleanUv -capture
+        if ($result.Code -ne 0) { $exitCode = $result.Code; throw $failure }
+        $python = $result.Output.Trim()
+        if ($python -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)' -or
+            !(Test-Path -LiteralPath $python -PathType Leaf)) {
+            throw $failure
+        }
+
+        $failure = 'Could not run the TeleChant installer with Python 3.13. Run the same command again.'
         $statusFile = Join-Path $temp 'explained'
         $env:TELECHANT_INSTALL_STATUS = $statusFile
-        $process = New-Object System.Diagnostics.Process
-        try {
-            $process.StartInfo.FileName = $uv
-            $process.StartInfo.Arguments = 'run --no-project --no-config --python 3.13 "' + $installer + '"'
-            $process.StartInfo.UseShellExecute = $false
-            $process.StartInfo.RedirectStandardInput = $true
-            [void]$process.Start()
-            $process.StandardInput.Close()
-            $process.WaitForExit()
-            $exitCode = $process.ExitCode
-        } finally {
-            $process.Dispose()
-        }
+        $result = Invoke-InstallerProcess $python ('-I "' + $installer + '"')
+        $exitCode = $result.Code
         if ($exitCode -ne 0) { throw $failure }
     } catch {
         if (!$statusFile -or !(Test-Path -LiteralPath $statusFile)) {

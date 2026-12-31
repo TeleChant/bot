@@ -296,6 +296,7 @@ with (
         (setup_host, host_run, restarts), "HOST_LOCK", ROOT.parent / "host.lock"
     ),
     patch.object(setup_host, "install_comfy", install_comfy),
+    patch.object(setup_host.portable_git, "system_git", return_value="/fixture/git"),
     patch_users((setup_host, tagger_node), "install_asset", install_asset),
     patch.object(setup_host, "inspect_workspace", catalog),
     patch_users((assets, repair), "compatible_checkpoint", return_value=True),

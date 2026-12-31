@@ -67,6 +67,11 @@ class HostSetupTest(unittest.TestCase):
         )
         disk.start()
         self.addCleanup(disk.stop)
+        git = patch.object(
+            setup_host.portable_git, "system_git", return_value="/fixture/git"
+        )
+        git.start()
+        self.addCleanup(git.stop)
 
     def apply(self, args=None, *, preview=False):
         with patch.dict(os.environ, clear=True):

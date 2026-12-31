@@ -63,12 +63,30 @@ telechant_install() (
             https://telechant.com/install.py -o "$installer" 2>/dev/null ||
             fail "Could not download the TeleChant installer from telechant.com. Check your connection, then run the same command again."
     fi
-    TELECHANT_INSTALL_STATUS=$tmp/explained \
-        "$uv_bin" run --no-project --no-config --python 3.13 "$installer" </dev/null || {
+    run_uv() (
+        cd "$tmp" || return
+        exported=$(env) || return
+        names=$(printf '%s\n' "$exported" | sed -n 's/^\(UV_[A-Za-z0-9_]*\)=.*/\1/p') || return
+        for name in $names; do
+            [ "$name" = UV_CACHE_DIR ] || unset "$name"
+        done
+        unset VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH
+        "$uv_bin" "$@" </dev/null
+    )
+    run_uv python install --no-config --no-bin 3.13 ||
+        fail "Could not install Python 3.13 with uv. Check your connection or update uv from astral.sh, then try again."
+    python=$(run_uv python find --no-config --no-project --system --managed-python 3.13) ||
+        fail "Could not locate uv-managed Python 3.13. Update uv from astral.sh, then try again."
+    case "$python" in
+        /*) [ -f "$python" ] && [ -x "$python" ] || fail "uv did not return a usable Python path. Update uv, then try again." ;;
+        *) fail "uv did not return an absolute Python path. Update uv, then try again." ;;
+    esac
+    UV=$uv_bin TELECHANT_INSTALL_STATUS=$tmp/explained \
+        "$python" -I "$installer" </dev/null || {
         status=$?
         [ ! -f "$tmp/explained" ] ||
             exit "$status"
-        fail "Could not run the TeleChant installer. Check that uv can run Python 3.13, then run the same command again." "$status"
+        fail "Could not run the TeleChant installer with Python 3.13. Run the same command again." "$status"
     }
 )
 telechant_install

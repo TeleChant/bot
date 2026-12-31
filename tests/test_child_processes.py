@@ -5,7 +5,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests import guard  # noqa: F401  It is installed on import.
@@ -19,6 +21,112 @@ ROOT = PROJECT
 
 
 class ChildProcessTest(unittest.TestCase):
+    def test_new_comfy_environment_uses_only_managed_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "ComfyUI"
+            venv = workspace / ".venv"
+            managed = root / "managed" / "python3.13"
+            managed.parent.mkdir()
+            managed.touch()
+            resolver = SimpleNamespace(
+                _get_python_binary=lambda _: str(venv / "bin/python")
+            )
+            modules = {
+                "comfy_cli": SimpleNamespace(
+                    constants=SimpleNamespace(DEFAULT_CONFIG={"test": None}),
+                    resolve_python=resolver,
+                ),
+                "comfy_cli.cmdline": SimpleNamespace(
+                    app=lambda: resolver.ensure_workspace_python(workspace)
+                ),
+            }
+            observed = []
+
+            def comfy_cli(command, *, env, **options):
+                self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
+                with (
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(sys, "argv", ["-c", *command[4:]]),
+                    patch.dict(sys.modules, modules),
+                    patch.object(subprocess, "run") as run,
+                    patch.object(
+                        subprocess, "check_output", return_value=str(managed)
+                    ) as find,
+                ):
+                    exec(command[3], {})
+                    observed.extend(
+                        [run.call_args_list[0], find.call_args, run.call_args_list[1]]
+                    )
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "UV_PYTHON": "python3",
+                        "UV_NO_MANAGED_PYTHON": "1",
+                        "VIRTUAL_ENV": str(root / ".venv"),
+                        "PYTHONHOME": str(root),
+                        "PYTHONPATH": str(root),
+                        "CONDA_PREFIX": str(root),
+                    },
+                ),
+                patch.object(engine, "version", return_value=engine.CLI_VERSION),
+                patch.object(engine, "installer_output", return_value=nullcontext({})),
+                patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
+                patch.object(subprocess, "run", side_effect=comfy_cli),
+            ):
+                engine.install_comfy(workspace, "cpu", venv)
+            for call in observed:
+                self.assertEqual(call.args[0][:4], [sys.executable, "-I", "-m", "uv"])
+                env = call.kwargs["env"]
+                self.assertEqual(
+                    env["UV_PYTHON_INSTALL_DIR"], str(workspace / ".uv-python")
+                )
+                for name in (
+                    "UV_PYTHON",
+                    "UV_NO_MANAGED_PYTHON",
+                    "VIRTUAL_ENV",
+                    "PYTHONHOME",
+                    "PYTHONPATH",
+                    "CONDA_PREFIX",
+                ):
+                    self.assertNotIn(name, env)
+            self.assertIn("--managed-python", observed[-1].args[0])
+            self.assertEqual(observed[-1].args[0][-2:], [str(managed), str(venv)])
+
+    def test_tagger_installs_only_in_the_supplied_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "__init__.py"
+            entry.touch()
+            python = root / ".venv/bin/python"
+            uv = root / "uv"
+            with (
+                patch.object(tagger_node, "find_uv", return_value=uv),
+                patch.object(tagger_node, "has_tagger_packages", return_value=False),
+                patch.object(
+                    tagger_node, "installer_output", return_value=nullcontext({})
+                ),
+                patch.object(tagger_node, "verify_tagger_installation"),
+                patch.object(subprocess, "run") as run,
+            ):
+                tagger_node.install_tagger(
+                    root,
+                    (),
+                    entry,
+                    python,
+                    root,
+                    {"UV_PYTHON": "python3", "VIRTUAL_ENV": "other"},
+                    (),
+                )
+            args = run.call_args.args[0]
+            self.assertEqual(args[0], uv)
+            self.assertEqual(args[args.index("--python") + 1], str(python))
+            self.assertIn("--no-python-downloads", args)
+            self.assertNotIn("UV_PYTHON", run.call_args.kwargs["env"])
+            self.assertNotIn("VIRTUAL_ENV", run.call_args.kwargs["env"])
+
     def test_processes_get_only_required_environment(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
