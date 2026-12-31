@@ -292,10 +292,10 @@ class Page(MenuSelection):
         place = full_path(confirm.workspace, columns, f" ({confirm.port})")
         output = []
         if confirm.output is not None:
-            output = full_path(confirm.output, columns)
-            label = list(wrapped(self.tr("host_comfy_output"), columns))
-            if len(place) + len(output) + len(label) <= room:
-                output = label + output
+            output = [
+                *wrapped(self.tr("host_comfy_output"), columns),
+                *full_path(confirm.output, columns),
+            ]
         room -= len(place) + len(output)
         if (
             room < 0

@@ -1112,6 +1112,7 @@ class FirstStartTest(unittest.TestCase):
                 live = SimpleNamespace(drawing=True, stream=None)
                 screen(0, 40, 6)
                 self.assertIsNone(screen.handle(["\r"], live, None))
+                self.assertIsNone(screen.small_confirmation(39, 6))
                 for plain in (False, True):
                     lines = (
                         screen.text_frame(39, 9, plain=True)
@@ -1122,6 +1123,8 @@ class FirstStartTest(unittest.TestCase):
                     self.assertIn(str(output), "".join(lines))
                     self.assertIn("(12345)", "".join(lines))
                     limit = 39 if plain else 40
+                    label = translate(language, "host_comfy_output")
+                    self.assertEqual(lines[lines.index(label) + 1], str(output)[:limit])
                     start = lines.index(str(workspace)[:limit])
                     self.assertEqual(
                         lines[start + 1], str(workspace)[limit : 2 * limit]
@@ -1132,6 +1135,14 @@ class FirstStartTest(unittest.TestCase):
                     )
                     live.drawing = not plain
                     self.assertEqual(screen.handle(["\r"], live, None), "yes")
+                screen.confirmation.output = Path("/" + "b" * 200)
+                enlarged = screen(0, 40, 10).lines
+                self.assertIn(
+                    "".join(translate(language, "host_setup_enlarge").split()),
+                    "".join("".join(enlarged).split()),
+                )
+                live.drawing = True
+                self.assertIsNone(screen.handle(["\r"], live, None))
 
     def test_language_order_and_preselection_follow_the_computer(self):
         common = ("en", "ja", "zh-Hant", "zh-Hans")

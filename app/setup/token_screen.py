@@ -425,17 +425,14 @@ class TokenScreen:
         pairs = self.key_pairs(state)
         if columns < layout.COLUMNS or rows < layout.ROWS:
             self.portrait.small()
-            # All the essentials fit at 40 by 10. The handle, if shown, comes last.
             footer = "   ".join(f"{key} {label}" for key, label in pairs)
             items = [
-                f"{number} {action}",
+                shorten(found, columns) if state == "ok" else f"{number} {action}",
                 BOTFATHER,
                 title,
                 "> " + shorten(shown, columns - 2),
                 footer,
             ]
-            if state == "ok":
-                items.append(shorten(found, columns))
             if state == "check":
                 until = min(until, (tick // 3 + 1) * 3 * PHONE_FRAME)
             return Timed(layout.compact_page(items, columns, rows), until)

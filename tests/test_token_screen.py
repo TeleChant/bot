@@ -201,7 +201,7 @@ class TokenFrameTest(unittest.TestCase):
                                 ),
                             )
                             self.assertIn(BOTFATHER, shown)
-                            if state != "ok" or columns == 40:
+                            if state != "ok":
                                 self.assertIn(f"{step}/5", shown)
                                 action = translate(language, f"host_token_step_{step}")
                                 self.assertIn(
@@ -212,7 +212,15 @@ class TokenFrameTest(unittest.TestCase):
                             for secret in (SECRET[:12], fake_entry[4:10]):
                                 self.assertFalse(secret in shown)
                             if state == "ok":
-                                self.assertIn("…", shown)
+                                found = translate(language, "host_token_found")
+                                heading = (
+                                    lines[0]
+                                    if columns == 40
+                                    else CONTROL.sub("", dict(parts(lines[1]))[28])
+                                )
+                                self.assertTrue(heading.startswith(found + "  @a"))
+                                self.assertTrue(heading.endswith("…"))
+                                self.assertNotIn(f"{step}/5", shown)
 
     @patch.dict(os.environ, {"COLORTERM": "truecolor"})
     def test_qr_modules_stay_fixed_while_the_portrait_and_phone_update(self):
