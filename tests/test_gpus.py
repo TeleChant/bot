@@ -4,6 +4,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
@@ -384,6 +385,62 @@ class SelectionTest(unittest.TestCase):
         self.data.mkdir()
         self.path = self.data / gpus.GPU_FILE
         self.result = gpus.GPUResult((NVIDIA, AMD))
+        environment = patch.dict(os.environ, {}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_installation_vendor_uses_detected_vendors_and_device_variables(self):
+        for args, env, cards, expected in (
+            (("--cpu",), {}, (NVIDIA, NVIDIA), "nvidia"),
+            ((), {"cuda_visible_devices": "0"}, (NVIDIA, AMD), "nvidia"),
+            ((), {"ROCR_VISIBLE_DEVICES": "0"}, (NVIDIA, AMD), "amd"),
+            (("--cuda-device=0",), {}, (NVIDIA, AMD), None),
+        ):
+            with self.subTest(args=args, env=env):
+                active, hint = gpus.device_override(args, env, "Windows")
+                self.assertTrue(active)
+                self.assertEqual(gpus.installation_vendor(cards, hint), expected)
+
+    def test_failed_save_is_visible_to_other_threads_until_a_successful_save(self):
+        gpus.remember_choice(self.data, self.result, NVIDIA)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with (
+                patch.object(gpus, "write_json", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                worker.submit(gpus.remember_choice, self.data, self.result, AMD).result(
+                    timeout=3
+                )
+            with patch.object(gpus, "query_gpus", return_value=self.result):
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(self.data, (), {}, "Linux"),
+                    ({"ROCR_VISIBLE_DEVICES": AMD_ID}, None),
+                )
+            worker.submit(gpus.remember_choice, self.data, self.result, NVIDIA).result(
+                timeout=3
+            )
+        self.path.unlink()
+        self.assertIsNone(gpus.read_choice(self.data))
+
+    def test_windows_comfy_cli_preserves_case_insensitive_device_override(self):
+        override = "cuda_visible_devices"
+        with (
+            bot_files(self.root),
+            patch.object(state, "COMFY_CLI", str(self.root / "comfy.exe")),
+            patch("platform.system", return_value="Windows"),
+            patch.object(comfy_process.os, "environ", {override: "user"}),
+            patch.object(
+                comfy_process.subprocess, "Popen", side_effect=OSError("fixture")
+            ) as start,
+            self.assertRaisesRegex(OSError, "fixture"),
+        ):
+            comfy_process.comfy(
+                "launch", gpu_environment={"CUDA_VISIBLE_DEVICES": NVIDIA_ID}
+            )
+        self.assertEqual(
+            gpus.device_variables(start.call_args.kwargs["env"], "Windows"),
+            {"CUDA_VISIBLE_DEVICES": "user"},
+        )
 
     def test_choice_is_required_and_only_explicit_choices_are_saved(self):
         with patch.object(gpus, "query_gpus", return_value=self.result):
@@ -504,6 +561,12 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(
                     comfy_launch.saved_gpu_visibility(
                         self.data, [], {variable: ""}, "Linux"
+                    ),
+                    ({}, None),
+                )
+                self.assertEqual(
+                    comfy_launch.saved_gpu_visibility(
+                        self.data, [], {variable.lower(): ""}, "Windows"
                     ),
                     ({}, None),
                 )
@@ -671,6 +734,25 @@ class SelectionTest(unittest.TestCase):
             self.assertFalse(self.path.exists())
             message_screen = page.call_args_list[2].args[0]
             self.assertIn(translate("en", "gpu_reinstall"), message_screen.notes)
+            page.reset_mock()
+            no_id = gpus.GPU("amd", "Radeon")
+            check.side_effect = [gpus.GPUResult((NVIDIA, no_id)), ("amd",)]
+            page.side_effect = ["gpu", 1, "back", "keep"]
+            self.assertEqual(setup(), (None, None))
+            message_screen = page.call_args_list[2].args[0]
+            self.assertEqual(message_screen.notes, [translate("en", "gpu_no_id")])
+            page.reset_mock()
+            (self.root / ".env").write_text("COMFY_LAUNCH_ARGS=--directml=0\n")
+            check.side_effect = [self.result]
+            page.side_effect = ["gpu", "back", "keep"]
+            self.assertEqual(setup(), (None, None))
+            screen = page.call_args_list[1].args[0]
+            self.assertEqual(list(dict(screen.options())), ["retry", "back"])
+            notice, *cards = screen.notes
+            self.assertEqual(notice, translate("en", "gpu_overridden"))
+            self.assertEqual(
+                [card(60) for card in cards], [NVIDIA.label(), AMD.label()]
+            )
 
     def test_terminal_install_warns_and_clears_previous_choice(self):
         no_id = gpus.GPU("amd", "Radeon")
@@ -678,15 +760,23 @@ class SelectionTest(unittest.TestCase):
         workspace = self.root / "ComfyUI"
         gpus.remember_choice(self.data, result, NVIDIA)
 
+        notice = translate("en", "gpu_overridden")
+        overridden = False
+
         def page(screen, keys, **kwargs):
             if screen.confirmation:
                 # The prompt is shown before changing the old choice.
                 self.assertEqual(
-                    screen.confirmation.gpu_note, translate("en", "gpu_no_id")
+                    screen.confirmation.gpu_note,
+                    "" if overridden else translate("en", "gpu_no_id"),
                 )
+                self.assertEqual(notice in screen.confirmation.notes, overridden)
                 self.assertEqual(gpus.read_choice(self.data).id, NVIDIA_ID)
                 return "yes"
-            return "new" if screen.title == translate("en", "host_comfy_title") else 1
+            if screen.title == translate("en", "host_comfy_title"):
+                return "new"
+            self.assertFalse(overridden)
+            return 1
 
         with (
             patch.object(comfy_screen.platform, "system", return_value="Linux"),
@@ -700,8 +790,9 @@ class SelectionTest(unittest.TestCase):
             patch.object(comfy_screen, "say"),
             patch.object(comfy_screen.portable_git, "check_git"),
         ):
-            self.assertEqual(
-                comfy_screen.choose_comfy(
+
+            def install():
+                return comfy_screen.choose_comfy(
                     self.root,
                     workspace,
                     "8188",
@@ -714,10 +805,15 @@ class SelectionTest(unittest.TestCase):
                     stop=None,
                     owns_port=None,
                     data=self.data,
-                ),
-                (None, {}),
-            )
-        self.assertFalse(self.path.exists())
+                )
+
+            self.assertEqual(install(), (None, {}))
+            self.assertFalse(self.path.exists())
+            overridden = True
+            (self.root / ".env").write_text("CUDA_VISIBLE_DEVICES=0\n")
+            gpus.remember_choice(self.data, result, NVIDIA)
+            self.assertEqual(install(), (None, {}))
+            self.assertEqual(gpus.read_choice(self.data).id, NVIDIA_ID)
 
     def test_no_choice_preserves_probe_command_and_environment(self):
         workspace = self.root / "ComfyUI"

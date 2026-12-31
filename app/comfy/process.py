@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import platform
 import signal
 import socket
 import subprocess
@@ -34,6 +35,7 @@ from app.comfy.comfy_launch import (
     write_json,
 )
 from app.comfy.folders import use_comfy_folders
+from app.setup import gpus
 from app.setup.portable_git import comfy_cli_environment
 from app.status import status
 
@@ -80,7 +82,7 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     env = comfy_cli_environment(
         child_environment(env, workspace=state.COMFY_DIR), state.DATA
     )
-    if gpu_environment:
+    if gpu_environment and not gpus.device_variables(env, platform.system()):
         env.update(gpu_environment)
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}

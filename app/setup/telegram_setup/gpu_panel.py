@@ -21,15 +21,35 @@ class GPUPanels:
             return "repair_running" if self.job[0].repairing else "setup_installing"
         return None
 
-    def gpu_view(self, group, result, prefix, *, settings=False):
+    def gpu_view(
+        self,
+        group,
+        result,
+        prefix,
+        *,
+        settings=False,
+        next_start=True,
+        overridden=False,
+    ):
         tr, language = group.tr, group.language
         usable = result.usable
-        saved = gpus.read_choice(self.gpu_data) if settings else None
+        saved = gpus.read_choice(self.gpu_data) if settings and not overridden else None
         keyboard = []
-        if len(usable) >= 2:
+        if overridden and settings:
+            lines = [tr("gpu_overridden"), *(card.label(language) for card in usable)]
+        elif len(usable) >= 2:
             lines = [
-                tr("gpu_choose" if settings else "gpu_owner_choose", count=len(usable))
+                tr(
+                    (
+                        "gpu_choose_backend"
+                        if overridden
+                        else "gpu_choose" if settings else "gpu_owner_choose"
+                    ),
+                    count=len(usable),
+                )
             ]
+            if overridden:
+                lines.append(tr("gpu_overridden"))
             for index, card in enumerate(usable):
                 selected = bool(saved and saved.matches(card))
                 keyboard.append(
@@ -50,7 +70,7 @@ class GPUPanels:
         notes = gpu_selection.result_notes(result, tr, language)
         if notes:
             lines.extend(["", *notes])
-        if settings:
+        if settings and next_start and not overridden:
             lines.extend(["", tr("gpu_next")])
         if len(usable) != 1 or not settings:
             keyboard.append([button(tr("gpu_retry"), f"{prefix}r")])
@@ -62,7 +82,13 @@ class GPUPanels:
             start.quiet = False
         token = self.offer(start, None)
         self.offers[token].gpus = result
-        text, keyboard = self.gpu_view(start.group, result, f"host-setup:{token}:")
+        overridden, _ = gpu_selection.configured_override(self.root, state.COMFY_ARGS)
+        text, keyboard = self.gpu_view(
+            start.group,
+            result,
+            f"host-setup:{token}:",
+            overridden=overridden and len(result.usable) >= 2,
+        )
         self.show(start, text=text, keyboard=keyboard)
 
     def press_install_gpu(self, token, offer, kind, index):
@@ -100,11 +126,16 @@ class GPUPanels:
             if not self.allowed(start):
                 raise SetupDenied
             card = result.usable[index]
-            try:
-                gpus.remember_choice(self.gpu_data, result, card)
-            except OSError:
-                start.gpu_save_failed = True
-            start.gpu_card, start.gpu_inventory = card, result
+            overridden, hint = gpu_selection.configured_override(
+                self.root, state.COMFY_ARGS
+            )
+            if not overridden:
+                try:
+                    gpus.remember_choice(self.gpu_data, result, card)
+                except OSError:
+                    start.gpu_save_failed = True
+            if not overridden or gpus.installation_vendor(result.usable, hint) is None:
+                start.gpu_card, start.gpu_inventory = card, result
         return self.run_setup(start, None)
 
     def handle_gpu_settings(self, group, query):
@@ -189,6 +220,8 @@ class GPUPanels:
         if expected is None or result != expected:
             return result, None, None
         card = result.usable[index]
+        if gpu_selection.configured_override(self.root, state.COMFY_ARGS)[0]:
+            return result, None, None
         backend = gpu_selection.installed_backend(state.COMFY_DIR, state.COMFY_ARGS)
         if backend and backend != card.vendor:
             return result, "gpu_reinstall", None
@@ -208,18 +241,12 @@ class GPUPanels:
                 if future is not None:
                     future.cancel()
                 if current:
-                    prefix = (
-                        "started:"
-                        if any(
-                            entry.get("callback_data", "").startswith("started:launch:")
-                            for row in message.get("reply_markup", {}).get(
-                                "inline_keyboard", []
-                            )
-                            for entry in row
-                        )
-                        else ""
+                    group.edit(
+                        scope[1],
+                        *group.launch_view(
+                            notice, prefix=group.gpu_panel_prefix(message)
+                        ),
                     )
-                    group.edit(scope[1], *group.launch_view(notice, prefix=prefix))
                 continue
             if future is None:
                 if self.job is None or self.job[2].done():
@@ -229,23 +256,42 @@ class GPUPanels:
             if not future.done():
                 continue
             del self.gpu_pending[scope]
+            card = None
+            save_failed = False
             if future.exception() is not None:
                 result, notice = gpus.GPUResult(reason="failed"), None
             else:
                 result, notice, card = future.result()
-                if card is not None:
-                    try:
-                        gpus.remember_choice(self.gpu_data, result, card)
-                    except OSError:
-                        notice = "gpu_save_failed"
-                    else:
-                        notice = "gpu_no_id" if card.id is None else "gpu_saved"
+            overridden = (
+                len(result.usable) >= 2
+                and gpu_selection.configured_override(self.root, state.COMFY_ARGS)[0]
+            )
+            if overridden:
+                notice = None
+            elif card is not None:
+                try:
+                    gpus.remember_choice(self.gpu_data, result, card)
+                except OSError:
+                    save_failed = True
+                notice = (
+                    "gpu_no_id"
+                    if card.id is None
+                    else "gpu_save_failed" if save_failed else "gpu_saved"
+                )
             token = uuid4().hex
             self.gpu_settings[token] = (scope, owner, now + OFFER_SECONDS, result)
             text, keyboard = self.gpu_view(
-                group, result, f"launch-gpu:{token}:", settings=True
+                group,
+                result,
+                f"launch-gpu:{token}:",
+                settings=True,
+                next_start=notice not in {"gpu_no_id", "gpu_reinstall"},
+                overridden=overridden,
             )
             if notice:
-                text = group.tr(notice) + "\n\n" + text
-            keyboard.append([group.launch_entry()])
+                notes = [group.tr(notice)]
+                if notice == "gpu_no_id" and save_failed:
+                    notes.append(group.tr("gpu_clear_failed"))
+                text = "\n".join(notes) + "\n\n" + text
+            keyboard.append([group.launch_entry(group.gpu_panel_prefix(message))])
             group.edit(scope[1], text, keyboard)

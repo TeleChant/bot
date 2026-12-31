@@ -837,12 +837,18 @@ def gpu_line(card, tr, language, key=None):
     return label
 
 
-def choose_gpu(page, tr, language, data, query, *, installing=False):
+def choose_gpu(
+    page, tr, language, data, query, *, installing=False, override=(False, None)
+):
     while (result := query()) != "":
         usable = result.usable
+        overridden = len(usable) >= 2 and override[0]
         if installing and len(usable) == 1:
             return result, usable[0]
+        if installing and overridden and gpus.installation_vendor(usable, override[1]):
+            return result, None
         notes = gpu_selection.result_notes(result, tr, language)
+        title = "gpu_title"
         if len(usable) < 2:
             key = "gpu_single" if usable else gpu_selection.result_text(result)
             if key == "gpu_unsupported" and gpu_selection.needs_linux_driver_hint(
@@ -851,8 +857,17 @@ def choose_gpu(page, tr, language, data, query, *, installing=False):
                 key = "gpu_driver"
             options = [("retry", tr("gpu_retry"))] if not usable else []
             notes[:0] = [tr(key), *(gpu_line(card, tr, language) for card in usable)]
+        elif overridden and not installing:
+            options = [("retry", tr("gpu_retry"))]
+            notes[:0] = [
+                tr("gpu_overridden"),
+                *(gpu_line(card, tr, language) for card in usable),
+            ]
         else:
-            saved = gpus.read_choice(data)
+            title = "gpu_choose_backend" if overridden else "gpu_choose"
+            if overridden:
+                notes.insert(0, tr("gpu_overridden"))
+            saved = None if overridden else gpus.read_choice(data)
             options = []
             for index, card in enumerate(usable):
                 key = "gpu_selected" if saved and saved.matches(card) else None
@@ -860,7 +875,7 @@ def choose_gpu(page, tr, language, data, query, *, installing=False):
             options.append(("retry", tr("gpu_retry")))
         options.append(("back", tr("host_setup_back")))
         choice = page(
-            "gpu_choose" if len(usable) >= 2 else "gpu_title",
+            title,
             lambda: options,
             notes=notes,
             gpu_page=True,
@@ -969,7 +984,7 @@ def choose_comfy(
     def gpu_query():
         return gpus.query_gpus(platform.system())
 
-    def pick_gpu(*, installing=False):
+    def pick_gpu(*, installing=False, override=(False, None)):
         return choose_gpu(
             page,
             tr,
@@ -977,6 +992,7 @@ def choose_comfy(
             data,
             lambda: check_gpus(tr, keys, actor, gpu_query),
             installing=installing,
+            override=override,
         )
 
     ambiguous = []
@@ -1016,8 +1032,11 @@ def choose_comfy(
             if not choice:
                 return False
             if choice == "gpu":
-                if selected := pick_gpu():
+                if selected := pick_gpu(
+                    override=gpu_selection.configured_override(root, launch_args)
+                ):
                     result, card = selected
+                    notes = []
                     backend = check_gpus(
                         tr,
                         keys,
@@ -1034,13 +1053,20 @@ def choose_comfy(
                         try:
                             gpus.remember_choice(data, result, card)
                         except OSError:
-                            key = "gpu_save_failed"
+                            key = (
+                                "gpu_clear_failed"
+                                if card.id is None
+                                else "gpu_save_failed_setup"
+                            )
                         else:
-                            key = "gpu_no_id" if card.id is None else "gpu_saved"
+                            key = "gpu_saved" if card.id is not None else "gpu_no_id"
+                        if card.id is None and key == "gpu_clear_failed":
+                            notes.append(tr("gpu_no_id"))
                     page(
                         "gpu_title",
                         lambda: [("back", tr("host_setup_back"))],
                         notes=[
+                            *notes,
                             tr(key),
                             *([tr("gpu_next")] if key == "gpu_saved" else []),
                         ],
@@ -1078,15 +1104,18 @@ def choose_comfy(
         running = isinstance(choice, tuple)
         confirmed = False
         selected_gpu = None
+        overridden = False
         try:
             if (
                 choice == "new"
                 and not install_marker(default).exists()
                 and gpu_supported
             ):
-                selected_gpu = pick_gpu(installing=True)
+                override = gpu_selection.configured_override(root, launch_args)
+                selected_gpu = pick_gpu(installing=True, override=override)
                 if selected_gpu is None:
                     continue
+                overridden = override[0] and len(selected_gpu[0].usable) >= 2
             with notice("host_comfy_checking", entered):
                 if running:
                     workspace, selected_port = choice
@@ -1143,7 +1172,10 @@ def choose_comfy(
             unavailable = ()
             if selected_gpu:
                 result, card = selected_gpu
-                gpu = gpu_line(card, tr, language, "gpu_using")
+                if overridden:
+                    summary.append(tr("gpu_overridden"))
+                else:
+                    gpu = gpu_line(card, tr, language, "gpu_using")
                 unavailable = tuple(
                     gpu_line(other, tr, language, "gpu_unavailable_short")
                     for other in result.cards
@@ -1153,8 +1185,9 @@ def choose_comfy(
                     summary.append(tr("gpu_partial"))
                 if gpu_selection.needs_linux_driver_hint(result):
                     summary.append(tr("gpu_driver_linux"))
-                if card.id is None and len(result.usable) > 1:
+                if not overridden and card.id is None and len(result.usable) > 1:
                     gpu_note = tr("gpu_no_id")
+                    gpu = gpu_line(card, tr, language, "gpu_line")
             if not running and choice != "new":
                 summary.append(tr("host_comfy_stopped"))
             summary.append(tr("host_comfy_installs"))
@@ -1272,11 +1305,17 @@ def choose_comfy(
             else:
                 before_replace()
                 saved = original
-            if selected_gpu:
+            if overridden:
+                if selected_gpu[1] is not None:
+                    gpus.terminal_install_vendor(data, selected_gpu[1].vendor)
+            elif selected_gpu:
                 try:
                     gpus.remember_choice(data, *selected_gpu)
                 except OSError:
-                    say(tr("gpu_save_failed") + "\n")
+                    key = "gpu_save_failed_setup" if setup else "gpu_save_failed"
+                    if selected_gpu[1].id is None:
+                        key = "gpu_clear_failed"
+                    say(tr(key) + "\n")
             return saved, updates
         except EnvCaseError:
             note = tr("host_comfy_env_case")

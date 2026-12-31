@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 from unicodedata import category
 
 from app.setup.releases import is_link, program_directories
@@ -31,6 +31,32 @@ REASONS = {
 VISIBILITY = {"nvidia": "CUDA_VISIBLE_DEVICES", "amd": "ROCR_VISIBLE_DEVICES"}
 OVERRIDE_FLAGS = {"--cuda-device", "--default-device", "--cpu", "--directml"}
 OVERRIDE_ENV = {*VISIBILITY.values(), "HIP_VISIBLE_DEVICES"}
+
+
+def device_variables(env, system):
+    if system == "Windows":
+        env = {key.upper(): value for key, value in env.items()}
+    return {key: value for key, value in env.items() if key in OVERRIDE_ENV}
+
+
+def device_override(args, env, system):
+    variables = device_variables(env, system)
+    nvidia = "CUDA_VISIBLE_DEVICES" in variables
+    amd = bool(variables.keys() & {"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"})
+    vendor = ("nvidia" if nvidia else "amd") if nvidia != amd else None
+    active = bool(variables) or any(
+        arg.split("=", 1)[0] in OVERRIDE_FLAGS for arg in args
+    )
+    return active, vendor
+
+
+def installation_vendor(cards, hint):
+    vendors = {card.vendor for card in cards}
+    return (
+        next(iter(vendors)) if len(vendors) == 1 else hint if hint in vendors else None
+    )
+
+
 ID_FORMATS = {
     "nvidia": r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
     "amd": r"GPU-[0-9a-f]{16}",
@@ -147,10 +173,34 @@ class GPUChoice:
 
 
 INVALID_CHOICE = object()
+_choice_lock = Lock()
+_unsaved = {}  # A failed write or removal still takes effect in this process.
+_install_vendors = {}  # Terminal confirmation can precede Telegram installation.
+
+
+def terminal_install_vendor(data, vendor=None):
+    with _choice_lock:
+        key = data.absolute()
+        if vendor is not None:
+            _install_vendors[key] = vendor
+        return _install_vendors.get(key)
+
+
+def forget_terminal_install_vendor(data):
+    with _choice_lock:
+        _install_vendors.pop(data.absolute(), None)
 
 
 def read_choice(data, *, invalid=None):
     path = data / GPU_FILE
+    with _choice_lock:
+        key = path.absolute()
+        if key in _unsaved:
+            return _unsaved[key]
+        return _read_choice(path, invalid)
+
+
+def _read_choice(path, invalid):
     try:
         if is_link(path) or not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError
@@ -173,15 +223,24 @@ def read_choice(data, *, invalid=None):
         return invalid
 
 
-def remember_choice(data, result, card):
-    if len(result.usable) < 2 or card not in result.usable:
+def remember_choice(data, result, card, *, explicit=False):
+    if card not in result.usable or (len(result.usable) < 2 and not explicit):
         return
-    if not valid_id(card.vendor, card.id):
-        # An earlier choice must not win over the card that was picked now.
-        (data / GPU_FILE).unlink(missing_ok=True)
-        return
-    data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_json(data / GPU_FILE, asdict(GPUChoice(card.vendor, card.id, card.name)))
+    path = data / GPU_FILE
+    known = valid_id(card.vendor, card.id)
+    choice = GPUChoice(card.vendor, card.id, card.name) if known else None
+    key = path.absolute()
+    with _choice_lock:
+        try:
+            if choice is None:
+                path.unlink(missing_ok=True)
+            else:
+                data.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_json(path, asdict(choice))
+        except OSError:
+            _unsaved[key] = choice
+            raise
+        _unsaved.pop(key, None)
 
 
 def pci_address(value):

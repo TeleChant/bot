@@ -45,6 +45,8 @@ class Offers:
         lines = [tr("setup_select")]
         if plan.base:
             lines += ["", tr("setup_select_base")]
+            if plan.gpu_overridden:
+                lines.append(tr("gpu_overridden"))
             if plan.gpu:
                 lines.append(
                     "• "
@@ -53,7 +55,13 @@ class Offers:
                 if plan.gpu.id is None and offer.start.gpu_inventory is not None:
                     lines.append(tr("gpu_no_id"))
                 if offer.start.gpu_save_failed:
-                    lines.append(tr("gpu_save_failed"))
+                    lines.append(
+                        tr(
+                            "gpu_clear_failed"
+                            if plan.gpu.id is None
+                            else "gpu_save_failed"
+                        )
+                    )
             if plan.gpu_incomplete:
                 lines.append(tr("gpu_partial"))
             base = plan.base

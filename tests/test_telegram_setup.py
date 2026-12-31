@@ -81,6 +81,8 @@ class SetupCase(unittest.TestCase):
         self.ready_plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
 
         for patcher in (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(state, "COMFY_ARGS", ()),
             patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
             patch.object(
                 state, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"
@@ -363,6 +365,7 @@ class TelegramSetupTest(SetupCase):
             press(select, 7)
             finish()
             self.assertIn(group.tr("gpu_reinstall"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
             self.assertIsNone(gpus.read_choice(self.root / "data"))
             press(select, 7)
             self.assertEqual(
@@ -374,6 +377,49 @@ class TelegramSetupTest(SetupCase):
             finish()
             self.assertIn(group.tr("gpu_saved"), edit.call_args.args[1])
             self.assertTrue(gpus.read_choice(self.root / "data").matches(card))
+            with patch.object(gpus, "write_json", side_effect=PermissionError):
+                press(edit.call_args.args[2][0][0]["callback_data"], 7)
+                finish()
+            self.assertIn(group.tr("gpu_save_failed"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            backend.return_value = "nvidia"
+            press(edit.call_args.args[2][1][0]["callback_data"], 7)
+            finish()
+            self.assertIn(group.tr("gpu_no_id"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+
+            gpus.remember_choice(self.route.gpu_data, result, card)
+            (self.root / ".env").write_text("COMFY_LAUNCH_ARGS=--default-device=0\n")
+            press(entry, 7)
+            finish()
+            self.assertIn(group.tr("gpu_overridden"), edit.call_args.args[1])
+            self.assertIn(card.label(group.language), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
+            self.assertEqual(
+                [
+                    entry["callback_data"].rsplit(":", 1)[-1]
+                    for row in edit.call_args.args[2]
+                    for entry in row
+                ],
+                ["r", "menu"],
+            )
+            self.assertTrue(gpus.read_choice(self.route.gpu_data).matches(card))
+
+            start = StartRequest(group, {}, {}, 7)
+            plan_with_override = replace(self.plan, gpu_overridden=True)
+            with (
+                patch.object(
+                    self.route, "run_setup", return_value=(plan_with_override, None)
+                ),
+                patch.object(self.route, "show") as show,
+            ):
+                plan_result, _ = self.route.confirm_install_gpu(start, result, 1)
+                self.route.show_choice(self.route.offer(start, plan_result), 0)
+            self.assertEqual(start.gpu_card, result.cards[1])
+            self.assertTrue(gpus.read_choice(self.route.gpu_data).matches(card))
+            self.assertIn(group.tr("gpu_overridden"), show.call_args.kwargs["text"])
 
     def test_waiting_gpu_choice_is_discarded_when_panel_or_host_state_changes(self):
         group = self.create_group(-101)
@@ -442,7 +488,10 @@ class TelegramSetupTest(SetupCase):
                     if notice:
                         edit.assert_called_once()
                         self.assertIn(group.tr(notice), edit.call_args.args[1])
-                        self.assertTrue(edit.call_args.args[2])
+                        self.assertEqual(
+                            edit.call_args.args[2],
+                            group.launch_view(notice, prefix="started:")[1],
+                        )
                     else:
                         edit.assert_not_called()
                     edit.reset_mock()
@@ -548,11 +597,13 @@ class TelegramSetupTest(SetupCase):
             )
             return self.methods("answerCallbackQuery")[-1].get("text")
 
-        def finish(message_id):
+        def finish(message_id, prefix="started:"):
             self.route.gpu_pending[(-101, message_id)][2].result(timeout=3)
             self.route.tick()
             shown = self.methods("editMessageText")[-1]
-            return self.buttons(shown)[0]["callback_data"]
+            buttons = self.buttons(shown)
+            self.assertEqual(buttons[-1], group.launch_entry(prefix))
+            return buttons[0]["callback_data"]
 
         def start_panel(topic):
             self.start(thread=topic)
@@ -567,6 +618,10 @@ class TelegramSetupTest(SetupCase):
             patch.object(gpu_selection, "installed_backend", return_value="amd"),
             patch.object(gpus, "remember_choice") as save,
         ):
+            group.initial_gpu_panel = (29, 123)
+            self.assertIsNone(press(open_button, 123, 29))
+            finish(123, "")
+            scan.reset_mock()
             first = start_panel(29)
             self.assertIsNone(press(open_button, first, 29))
             pick = finish(first)
@@ -593,9 +648,10 @@ class TelegramSetupTest(SetupCase):
             self.groups[-101] = self.create_group(-101)
             for message_id, topic in ((third, 30), (third + 1, 31), (third + 2, 32)):
                 self.assertIsNone(press(open_button, message_id, topic))
-                pick = finish(message_id)
+                prefix = "started:" if message_id == third else ""
+                pick = finish(message_id, prefix)
                 self.assertIsNone(press(pick, message_id, topic))
-                finish(message_id)
+                finish(message_id, prefix)
             self.assertEqual(save.call_count, 3)
 
     def test_install_gpu_without_id_does_not_stop_setup_when_clear_fails(self):
@@ -621,7 +677,7 @@ class TelegramSetupTest(SetupCase):
             self.route.show_choice(self.route.offer(start, plan), 0)
             self.assertEqual(start.gpu_card, new)
             self.assertIn(group.tr("gpu_no_id"), show.call_args.kwargs["text"])
-            self.assertIn(group.tr("gpu_save_failed"), show.call_args.kwargs["text"])
+            self.assertIn(group.tr("gpu_clear_failed"), show.call_args.kwargs["text"])
 
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)

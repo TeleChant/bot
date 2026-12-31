@@ -102,6 +102,10 @@ class PanelMessages:
             for (other, label), ids in self.panel_messages.items()
         )
 
+    def gpu_panel_prefix(self, message):
+        started = self.panel_ids(message.get("message_thread_id"), "started")
+        return "started:" if message.get("message_id") in started else ""
+
     def accepts_gpu_panel(self, message):
         thread = message.get("message_thread_id")
         message_id = message.get("message_id")

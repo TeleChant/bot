@@ -524,11 +524,7 @@ def probe_backend(python, workspace, args, env):
 
 
 def saved_gpu_visibility(data, args, env, system):
-    if (
-        data is None
-        or any(arg.split("=", 1)[0] in gpus.OVERRIDE_FLAGS for arg in args)
-        or gpus.OVERRIDE_ENV.intersection(key.upper() for key in env)
-    ):
+    if data is None or gpus.device_override(args, env, system)[0]:
         return {}, None
     choice = gpus.read_choice(data, invalid=gpus.INVALID_CHOICE)
     if choice is gpus.INVALID_CHOICE:

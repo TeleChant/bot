@@ -179,6 +179,7 @@ class SetupPlan:
     engine: tuple[str, str, int] | None = field(default=None, compare=False)
     gpu: gpus.GPU | None = field(default=None, compare=False)
     gpu_incomplete: bool = field(default=False, compare=False)
+    gpu_overridden: bool = field(default=False, compare=False)
 
 
 def failure_text(error):
@@ -219,10 +220,27 @@ def _setup(args, root, *, asset_root, preview, progress):
         tracker.engine_events = True
         tracker.update(step, amount)
 
+    def save_gpu(result, card, *, explicit=False):
+        try:
+            gpus.remember_choice(place, result, card, explicit=explicit)
+        except OSError:
+            language = system_language()
+            if card.id is None:
+                say(translate(language, "gpu_clear_failed"))
+            else:
+                say(
+                    translate(
+                        language, "gpu_save_failed_install", command=command("setup")
+                    )
+                )
+
     place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else None
-    values = read_settings(config)
+    system = platform.system()
+    values = read_settings(
+        config, case_insensitive=gpus.OVERRIDE_ENV if system == "Windows" else ()
+    )
     try:
         port = configured_port(values.get("COMFYUI_PORT"))
     except ValueError as error:
@@ -248,6 +266,13 @@ def _setup(args, root, *, asset_root, preview, progress):
     workflow_file = place / WORKFLOW
     marker = install_marker(workspace)
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
+    overridden, vendor_hint = gpus.device_override(
+        flags,
+        {key: value for key, value in values.items() if value is not None},
+        system,
+    )
+    gpu_id = getattr(args, "gpu", None)
+    gpu_overridden = overridden and gpu_id is not None
     lines = [f"ComfyUI workspace: {workspace}"]
     failures = {}  # Optional parts that are skipped. Nothing is added back later.
     offered = None  # The downloads that were confirmed before installing ComfyUI.
@@ -256,9 +281,18 @@ def _setup(args, root, *, asset_root, preview, progress):
     selected_gpu = None
     # Set device overrides on ComfyUI's children without loading .env globally.
     device_env = {
-        key: values[key] for key in gpus.OVERRIDE_ENV if values.get(key) is not None
+        key: value
+        for key, value in gpus.device_variables(values, system).items()
+        if value is not None
     }
-    launch_options = {"env": device_env | os.environ.copy()} if device_env else {}
+    launch_options = {}
+    if device_env:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if (key.upper() if system == "Windows" else key) not in device_env
+        }
+        launch_options["env"] = env | device_env
     gpu_card = None
     gpu_result = None
 
@@ -315,14 +349,30 @@ def _setup(args, root, *, asset_root, preview, progress):
                 raise SetupError(
                     "Unexpected setup marker. Review the destination before retrying."
                 )
+            if gpu_id is not None:
+                gpu_result = gpus.query_gpus(system)
+                gpu_card = GPUChoiceRequired(gpu_result).select(gpu_id)
+                if gpu_card.vendor != backend:
+                    raise SetupError(
+                        "The unfinished ComfyUI installation is for a different type of graphics card."
+                    )
         else:
-            gpu_id = getattr(args, "gpu", None)
             interactive_gpu = getattr(args, "interactive_gpu", False)
-            system = platform.system()
             gpu_card = getattr(args, "gpu_card", None)
             if not args.backend and not gpu_card and system in {"Windows", "Linux"}:
                 gpu_result = gpus.query_gpus(system)
             observed = gpu_result or getattr(args, "gpu_inventory", None)
+            if observed and len(observed.usable) >= 2 and overridden:
+                gpu_overridden = True
+            requested = gpu_card.vendor if gpu_card else args.backend
+            if gpu_overridden and gpu_result and gpu_id is None and not requested:
+                requested = gpus.installation_vendor(gpu_result.usable, vendor_hint)
+                if requested is None and getattr(args, "use_terminal_vendor", False):
+                    terminal_vendor = gpus.terminal_install_vendor(place)
+                    if any(
+                        card.vendor == terminal_vendor for card in gpu_result.usable
+                    ):
+                        requested = terminal_vendor
             if (
                 tracker is not None
                 and tracker.report is not None
@@ -333,8 +383,8 @@ def _setup(args, root, *, asset_root, preview, progress):
                 backend = host_backend(
                     system,
                     platform.machine(),
-                    gpu_card.vendor if gpu_card else args.backend,
-                    data=place,
+                    requested,
+                    data=None if gpu_overridden else place,
                     gpu_id=gpu_id,
                     result=gpu_result,
                 )
@@ -342,12 +392,31 @@ def _setup(args, root, *, asset_root, preview, progress):
                 if gpu_id is not None:
                     gpu_card = error.select(gpu_id)
                 elif interactive_gpu:
-                    gpu_card = choose_install_gpu(error.result)
+                    gpu_card = (
+                        choose_install_gpu(error.result, backend_only=True)
+                        if gpu_overridden
+                        else choose_install_gpu(error.result)
+                    )
                 else:
+                    if gpu_overridden:
+                        error.args = (
+                            translate(system_language(), "gpu_overridden")
+                            + "\n"
+                            + str(error),
+                        )
                     raise
-                selected_gpu = error.result, gpu_card
+                if not gpu_overridden or gpu_id is not None:
+                    selected_gpu = error.result, gpu_card
                 backend = gpu_card.vendor
-            if gpu_result and gpu_card is None:
+            if (
+                gpu_overridden
+                and gpu_id is not None
+                and gpu_card is None
+                and gpu_result
+            ):
+                gpu_card = GPUChoiceRequired(gpu_result).select(gpu_id)
+                selected_gpu = gpu_result, gpu_card
+            if gpu_result and gpu_card is None and not gpu_overridden:
                 usable = gpu_result.usable
                 if len(usable) == 1:
                     gpu_card = usable[0]
@@ -359,7 +428,15 @@ def _setup(args, root, *, asset_root, preview, progress):
 
         if tracker is not None and tracker.report is not None:
             tracker.report.header["backend"] = backend
-            tracker.report.selected = gpu_card
+            tracker.report.selected = (
+                gpu_card
+                if gpu_card is not None
+                and gpu_card.id is not None
+                and not gpu_overridden
+                else None
+            )
+            if restore and gpu_result is not None:
+                tracker.report.cards = gpu_result.cards
             tracker.report.save("running")
 
         if workspace.exists() and (
@@ -380,6 +457,15 @@ def _setup(args, root, *, asset_root, preview, progress):
             raise SetupError(
                 f"Cannot rebuild {venv} because it is a link. Move it aside, then retry setup."
             )
+        if restore and gpu_card is not None:
+            if not preview:
+                if gpu_overridden:
+                    say(translate(system_language(), "gpu_overridden"))
+                save_gpu(gpu_result, gpu_card, explicit=True)
+            elif not overridden:
+                launch_options["env"] = os.environ.copy() | {
+                    gpus.VISIBILITY[gpu_card.vendor]: gpu_card.id
+                }
         if (
             restore
             and (workspace / "main.py").is_file()
@@ -476,13 +562,19 @@ def _setup(args, root, *, asset_root, preview, progress):
                     option_plans,
                     missing_space(base_sizes, sizes),
                     engine=(COMFY_VERSION, backend, engine_space),
-                    gpu=gpu_card,
+                    gpu=None if gpu_overridden else gpu_card,
                     gpu_incomplete=bool(gpu_result and gpu_result.incomplete),
+                    gpu_overridden=gpu_overridden,
                 )
             confirm(
                 [
                     *lines,
                     f"Install official {engine}",
+                    *(
+                        [translate(system_language(), "gpu_overridden")]
+                        if gpu_overridden and not restore
+                        else []
+                    ),
                     *(
                         [translate(system_language(), "gpu_no_id")]
                         if selected_gpu is not None and gpu_card.id is None
@@ -499,12 +591,11 @@ def _setup(args, root, *, asset_root, preview, progress):
             confirmed = True
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if selected_gpu is not None:
-                try:
-                    gpus.remember_choice(place, *selected_gpu)
-                except OSError:
-                    say(translate(system_language(), "gpu_save_failed"))
+                save_gpu(*selected_gpu, explicit=gpu_overridden and gpu_id is not None)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
+                if gpu_overridden:
+                    gpus.forget_terminal_install_vendor(place)
             if rebuild:
                 if (
                     is_link(marker)
@@ -916,9 +1007,11 @@ def _setup(args, root, *, asset_root, preview, progress):
     return SetupPlan((), updates, failures)
 
 
-def choose_install_gpu(result):
+def choose_install_gpu(result, *, backend_only=False):
     language = system_language()
-    print(translate(language, "gpu_choose"))
+    if backend_only:
+        print(translate(language, "gpu_overridden"))
+    print(translate(language, "gpu_choose_backend" if backend_only else "gpu_choose"))
     for index, card in enumerate(result.usable, 1):
         print(f"{index}. {card.label(language)}")
     while True:

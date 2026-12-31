@@ -70,6 +70,7 @@ def host_setup(
         backend=None,
         gpu_card=gpu_card,
         gpu_inventory=gpu_inventory,
+        use_terminal_vendor=True,
         checkpoint=None,
         upscale=plan is None or "Upscaler" in names,
         tagger=plan is None or "WDTagger" in names,
@@ -99,8 +100,12 @@ def host_setup(
         current = setup(args, root, preview=True)
         if plan is None:
             return current
-        if current.base != plan.base or any(
-            current.options.get(name) != plan.options.get(name) for name in names
+        if (
+            current.base != plan.base
+            or current.gpu_overridden != plan.gpu_overridden
+            or any(
+                current.options.get(name) != plan.options.get(name) for name in names
+            )
         ):
             raise SetupError("Host setup changed after confirmation.")
         if error := current.space.get(frozenset(names)):

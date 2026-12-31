@@ -231,10 +231,15 @@ class HostSetupTest(unittest.TestCase):
 
     def test_gpu_selection_is_saved_after_confirmation_and_resume_uses_marker(self):
         identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        replacement = "GPU-55931b17-b7e2-204b-62af-7a76d68d2f5b"
         cards = gpus.GPUResult(
             (
                 gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", id=identifier),
                 gpus.GPU("amd", "AMD Radeon", id="GPU-0102030405060708"),
+                gpus.GPU("nvidia", "NVIDIA Replacement", id=replacement),
+                gpus.GPU(
+                    "nvidia", "NVIDIA Unavailable", id="unavailable", reason="failed"
+                ),
             )
         )
         self.args.backend = None
@@ -255,14 +260,49 @@ class HostSetupTest(unittest.TestCase):
                 self.apply()
             confirm.assert_called_once()
             self.assertEqual(gpus.read_choice(self.project).id, identifier)
-            self.assertEqual(json.loads(marker.read_text())["backend"], "nvidia")
-            query.reset_mock()
-            self.args.gpu = cards.cards[1].id
+            receipt = marker.read_bytes()
+            self.assertEqual(json.loads(receipt)["backend"], "nvidia")
+            install.reset_mock()
+            for gpu_id, reason in (
+                (cards.cards[1].id, "different type"),
+                ("unavailable", "unavailable"),
+                ("missing", "unavailable"),
+            ):
+                with (
+                    self.subTest(gpu_id=gpu_id),
+                    self.assertRaisesRegex(SetupError, reason),
+                ):
+                    self.args.gpu = gpu_id
+                    self.apply()
+                self.assertEqual(marker.read_bytes(), receipt)
+                self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            install.assert_not_called()
+
+            query.return_value = gpus.GPUResult((cards.cards[2],))
+            self.args.gpu = replacement
+            self.apply(preview=True)
+            self.assertEqual(marker.read_bytes(), receipt)
+            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            install.assert_not_called()
+            for launcher, instruction in (
+                ("telechant", "telechant setup"),
+                (None, "uv run --locked --no-dev bot.py --setup"),
+            ):
+                with (
+                    self.subTest(launcher=launcher),
+                    patch("app.paths.COMMAND", launcher),
+                    patch.object(gpus, "remember_choice", side_effect=PermissionError),
+                    patch.object(setup_host, "say") as say,
+                    self.assertRaisesRegex(SetupError, "interrupted"),
+                ):
+                    self.apply()
+                say.assert_any_call(
+                    translate("en", "gpu_save_failed_install", command=instruction)
+                )
             with self.assertRaisesRegex(SetupError, "interrupted"):
                 self.apply()
-            query.assert_not_called()
             self.assertEqual(install.call_args.args[1], "nvidia")
-            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            self.assertEqual(gpus.read_choice(self.project).id, replacement)
 
     def test_interactive_install_reuses_saved_gpu_unless_id_is_explicit(self):
         saved = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")
@@ -316,6 +356,7 @@ class HostSetupTest(unittest.TestCase):
                     patch.object(Path, "unlink", autospec=True, side_effect=unlink),
                     patch.object(setup_host, "confirm") as confirm,
                     patch.object(setup_host, "say") as say,
+                    status.installing(),
                     patch.object(
                         setup_host, "install_comfy", side_effect=SetupError("fixture")
                     ) as install,
@@ -324,16 +365,45 @@ class HostSetupTest(unittest.TestCase):
                     self.apply()
                 self.assertIn(translate("en", "gpu_no_id"), confirm.call_args.args[0])
                 self.assertEqual(install.call_args.args[1], "amd")
-                self.assertEqual(gpus.read_choice(self.project) is not None, denied)
+                self.assertIsNone(gpus.read_choice(self.project))
+                self.assertEqual((self.project / gpus.GPU_FILE).exists(), denied)
+                report = install_report.read(self.project)
+                self.assertEqual(len(report["gpus"]), 2)
+                self.assertFalse(any(card["selected"] for card in report["gpus"]))
                 if denied:
-                    say.assert_any_call(translate("en", "gpu_save_failed"))
+                    say.assert_any_call(translate("en", "gpu_clear_failed"))
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(setup_host, "confirm"),
+            patch.object(
+                setup_host, "install_comfy", side_effect=SetupError("fixture")
+            ),
+            status.installing(),
+            self.assertRaisesRegex(SetupError, "fixture"),
+        ):
+            self.apply(
+                Namespace(
+                    **(
+                        vars(self.args)
+                        | {
+                            "workspace": str(self.root / "telegram"),
+                            "gpu_card": new,
+                            "gpu_inventory": inventory,
+                        }
+                    )
+                )
+            )
+        self.assertFalse(
+            any(card["selected"] for card in install_report.read(self.project)["gpus"])
+        )
 
     def test_dotenv_gpu_overrides_reach_startup_and_backend_probe(self):
         device_env = {
             key: str(index) for index, key in enumerate(sorted(gpus.OVERRIDE_ENV))
         }
         self.config.write_text(
-            "".join(f"{key}={value}\n" for key, value in device_env.items())
+            "CUDA_VISIBLE_DEVICES=first\n"
+            + "".join(f"{key.lower()}={value}\n" for key, value in device_env.items())
         )
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
@@ -348,6 +418,7 @@ class HostSetupTest(unittest.TestCase):
         python = environment / "bin/python"
         system_env = {"LC_ALL": "en", "CUDA_VISIBLE_DEVICES": "system"}
         with (
+            patch.object(setup_host.platform, "system", return_value="Windows"),
             patch.dict(os.environ, system_env, clear=True),
             patch.object(
                 setup_host,
@@ -388,6 +459,51 @@ class HostSetupTest(unittest.TestCase):
         for env in (run.call_args.kwargs["env"], probe.call_args_list[0].kwargs["env"]):
             self.assertEqual({key: env[key] for key in expected}, expected)
         query.assert_not_called()
+
+    def test_install_with_device_override_keeps_choice_unless_gpu_is_explicit(self):
+        nvidia = gpus.GPU(
+            "nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        )
+        amd = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((nvidia, amd))
+        gpus.remember_choice(self.project, result, nvidia)
+        self.args.backend = None
+        self.args.interactive_gpu = True
+        for name, setting, gpu_id in (
+            ("auto", "HIP_VISIBLE_DEVICES=0", None),
+            ("backend", "COMFY_LAUNCH_ARGS=--cuda-device=0", None),
+            ("explicit", "HIP_VISIBLE_DEVICES=0", amd.id),
+        ):
+            self.config.write_text(setting + "\n")
+            self.args.gpu = gpu_id
+            self.args.workspace = str(self.root / name)
+            with (
+                patch.object(setup_host.platform, "system", return_value="Linux"),
+                patch.object(gpus, "query_gpus", return_value=result),
+                patch.object(
+                    setup_host, "choose_install_gpu", return_value=amd
+                ) as choose,
+                patch.object(setup_host, "confirm") as confirm,
+                patch.object(
+                    setup_host, "install_comfy", side_effect=SetupError("fixture")
+                ) as install,
+                status.installing(),
+                self.assertRaisesRegex(SetupError, "fixture"),
+            ):
+                self.apply()
+            if name == "backend":
+                choose.assert_called_once_with(result, backend_only=True)
+            else:
+                choose.assert_not_called()
+            self.assertIn(translate("en", "gpu_overridden"), confirm.call_args.args[0])
+            self.assertEqual(install.call_args.args[1], "amd")
+            self.assertEqual(gpus.read_choice(self.project).id, gpu_id or nvidia.id)
+            self.assertFalse(
+                any(
+                    card["selected"]
+                    for card in install_report.read(self.project)["gpus"]
+                )
+            )
 
     def test_install_report_keeps_timed_steps_when_install_fails_or_is_interrupted(
         self,

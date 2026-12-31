@@ -15,9 +15,13 @@ from dotenv.parser import parse_stream
 from app.storage.files import SetupError, atomic_new, keeps_settings, replace_env
 
 
-def read_settings(path):
+def read_settings(path, *, case_insensitive=()):
     """Return the settings as the Bot gets them, also if they name other variables."""
-    return {**DotEnv(path, override=False).dict(), **os.environ}
+    return {
+        key.upper() if key.upper() in case_insensitive else key: value
+        for source in (DotEnv(path, override=False).dict(), os.environ)
+        for key, value in source.items()
+    }
 
 
 class EnvCaseError(SetupError):

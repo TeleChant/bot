@@ -8,9 +8,29 @@ from app.comfy.comfy_launch import (
     LaunchError,
     interpreter,
     launch_environment,
+    parse_launch_args,
     probe_backend,
 )
 from app.setup.engine import COMFY_COMMIT, GPU_FLAGS, install_marker
+from app.setup import gpus
+from app.setup.setting_files import read_settings
+
+
+def configured_override(root, fallback_args):
+    system = platform.system()
+    try:
+        values = read_settings(
+            root / ".env",
+            case_insensitive=gpus.OVERRIDE_ENV if system == "Windows" else (),
+        )
+        args = values.get("COMFY_LAUNCH_ARGS")
+        return gpus.device_override(
+            parse_launch_args(args) if args is not None else fallback_args,
+            {key: value for key, value in values.items() if value is not None},
+            system,
+        )
+    except (OSError, ValueError):
+        return gpus.device_override(fallback_args, os.environ, system)
 
 
 def result_text(result):
