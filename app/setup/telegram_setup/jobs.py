@@ -213,6 +213,7 @@ class SetupJobs:
         self.cooldown = {chat: due for chat, due in self.cooldown.items() if now < due}
         if install_stopping.is_set():
             return
+        gpu_blocker = self.gpu_settings_blocker()
         latest = None
         while True:
             try:
@@ -240,9 +241,9 @@ class SetupJobs:
         }
         if self.job is not None and self.job[2].done():
             self.finish_job(*self.job)
+        self.tick_gpu_settings(now, gpu_blocker)
         self.check_next()
         self.tick_restart(now)
-        self.tick_gpu_settings(now)
 
     def finish_job(self, start, installed, future):
         # Reading the error does not raise it, so waiting adds no tracebacks.

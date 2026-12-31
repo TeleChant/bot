@@ -222,6 +222,7 @@ class Offers:
             return tr("setup_expired"), None  # No message has such a button.
         start.choice, start.note = choice, ""
         self.remember_install(start)
+        start.repairing = False
         self.job = (
             start,
             True,

@@ -320,6 +320,7 @@ class TelegramSetupTest(SetupCase):
                 gpu_selection, "installed_backend", return_value="nvidia"
             ) as backend,
             patch.object(group, "edit") as edit,
+            patch.object(self.route, "show_offer"),
         ):
             press(entry, 8)
             self.assertEqual(
@@ -327,7 +328,8 @@ class TelegramSetupTest(SetupCase):
                 group.tr("group_access_general_owner"),
             )
             scan.assert_not_called()
-            self.route.job = (object(), True, Future())
+            start = StartRequest(group, {}, {}, 7, optional=True)
+            self.route.job = (start, True, Future())
             press(entry, 7)
             self.assertEqual(
                 self.methods("answerCallbackQuery")[-1]["text"],
@@ -336,21 +338,28 @@ class TelegramSetupTest(SetupCase):
             edit.assert_not_called()
             scan.assert_not_called()
             self.assertFalse(self.route.gpu_pending)
-            self.route.job = None
+            start.repairing = True
             press(entry, 7)
-            finish()
-            select = edit.call_args.args[2][0][0]["callback_data"]
-            self.route.job = (object(), False, Future())
-            edit.reset_mock()
-            press(select, 7)
             self.assertEqual(
                 self.methods("answerCallbackQuery")[-1]["text"],
-                group.tr("setup_installing"),
+                group.tr("repair_running"),
             )
             edit.assert_not_called()
             self.assertFalse(self.route.gpu_pending)
+            start.repairing = False
+            check = Future()
+            self.route.job = (start, False, check)
+            press(entry, 7)
+            press(entry, 7)
+            edit.assert_called_once_with(123, group.tr("gpu_checking"), [])
+            self.assertIsNone(self.route.gpu_pending[(-101, 123)][2])
+            self.route.tick()
+            scan.assert_not_called()
+            check.set_result((plan(), None))
+            self.route.tick()
+            finish()
             scan.assert_called_once()
-            self.route.job = None
+            select = edit.call_args.args[2][0][0]["callback_data"]
             press(select, 7)
             finish()
             self.assertIn(group.tr("gpu_reinstall"), edit.call_args.args[1])
@@ -365,6 +374,78 @@ class TelegramSetupTest(SetupCase):
             finish()
             self.assertIn(group.tr("gpu_saved"), edit.call_args.args[1])
             self.assertTrue(gpus.read_choice(self.root / "data").matches(card))
+
+    def test_waiting_gpu_choice_is_discarded_when_panel_or_host_state_changes(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        group.bot_id = 42
+        card = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((card, gpus.GPU("nvidia", "RTX 3060")))
+        start = StartRequest(group, {}, {}, 7)
+        query = {
+            "id": "click",
+            "data": "launch-gpu:offer:g0",
+            "from": {"id": 7},
+            "message": {
+                "date": 1,
+                "chat": {"id": -101},
+                "message_id": 123,
+                "from": {"id": 42},
+                "reply_markup": {
+                    "inline_keyboard": [[{"callback_data": "launch-gpu:offer:g0"}]]
+                },
+            },
+        }
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(
+                state, "COMFY_PROFILE", self.root / "launch-profile.local.json"
+            ),
+            patch.object(gpus, "query_gpus") as scan,
+            patch.object(gpus, "remember_choice") as save,
+            patch.object(group, "edit") as edit,
+        ):
+            for change, notice in (
+                ("replaced", None),
+                ("installing", "setup_installing"),
+                ("owner", "group_access_general_owner"),
+            ):
+                with self.subTest(change=change):
+                    group.record_panel(None, "started", (123,))
+                    self.route.gpu_settings["offer"] = (
+                        (-101, 123),
+                        7,
+                        self.clock + 30,
+                        result,
+                    )
+                    self.route.job = (start, False, Future())
+                    self.route.handle_gpu_settings(group, query)
+                    edit.assert_called_once_with(123, group.tr("gpu_checking"), [])
+                    edit.reset_mock()
+
+                    self.route.job = (
+                        (start, True, Future()) if change == "installing" else None
+                    )
+                    if change == "replaced":
+                        group.record_panel(None, "started", (124,))
+                    with patch.object(
+                        self.route, "is_owner", return_value=change != "owner"
+                    ):
+                        self.route.tick_gpu_settings(
+                            self.clock, self.route.gpu_settings_blocker()
+                        )
+
+                    self.assertFalse(self.route.gpu_pending)
+                    scan.assert_not_called()
+                    save.assert_not_called()
+                    if notice:
+                        edit.assert_called_once()
+                        self.assertIn(group.tr(notice), edit.call_args.args[1])
+                        self.assertTrue(edit.call_args.args[2])
+                    else:
+                        edit.assert_not_called()
+                    edit.reset_mock()
 
     def test_initial_language_panel_is_not_replaced_by_start(self):
         group = self.create_group(-101)

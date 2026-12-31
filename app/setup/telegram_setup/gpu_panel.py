@@ -16,6 +16,11 @@ class GPUPanels:
     def gpu_data(self):
         return self.files or data_folder(self.root)
 
+    def gpu_settings_blocker(self):
+        if self.job is not None and self.job[1]:
+            return "repair_running" if self.job[0].repairing else "setup_installing"
+        return None
+
     def gpu_view(self, group, result, prefix, *, settings=False):
         tr, language = group.tr, group.language
         usable = result.usable
@@ -154,8 +159,8 @@ class GPUPanels:
                         next_job = (result, index)
                 if next_job is None:
                     answer["text"] = tr("setup_expired")
-        if next_job is not None and self.job is not None:
-            answer["text"] = tr("setup_installing")
+        if next_job is not None and (blocker := self.gpu_settings_blocker()):
+            answer["text"] = tr(blocker)
             next_job = None
         self.request(self.api, "answerCallbackQuery", answer, timeout=5)
         if next_job is None or scope in self.gpu_pending:
@@ -166,11 +171,17 @@ class GPUPanels:
             if offer[0] != scope
         }
         group.edit(message_id, tr("gpu_checking"), [])
+        future = (
+            self.executor.submit(self.scan_gpu_settings, *next_job)
+            if self.job is None or self.job[2].done()
+            else None
+        )
         self.gpu_pending[scope] = (
             group,
             owner,
-            self.executor.submit(self.scan_gpu_settings, *next_job),
+            future,
             message,
+            next_job,
         )
 
     def scan_gpu_settings(self, expected, index):
@@ -183,16 +194,41 @@ class GPUPanels:
             return result, "gpu_reinstall", None
         return result, None, card
 
-    def tick_gpu_settings(self, now):
+    def tick_gpu_settings(self, now, blocker=None):
         self.gpu_settings = {
             token: offer for token, offer in self.gpu_settings.items() if now < offer[2]
         }
-        for scope, (group, owner, future, message) in list(self.gpu_pending.items()):
+        for scope, (group, owner, future, message, args) in list(
+            self.gpu_pending.items()
+        ):
+            current = group.accepts_gpu_panel(message)
+            notice = blocker if self.is_owner(owner) else "group_access_general_owner"
+            if not current or notice:
+                del self.gpu_pending[scope]
+                if future is not None:
+                    future.cancel()
+                if current:
+                    prefix = (
+                        "started:"
+                        if any(
+                            entry.get("callback_data", "").startswith("started:launch:")
+                            for row in message.get("reply_markup", {}).get(
+                                "inline_keyboard", []
+                            )
+                            for entry in row
+                        )
+                        else ""
+                    )
+                    group.edit(scope[1], *group.launch_view(notice, prefix=prefix))
+                continue
+            if future is None:
+                if self.job is None or self.job[2].done():
+                    future = self.executor.submit(self.scan_gpu_settings, *args)
+                    self.gpu_pending[scope] = (group, owner, future, message, args)
+                continue
             if not future.done():
                 continue
             del self.gpu_pending[scope]
-            if not self.is_owner(owner) or not group.accepts_gpu_panel(message):
-                continue
             if future.exception() is not None:
                 result, notice = gpus.GPUResult(reason="failed"), None
             else:

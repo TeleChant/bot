@@ -128,6 +128,7 @@ class RepairPanel:
         if refused := self.refuses(start):
             return refused, None
         self.remember_install(start)
+        start.repairing = True
         self.job = (
             start,
             True,
