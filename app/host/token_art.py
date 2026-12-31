@@ -151,16 +151,23 @@ def phone_step(step, tick, start):
 
     if step == 1:
         plane = (
-            "           s",
-            "       sssss",
-            "    sssswws",
-            "ssssswwwass",
-            "  swwaaasss",
+            "           v",
+            "       cvvvv",
+            "    ccccwwv",
+            "oooocwwwass",
+            "  owwaaasss",
             "   aaaassss",
             "    aa sss",
             "    a    s",
         )
-        shades = {"s": SKY, "a": SEA, "w": LIGHT}
+        shades = {
+            "a": (214, 196, 170),
+            "w": (255, 246, 190),
+            "s": (255, 246, 222),
+            "o": (255, 169, 124),
+            "c": (239, 146, 166),
+            "v": (157, 131, 202),
+        }
         for y, line in enumerate(plane, 14):
             for x, mark in enumerate(line, 63):
                 if mark in shades:

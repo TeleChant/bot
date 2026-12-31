@@ -19,6 +19,7 @@ import segno
 
 from tests.terminal import TerminalCase, folder
 from app import main as bot
+from app.host import setup_layout, token_art
 from app.host.host_screen import Actor, fits
 from app.host.live import CONTROL, parts, redraw, width
 from app.setup.token_screen import BOTFATHER, STEP_HOLD, TokenScreen
@@ -168,6 +169,37 @@ class TokenTerminalTest(TerminalCase):
 
 
 class TokenFrameTest(unittest.TestCase):
+    def test_first_phone_step_plane_keeps_its_shape_with_new_palette(self):
+        original = (
+            "           s",
+            "       sssss",
+            "    sssswws",
+            "ssssswwwass",
+            "  swwaaasss",
+            "   aaaassss",
+            "    aa sss",
+            "    a    s",
+        )
+        palette = {"s": (255, 246, 222), "a": (214, 196, 170), "w": (255, 246, 190)}
+        gradient = ((255, 169, 124), (239, 146, 166), (157, 131, 202))
+        background = {}
+        setup_layout.phone_shell(background, 58, 7, 21, 31)
+        pixels, _ = token_art.phone_step(1, 0, "Start")
+        for column in range(12):
+            painted = 0
+            for row, line in enumerate(original):
+                pixel = (63 + column, 14 + row)
+                mark = line.ljust(12)[column]
+                expected = background.get(pixel)
+                if mark != " ":
+                    painted += 1
+                    expected = (
+                        gradient[column // 4]
+                        if mark == "s" and painted <= 2
+                        else palette[mark]
+                    )
+                self.assertEqual(pixels.get(pixel), expected, pixel)
+
     @patch.dict(os.environ, {"COLORTERM": "truecolor"})
     def test_phone_steps_fit_every_state_and_language_in_both_layouts(self):
         fake_entry = TOKEN
