@@ -28,10 +28,12 @@ class TelegramSetup(ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, 
         restart_blocker=lambda: "external",
         files=None,
         initial_language=lambda user: None,
+        activation_finished=lambda group, succeeded: None,
     ):
         self.api = api
         self.request = request
         self.activate = activate
+        self.activation_finished = activation_finished
         self.initial_language = initial_language
         self.apply_config = apply_config
         self.root = root

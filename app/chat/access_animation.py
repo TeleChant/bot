@@ -319,7 +319,11 @@ class AccessAnimation:
     def _start(self, user_id, message_id, scene):
         if scene.upload is not None:
             return
-        view = scene.view
+        scene.upload = self.start_clip(user_id, message_id, scene.view)
+        if scene.upload is not None:
+            self.menu.media_edits[user_id] = message_id
+
+    def start_clip(self, user_id, message_id, view):
         try:
             character = read_selection(self.data) or current_actor(self.data).character
         except (OSError, ValueError, TypeError, KeyError):
@@ -349,8 +353,15 @@ class AccessAnimation:
         except RuntimeError:
             warn_access_animation()
             return
-        scene.upload = AccessUpload(view, key, file_id, future)
-        self.menu.media_edits[user_id] = message_id
+        return AccessUpload(view, key, file_id, future)
+
+    def finish_clip(self, upload):
+        success, saved_id, completed = upload.future.result()
+        if saved_id:
+            self.files[upload.key] = saved_id
+        elif upload.file_id and self.files.get(upload.key) == upload.file_id:
+            del self.files[upload.key]
+        return success, completed
 
     def tick(self):
         for (user_id, message_id), scene in list(self.scenes.items()):
@@ -359,9 +370,9 @@ class AccessAnimation:
     def _retry(self, scene, error):
         delay = RETRY
         if isinstance(error, HTTPError):
-            with error:
-                if error.code == 429:
-                    delay = telegram_error(error)[1]
+            if error.code == 429:
+                delay = telegram_error(error)[1]
+            error.close()  # A 400 can be closed already.
         scene.retry_at = monotonic() + delay
         scene.failures += 1
         logging.warning(
@@ -422,25 +433,19 @@ class AccessAnimation:
                 },
             )
         except HTTPError as error:
-            if error.code != 400:
+            if error.code not in (400, 403):
                 raise
-            with error:
-                description, _ = telegram_error(error)
-            if "message is not modified" not in description:
-                raise
+            # The button is there already, or the message can never be edited.
+            error.close()
 
     def _finish(self, user_id, message_id, scene, active):
         upload = scene.upload
-        sent, key, file_id = upload.view, upload.key, upload.file_id
-        success, saved_id, completed = upload.future.result()
+        sent = upload.view
+        success, completed = self.finish_clip(upload)
         scene.upload = None
         if not success and not scene.warned:
             warn_access_animation()
             scene.warned = scene.language is not None and sent is scene.view
-        if saved_id:
-            self.files[key] = saved_id
-        elif file_id and self.files.get(key) == file_id:
-            del self.files[key]
         if active and success:
             self.menu.note_media(user_id, message_id)
 
