@@ -219,6 +219,10 @@ class GroupAccessTest(unittest.TestCase):
             self.general = general_access.GeneralAccess(*args)
             return self.general
 
+        def build_private(*args, **kwargs):
+            self.poll_private = private_prompts.PrivatePromptSettings(*args, **kwargs)
+            return self.poll_private
+
         def probe():
             step = next(steps, None)
             if step is None:
@@ -247,6 +251,7 @@ class GroupAccessTest(unittest.TestCase):
             patch.object(access_animation, "gif", return_value=b"fake GIF"),
             patch.object(general_access, "monotonic", lambda: self.clock),
             patch.object(main, "GeneralAccess", side_effect=build),
+            patch.object(main, "PrivatePromptSettings", side_effect=build_private),
             patch.object(
                 access_animation.AccessAnimation,
                 "start_clip",
@@ -255,6 +260,53 @@ class GroupAccessTest(unittest.TestCase):
             ) as self.play_general,
         ):
             main._poll_bot(API, IdleTimer(10), workers, stopping=stopping)
+
+    def observe_poll_setup(self, observe):
+        tick = telegram_setup.TelegramSetup.tick
+
+        def observe_tick(setup):
+            observe()
+            tick(setup)
+
+        return patch.object(telegram_setup.TelegramSetup, "tick", observe_tick)
+
+    def private_settings_update(self, update_id):
+        return [
+            {
+                "update_id": update_id,
+                "message": {
+                    "chat": {"id": OWNER, "type": "private"},
+                    "from": {"id": OWNER},
+                    "message_id": update_id + 10,
+                    "text": "/settings",
+                },
+            }
+        ]
+
+    def private_access_update(self, action, update_id):
+        return self.private_callback_update(PREFIX + action, update_id)
+
+    def private_callback_update(self, data, update_id):
+        message_id = self.poll_private.menu.current[OWNER]
+        return [
+            {
+                "update_id": update_id,
+                "callback_query": {
+                    "id": "private",
+                    "from": {"id": OWNER},
+                    "data": data,
+                    "message": {
+                        **deepcopy(self.chat[message_id]),
+                        "chat": {"id": OWNER, "type": "private"},
+                        "message_id": message_id,
+                    },
+                },
+            }
+        ]
+
+    def advance_poll(self):
+        self.clock += access_animation.RETRY
+        return []
 
     def start_group(self, chat=GROUP, update_id=1):
         return [
@@ -826,6 +878,177 @@ class GroupAccessTest(unittest.TestCase):
             )
         self.assert_general_result(True)
         self.assertEqual(self.changes(), [True])
+
+    def test_deleted_general_result_stops_retrying_with_or_without_restart(self):
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                for saved in self.root.glob("rooms*.json"):
+                    saved.unlink()
+                self.general_setup()
+                deleted = None
+                bodies = []
+                attempted = set()
+                followed = set()
+
+                def telegram(url, fields, **kwargs):
+                    if (
+                        deleted is not None
+                        and fields.get("chat_id") == GROUP
+                        and fields.get("message_id") == deleted
+                        and url.rsplit("/", 1)[-1].startswith("editMessage")
+                    ):
+                        body = io.BytesIO(
+                            b'{"description":"Bad Request: message to edit not found"}'
+                        )
+                        bodies.append(body)
+                        attempted.add((len(bodies), self.clock))
+                        raise HTTPError(url, 400, "message to edit not found", {}, body)
+                    return self.telegram(url, fields, **kwargs)
+
+                def delete_result():
+                    nonlocal deleted
+                    self.finish_general_clip("ask_no")
+                    self.assert_general_result(False)
+                    [deleted] = self.forum
+                    self.forum.pop(deleted)
+                    return []
+
+                advance = [self.advance_poll] * (access_animation.TRIES + 2)
+                with (
+                    patch.object(
+                        telegram_api, "_active_transport", FakeTransport(telegram)
+                    ),
+                    self.observe_poll_setup(
+                        lambda: followed.add((len(bodies), self.clock))
+                    ),
+                ):
+                    steps = (
+                        self.start_group,
+                        lambda: self.general_press("no", 2),
+                        delete_result,
+                    )
+                    if restart:
+                        self.run_general(*steps)
+                        self.run_general(*advance)
+                    else:
+                        self.run_general(
+                            *steps,
+                            lambda: self.private_settings_update(3),
+                            lambda: self.private_access_update("toggle", 4),
+                            lambda: self.private_access_update("yes", 5),
+                            lambda: self.private_access_update("sure", 6),
+                            *advance,
+                        )
+                self.assertEqual(len(bodies), access_animation.TRIES)
+                self.assertLessEqual(attempted, followed)
+                self.assertTrue(all(body.closed for body in bodies))
+                self.assertEqual(self.general.poll_timeout(), 25)
+                self.assertIs(self.open, not restart)
+                self.assertIs(json.loads(self.choice.read_text())["open"], not restart)
+
+    def test_deleted_private_menu_stops_retrying_without_interrupting_polling(self):
+        for code in (400, 403):
+            with self.subTest(code=code):
+                self.check_private_back_button(code, permanent=True)
+
+    def test_private_back_button_recovers_after_more_than_five_failures(self):
+        for code in (None, 429, 500):
+            with self.subTest(code=code):
+                self.check_private_back_button(code, permanent=False)
+
+    def check_private_back_button(self, code, *, permanent):
+        self.general_setup()
+        target = None
+        recovered = False
+        sends = []
+        edit_bodies = []
+        back_attempts = []
+        followed = set()
+        failed_edits = 1 if permanent else access_animation.TRIES + 1
+
+        def telegram(url, fields, **kwargs):
+            nonlocal recovered
+            method = url.rsplit("/", 1)[-1]
+            if target is not None and fields.get("chat_id") == OWNER:
+                if method == "sendMessage" and not recovered:
+                    body = io.BytesIO(
+                        b'{"description":"Too Many Requests","parameters":{"retry_after":5}}'
+                    )
+                    sends.append(body)
+                    raise HTTPError(url, 429, "rate limited", {}, body)
+                if (
+                    method == "editMessageReplyMarkup"
+                    and fields["message_id"] == target
+                    and not recovered
+                ):
+                    back_attempts.append(self.clock)
+                    if permanent or len(back_attempts) <= failed_edits:
+                        if code is None:
+                            raise OSError("Telegram disconnected")
+                        body = io.BytesIO(
+                            b'{"description":"message to edit not found","parameters":{"retry_after":5}}'
+                        )
+                        edit_bodies.append(body)
+                        raise HTTPError(url, code, "cannot edit", {}, body)
+                    recovered = True
+            return self.telegram(url, fields, **kwargs)
+
+        def finish_private_clip():
+            animation = self.poll_private.access_animation
+            message_id = self.poll_private.menu.current[OWNER]
+            scene = animation.scenes.get((OWNER, message_id))
+            if scene and scene.upload:
+                scene.upload.future.result(timeout=3)
+            return message_id
+
+        def answer():
+            finish_private_clip()
+            return self.private_access_update("cancel", 3)
+
+        def interrupt_return():
+            nonlocal target
+            target = finish_private_clip()
+            self.assertIn("animation", self.chat[target])
+            if code == 400:
+                self.chat.pop(target)
+            return self.advance_poll()
+
+        def press_back():
+            [[back]] = self.chat[target]["reply_markup"]["inline_keyboard"]
+            self.assertEqual(back["text"], translate("en", "back"))
+            self.assertEqual(back["callback_data"], "force:groups")
+            return self.private_callback_update(back["callback_data"], 4)
+
+        with (
+            patch.object(telegram_api, "_active_transport", FakeTransport(telegram)),
+            patch.object(access_animation, "monotonic", lambda: self.clock),
+            self.observe_poll_setup(lambda: followed.add(self.clock)),
+        ):
+            self.run_general(
+                lambda: self.private_settings_update(1),
+                lambda: self.private_access_update("toggle", 2),
+                answer,
+                interrupt_return,
+                *([self.advance_poll] * (access_animation.TRIES + failed_edits + 2)),
+                *([] if permanent else [press_back]),
+            )
+        self.assertEqual(len(sends), access_animation.TRIES)
+        self.assertEqual(len(back_attempts), 1 if permanent else failed_edits + 1)
+        self.assertLessEqual(set(back_attempts), followed)
+        self.assertTrue(all(body.closed for body in sends + edit_bodies))
+        self.assertEqual(self.poll_private.access_animation.poll_timeout(), 25)
+        self.assertFalse(self.poll_private.access_animation.scenes)
+        if not permanent:
+            message_id = self.poll_private.menu.current[OWNER]
+            self.assertNotEqual(message_id, target)
+            self.assertIn(
+                PREFIX + "toggle",
+                [
+                    item["callback_data"]
+                    for row in self.chat[message_id]["reply_markup"]["inline_keyboard"]
+                    for item in row
+                ],
+            )
 
     def assert_general_result(self, opened):
         view = self.general_view()

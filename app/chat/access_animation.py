@@ -370,9 +370,9 @@ class AccessAnimation:
     def _retry(self, scene, error):
         delay = RETRY
         if isinstance(error, HTTPError):
-            with error:
-                if error.code == 429:
-                    delay = telegram_error(error)[1]
+            if error.code == 429:
+                delay = telegram_error(error)[1]
+            error.close()  # A 400 can be closed already.
         scene.retry_at = monotonic() + delay
         scene.failures += 1
         logging.warning(
@@ -433,12 +433,10 @@ class AccessAnimation:
                 },
             )
         except HTTPError as error:
-            if error.code != 400:
+            if error.code not in (400, 403):
                 raise
-            with error:
-                description, _ = telegram_error(error)
-            if "message is not modified" not in description:
-                raise
+            # The button is there already, or the message can never be edited.
+            error.close()
 
     def _finish(self, user_id, message_id, scene, active):
         upload = scene.upload

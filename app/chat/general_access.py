@@ -283,9 +283,9 @@ class GeneralAccess:
             except MENU_ERRORS as error:
                 delay = RETRY
                 if isinstance(error, HTTPError):
-                    with error:
-                        if error.code == 429:
-                            delay = telegram_error(error)[1]
+                    if error.code == 429:
+                        delay = telegram_error(error)[1]
+                    error.close()  # edit() has closed a 400 already.
                 prompt.failures += 1
                 prompt.retry_at = monotonic() + delay
                 logging.warning(
