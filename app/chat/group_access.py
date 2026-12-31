@@ -64,6 +64,7 @@ class GroupAccess:
         self.verify_at = None
         self.verification = None
         self.unsaved = False
+        self.answers = 0  # An answer in one chat ends the questions in all others.
         self.numbers = {}
         self.group_numbers = count(1)
         self.sources = {}
@@ -188,6 +189,7 @@ class GroupAccess:
             self.tick()
 
     def choose(self, opened):
+        self.answers += 1
         if self.flight:
             return "busy", {}
         previous = self.preferred

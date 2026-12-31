@@ -504,6 +504,59 @@ class GroupAccessTest(unittest.TestCase):
             )
         self.assert_general_result(True)
 
+    def test_access_answers_invalidate_both_chats_and_keep_general_result_current(self):
+        self.general_setup()
+        self.menus()
+        self.message("/settings")
+        general_result_clips = []
+
+        def private_second_question():
+            self.press(PREFIX + "toggle")
+            self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+            self.press(PREFIX + "yes")
+            self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+
+        def private_no():
+            self.finish_general_clip("ask2")
+            private_second_question()
+            self.press(PREFIX + "cancel")
+            return self.general_press("sure", 3)
+
+        def general_no():
+            self.finish_general_clip("ask1")
+            self.assertEqual(self.forum_labels(), ["No", "Hell no", "Yes"])
+            self.assertEqual(self.changes(), [])
+            private_second_question()
+            return self.general_press("no", 4)
+
+        def private_open():
+            self.finish_general_clip("ask_no")
+            self.assert_general_result(False)
+            general_result_clips.append(len(self.fields("editMessageMedia")))
+            self.press(PREFIX + "sure")
+            self.assertEqual(self.changes(), [])
+            private_second_question()
+            self.press(PREFIX + "sure")
+            return []
+
+        def private_close():
+            self.assert_general_result(True)
+            self.press(PREFIX + "toggle")
+            return []
+
+        with patch.object(main, "group_access", return_value=self.access):
+            self.run_general(
+                self.start_group,
+                lambda: self.general_press("yes", 2),
+                private_no,
+                general_no,
+                private_open,
+                private_close,
+            )
+        self.assertEqual(self.changes(), [True, False])
+        self.assert_general_result(False)
+        self.assertEqual(len(self.fields("editMessageMedia")), general_result_clips[0])
+
     def test_general_animation_failure_keeps_text(self):
         self.general_setup()
 

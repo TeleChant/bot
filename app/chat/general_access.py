@@ -29,7 +29,7 @@ class Prompt:
     message_id: int
     view: AccessView | None = None
     media: bool = False
-    choice: dict | None = None
+    answers: int = -1  # Of all answers, when this question began.
     answered: bool = False
     upload: AccessUpload | None = None
     animate: bool = False
@@ -174,7 +174,7 @@ class GeneralAccess:
             action == "sure"
             and current
             and prompt.view.action == "ask2"
-            and prompt.choice is self.access.choice
+            and prompt.answers == self.access.answers
         ):
             opened = action == "sure"
             if error := self.access.choose(opened):
@@ -190,7 +190,7 @@ class GeneralAccess:
                 prompt.answered = True
                 self.show(group, prompt, self.result(group))
         elif action == "yes" and (current or prompt.view is None and listed):
-            prompt.choice = self.access.choice
+            prompt.answers = self.access.answers
             self.show(group, prompt, self.question(group, second=True))
         elif action == "sure" and (prompt.view is None or current):
             self.show(group, prompt, self.question(group))
@@ -293,7 +293,12 @@ class GeneralAccess:
 
     def tick(self):
         for chat_id, prompt in self.prompts.items():
-            self.pump(self.groups[chat_id], prompt)
+            group = self.groups[chat_id]
+            if prompt.answered and prompt.view != (result := self.result(group)):
+                # The owner can change it in the private chat later.
+                self.show(group, prompt, result, animate=False)
+            else:
+                self.pump(group, prompt)
 
     def poll_timeout(self):
         return (

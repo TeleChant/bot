@@ -36,6 +36,7 @@ class PrivatePromptSettings:
         self.menu = PrivateMenu(api, telegram_request)
         self.group_join = None
         self.access_confirmation = {}
+        self.access_answers = {}
         self.access_animation = AccessAnimation(
             api,
             self.menu,
@@ -330,6 +331,8 @@ class PrivatePromptSettings:
             if action == "cancel":
                 # A question can be replaced while the owner answers it. No always counts.
                 self.access_animation.leave(user_id)
+                if self.group_join and self.group_join.access:
+                    self.group_join.access.answers += 1
             return
         if not self.is_owner(user_id):
             self.show_groups(user_id, language, message_id=message_id)
@@ -337,9 +340,14 @@ class PrivatePromptSettings:
         access = self.group_join.access if self.group_join else None
         if access is None:
             return
+        if action == "cancel":
+            access.answers += 1
         stage = self.access_confirmation.get(user_id)
+        if self.access_answers.get(user_id) != access.answers:
+            stage = stage and (stage[0], "ended")  # Answered in General meanwhile.
         if action == "toggle" and access.preferred is not True:
             key, options, next_stage = "ask", ("No", "Hell no", "Yes"), "yes"
+            self.access_answers[user_id] = access.answers
         elif action == "yes" and stage == (message_id, "yes"):
             key, options, next_stage = (
                 "sure",
