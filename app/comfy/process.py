@@ -27,6 +27,7 @@ from app.comfy.comfy_launch import (
     listen_addresses,
     load_profile,
     local_work_count,
+    python_output_environment,
     queue_busy,
     same_workspace,
     select_launch,
@@ -193,7 +194,9 @@ def ensure_comfy():
                     process = subprocess.Popen(
                         command,
                         cwd=cwd,
-                        env=launch_environment(os.environ, workspace=state.COMFY_DIR),
+                        env=python_output_environment(
+                            launch_environment(os.environ, workspace=state.COMFY_DIR)
+                        ),
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=subprocess.STDOUT,

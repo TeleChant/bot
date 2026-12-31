@@ -492,6 +492,13 @@ def launch_environment(env, environment=None, *, workspace=None):
     return prepared
 
 
+def python_output_environment(env):
+    """Default redirected Python output to UTF-8 on Windows."""
+    if platform.system() == "Windows" and "PYTHONIOENCODING" not in env:
+        return {**env, "PYTHONIOENCODING": "utf-8"}
+    return env
+
+
 def probe_backend(python, workspace, args, env):
     flags = (
         ["--directml"]

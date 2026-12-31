@@ -127,6 +127,36 @@ class ChildProcessTest(unittest.TestCase):
                         location,
                     )
 
+    def test_startup_check_prints_unicode_paths_with_a_narrow_system_encoding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "中文-日本語"
+            root.mkdir()
+            (root / "main.py").write_text(
+                "import sys\n"
+                "if not sys.flags.utf8_mode:\n"
+                "    sys.stdout.reconfigure(encoding='cp1252')\n"
+                "print(__file__)\n",
+                encoding="utf-8",
+            )
+            run = engine.run_install_command
+
+            def narrow_system(command, **options):
+                script = command.index(str(root / "main.py"))
+                return run(
+                    [*command[:script], "-X", "utf8=0", *command[script:]], **options
+                )
+
+            with (
+                patch.object(engine.platform, "system", return_value="Windows"),
+                patch.object(
+                    engine,
+                    "environments",
+                    return_value=[(root / ".venv", sys.executable)],
+                ),
+                patch.object(engine, "run_install_command", side_effect=narrow_system),
+            ):
+                engine.check_workspace_start(root, ())
+
     def test_cancelled_startup_check_kills_its_child(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

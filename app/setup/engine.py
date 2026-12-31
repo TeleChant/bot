@@ -22,6 +22,7 @@ from app.comfy.comfy_launch import (
     interpreter,
     launch_environment,
     probe_backend,
+    python_output_environment,
     running_workspace,
 )
 from app.host.run_log import installer_output
@@ -600,7 +601,8 @@ class WorkspaceStartTimeout(SetupError):
 
 
 def check_workspace_start(workspace, args):
-    found = environments(workspace, platform.system())
+    system = platform.system()
+    found = environments(workspace, system)
     expected = workspace / ".venv"
 
     def inconclusive(reason):
@@ -649,6 +651,7 @@ def check_workspace_start(workspace, args):
                 [
                     str(python),
                     "-E",
+                    *(["-X", "utf8"] if system == "Windows" else []),
                     "-s",
                     str(workspace / "main.py"),
                     *options,
@@ -716,7 +719,7 @@ def inspect_workspace(workspace, args, port=None):
     result = subprocess.run(
         [str(python), "-s", "-c", CATALOG, str(workspace), *args],
         cwd=cwd,
-        env=child_environment(env),
+        env=python_output_environment(child_environment(env)),
         check=True,
         capture_output=True,
         timeout=60,

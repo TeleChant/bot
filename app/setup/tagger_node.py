@@ -6,7 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from app.comfy.comfy_launch import child_environment, workspace_path
+from app.comfy.comfy_launch import (
+    child_environment,
+    python_output_environment,
+    workspace_path,
+)
 from app.host.run_log import installer_output
 from app.status import status
 from app.setup.engine import run_install_command
@@ -206,7 +210,7 @@ if actual != expected:
             *flags,
         ],
         cwd=cwd,
-        env=child_environment(env),
+        env=python_output_environment(child_environment(env)),
         capture_output=True,
         timeout=90,
     )
