@@ -13,7 +13,7 @@ from tests.fake_telegram import FakeTransport
 from app import translations
 from app.chat import updates
 from app.chat.bot import Bot
-from app.chat.bot.rooms import group_rooms_file
+from app.chat.bot.rooms import Rooms, group_rooms_file
 from app.comfy import state
 from app.messaging import telegram_api
 from app.paths import ASSETS
@@ -391,6 +391,80 @@ class TelegramSetupTest(SetupCase):
         self.assertTrue(self.groups[-101].initialized)
         self.assertFalse(self.route.offers)
         self.assertFalse(self.install_calls)
+
+        def telegram(url, fields=None, **kwargs):
+            response = self.telegram(url, fields, **kwargs)
+            if url.endswith("/createForumTopic"):
+                return {"result": {"message_thread_id": 50 + len(self.calls)}}
+            return response
+
+        def first_panel_error(url, code):
+            payload = {"description": "test panel failure"}
+            if code == 429:
+                payload["parameters"] = {"retry_after": 17}
+            return HTTPError(
+                url, code, "panel failure", {}, io.BytesIO(json.dumps(payload).encode())
+            )
+
+        with (
+            patch.object(Bot, "open_rooms", Rooms.open_rooms),
+            patch.object(Bot, "status_view", return_value=("Status", [])),
+            patch("app.chat.bot.rooms.tag_workflow_configured", return_value=False),
+            patch.object(telegram_api, "_active_transport", FakeTransport(telegram)),
+        ):
+            for chat, code in ((-102, 403), (-103, 429)):
+                with self.subTest(code=code):
+                    self.admins.add((chat, 8))
+                    self.start(chat=chat, user=8)
+                    self.fail_progress["sendMessage"] = first_panel_error(
+                        "api/sendMessage", code
+                    )
+                    self.tick_after_job()
+                    group = self.groups[chat]
+                    self.assertFalse(group.initialized)
+                    if code == 403:
+                        self.assertIn(
+                            group.tr("topic_permission"),
+                            [
+                                fields["text"]
+                                for fields in self.methods("sendMessage")
+                                if fields["chat_id"] == chat
+                            ],
+                        )
+                        self.assertNotIn(chat, self.route.activations)
+                        continue
+                    _, due, attempts = self.route.activations[chat]
+                    self.assertEqual((due, attempts), (self.clock + 17, 1))
+                    sent = len(self.methods("sendMessage"))
+                    self.clock = due - 1
+                    self.route.tick()
+                    self.assertEqual(len(self.methods("sendMessage")), sent)
+                    self.assertFalse(group.initialized)
+                    self.clock = due
+                    self.route.tick()
+                    self.assertTrue(group.initialized)
+                    self.assertFalse(group.start_panel_pending)
+                    self.assertNotIn(chat, self.route.activations)
+                    topic = group.rooms["settings"]["thread"]
+                    self.assertIsNotNone(group.current_panel(topic, "settings"))
+                    self.assertEqual(
+                        [
+                            fields["name"]
+                            for fields in self.methods("createForumTopic")
+                            if fields["chat_id"] == chat
+                        ].count("settings"),
+                        1,
+                    )
+
+            group = self.create_group(-104)
+            self.fail_progress["sendMessage"] = first_panel_error(
+                "api/sendMessage", 400
+            )
+            with self.assertRaises(HTTPError) as raised:
+                group.open_rooms()
+            with raised.exception as error:
+                self.assertEqual(error.code, 400)
+                self.assertEqual(json.load(error)["description"], "test panel failure")
 
     def test_a_failed_option_still_enables_the_group_and_can_be_retried(self):
         self.options = {

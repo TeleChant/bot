@@ -7,6 +7,7 @@ from app.chat.bot.filtering import Filtering
 from app.chat.bot.generation import Generation
 from app.chat.bot.jobs import Jobs
 from app.chat.bot.messages import Messages
+from app.chat.bot.panel_messages import PanelMessages, load_panel_messages
 from app.chat.bot.panels import Panels
 from app.chat.bot.rooms import Rooms, group_rooms_file, rooms_initialized
 from app.chat.bot.topic_input import TopicInputs
@@ -20,7 +21,15 @@ from app.translations import DEFAULT_LANGUAGE, LANGUAGES, translate
 
 
 class Bot(
-    Messages, Jobs, Panels, TopicInputs, TopicPanel, Filtering, Generation, Rooms
+    Messages,
+    Jobs,
+    Panels,
+    TopicInputs,
+    TopicPanel,
+    Filtering,
+    Generation,
+    Rooms,
+    PanelMessages,
 ):
     def __init__(
         self,
@@ -38,7 +47,7 @@ class Bot(
         self.api = api
         self.chat_id = chat_id
         self.idle = idle
-        self.asking = None  # settings 房間正在等使用者輸入的數字欄位
+        self.asking = {}
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
@@ -47,7 +56,10 @@ class Bot(
         self.shared_prompts = shared_prompts
         self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates
-        self.status_lock = threading.Lock()
+        self.status_lock = threading.RLock()
+        self.discard_after = 0
+        self.pending_discards = {}
+        self.own_settings_messages = set()
         self.status_text = None
         self.image_buttons_notice = False
         self.rooms_file = group_rooms_file(chat_id)
@@ -57,6 +69,16 @@ class Bot(
             else {}
         )
         self.rooms = saved.get("rooms", {})
+        if saved.get("chat_id", chat_id) != chat_id:
+            for room in self.rooms.values():  # These numbers belong to another group.
+                room.pop("panel", None)
+                room.pop("messages", None)
+                room.pop("refused", None)
+        for room in self.rooms.values():
+            refused = room.get("refused", [])
+            if not isinstance(refused, list) or not all(map(positive_id, refused)):
+                del room["refused"]
+        self.panel_messages = load_panel_messages(saved, chat_id)
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})
         self.default_negative = saved.get("default_negative")

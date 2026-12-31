@@ -3,6 +3,7 @@
 import html
 import logging
 
+from app.chat.bot.panel_messages import is_filter_error
 from app.chat.panels import FILTER_CARD_LIMIT, FilterInput, FilterProbe
 from app.chat.text import split_text
 from app.comfy.tagger import tagger_readiness, verify_tagger
@@ -90,26 +91,48 @@ class Filtering:
                 + f"\n<pre>{html.escape(part)}</pre>"
                 for number, part in enumerate(parts, 1)
             ]
-        for card in cards:
-            self.tuning.request(
-                "sendMessage", {**target(message), "text": card, "parse_mode": "HTML"}
-            )
+        self.replace_panel(
+            "filter_terms",
+            target(message),
+            *({"text": card, "parse_mode": "HTML"} for card in cards),
+        )
 
-    def cancel_filter_input(self, owner, message):
-        destination = message.get("message_thread_id")
-        panel = message["message_id"]
-        prompts = [
+    def clean_filter_messages(
+        self, destination, *, owner=None, reply_id=None, orphaned=False
+    ):
+        prompts = self.panel_ids(destination, "filter_prompts")
+        discarded = tuple(
             prompt
-            for prompt, pending in self.filter_inputs.items()
-            if (pending.owner, pending.destination, pending.panel)
-            == (owner, destination, panel)
+            for prompt in prompts
+            if prompt not in self.filter_inputs
+            or self.filter_inputs[prompt].owner == owner
+        )
+        for prompt in discarded:
+            self.filter_inputs.pop(prompt, None)
+        if discarded:
+            remaining = tuple(prompt for prompt in prompts if prompt not in discarded)
+            if remaining:
+                self.panel_messages[destination, "filter_prompts"] = remaining
+            else:
+                del self.panel_messages[destination, "filter_prompts"]
+        active = {
+            f"filter_error:{pending.owner}"
+            for pending in self.filter_inputs.values()
+            if pending.destination == destination
+        }
+        errors = [
+            self.panel_messages.pop((thread, kind))
+            for thread, kind in list(self.panel_messages)
+            if thread == destination
+            and is_filter_error(kind)
+            and (kind == f"filter_error:{owner}" or (orphaned and kind not in active))
         ]
-        for prompt in prompts:
-            del self.filter_inputs[prompt]
-        for prompt in prompts:
-            self.tuning.request(
-                "deleteMessage", {"chat_id": self.chat_id, "message_id": prompt}
-            )
+        if discarded or errors:
+            self.save_panel_messages()
+        self.discard(
+            (reply_id, *(reply for error in errors for reply in error[1:])),
+            bot_ids=(*discarded, *(error[0] for error in errors)),
+        )
 
     def handle_filter_callback(self, query, data):
         scope, _, action = data.partition(":")
@@ -123,9 +146,14 @@ class Filtering:
             or not self.is_admin(user_id)
         ):
             return
+        destination = message.get("message_thread_id")
+        if action in ("on", "off", "image-on", "image-off", "edit"):
+            self.cancel_number_input(user_id)
         if action == "back":
-            self.cancel_filter_input(user_id, message)
-            self.edit(message["message_id"], *self.settings_view())
+            try:
+                self.edit(message["message_id"], *self.settings_view())
+            finally:
+                self.clean_filter_messages(destination, owner=user_id)
             return
         if action == "show":
             self.show_filter_terms(message)
@@ -142,13 +170,20 @@ class Filtering:
                     "parse_mode": "HTML",
                     "reply_markup": force_reply(selective=True),
                 },
+                timeout=5,
             )["result"]
-            self.cancel_filter_input(user_id, message)
-            self.filter_inputs[result["message_id"]] = FilterInput(
+            prompt = self.sent_panel_id(result, destination)
+            self.clean_filter_messages(destination, owner=user_id, orphaned=True)
+            self.filter_inputs[prompt] = FilterInput(
                 user_id,
-                message.get("message_thread_id"),
+                destination,
                 message["message_id"],
                 self.generation_settings.get("content_filter_revision", 0),
+            )
+            self.record_panel(
+                destination,
+                "filter_prompts",
+                (*self.panel_ids(destination, "filter_prompts"), prompt),
             )
             return
         note = None
@@ -192,6 +227,7 @@ class Filtering:
                         self.filter_probe = FilterProbe(
                             user_id,
                             message["message_id"],
+                            destination,
                             self.generation_settings.get("content_filter_revision", 0),
                             future,
                         )
@@ -203,7 +239,11 @@ class Filtering:
                 note = "settings_save_failed"
         elif action not in ("menu", "image-on"):
             return
-        self.edit(message["message_id"], *self.filter_view(note))
+        try:
+            self.edit(message["message_id"], *self.filter_view(note))
+        finally:
+            if action == "menu":
+                self.clean_filter_messages(destination, orphaned=True)
 
     def tick_filter_probe(self):
         probe = self.filter_probe
@@ -228,7 +268,10 @@ class Filtering:
                     if self.save_generation_settings(content_filter_output_enabled=True)
                     else "settings_save_failed"
                 )
-        self.edit(probe.panel, *self.filter_view(note))
+        self.edit(
+            self.current_panel(probe.destination, "settings", probe.panel),
+            *self.filter_view(note),
+        )
 
     def has_split_filter_term(self, terms):
         """Find a term too long for one card, or the pasted parts of a saved one."""
@@ -245,6 +288,23 @@ class Filtering:
                     return True
         return False
 
+    def show_filter_error(self, message, note, *, keep_reply=True):
+        destination = message.get("message_thread_id")
+        kind = f"filter_error:{message['from']['id']}"
+        reply_id = self.setting_message_id(message, destination) if keep_reply else None
+        if (
+            not self.replace_panel(
+                kind,
+                target(message),
+                {"text": note},
+                retain=(reply_id,) if reply_id else (),
+            )
+            and reply_id
+        ):
+            old = self.panel_ids(destination, kind)
+            self.record_panel(destination, kind, (None, reply_id))
+            self.discard(old[1:], bot_ids=old[:1])
+
     def handle_filter_input(self, message, text, reply):
         original = message.get("reply_to_message") or {}
         if not self.tuning.own_message(original):
@@ -253,63 +313,90 @@ class Filtering:
         pending = self.filter_inputs.get(prompt_id)
         if pending is None:
             heading = original.get("text", "").partition("\n")[0]
-            stale = any(
+            destination = message.get("message_thread_id")
+            known = prompt_id in self.panel_ids(destination, "filter_prompts")
+            stale = known or any(
                 heading == translate(language, "filter_input_title")
                 for language in LANGUAGES
             )
             if stale:
-                self.tuning.send(reply, "filter_input_stale")
+                if (
+                    self.setting_message_id(message, destination)
+                    and original.get("chat", {}).get("id", self.chat_id) == self.chat_id
+                    and original.get("message_thread_id", destination) == destination
+                    and not message.get("sender_chat")
+                    and self.is_admin(message.get("from", {}).get("id"))
+                ):
+                    self.show_filter_error(
+                        message, self.tr("filter_input_stale"), keep_reply=known
+                    )
+                else:
+                    self.tuning.send(reply, "filter_input_stale")
             return stale
         if (
-            message.get("from", {}).get("id") != pending.owner
+            message.get("chat", {}).get("id") != self.chat_id
+            or original.get("chat", {}).get("id", self.chat_id) != self.chat_id
+            or original.get("message_thread_id", pending.destination)
+            != pending.destination
+            or message.get("from", {}).get("id") != pending.owner
             or message.get("message_thread_id") != pending.destination
             or message.get("sender_chat")
             or not self.is_admin(pending.owner)
         ):
             self.tuning.send(reply, "topic_input_denied")
             return True
+        destination = pending.destination
+        reply_id = self.setting_message_id(message, destination)
         revision = self.generation_settings.get("content_filter_revision", 0)
         if revision != pending.revision:
-            del self.filter_inputs[prompt_id]
-            self.tuning.send(reply, "filter_input_stale")
+            self.show_filter_error(message, self.tr("filter_input_stale"))
             return True
         terms = parse_terms(text)
+        note = None
         if not terms and (
             text != "-"
             or self.generation_settings.get("content_filter_enabled")
             or self.filter_output_enabled()
         ):
-            self.tuning.send(reply, "filter_empty")
-            return True
-        if self.has_split_filter_term(terms):
-            text = self.tr("filter_term_too_long", limit=FILTER_CARD_LIMIT)
-            self.tuning.request("sendMessage", {**reply, "text": text})
-            return True
-        if not self.save_generation_settings(
+            note = self.tr("filter_empty")
+        elif self.has_split_filter_term(terms):
+            note = self.tr("filter_term_too_long", limit=FILTER_CARD_LIMIT)
+        elif not self.save_generation_settings(
             content_filter_terms=terms,
             content_filter_revision=revision + 1,
         ):
-            self.tuning.send(reply, "settings_save_failed")
+            note = self.tr("settings_save_failed")
+        if note is not None:
+            self.show_filter_error(message, note)
             return True
-        del self.filter_inputs[prompt_id]
+
+        def current_revision():
+            return (
+                self.generation_settings.get("content_filter_revision") == revision + 1
+            )
 
         def confirmed_panel():
             heading, keyboard = self.filter_view("filter_saved")
             return {
                 "chat_id": self.chat_id,
-                "message_id": pending.panel,
+                "message_id": self.current_panel(
+                    destination, "settings", pending.panel
+                ),
                 "text": heading,
                 "reply_markup": {"inline_keyboard": keyboard},
             }
 
+        def replace_confirmation():
+            if current_revision():
+                fields = confirmed_panel()
+                del fields["message_id"]
+                self.replace_panel("settings", target(message), fields)
+
         self.tuning.request(
             "editMessageText",
             confirmed_panel,
-            valid=lambda: self.generation_settings.get("content_filter_revision")
-            == revision + 1,
-            success=lambda result: (
-                self.clean_input(prompt_id, message) if result else None
-            ),
-            failure=lambda: self.tuning.send(reply, "filter_saved"),
+            valid=current_revision,
+            failure=replace_confirmation,
         )
+        self.clean_filter_messages(destination, owner=pending.owner, reply_id=reply_id)
         return True

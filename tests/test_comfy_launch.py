@@ -136,7 +136,7 @@ class LaunchTest(unittest.TestCase):
                     update, {chat: group}, None, api, "TestBot", bot_id
                 )
 
-            for user in (1, 2):
+            for user in (2, 1):
                 dispatch(
                     message={
                         "message_id": user,
@@ -146,47 +146,47 @@ class LaunchTest(unittest.TestCase):
                         "from": {"id": user},
                     }
                 )
-            self.assertNotIn("reply_markup", messages[101])
+            self.assertNotIn("reply_markup", messages[100])
 
             def click(data, user, panel=None):
                 dispatch(
                     callback_query={
                         "id": "click",
                         "from": {"id": user},
-                        "message": panel or messages[100],
+                        "message": panel or messages[101],
                         "data": data,
                     }
                 )
 
-            click(f"launch:{chat:x}:menu", 2)
+            click(f"started:launch:{chat:x}:menu", 2)
             self.assertFalse(self.profile.exists())
-            click(f"launch:{chat:x}:menu", 1)
-            keyboard = messages[100]["reply_markup"]["inline_keyboard"]
+            click(f"started:launch:{chat:x}:menu", 1)
+            keyboard = messages[101]["reply_markup"]["inline_keyboard"]
             self.assertEqual(
                 {entry["callback_data"] for row in keyboard for entry in row},
                 {
-                    f"launch:{chat:x}:auto",
-                    f"launch:{chat:x}:amd",
-                    f"launch:{chat:x}:nvidia",
-                    "power:on",
+                    f"started:launch:{chat:x}:auto",
+                    f"started:launch:{chat:x}:amd",
+                    f"started:launch:{chat:x}:nvidia",
+                    "started:power:on",
                 },
             )
             spoof = {
-                **messages[100],
+                **messages[101],
                 "reply_markup": {
                     "inline_keyboard": [
-                        [{"callback_data": f"launch:{chat:x}:arbitrary"}]
+                        [{"callback_data": f"started:launch:{chat:x}:arbitrary"}]
                     ]
                 },
             }
-            click(f"launch:{chat:x}:arbitrary", 1, spoof)
-            click(f"launch:{chat:x}:nvidia", 2)
+            click(f"started:launch:{chat:x}:arbitrary", 1, spoof)
+            click(f"started:launch:{chat:x}:nvidia", 2)
             self.assertFalse(self.profile.exists())
-            click(f"launch:{chat:x}:nvidia", 1)
+            click(f"started:launch:{chat:x}:nvidia", 1)
             self.assertEqual(comfy_launch.load_profile(self.profile), "nvidia")
-            click("power:on", 2)
+            click("started:power:on", 2)
             power.assert_not_called()
-            click("power:on", 1)
+            click("started:power:on", 1)
             power.assert_called_once_with("on")
-            click(f"launch:{chat:x}:auto", 1)
+            click(f"started:launch:{chat:x}:auto", 1)
             self.assertEqual(comfy_launch.load_profile(self.profile), "auto")

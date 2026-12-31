@@ -89,6 +89,7 @@ class FilterInput:
 class FilterProbe:
     owner: int
     panel: int
+    destination: int | None
     revision: int
     future: Future[None]
 
