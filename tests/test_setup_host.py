@@ -130,7 +130,8 @@ class HostBackendTest(unittest.TestCase):
                     probe.assert_not_called()
                 else:
                     probe.assert_called_once()
-                    self.assertEqual(probe.call_args.args, (command,))
+                    executable, flag = probe.call_args.args[0]
+                    self.assertEqual((Path(executable), flag), (Path(command[0]), "-L"))
                     self.assertEqual(probe.call_args.kwargs["timeout"], 10)
                     self.assertEqual(probe.call_args.kwargs["stderr"], DEVNULL)
                     self.assertNotIn(

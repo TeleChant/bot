@@ -2,6 +2,7 @@ import hashlib
 import io
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -27,6 +28,7 @@ class GitTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
 
+    @unittest.skipIf(os.name == "nt", "The Apple Git stub lookup is specific to macOS.")
     def test_system_git_and_macos_stub(self):
         developer = self.home / "Developer"
         with (
@@ -433,6 +435,8 @@ class GitTest(unittest.TestCase):
                     return answer
 
                 with (
+                    io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as console,
+                    patch.object(sys, "stdout", console),
                     patch.object(comfy_screen, "run_page", side_effect=page),
                     patch.object(comfy_screen, "page_can_draw", return_value=False),
                     patch.object(comfy_screen, "say"),

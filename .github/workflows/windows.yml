@@ -38,15 +38,4 @@ jobs:
       - name: ConPTY terminal tests
         run: uv run --locked --with pywinpty==3.1.2 --with pyte==0.8.2 python -m unittest tests.test_windows_terminal -v
       - name: Full test suite
-        id: full-suite
-        continue-on-error: true
         run: uv run --locked python -m unittest discover -v
-      - name: Report full suite outcome
-        if: ${{ always() }}
-        env:
-          FULL_SUITE_OUTCOME: ${{ steps.full-suite.outcome }}
-        run: |
-          "Full suite (Python ${{ matrix.python }}): $env:FULL_SUITE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
-          if ($env:FULL_SUITE_OUTCOME -eq 'failure') {
-            Write-Output "::warning::The full Windows suite failed. See its step log."
-          }

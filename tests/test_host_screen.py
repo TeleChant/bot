@@ -132,6 +132,7 @@ class HostScreenTest(unittest.TestCase):
                 self.subTest(name=name),
                 tempfile.TemporaryDirectory() as folder,
                 self.assertNoCode() as logs,
+                patch.object(owner_screen.live, "draws", return_value=True),
                 patch.object(owner_screen, "can_draw", side_effect=[True, False]),
                 patch.object(target, name, side_effect=failure),
                 patch.object(owner_screen, "say") as say,
@@ -151,6 +152,7 @@ class HostScreenTest(unittest.TestCase):
                 self.assertIn("ValueError", logs.getvalue())
         with (
             self.assertNoCode(),
+            patch.object(owner_screen.live, "draws", return_value=True),
             patch.dict("sys.modules", {"segno": None}),
             patch.object(owner_screen, "say") as say,
         ):
@@ -166,6 +168,26 @@ class HostScreenTest(unittest.TestCase):
                 renew=lambda: False,
             )
             say.assert_called_once_with(TEXT)
+
+        with (
+            self.assertNoCode(),
+            patch.object(owner_screen.live, "draws", return_value=False),
+            patch.object(owner_screen.still_screen, "show") as show,
+            patch.object(owner_screen, "say") as say,
+        ):
+            owner_screen.OwnerScreen(data=Path("unused")).waiting(
+                "test_bot",
+                CODE,
+                lambda: 1,
+                600,
+                TEXT,
+                LINK,
+                (),
+                replaced=False,
+                renew=lambda: False,
+            )
+            show.assert_called_once_with(TEXT, (), LINK)
+            say.assert_not_called()
 
     def test_each_layout_fits_and_success_leaves_the_next_steps(self):
         name = "a" * 32

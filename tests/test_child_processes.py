@@ -392,9 +392,10 @@ print(json.dumps({
                 sys.executable, root, os.environ
             ),
             "version": lambda: engine.python_version(sys.executable),
-            "macOS language": first_start.mac_language,
             "graphics card": lambda: engine.host_backend("Windows", "AMD64", None),
         }
+        if os.name != "nt":
+            starts["macOS language"] = first_start.mac_language
         with (
             patch.dict(
                 os.environ,

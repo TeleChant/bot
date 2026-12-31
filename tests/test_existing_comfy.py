@@ -23,6 +23,7 @@ from PIL import Image
 from tests import test_releases, test_repair
 from tests.guard import allow_port
 from tests.patches import patch_users
+from tests.process_helpers import kill_tree
 from app import translations
 from app.chat.bot import Bot
 from app.chat.bot import jobs as bot_jobs
@@ -140,14 +141,27 @@ class ExistingComfyTest(unittest.TestCase):
                 port = process.stdout.readline().strip()
                 self.assertTrue(port)
                 self.assertNotEqual(port, "8188")
+                parent = psutil.Process(process.pid)
+                listener = next(
+                    owner
+                    for owner in (parent, *parent.children(recursive=True))
+                    if any(
+                        connection.status == psutil.CONN_LISTEN
+                        and connection.laddr.port == int(port)
+                        for connection in owner.net_connections(kind="tcp")
+                    )
+                )
                 with (
-                    allow_port(port, pid=process.pid),
+                    allow_port(port, pid=listener.pid),
                     patch.object(state, "COMFY_PORT", port),
                 ):
-                    yield process, port
+                    yield process, port, listener.pid
             finally:
                 if process.poll() is None:
-                    process.terminate()
+                    if os.name == "nt":
+                        kill_tree(process)
+                    else:
+                        process.terminate()
 
     def press_stop(self):
         group = Mock()
@@ -196,17 +210,17 @@ class ExistingComfyTest(unittest.TestCase):
         for owned in (False, True):
             with (
                 self.subTest(owned=owned),
-                self.server(self.workspace) as (server, _),
+                self.server(self.workspace) as (server, _, listener_pid),
                 patch.object(comfy_process, "use_comfy_folders"),
                 patch.object(time, "monotonic", return_value=100) as clock,
             ):
                 if owned:
-                    comfy_process.remember_process(server.pid, "same")
+                    comfy_process.remember_process(listener_pid, "same")
                     state.COMFY_PROCESS = (
                         None  # Read the saved record on the next start.
                     )
                     self.assertEqual(
-                        json.loads(self.record.read_text())["pid"], server.pid
+                        json.loads(self.record.read_text())["pid"], listener_pid
                     )
                 timer = comfy_idle.IdleTimer(1)
                 timer.check()
