@@ -387,6 +387,7 @@
   "setup_startup_check": "正在做 ComfyUI 的第一次啟動測試，可能要幾分鐘。",
   "setup_startup_cancel": "按 Ctrl+C 可以取消。",
   "setup_startup_timeout": "ComfyUI 啟動超過 10 分鐘。電腦可能較慢，請重跑一次設定。",
+  "setup_startup_retry": "請先重跑一次設定。若仍失敗，請刪除 {path} 後再重跑。圖片與模型不會受影響。",
   "setup_configuring": "正在儲存首圖設定…",
   "setup_failed": "主機設定未能完成。請重新送出 /start。若問題持續，請主機管理者查看安裝日誌。",
   "setup_needs_git": "安裝全新的 ComfyUI 需要 Git。請在主機的終端機執行 {command}。",

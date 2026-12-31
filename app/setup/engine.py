@@ -350,6 +350,13 @@ class WorkspaceStartTimeout(SetupError):
 def check_workspace_start(workspace, args):
     found = environments(workspace, platform.system())
     expected = workspace / ".venv"
+
+    def inconclusive(reason):
+        hint = translate(
+            system_language(), "setup_startup_retry", path=expected.absolute()
+        )
+        return SetupError(f"{reason}\n{hint}")
+
     if not found or (expected.exists() and found[0][0] != expected):
         raise WorkspaceStartError(
             "ComfyUI startup check could not find its Python environment."
@@ -412,7 +419,9 @@ def check_workspace_start(workspace, args):
             translate(system_language(), "setup_startup_timeout")
         ) from None
     except OSError as error:
-        raise SetupError(f"Could not run the ComfyUI startup check: {error}") from None
+        raise inconclusive(
+            f"Could not run the ComfyUI startup check: {error}"
+        ) from None
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace")
     failed = [line for line in output.splitlines() if "IMPORT FAILED:" in line]
     if result.returncode or failed:
@@ -432,10 +441,10 @@ def check_workspace_start(workspace, args):
                 )
             )
         )
-        error = WorkspaceStartError if broken else SetupError
-        raise error(
-            f"ComfyUI startup check failed (exit {result.returncode}): {detail}"
-        )
+        reason = f"ComfyUI startup check failed (exit {result.returncode}): {detail}"
+        if broken:
+            raise WorkspaceStartError(reason)
+        raise inconclusive(reason)
 
 
 def inspect_workspace(workspace, args, port=None):

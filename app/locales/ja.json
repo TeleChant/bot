@@ -387,6 +387,7 @@
   "setup_startup_check": "ComfyUI の初回起動を確認しています。数分かかることがあります。",
   "setup_startup_cancel": "Ctrl+C で中止できます。",
   "setup_startup_timeout": "ComfyUI の起動に10分以上かかりました。処理に時間がかかっている可能性があります。セットアップをもう一度実行してください。",
+  "setup_startup_retry": "セットアップをもう一度実行してください。それでも失敗する場合は、{path} を削除してから再実行してください。画像やモデルには影響しません。",
   "setup_configuring": "初回生成の設定を保存しています…",
   "setup_failed": "ホストのセットアップに失敗しました。/start を再送してください。解決しない場合はホスト管理者にログの確認を依頼してください。",
   "setup_needs_git": "新しい ComfyUI のインストールには Git が必要です。ホストの端末で {command} を実行してください。",

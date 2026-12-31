@@ -22,6 +22,7 @@ from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
 from app.setup import setup_host, space, tagger_node
+from app.setup.telegram_setup.host_run import failure_reason
 from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
 from app.workflow import upscale as workflow_upscale
@@ -514,6 +515,35 @@ class HostSetupTest(unittest.TestCase):
                 self.assertEqual(run.call_count, 2)
                 self.assertEqual(run.call_args.kwargs["timeout"], 600)
             marker.write_bytes(previous)
+
+    def test_inconclusive_startup_retry_hint_stays_out_of_telegram(self):
+        venv = self.workspace / ".venv"
+        venv.mkdir(parents=True)
+        for language, ending in (
+            ("en", "Your images and models will be unaffected."),
+            ("zh-Hant", "圖片與模型不會受影響。"),
+            ("zh-Hans", "图片和模型不会受到影响。"),
+            ("ja", "画像やモデルには影響しません。"),
+        ):
+            with (
+                self.subTest(language=language),
+                patch.object(setup_engine, "system_language", return_value=language),
+                patch.object(
+                    setup_engine, "environments", return_value=[(venv, venv / "python")]
+                ),
+                patch.object(
+                    setup_engine.subprocess,
+                    "run",
+                    side_effect=PermissionError("launch blocked"),
+                ),
+                self.assertRaises(SetupError) as failure,
+            ):
+                setup_engine.check_workspace_start(self.workspace, ())
+            reason, hint = str(failure.exception).splitlines()
+            self.assertIn("launch blocked", reason)
+            self.assertIn(str(venv), hint)
+            self.assertTrue(hint.endswith(ending))
+            self.assertEqual(failure_reason(failure.exception), ("setup_failed", {}))
 
     def test_unfinished_workspace_never_removes_linked_environment(self):
         marker = self.unfinished_workspace()
