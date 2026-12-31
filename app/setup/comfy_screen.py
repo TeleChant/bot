@@ -213,7 +213,7 @@ class Confirmation:
     models: str
     output: Path | None
     notes: list
-    gpu: Callable[[int], list[str]] | None = None
+    gpu: Callable[[int], str] | None = None
     unavailable: tuple[Callable[[int], str], ...] = ()
 
 
@@ -234,6 +234,7 @@ class Page(MenuSelection):
         checked_path=None,
         prompt=None,
         gpu_page=False,
+        space_before_notes=False,
         pending=None,
     ):
         self.selection = (), 0
@@ -242,6 +243,7 @@ class Page(MenuSelection):
         self.current, self.notes, self.confirmation = current, notes, confirmation
         self.prompt = prompt
         self.gpu_page, self.pending = gpu_page, pending
+        self.space_before_notes = space_before_notes
         self.checking, self.checked_path = checking, checked_path
         self.entry = Entry() if entry else None
         if self.entry is not None:
@@ -324,11 +326,10 @@ class Page(MenuSelection):
         version = self.tr("host_comfy_version", version=confirm.version)
         facts = []
         if confirm.gpu is not None:
-            gpu = confirm.gpu(columns)
-            if len(gpu) > room:
+            if room < 1:
                 return None
-            facts.extend(gpu)
-            room -= len(gpu)
+            facts.append(confirm.gpu(columns))
+            room -= 1
         items = (version, confirm.models, *confirm.notes)
         for item in items:
             lines = list(wrapped(item, columns))
@@ -482,7 +483,7 @@ class Page(MenuSelection):
             lines = [
                 *place,
                 *(line for detail in info for line in wrapped(detail, 42)),
-                *confirm.gpu(42),
+                confirm.gpu(42),
                 *(
                     [*wrapped(self.tr("host_comfy_output"), 42), *output]
                     if output
@@ -614,7 +615,8 @@ class Page(MenuSelection):
                         [detail(42)] if callable(detail) else wrapped(detail, 42)
                     )
                 )
-                for y, line in zip(range(start + 2 * len(visible), 22), notes):
+                notes_start = start + 2 * len(visible) + self.space_before_notes
+                for y, line in zip(range(notes_start, 22), notes):
                     runs.append((36, y, line, layout.SECONDARY))
             if shown and len(visible) < len(shown):
                 self.presented = shown[selected][0] if visible else False
@@ -853,6 +855,7 @@ def choose_gpu(page, tr, language, data, query, *, installing=False):
             lambda: options,
             notes=notes,
             gpu_page=True,
+            space_before_notes=len(usable) == 1,
         )
         if isinstance(choice, int):
             return result, usable[choice]
@@ -1132,11 +1135,7 @@ def choose_comfy(
             unavailable = ()
             if selected_gpu:
                 result, card = selected_gpu
-
-                def gpu(columns):
-                    name = card.label(language, columns=columns - 2)
-                    return list(wrapped(tr("gpu_using", name=name), columns))
-
+                gpu = gpu_line(card, tr, language, "gpu_using")
                 unavailable = tuple(
                     gpu_line(other, tr, language, "gpu_unavailable_short")
                     for other in result.cards

@@ -53,7 +53,7 @@
   "gpu_owner_choose": "This computer has {count} usable graphics cards. Choose one. Only the Bot owner can do this.",
   "gpu_retry": "Check again",
   "gpu_selected": "{name} · selected",
-  "gpu_using": "✓ {name} · Using this card",
+  "gpu_using": "Using {name}",
   "gpu_single": "Only one graphics card can be used. No selection is needed.",
   "gpu_partial": "Some graphics cards could not be checked.",
   "gpu_timeout": "Could not check graphics cards. No response after 30 seconds.",

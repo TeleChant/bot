@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.setup import comfy_screen, engine, gpus, setup_host
-from app.host.live import width
+from app.host.live import CONTROL, parts, width
 from app.translations import CATALOGS, translate
 from types import SimpleNamespace
 from app.storage.files import SetupError
@@ -479,11 +479,16 @@ class SelectionTest(unittest.TestCase):
     def test_single_gpu_description_is_separated_from_back_option(self):
         tr = lambda key, **values: translate("en", key, **values)
         rendered = []
+        drawn = []
 
         def page(title, options, **style):
             screen = comfy_screen.Page(title, options, tr, **style)
             screen.refresh_options()
             rendered.extend(screen.text_frame(40, 10))
+            drawn.extend(
+                "".join(CONTROL.sub("", text) for _, text in parts(row))
+                for row in screen(0, 80, 24).lines
+            )
             return "back"
 
         self.assertIsNone(
@@ -497,6 +502,31 @@ class SelectionTest(unittest.TestCase):
         )
         self.assertEqual(rendered[index - 1], "")
         self.assertIn(tr("host_setup_back"), rendered[index - 2])
+        option = next(
+            i for i, line in enumerate(drawn) if tr("host_setup_back") in line
+        )
+        description = next(i for i, line in enumerate(drawn) if first_line in line)
+        self.assertEqual(description, option + 3)
+        self.assertFalse(drawn[description - 1].strip())
+
+    def test_install_gpu_line_truncates_only_the_long_name(self):
+        card = gpus.GPU(
+            "nvidia", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 96 * gpus.GIB
+        )
+        for language in CATALOGS:
+            with self.subTest(language=language):
+
+                def tr(key, **values):
+                    return translate(language, key, **values)
+
+                line = comfy_screen.gpu_line(card, tr, language, "gpu_using")(42)
+                self.assertLessEqual(width(line), 42)
+                self.assertNotIn("\n", line)
+                self.assertIn("NVIDIA RTX PRO 6000", line)
+                self.assertIn("…", line)
+                self.assertTrue(
+                    line.endswith("(96 GB)" if language == "en" else "（96 GB）")
+                )
 
     def test_terminal_settings_are_lazy_and_explain_backend_mismatch(self):
         def setup(external=False):

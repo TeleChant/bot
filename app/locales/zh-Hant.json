@@ -53,7 +53,7 @@
   "gpu_owner_choose": "這台電腦有 {count} 張可以用的顯示卡，請選一張。只有 Bot 主人能操作。",
   "gpu_retry": "重新檢查",
   "gpu_selected": "{name}　目前選擇",
-  "gpu_using": "✓ {name}　使用這張",
+  "gpu_using": "使用 {name}",
   "gpu_single": "只有一張可以用，不需要選。",
   "gpu_partial": "其他顯示卡沒有查到。",
   "gpu_timeout": "無法檢查顯示卡：等了 30 秒沒有回應。",

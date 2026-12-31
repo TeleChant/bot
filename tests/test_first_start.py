@@ -985,6 +985,12 @@ class FirstStartTerminalTest(TerminalCase):
                 gpus.GPU("intel", "Intel(R) UHD Graphics 770", reason="intel"),
             )
         )
+        expected = {
+            "en": "Using NVIDIA GeForce RTX 3060 (12 GB)",
+            "ja": "使用：NVIDIA GeForce RTX 3060（12 GB）",
+            "zh-Hant": "使用 NVIDIA GeForce RTX 3060（12 GB）",
+            "zh-Hans": "使用 NVIDIA GeForce RTX 3060（12 GB）",
+        }
         for language in LANGUAGES:
             with self.subTest(language=language):
                 seen = []
@@ -1009,11 +1015,10 @@ class FirstStartTerminalTest(TerminalCase):
                         for line in frame
                         for column, value in parts(line)
                     )
+                    self.assertIn(expected[language], text.splitlines())
                     for item in (
                         str(workspace),
                         str(workspace / "output"),
-                        "NVIDIA GeForce RTX 3060",
-                        "12 GB",
                         "Intel UHD Graphics 770",
                         translate(language, "host_comfy_output"),
                         translate(language, "host_comfy_installs"),
