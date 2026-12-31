@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext, redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
@@ -19,16 +20,18 @@ import tests
 from tests.fake_telegram import FakeTransport
 
 from app import main
-from app.chat import access_animation, group_access, private_prompts
+from app.chat import access_animation, general_access, group_access, private_prompts
 from app.chat.bot import Bot
 from app.chat.group_join import GROUP_REQUEST_ID, PICK_GROUP, GroupJoin, join_link
+from app.chat.panels import NEGATIVE, SETTINGS, STATUS
 from app.comfy import state
 from app.comfy.idle import IdleTimer
 from app.host.host_screen import change_character, current_actor
 from app.host.playback import Actions
 from app.messaging.errors import RequestNotSent
 from app.messaging import telegram_api
-from app.setup import first_start
+from app.paths import ASSETS
+from app.setup import first_start, telegram_setup
 from app.setup.owner import OwnerRegistration
 from app.setup.token_screen import BotIdentity
 from app.translations import translate
@@ -38,6 +41,7 @@ GROUP = -193408
 BOT = 82
 API = "https://telegram.invalid/botTEST"
 PREFIX = group_access.CALLBACK
+GENERAL = general_access.CALLBACK
 
 
 class GroupAccessTest(unittest.TestCase):
@@ -57,6 +61,9 @@ class GroupAccessTest(unittest.TestCase):
         self.animation = lambda *_: None
         self.calls = []
         self.chat = {}
+        self.forum = {}
+        self.send_failure = None
+        self.general_edit_errors = []
         self.message_id = 100
         self.probe = lambda: []
         self.stack.enter_context(
@@ -122,16 +129,38 @@ class GroupAccessTest(unittest.TestCase):
             }
         elif method == "setChatMemberTag" and self.tag_error:
             raise self.tag_error
+        elif method == "createForumTopic":
+            self.message_id += 1
+            return {"result": {"message_thread_id": self.message_id}}
         elif method == "sendMessage":
             if fields["chat_id"] == OWNER and self.menu_send_error:
                 raise self.menu_send_error()
+            if self.send_failure and fields["text"] == self.send_failure[0]:
+                _, error = self.send_failure
+                self.send_failure = None
+                raise error
             self.message_id += 1
             if fields["chat_id"] == OWNER:
                 self.chat[self.message_id] = fields
+            elif self.is_general_question(fields):
+                self.forum[self.message_id] = fields
             return {"result": {"message_id": self.message_id}}
-        elif method.startswith("editMessage") and fields["chat_id"] == OWNER:
-            if method == "editMessageText" and self.text_edit_error:
+        elif method.startswith("editMessage") and (
+            fields["chat_id"] == OWNER or fields["message_id"] in self.forum
+        ):
+            messages = self.chat if fields["chat_id"] == OWNER else self.forum
+            if (
+                method == "editMessageText"
+                and fields["chat_id"] == OWNER
+                and self.text_edit_error
+            ):
                 raise self.text_edit_error()
+            if (
+                messages is self.forum
+                and method in ("editMessageText", "editMessageCaption")
+                and self.general_edit_errors
+            ):
+                raise self.general_edit_errors.pop(0)
             message_id = fields["message_id"]
             if method == "editMessageMedia":
                 self.assertEqual(
@@ -139,7 +168,7 @@ class GroupAccessTest(unittest.TestCase):
                 )
                 self.assertTrue(kwargs["background"])
                 self.animation(fields, kwargs.get("file"))
-            old = self.chat.get(message_id)
+            old = messages.get(message_id)
             if old is None or method == "editMessageText" and "caption" in old:
                 raise HTTPError(url, 400, "no text to edit", {}, io.BytesIO())
             if method == "editMessageMedia":
@@ -156,7 +185,7 @@ class GroupAccessTest(unittest.TestCase):
                 message = {**old, "reply_markup": fields["reply_markup"]}
             else:
                 message = fields
-            self.chat[message_id] = message
+            messages[message_id] = message
             return {"result": message}
         elif method == "deleteMessage" and fields["chat_id"] == OWNER:
             self.chat.pop(fields["message_id"], None)
@@ -170,6 +199,513 @@ class GroupAccessTest(unittest.TestCase):
 
     def fields(self, method):
         return [fields for name, fields in self.calls if name == method]
+
+    @staticmethod
+    def is_general_question(fields):
+        return any(
+            item.get("callback_data", "").startswith(GENERAL)
+            for row in fields.get("reply_markup", {}).get("inline_keyboard", [])
+            for item in row
+        )
+
+    def general_sends(self):
+        return list(filter(self.is_general_question, self.fields("sendMessage")))
+
+    def run_general(self, *steps):
+        steps = iter(steps)
+        stopping = main.PollStop()
+
+        def build(*args):
+            self.general = general_access.GeneralAccess(*args)
+            return self.general
+
+        def probe():
+            step = next(steps, None)
+            if step is None:
+                self.drain_general_clips()
+                stopping.set()
+                return []
+            return step()
+
+        self.probe = probe
+        with (
+            ExitStack() as workers,
+            patch.object(main, "comfy_configured", return_value=False),
+            patch("app.chat.updates.comfy_configured", return_value=True),
+            patch("app.chat.bot.panels.comfy_queue", return_value=None),
+            patch("app.chat.bot.rooms.tag_workflow_configured", return_value=False),
+            patch.object(
+                state, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"
+            ),
+            patch.object(main, "can_draw", return_value=False),
+            patch.object(
+                telegram_setup.TelegramSetup,
+                "check",
+                telegram_setup.Groups.finish_activation,
+            ),
+            patch.object(telegram_setup.groups.time, "monotonic", lambda: self.clock),
+            patch.object(access_animation, "gif", return_value=b"fake GIF"),
+            patch.object(general_access, "monotonic", lambda: self.clock),
+            patch.object(main, "GeneralAccess", side_effect=build),
+            patch.object(
+                access_animation.AccessAnimation,
+                "start_clip",
+                autospec=True,
+                side_effect=access_animation.AccessAnimation.start_clip,
+            ) as self.play_general,
+        ):
+            main._poll_bot(API, IdleTimer(10), workers, stopping=stopping)
+
+    def start_group(self, chat=GROUP, update_id=1):
+        return [
+            {
+                "update_id": update_id,
+                "message": {
+                    "chat": {"id": chat, "type": "supergroup", "is_forum": True},
+                    "from": {"id": OWNER},
+                    "message_id": update_id + 10,
+                    "text": "/start",
+                },
+            }
+        ]
+
+    def general_press(self, action, update_id, *, user=OWNER, anonymous=False):
+        message_id, view = next(iter(self.forum.items()))
+        return [
+            {
+                "update_id": update_id,
+                "callback_query": {
+                    "id": "general",
+                    "from": {"id": user, "is_bot": anonymous},
+                    "data": next(
+                        item["callback_data"]
+                        for row in view["reply_markup"]["inline_keyboard"]
+                        for item in row
+                        if item["callback_data"].startswith(f"{GENERAL}{action}:")
+                    ),
+                    "message": {
+                        **deepcopy(view),
+                        "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+                        "message_id": message_id,
+                    },
+                },
+            }
+        ]
+
+    def general_setup(self, *, choice=True):
+        self.owner_file.write_text(json.dumps({"owner_id": OWNER}))
+        self.open = False
+        if choice:
+            self.choice.write_text(
+                json.dumps({"bot": "TEST", "open": False, "asked": False})
+            )
+
+    def general_view(self):
+        return next(iter(self.forum.values()))
+
+    def finish_general_clip(self, action):
+        self.drain_general_clips()
+        self.assertEqual(self.play_general.call_args.args[3].action, action)
+
+    def drain_general_clips(self):
+        while uploads := [p.upload for p in self.general.prompts.values() if p.upload]:
+            for upload in uploads:
+                upload.future.result(timeout=3)
+            self.general.tick()
+
+    def test_only_first_group_gets_general_question_across_restarts(self):
+        self.general_setup()
+        language = "ja"
+        registration = OwnerRegistration(API, telegram_api.request, self.owner_file)
+        registration.languages.choose(OWNER, language)
+        self.run_general(self.start_group, lambda: self.start_group(GROUP - 1, 2))
+        [question] = self.general_sends()
+        self.assertEqual(question["chat_id"], GROUP)
+        self.assertNotIn("message_thread_id", question)
+        self.assertEqual(question["text"], translate(language, "group_access_ask"))
+        sends = self.fields("sendMessage")
+        index = next(
+            i
+            for i, fields in enumerate(sends)
+            if fields["text"] == translate(language, "choose_language")
+        )
+        self.assertLess(index, sends.index(question))
+        self.assertEqual(json.loads(self.choice.read_text())["asked"], True)
+        self.run_general(lambda: self.start_group(GROUP - 2, 3))
+        self.assertEqual(self.general_sends(), [question])
+
+    def test_existing_hosts_never_get_general_question(self):
+        for legacy, choice in ((False, False), (False, True), (True, True)):
+            with self.subTest(legacy=legacy, choice=choice):
+                for saved in self.root.glob("rooms*.json"):
+                    saved.unlink()
+                self.choice.unlink(missing_ok=True)
+                self.general_setup(choice=choice)
+                old_group = GROUP - 9
+                path = (
+                    state.ROOMS_FILE
+                    if legacy
+                    else state.ROOMS_FILE.with_name(f"rooms.{old_group}.json")
+                )
+                path.write_text(
+                    json.dumps(
+                        {
+                            "chat_id": old_group,
+                            "rooms": {
+                                SETTINGS: {"thread": 8},
+                                STATUS: {"thread": None},
+                                NEGATIVE: {"thread": 9},
+                            },
+                        }
+                    )
+                )
+                self.run_general(self.start_group)
+                self.run_general(lambda: self.start_group(GROUP - 1, 2))
+                self.assertEqual(self.general_sends(), [])
+                self.assertTrue(
+                    state.ROOMS_FILE.with_name(f"rooms.{GROUP - 1}.json").is_file()
+                )
+
+    def test_owner_alone_can_open_with_both_general_buttons(self):
+        self.general_setup()
+
+        def reject_other():
+            self.finish_general_clip("ask1")
+            return self.general_press("yes", 2, user=OWNER + 10)
+
+        def reject_anonymous():
+            self.assertEqual(self.play_general.call_count, 1)
+            self.assertEqual(
+                self.fields("answerCallbackQuery")[-1]["text"],
+                translate("en", "group_access_general_owner"),
+            )
+            return self.general_press("yes", 3, anonymous=True)
+
+        def yes():
+            self.assertEqual(self.play_general.call_count, 1)
+            self.assertEqual(self.changes(), [])
+            self.assertEqual(self.forum_labels(), ["No", "Hell no", "Yes"])
+            return self.general_press("yes", 4)
+
+        def sure():
+            self.finish_general_clip("ask2")
+            self.assertEqual(self.changes(), [])
+            self.assertEqual(
+                self.forum_labels(), ["Absolutely sure", "No", "Definitely No"]
+            )
+            return self.general_press("sure", 5)
+
+        self.run_general(self.start_group, reject_other, reject_anonymous, yes, sure)
+        self.assertEqual(self.play_general.call_args.args[3].action, "ask_yes")
+        self.assertEqual(self.changes(), [True])
+        self.assertTrue(json.loads(self.choice.read_text())["open"])
+        self.assertEqual(
+            self.general_view()["caption"], translate("en", "group_access_general_open")
+        )
+        self.assertEqual(self.forum_labels(), [])
+        [message_id] = self.forum
+        self.assertTrue(
+            all(
+                fields["message_id"] == message_id
+                for fields in self.fields("editMessageMedia")
+            )
+        )
+        self.assertFalse(
+            any(
+                fields["message_id"] == message_id
+                for fields in self.fields("deleteMessage")
+            )
+        )
+
+    def forum_labels(self):
+        return [
+            item["text"]
+            for row in self.general_view()["reply_markup"]["inline_keyboard"]
+            for item in row
+        ]
+
+    def test_general_no_on_either_question_closes_access(self):
+        for second in (False, True):
+            with self.subTest(second=second):
+                for saved in self.root.glob("rooms*.json"):
+                    saved.unlink()
+                self.forum.clear()
+                self.general_setup()
+                access = main.group_access(API)
+
+                def decline():
+                    # Simulate the owner opening access from the private menu.
+                    self.finish_general_clip("ask2" if second else "ask1")
+                    self.assertIsNone(access.choose(True))
+                    return self.general_press("decline" if second else "no", 3)
+
+                steps = [self.start_group]
+                if second:
+                    steps.append(lambda: self.general_press("yes", 2))
+                with patch.object(main, "group_access", return_value=access):
+                    self.run_general(*steps, decline)
+                self.assertEqual(self.play_general.call_args.args[3].action, "ask_no")
+                self.assertEqual(self.changes()[-2:], [True, False])
+                self.assertEqual(
+                    self.general_view()["caption"],
+                    translate("en", "group_access_general_closed"),
+                )
+                self.assertEqual(self.forum_labels(), [])
+                self.assertFalse(json.loads(self.choice.read_text())["open"])
+
+    def test_general_second_question_restarts_after_restart(self):
+        self.general_setup()
+        self.run_general(self.start_group, lambda: self.general_press("yes", 2))
+        self.run_general(lambda: self.general_press("sure", 3))
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.forum_labels(), ["No", "Hell no", "Yes"])
+        self.assertEqual(len(self.general_sends()), 1)
+        self.run_general(
+            lambda: self.general_press("yes", 4), lambda: self.general_press("sure", 5)
+        )
+        self.assertEqual(self.changes(), [True])
+
+    def test_general_choice_change_invalidates_old_sure_and_errors_reset(self):
+        self.general_setup()
+        access = main.group_access(API)
+
+        def change_privately():
+            self.assertIsNone(access.choose(True))
+            self.assertIsNone(access.choose(False))
+            return self.general_press("sure", 3)
+
+        def try_again():
+            self.assertEqual(self.changes(), [True, False])
+            return self.general_press("yes", 4)
+
+        def fail():
+            self.failures.append(OSError("offline"))
+            return self.general_press("sure", 5)
+
+        def after_error():
+            view = self.general_view()
+            self.assertIn(
+                translate("en", "group_access_network"),
+                view.get("caption", view.get("text")),
+            )
+            self.assertEqual(self.forum_labels(), ["No", "Hell no", "Yes"])
+            self.assertFalse(self.open)
+            return self.general_press("yes", 6)
+
+        with patch.object(main, "group_access", return_value=access):
+            self.run_general(
+                self.start_group,
+                lambda: self.general_press("yes", 2),
+                change_privately,
+                try_again,
+                fail,
+                after_error,
+                lambda: self.general_press("sure", 7),
+            )
+        self.assert_general_result(True)
+
+    def test_general_animation_failure_keeps_text(self):
+        self.general_setup()
+
+        def reject_clip(*_):
+            raise ValueError("bad clip")
+
+        self.animation = reject_clip
+
+        def answer():
+            self.finish_general_clip("ask1")
+            self.assertIn("text", self.general_view())
+            return self.general_press("no", 2)
+
+        self.run_general(self.start_group, answer)
+        self.assertIn("text", self.general_view())
+        self.assertEqual(self.forum_labels(), [])
+
+    def test_general_send_or_save_failure_is_never_retried(self):
+        for fail_send in (True, False):
+            with self.subTest(fail_send=fail_send):
+                for saved in self.root.glob("rooms*.json"):
+                    saved.unlink()
+                self.calls.clear()
+                self.general_setup()
+                if fail_send:
+                    self.send_failure = (
+                        translate("en", "group_access_ask"),
+                        TimeoutError(),
+                    )
+                save = (
+                    nullcontext()
+                    if fail_send
+                    else patch.object(
+                        group_access, "write_json", side_effect=OSError("disk full")
+                    )
+                )
+                with save, self.assertLogs(level="WARNING"):
+                    self.run_general(
+                        self.start_group, lambda: self.start_group(GROUP - 1, 2)
+                    )
+                self.run_general(lambda: self.start_group(GROUP - 2, 3))
+                self.assertEqual(len(self.general_sends()), 1)
+                self.assertFalse(json.loads(self.choice.read_text())["asked"])
+
+    def test_general_question_follows_activation_retry(self):
+        self.general_setup()
+        self.send_failure = (
+            translate("en", "choose_language"),
+            HTTPError(
+                API,
+                429,
+                "rate limited",
+                {},
+                io.BytesIO(b'{"parameters":{"retry_after":2}}'),
+            ),
+        )
+
+        def before_retry():
+            self.assertEqual(self.general_sends(), [])
+            self.clock += 3
+            return []
+
+        self.run_general(self.start_group, before_retry)
+        self.assertEqual(len(self.general_sends()), 1)
+        self.assertTrue(json.loads(self.choice.read_text())["asked"])
+
+    def test_general_answer_while_question_clip_is_uploading(self):
+        self.general_setup()
+        caption = translate("en", "group_access_ask")
+        entered, release = self.block_animation(caption)
+
+        def answer():
+            self.assertTrue(entered.wait(3))
+            return self.general_press("no", 2)
+
+        def finish():
+            self.assertEqual(self.forum_labels(), [])
+            self.assertFalse(self.open)
+            release.set()
+            self.finish_general_clip("ask_no")
+            return []
+
+        self.run_general(self.start_group, answer, finish)
+        self.assert_general_result(False)
+
+    def test_general_timed_out_clip_is_repaired_if_it_lands_late(self):
+        self.general_setup()
+        late = {}
+
+        def time_out(fields, _file):
+            if fields["media"]["caption"] == translate("en", "group_access_ask"):
+                late.update(
+                    caption=fields["media"]["caption"],
+                    animation={"file_id": "late"},
+                    reply_markup=fields["reply_markup"],
+                )
+                raise TimeoutError()
+
+        self.animation = time_out
+
+        def answer():
+            self.finish_general_clip("ask1")
+            return self.general_press("no", 2)
+
+        def late_clip():
+            self.finish_general_clip("ask_no")
+            self.general_view().update(late)
+            self.clock += access_animation.LIMIT
+            return []
+
+        self.run_general(self.start_group, answer, late_clip)
+        self.assert_general_result(False)
+
+    def test_general_result_retries_a_rate_limit_or_disconnection(self):
+        for rate_limited in (True, False):
+            with self.subTest(rate_limited=rate_limited):
+                for saved in self.root.glob("rooms*.json"):
+                    saved.unlink()
+                self.forum.clear()
+                self.general_setup()
+                delay = 7 if rate_limited else access_animation.RETRY
+
+                def sure():
+                    self.finish_general_clip("ask2")
+                    self.general_edit_errors.append(
+                        HTTPError(
+                            API,
+                            429,
+                            "limited",
+                            {},
+                            io.BytesIO(b'{"parameters":{"retry_after":7}}'),
+                        )
+                        if rate_limited
+                        else OSError("disconnected")
+                    )
+                    return self.general_press("sure", 3)
+
+                def before_retry():
+                    self.assertTrue(self.open)
+                    self.assertEqual(
+                        self.forum_labels(), ["Absolutely sure", "No", "Definitely No"]
+                    )
+                    self.clock += delay - 1
+                    return []
+
+                def retry():
+                    self.assertEqual(
+                        self.forum_labels(), ["Absolutely sure", "No", "Definitely No"]
+                    )
+                    self.clock += 1
+                    return []
+
+                self.run_general(
+                    self.start_group,
+                    lambda: self.general_press("yes", 2),
+                    sure,
+                    before_retry,
+                    retry,
+                )
+                self.assert_general_result(True)
+
+    def test_general_old_button_repairs_result_after_retries_exhausted(self):
+        self.general_setup()
+        access = main.group_access(API)
+        stale = []
+
+        def answer():
+            self.finish_general_clip("ask2")
+            stale.extend(self.general_press("sure", 20))
+            self.general_edit_errors.extend(
+                OSError("disconnected") for _ in range(access_animation.TRIES)
+            )
+            return self.general_press("decline", 3)
+
+        def advance():
+            self.clock += access_animation.RETRY
+            return []
+
+        def replay():
+            self.assertFalse(self.general_edit_errors)
+            self.assertEqual(self.general.poll_timeout(), 25)
+            self.assertIsNone(access.choose(True))
+            return stale
+
+        with patch.object(main, "group_access", return_value=access):
+            self.run_general(
+                self.start_group,
+                lambda: self.general_press("yes", 2),
+                answer,
+                *([advance] * access_animation.TRIES),
+                replay,
+            )
+        self.assert_general_result(True)
+        self.assertEqual(self.changes(), [True])
+
+    def assert_general_result(self, opened):
+        view = self.general_view()
+        key = "group_access_general_open" if opened else "group_access_general_closed"
+        self.assertEqual(view.get("caption", view.get("text")), translate("en", key))
+        self.assertEqual(self.forum_labels(), [])
+        self.assertIs(self.open, opened)
+        self.assertIs(json.loads(self.choice.read_text())["open"], opened)
 
     def poll(self, *, new_token=False, stop_after=2):
         stop = None

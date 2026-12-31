@@ -79,6 +79,7 @@ class Groups:
 
     def finish_activation(self, start, *, retry=False, attempts=0):
         chat_id = start.group.chat_id
+        activated = False
         try:
             activated = self.activate(
                 start.group,
@@ -119,3 +120,6 @@ class Groups:
         else:
             self.show(start, None if activated else "setup_failed")
         self.show_after(start)
+        self.activation_finished(
+            start.group, activated and not start.group.start_panel_pending
+        )

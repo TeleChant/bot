@@ -16,6 +16,7 @@ from app.chat.bot import Bot
 from app.chat.bot.rooms import group_rooms_file, has_enabled_groups
 from app.chat.commands import queue_commands, run_command_updates
 from app.chat.covers import CoverUpdates
+from app.chat.general_access import GeneralAccess
 from app.chat.group_access import FILE as GROUP_ACCESS_FILE
 from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
@@ -615,6 +616,9 @@ def _poll_bot(
         group.saved_jobs = saved_jobs
         return group
 
+    enabled_before = has_enabled_groups(state.ROOMS_FILE)
+    # The language menu can be retried after the group is recorded as enabled.
+    first_activation = None
     if state.ROOMS_FILE.exists():
         chat_id = json.loads(state.ROOMS_FILE.read_text(encoding="utf-8")).get(
             "chat_id"
@@ -633,8 +637,15 @@ def _poll_bot(
             group.initialize_generation_settings()
 
     def activate(group, message, *, retry=False, progress_id=None):
+        nonlocal enabled_before, first_activation
         group = groups.get(group.chat_id, group)
         initialized = group.initialized
+        first = (
+            not initialized
+            and not enabled_before
+            and not any(other.initialized for other in groups.values())
+            and not has_enabled_groups(state.ROOMS_FILE)
+        )
         try:
             if retry:
                 group.send_start_panel(message)
@@ -642,11 +653,21 @@ def _poll_bot(
                 group.handle_message(message, "/start", start_progress_id=progress_id)
         finally:
             if group.initialized and not initialized:
+                enabled_before = True
+                if first:
+                    first_activation = group.chat_id
                 group.refresh_commands()
                 access.activated(group)
             if group.rooms:
                 groups[group.chat_id] = group
         return group.initialized
+
+    def activation_finished(group, succeeded):
+        nonlocal first_activation
+        if first_activation == group.chat_id:
+            first_activation = None
+            if succeeded:
+                general_access.ask(group)
 
     def restart(work):
         """Restart ComfyUI after the jobs that wait now, but not during shutdown."""
@@ -698,6 +719,7 @@ def _poll_bot(
         language=language,
         languages=languages,
     )
+    general_access = GeneralAccess(api, telegram_request, access, registration, groups)
     if can_draw(sys.stdout, NEEDED) and (
         registration.available or interactive_terminal()
     ):
@@ -716,6 +738,7 @@ def _poll_bot(
         restart_blocker=restart_blocker,
         files=state.DATA,
         initial_language=registration.languages.for_group,
+        activation_finished=activation_finished,
     )
     screen.counts = screen_counts
 
@@ -803,6 +826,7 @@ def _poll_bot(
             if online:
                 access.tick()
                 private_prompts.access_animation.tick()
+                general_access.tick()
                 for group in groups.values():
                     group.forget_jobs()
                     group.retry_discards()
@@ -933,6 +957,7 @@ def _poll_bot(
                         ),
                         poll_timeout,
                         access.poll_timeout(),
+                        general_access.poll_timeout(),
                         private_prompts.access_animation.poll_timeout(),
                         2 if outage is not None or delivery.final_edits else 25,
                     ),
@@ -996,6 +1021,7 @@ def _poll_bot(
                             update, on_registered=on_registered
                         )
                         and not private_prompts.handle_update(update)
+                        and not general_access.handle_update(update)
                         and handle_update(
                             update,
                             groups,
