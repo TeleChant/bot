@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time
 from http.client import HTTPException
 from pathlib import PurePosixPath
@@ -10,7 +11,12 @@ from urllib.error import HTTPError
 from app.messaging.telegram_api import telegram_error
 from app.setup.assets import BUILTIN_MODELS
 from app.setup.engine import COMFY_VERSION
-from app.setup.install_progress import ProgressWarning, STAGES, install_stopping
+from app.setup.install_progress import (
+    ProgressWarning,
+    STAGES,
+    install_stopping,
+    model_percent,
+)
 from app.setup.telegram_setup.requests import ProgressUpdate, StartRequest
 from app.storage.files import write_json
 
@@ -71,9 +77,7 @@ def installation_text(start, progress, key, values):
         lines.append(tr("install_downloading_model", name=name))
         if progress.total:
             done = progress.downloaded or 0
-            percent = min(
-                100 if progress.complete else 99, 100 * done // progress.total
-            )
+            percent = model_percent(done, progress.total, progress.complete)
             filled = min(10 if progress.complete else 9, (percent + 5) // 10)
             bar = f"{'▓' * filled}{'░' * (10 - filled)} {percent}%"
             gb = progress.total >= 10**9
@@ -155,6 +159,33 @@ def installation_failure(
     return "\n".join(lines)
 
 
+def recoverable_result(tr, text, keyboard):
+    if text is None:
+        return None
+    if keyboard:
+        text = text.replace(tr("install_network_retry"), tr("install_network_start"))
+        text = text.replace(tr("setup_restart_offer"), tr("setup_restart"))
+        for state in ("wait", "web", "restarting"):
+            key = (
+                "setup_restarting"
+                if state == "restarting"
+                else f"setup_restart_{state}"
+            )
+            text = text.replace(tr(key), tr("setup_restart"))
+        if "/start" not in text:
+            text += "\n\n" + tr("setup_restart_again")
+    # Setup results may include a local diagnostic or name. Keep other lines intact.
+    return "\n".join(
+        (
+            "…"
+            if "/" in re.sub(r"(?<!\S)/start(?=$|[\s。.,，、])", "", line)
+            or "\\" in line
+            else line
+        )
+        for line in text.splitlines()
+    )
+
+
 class ProgressMessages:
     def remember_install(self, start):
         start.installation = None
@@ -189,16 +220,23 @@ class ProgressMessages:
                 )
                 if (
                     type(chat) is not int
-                    or chat >= 0
+                    or not -(2**52) < chat < 0
                     or type(message) is not int
-                    or message <= 0
+                    or not 0 < message < 2**31
                     or panel not in ("start", "options")
-                    or len(record) != 3
+                    or (
+                        record.get("result") is not None
+                        and (
+                            not isinstance(record["result"], str)
+                            or not 0 < len(record["result"]) <= 4096
+                        )
+                    )
+                    or record.keys() - {"chat_id", "message_id", "panel", "result"}
                 ):
                     raise ValueError
         except FileNotFoundError:
             return set()
-        except (OSError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
             self.save_installs()
             return set()
         starts = {}
@@ -214,7 +252,15 @@ class ProgressMessages:
             self.panels[start.panel] = record["message_id"]
             starts[start.panel] = start
         for start in starts.values():
-            self.show(start, "install_interrupted")
+            record = self.install_messages[start.panel]
+            if "result" in record:
+                self.show(
+                    start,
+                    text=recoverable_result(start.group.tr, record["result"], ()),
+                    recovered=True,
+                )
+            else:
+                self.show(start, "install_interrupted", recovered=True)
         if not starts:
             self.save_installs()
         return set(starts)
@@ -253,6 +299,7 @@ class ProgressMessages:
         keyboard=(),
         live=False,
         step=None,
+        recovered=False,
         **values,
     ):
         """Write the message of a request, or delete it without a text."""
@@ -271,6 +318,12 @@ class ProgressMessages:
             and start.panel in self.install_messages
             and key != "setup_activation_wait"
         )
+        if final and not recovered:
+            # Save the result before Telegram can acknowledge it.
+            self.install_messages[start.panel]["result"] = recoverable_result(
+                start.group.tr, text, keyboard
+            )
+            self.save_installs()
         due = max(
             queued.due if queued and (not queued.disconnected or live) else 0,
             self.cooldown.get(start.group.chat_id, 0),
@@ -421,6 +474,7 @@ class ProgressMessages:
         if (
             delivered
             and update.final
+            and self.progress.get(key) is update
             and key in self.install_messages
             and not install_stopping.is_set()
         ):

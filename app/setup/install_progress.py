@@ -17,6 +17,10 @@ def check_install_stop():
 STAGES = ("source", "python", "torch", "packages", "check", "model")
 
 
+def model_percent(downloaded, total, complete=False):
+    return min(100 if complete else 99, int(100 * (downloaded or 0) // total))
+
+
 @dataclass(frozen=True, slots=True)
 class InstallProgress:
     step: str

@@ -21,6 +21,7 @@ from app.host.mascot import Character
 from app.host.live import Timed, pad, shorten, split_line, text_page, width
 from app.host.playback import Actions, Changes, Frame, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS, command
+from app.setup.install_progress import model_percent
 from app.status import Snapshot, status
 from app.translations import DEFAULT_LANGUAGE, translate
 
@@ -122,6 +123,12 @@ def status_lines(
         share = round(100 * (snapshot.share or 0))
         item = None
         if state == "download":
+            progress = snapshot.installation
+            share = (
+                model_percent(progress.downloaded, progress.total, progress.complete)
+                if progress and progress.step == "model" and progress.total
+                else model_percent(snapshot.share, 1)
+            )
             item = (
                 snapshot.item
                 if download_names is None

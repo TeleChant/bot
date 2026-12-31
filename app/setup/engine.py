@@ -91,7 +91,7 @@ print(json.dumps({
 # comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
 # A Python that uv must download goes into the workspace, on the disk that was checked.
 INSTALL = r"""
-import inspect, os, subprocess, sys
+import inspect, os, shutil, stat, subprocess, sys, time
 from comfy_cli import constants, resolve_python
 config, python, folder, events = (sys.argv.pop(1) for _ in range(4))
 constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
@@ -118,6 +118,52 @@ def chosen_environment(workspace):
         )
     return found
 resolve_python.ensure_workspace_python = chosen_environment
+def protect_clone():
+    from comfy_cli.command import install
+    clone = install.clone_comfyui
+    inspect.signature(clone).bind(url=None, repo_dir=None)
+
+    def writable(function, path, error):
+        if os.name != "nt" or not isinstance(error[1], PermissionError):
+            raise error[1]
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        function(path)
+
+    def clone_whole(url, repo_dir):
+        # Publish only a checkout that can be resumed.
+        repo_dir = os.path.abspath(repo_dir)
+        if os.path.lexists(repo_dir):
+            raise FileExistsError(repo_dir)
+        part = repo_dir + ".telechant-download"
+        if os.path.lexists(part):
+            entry = os.lstat(part)
+            if (not stat.S_ISDIR(entry.st_mode) or os.path.ismount(part)
+                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise FileExistsError(part)
+            shutil.rmtree(part, onerror=writable)
+        clone(url=url, repo_dir=part)
+        if "--commit" in sys.argv:
+            commit = sys.argv[sys.argv.index("--commit") + 1]
+            executable = os.environ["GIT_PYTHON_GIT_EXECUTABLE"]
+            subprocess.run([executable, "-C", part, "checkout", commit], check=True)
+        for attempt in range(5):
+            if os.path.lexists(repo_dir):
+                raise FileExistsError(repo_dir)
+            try:
+                os.rename(part, repo_dir)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.2)
+
+    install.clone_comfyui = clone_whole
+
+try:
+    protect_clone()
+except (ImportError, AttributeError, TypeError, ValueError):
+    pass
+
 def report_failure():
     try:
         print("Could not report installation steps", file=sys.stderr)

@@ -4,12 +4,14 @@ import ast
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from importlib.metadata import version
 from inspect import signature
@@ -341,7 +343,7 @@ print(json.dumps({
                     pip.side_effect = RuntimeError("pip failed")
                 resolver = SimpleNamespace(_get_python_binary=lambda _: str(python))
                 install = SimpleNamespace(
-                    clone_comfyui=lambda url, repo_dir: None,
+                    clone_comfyui=lambda url, repo_dir: Path(repo_dir).mkdir(),
                     ensure_workspace_python=lambda _: str(python),
                     pip_install_comfyui_dependencies=pip,
                 )
@@ -349,9 +351,11 @@ print(json.dumps({
                     del pip.__signature__
                     pip.__signature__ = signature(lambda *args, **kwargs: None)
 
+                workspace = root / "ComfyUI"
+
                 def cli():
                     if hasattr(install, "clone_comfyui"):
-                        install.clone_comfyui(url="fixture", repo_dir=root)
+                        install.clone_comfyui(url="fixture", repo_dir=str(workspace))
                     if hasattr(install, "ensure_workspace_python"):
                         install.ensure_workspace_python(root)
                     getattr(install, "pip_install_comfyui_dependencies", pip)(
@@ -387,6 +391,10 @@ print(json.dumps({
                             exec(engine.INSTALL, {})
                     else:
                         exec(engine.INSTALL, {})
+                self.assertEqual(workspace.is_dir(), missing != "clone_comfyui")
+                self.assertFalse(
+                    workspace.with_name("ComfyUI.telechant-download").exists()
+                )
                 self.assertEqual(
                     [call.args[4:6] for call in pip.call_args_list],
                     (
@@ -409,6 +417,114 @@ print(json.dumps({
                             "packages",
                         ],
                     )
+
+    def test_stopped_source_download_can_clone_again_and_publish_the_pinned_commit(
+        self,
+    ):
+        git = next(
+            (
+                candidate
+                for folder in os.get_exec_path()
+                if Path(folder).is_absolute()
+                and (candidate := shutil.which("git", path=folder))
+                and Path(candidate).resolve()
+                not in (Path("/usr/bin/git"), Path("/bin/git"))
+            ),
+            None,
+        )
+        if git is None:
+            self.skipTest("A non-system Git is not available on PATH")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source, workspace = root / "repo", root / "ComfyUI"
+            part = root / "ComfyUI.telechant-download"
+            source.mkdir()
+            env = {**os.environ, "GIT_PYTHON_GIT_EXECUTABLE": git}
+
+            def git_call(cwd, *args):
+                return subprocess.check_output(
+                    [git, *args], cwd=cwd, env=env, text=True
+                ).strip()
+
+            git_call(source, "init")
+            git_call(source, "config", "user.email", "fixture@example.test")
+            git_call(source, "config", "user.name", "Fixture")
+            git_call(source, "config", "commit.gpgSign", "false")
+            (source / "main.py").write_text("first\n", encoding="ascii")
+            git_call(source, "add", "main.py")
+            git_call(source, "commit", "-m", "first")
+            commit = git_call(source, "rev-parse", "HEAD")
+            (source / "main.py").write_text("second\n", encoding="ascii")
+            git_call(source, "commit", "-am", "second")
+            wrapper = r"""
+import os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from comfy_cli.command import install
+source, workspace, hold = sys.argv[-3:]
+del sys.argv[-3:]
+clone = install.clone_comfyui
+def stage(url, repo_dir):
+    clone(url=url, repo_dir=repo_dir)
+    if hold == "hold":
+        leftover = Path(repo_dir) / "partial"
+        leftover.touch()
+        leftover.chmod(0o444)
+        Path("source-ready").touch()
+        time.sleep(60)
+install.clone_comfyui = stage
+sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
+    app=lambda: install.clone_comfyui(url=source, repo_dir=workspace)
+)
+"""
+
+            def command(mode):
+                return [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    wrapper + engine.INSTALL,
+                    str(root),
+                    "3.13",
+                    str(workspace / ".venv"),
+                    "",
+                    "--commit",
+                    commit,
+                    str(source),
+                    str(workspace),
+                    mode,
+                ]
+
+            ready = root / "source-ready"
+            with ThreadPoolExecutor(1) as worker:
+                job = worker.submit(
+                    engine.run_install_command, command("hold"), cwd=root, env=env
+                )
+                try:
+                    deadline = time.monotonic() + 10
+                    while (
+                        not ready.exists()
+                        and not job.done()
+                        and time.monotonic() < deadline
+                    ):
+                        time.sleep(0.02)
+                    if job.done():
+                        job.result()
+                    self.assertTrue(ready.exists())
+                    self.assertFalse(workspace.exists())
+                finally:
+                    engine.abort_installers()
+                    try:
+                        with self.assertRaises(KeyboardInterrupt):
+                            job.result(timeout=10)
+                    finally:
+                        engine.install_stopping.clear()
+            self.assertTrue((part / "partial").exists())
+            self.assertFalse(workspace.exists())
+            engine.run_install_command(command("resume"), cwd=root, env=env, check=True)
+            self.assertEqual(git_call(workspace, "rev-parse", "HEAD"), commit)
+            self.assertFalse(part.exists())
 
     def test_installer_nonzero_exit_is_still_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -682,6 +798,7 @@ main.run_bot()
                     constants=SimpleNamespace(DEFAULT_CONFIG={"test": None}),
                     resolve_python=resolver,
                 ),
+                "comfy_cli.command": SimpleNamespace(install=SimpleNamespace()),
                 "comfy_cli.cmdline": SimpleNamespace(
                     app=lambda: resolver.ensure_workspace_python(workspace)
                 ),

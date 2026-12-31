@@ -648,10 +648,79 @@ class TelegramSetupTest(SetupCase):
         self.assertFalse(path.exists())
         self.assertEqual(self.route.restore_interrupted(self.create_group), set())
         self.assertEqual(len(self.methods("editMessageText")), 1)
-        for bad in ("{", '[{"chat_id": -101, "message_id": true, "panel": "start"}]'):
+        for bad in (
+            "{",
+            "[" * 2000 + "]" * 2000,
+            '[{"chat_id": -101, "message_id": true, "panel": "start"}]',
+            '[{"chat_id": -101, "message_id": 2147483648, "panel": "start"}]',
+            '[{"chat_id": -4503599627370496, "message_id": 123, "panel": "start"}]',
+            '[{"chat_id": '
+            + "-"
+            + "9" * 5000
+            + ', "message_id": 123, "panel": "start"}]',
+        ):
             path.write_text(bad, encoding="utf-8")
             self.assertEqual(self.route.restore_interrupted(self.create_group), set())
             self.assertFalse(path.exists())
+
+    def test_pending_install_result_is_restored_without_paths_or_retry_buttons(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        path = self.route.install_file
+        path.parent.mkdir()
+        self.route.panels[start.panel] = 123
+        self.route.remember_install(start)
+        self.fail_progress["editMessageText"] = OSError("offline")
+        self.route.show(
+            start,
+            text=group.tr("install_failed")
+            + "\n/secret/model\n"
+            + group.tr("install_network_retry"),
+            keyboard=[[{"text": "Retry", "callback_data": "expired"}]],
+        )
+        expected = (
+            group.tr("install_failed") + "\n…\n" + group.tr("install_network_start")
+        )
+        [record] = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(record["result"], expected)
+        self.assertNotIn("/secret", path.read_text(encoding="utf-8"))
+
+        restarted = TelegramSetup(
+            "api",
+            telegram_api.request,
+            self.activate,
+            lambda *_: True,
+            self.root,
+            None,
+            lambda _: True,
+        )
+        self.addCleanup(restarted.executor.shutdown)
+        self.assertEqual(restarted.restore_interrupted(self.create_group), {-101})
+        edit = self.methods("editMessageText")[-1]
+        self.assertEqual((edit["message_id"], edit["text"]), (123, expected))
+        self.assertEqual(edit["reply_markup"]["inline_keyboard"], [])
+        self.assertFalse(path.exists())
+
+    def test_host_and_telegram_use_the_same_model_percentage(self):
+        from app.host.status_screen import status_lines
+        from app.status import Snapshot
+
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        asset = "sd_xl_base_1.0.safetensors"
+        for done, complete, percent in (
+            (995, False, 99),
+            (1000, False, 99),
+            (1000, True, 100),
+        ):
+            progress = InstallProgress("model", 6, 0, 0, done, 1000, asset, 0, complete)
+            snapshot = Snapshot(
+                "download", 0, asset, done / 1000, installation=progress
+            )
+            host, *_ = status_lines("en", snapshot, True, 0, 0, {asset: "SDXL"})
+            telegram = installation_text(start, progress, "setup_progress", {})
+            self.assertIn(f"{percent}%", host)
+            self.assertIn(f"{percent}%", telegram)
 
     def test_confirmation_requires_both_roles_and_exact_general_panel(self):
         for user, extra in ((8, {}), (7, {"sender_chat": {"id": -101}})):
