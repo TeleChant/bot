@@ -131,8 +131,15 @@ class StatusTest(unittest.TestCase):
             self.assertEqual(self.status.now().item, data.name)
             if stream.read.call_count == 1:
                 self.assert_status("download")
+                self.assertEqual(self.status.now().installation.downloaded, 0)
                 return b"ab"
             self.assert_status("download", 0.5)
+            report = self.status.now().installation
+            self.assertEqual(
+                (report.model, report.downloaded, report.total), (data.name, 2, 4)
+            )
+            self.assertTrue(report.stalled(report.activity + 301))
+            self.assertFalse(report.stalled(report.activity + 300))
             raise OSError("Interrupted download")
 
         stream.read.side_effect = read

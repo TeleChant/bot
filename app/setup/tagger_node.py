@@ -8,6 +8,8 @@ from pathlib import Path
 
 from app.comfy.comfy_launch import child_environment, workspace_path
 from app.host.run_log import installer_output
+from app.status import status
+from app.setup.engine import run_install_command
 from app.setup.assets import AssetVerificationError, install_asset, missing_file
 from app.setup.releases import uv_environment
 from app.storage.files import SetupError, atomic_new
@@ -137,8 +139,10 @@ def install_tagger(asset_root, assets, entry, python, cwd, env, flags):
             install_asset(asset, target)
     source = asset_root / "custom_nodes" / NODE_NAME
     if not has_tagger_packages(python, cwd, env):
+        if status.installation is not None:
+            status.installation.update("packages")
         with installer_output() as output:
-            subprocess.run(
+            run_install_command(
                 [
                     sys.executable,
                     "-I",

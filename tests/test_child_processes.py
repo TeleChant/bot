@@ -8,12 +8,16 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
+from importlib.metadata import version
+from inspect import signature
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from tests.process_helpers import kill_tree, send_ctrl_c
 from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
@@ -75,6 +79,7 @@ class ChildProcessTest(unittest.TestCase):
             "comfy/comfy_launch.py": {"str(plan.python)", "str(python)"},
             "comfy/process.py": {"state.COMFY_CLI", "command"},
             "setup/engine.py": {
+                "command",
                 "str(python)",
                 "str(smi)",
                 "shell",
@@ -126,7 +131,7 @@ class ChildProcessTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             venv = root / ".venv"
-            child = MagicMock()
+            child = MagicMock(returncode=None)
             child.__enter__.return_value = child
             child.communicate.side_effect = KeyboardInterrupt
             with (
@@ -134,6 +139,7 @@ class ChildProcessTest(unittest.TestCase):
                     engine, "environments", return_value=[(venv, sys.executable)]
                 ),
                 patch.object(subprocess, "Popen", return_value=child),
+                patch.object(engine, "installer_children", return_value=()),
                 self.assertRaises(KeyboardInterrupt),
             ):
                 engine.check_workspace_start(root, ())
@@ -192,8 +198,15 @@ print(json.dumps({
                     ("", ".", str(active / "bin"), str(system))
                 )
 
-                def run_probe(command, *, env, cwd, **options):
+                def run_probe(
+                    command, cwd, env, output, events, scratch, progress, warn
+                ):
                     self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
+                    self.assertEqual(
+                        [env[key] for key in ("TMPDIR", "TEMP", "TMP")],
+                        [str(scratch)] * 3,
+                    )
+                    self.assertEqual(scratch.parent, events.parent)
                     self.assertEqual(
                         env["PATH"].split(os.pathsep),
                         (
@@ -233,7 +246,7 @@ print(json.dumps({
                     ),
                     patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
                     patch.object(
-                        engine.subprocess, "run", side_effect=run_probe
+                        engine, "wait_for_install", side_effect=run_probe
                     ) as installer,
                 ):
                     self.assertEqual(engine.git_executable(), str(system / "git"))
@@ -246,6 +259,315 @@ print(json.dumps({
                     installer.assert_called_once()
                     self.assertEqual(os.environ["PATH"], original_path)
                     self.assertEqual(os.environ[variable], str(active))
+
+    def test_locked_comfy_cli_supports_install_steps(self):
+        from comfy_cli.command import install
+
+        self.assertEqual(version("comfy-cli"), engine.CLI_VERSION)
+        signature(install.clone_comfyui).bind(url=None, repo_dir=None)
+        signature(install.ensure_workspace_python).bind(None)
+        call = signature(install.pip_install_comfyui_dependencies).bind(
+            *([None] * 6), python=None, rocm_version=None, cuda_tag=None
+        )
+        self.assertIn("skip_requirement", call.arguments)
+        self.assertIn("skip_torch_or_directml", call.arguments)
+
+    def test_install_steps_fall_back_before_installing(self):
+        def dependencies(
+            repo,
+            gpu,
+            platform,
+            cuda,
+            skip_torch_or_directml,
+            skip_requirement,
+            *,
+            python,
+            rocm_version,
+            cuda_tag,
+        ):
+            return skip_torch_or_directml, skip_requirement
+
+        for missing in (
+            None,
+            "clone_comfyui",
+            "ensure_workspace_python",
+            "pip_install_comfyui_dependencies",
+            "flags",
+            "events",
+            "pip failure",
+        ):
+            with (
+                self.subTest(missing=missing),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                events = root if missing == "events" else root / "events"
+                python = root / "python"
+                python.touch()
+                pip = MagicMock(spec=dependencies, side_effect=dependencies)
+                # inspect.signature needs the real callable's positional interface.
+                pip.__signature__ = signature(dependencies)
+                if missing == "pip failure":
+                    pip.side_effect = RuntimeError("pip failed")
+                resolver = SimpleNamespace(_get_python_binary=lambda _: str(python))
+                install = SimpleNamespace(
+                    clone_comfyui=lambda url, repo_dir: None,
+                    ensure_workspace_python=lambda _: str(python),
+                    pip_install_comfyui_dependencies=pip,
+                )
+                if missing == "flags":
+                    del pip.__signature__
+                    pip.__signature__ = signature(lambda *args, **kwargs: None)
+
+                def cli():
+                    if hasattr(install, "clone_comfyui"):
+                        install.clone_comfyui(url="fixture", repo_dir=root)
+                    if hasattr(install, "ensure_workspace_python"):
+                        install.ensure_workspace_python(root)
+                    getattr(install, "pip_install_comfyui_dependencies", pip)(
+                        root,
+                        None,
+                        None,
+                        None,
+                        False,
+                        False,
+                        python=python,
+                        rocm_version=None,
+                        cuda_tag=None,
+                    )
+
+                if missing in vars(install):
+                    delattr(install, missing)
+                modules = {
+                    "comfy_cli": SimpleNamespace(
+                        constants=SimpleNamespace(DEFAULT_CONFIG={}),
+                        resolve_python=resolver,
+                    ),
+                    "comfy_cli.command": SimpleNamespace(install=install),
+                    "comfy_cli.cmdline": SimpleNamespace(app=cli),
+                }
+                with (
+                    patch.dict(sys.modules, modules),
+                    patch.object(
+                        sys, "argv", ["-c", directory, "3.13", directory, str(events)]
+                    ),
+                ):
+                    if missing == "pip failure":
+                        with self.assertRaisesRegex(RuntimeError, "pip failed"):
+                            exec(engine.INSTALL, {})
+                    else:
+                        exec(engine.INSTALL, {})
+                self.assertEqual(
+                    [call.args[4:6] for call in pip.call_args_list],
+                    (
+                        [(False, True), (True, False)]
+                        if missing is None
+                        else (
+                            [(False, True)]
+                            if missing == "pip failure"
+                            else [(False, False)]
+                        )
+                    ),
+                )
+                if missing is None:
+                    self.assertEqual(
+                        events.read_text(encoding="ascii").split(),
+                        [
+                            "source",
+                            "python",
+                            "torch",
+                            "packages",
+                        ],
+                    )
+
+    def test_installer_nonzero_exit_is_still_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, "-I", "-c", "raise SystemExit(7)"]
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                engine.wait_for_install(
+                    command, directory, os.environ, {}, None, None, None, lambda: None
+                )
+        self.assertEqual(failure.exception.returncode, 7)
+
+    def test_installer_observes_steps_and_cleans_up_on_interrupt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events, scratch = root / "events", root / "downloads"
+            events.write_text("torch\n", encoding="ascii")
+            scratch.mkdir()
+            (scratch / "wheel").write_bytes(b"old")
+            process = MagicMock(returncode=None)
+            clock = 10
+
+            def wait(timeout):
+                nonlocal clock
+                clock += 2
+                if process.wait.call_count == 1:
+                    (scratch / "wheel").write_bytes(b"old+new")
+                elif process.wait.call_count == 2:
+                    events.write_text("torch\npackages\n", encoding="ascii")
+                else:
+                    raise KeyboardInterrupt
+                raise subprocess.TimeoutExpired([], timeout)
+
+            process.wait.side_effect = wait
+            progress = MagicMock()
+            with (
+                patch.object(engine.subprocess, "Popen", return_value=process),
+                patch.object(engine, "kill_installer") as stop,
+                patch.object(engine, "installer_children", return_value=()),
+                patch.object(engine, "monotonic", lambda: clock),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                engine.wait_for_install(
+                    [], root, {}, {}, events, scratch, progress, lambda: None
+                )
+            updates = [call.args for call in progress.call_args_list]
+            self.assertIn(("torch", 4), updates)
+            self.assertEqual(updates[-1], ("packages", 0))
+            stop.assert_called_once_with(process, set())
+
+    def check_installer_interrupt(self, mode):
+        from tests.test_status_screen import BOT
+        import psutil
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fixture = r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+from app.setup import engine, setup_host
+from tests.process_helpers import watch_ctrl_c
+
+root = Path(sys.argv[1])
+mode = sys.argv[2]
+watch_ctrl_c(root)
+code = (
+    "import os, subprocess, sys, signal, time; from pathlib import Path; "
+    "child = subprocess.Popen([sys.executable, '-c', "
+    "'import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)']); "
+    "Path('children').write_text(f'{os.getpid()} {child.pid}'); time.sleep(60)"
+)
+children = engine.installer_children
+def marked(process):
+    found = children(process)
+    if found and (root / "children").exists():
+        (root / "ready").touch()
+    return found
+engine.installer_children = marked
+def install():
+    engine.wait_for_install(
+        [sys.executable, "-c", code], root, os.environ, {}, None, None, None, lambda: None,
+    )
+
+if mode == "cli":
+    from contextlib import nullcontext, suppress
+    setup_host.require_home = lambda: None
+    setup_host.data_folder = lambda _: root
+    setup_host.check_data_format = setup_host.prepare_data = lambda _: None
+    setup_host.file_lock = lambda *a, **k: nullcontext()
+    setup_host.setup = lambda *a, **k: install()
+    setup_host.main(["--workspace", str(root), "--yes"])
+"""
+            bot = BOT.rsplit("main.telegram_request = telegram", 1)[0]
+            bot += r"""
+from app.setup.telegram_setup import TelegramSetup
+from app.setup.telegram_setup.requests import StartRequest
+import threading
+
+class Setup(TelegramSetup):
+    def tick(self):
+        if not (root / "ready").exists() and self.job is None:
+            group = SimpleNamespace(chat_id=-101)
+            start = StartRequest(group, {}, {}, 1)
+            self.panels[start.panel] = 123
+            self.remember_install(start)
+            self.job = start, True, self.executor.submit(install)
+        super().tick()
+
+main.TelegramSetup = Setup
+main.close_terminal_comfy = lambda **kwargs: None
+real_abort = main.abort_installers
+def abort():
+    if mode == "force" and threading.current_thread() is threading.main_thread():
+        (root / "first-stop").touch()
+        time.sleep(20)
+    real_abort()
+main.abort_installers = abort
+def telegram(api, method, fields, **kwargs):
+    if method == "getMe":
+        return {"result": {"username": "test_bot", "id": 900}}
+    if method == "getWebhookInfo":
+        return {"result": {"url": ""}}
+    if method == "getUpdates":
+        time.sleep(0.05)
+        return {"result": []}
+    return {"result": True}
+main.telegram_request = telegram
+main.run_bot()
+"""
+            log = root / "output"
+            with log.open("w", encoding="utf-8") as output:
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        fixture + (bot if mode != "cli" else ""),
+                        str(root),
+                        mode,
+                    ],
+                    stdout=output,
+                    stderr=output,
+                )
+
+            def wait_for(path):
+                end = time.monotonic() + 8
+                while not path.exists():
+                    if process.poll() is not None or time.monotonic() >= end:
+                        self.fail(log.read_text(encoding="utf-8", errors="replace"))
+                    time.sleep(0.02)
+
+            child = None
+            try:
+                wait_for(root / "ready")
+                child = psutil.Process(int((root / "children").read_text().split()[-1]))
+                send_ctrl_c(process, root)
+                if mode == "force":
+                    wait_for(root / "first-stop")
+                    send_ctrl_c(process, root)
+                process.wait(timeout=8)
+                _, alive = psutil.wait_procs([child], timeout=4)
+                self.assertFalse(
+                    [p for p in alive if p.status() != psutil.STATUS_ZOMBIE]
+                )
+                if mode != "cli":
+                    records = json.loads(
+                        (root / "setup-install.local.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(records[0]["message_id"], 123)
+                else:
+                    self.assertIn("Setup interrupted.", log.read_text(encoding="utf-8"))
+            finally:
+                if process.poll() is None:
+                    with suppress(OSError):
+                        kill_tree(process)
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                if (root / "children").exists():
+                    for pid in (root / "children").read_text().split():
+                        with suppress(psutil.NoSuchProcess, OSError):
+                            psutil.Process(int(pid)).kill()
+
+    def test_telegram_installer_stops_on_first_ctrl_c(self):
+        self.check_installer_interrupt("graceful")
+
+    def test_telegram_installer_stops_on_second_ctrl_c(self):
+        self.check_installer_interrupt("force")
+
+    def test_cli_installer_stops_on_ctrl_c(self):
+        self.check_installer_interrupt("cli")
 
     def test_new_comfy_environment_uses_only_managed_python(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -269,7 +591,7 @@ print(json.dumps({
             }
             observed = []
 
-            def comfy_cli(command, *, env, **options):
+            def comfy_cli(command, cwd, env, output, events, scratch, progress, warn):
                 self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
                 self.assertEqual(
                     env["GIT_PYTHON_GIT_EXECUTABLE"], str(root / "system/git")
@@ -306,7 +628,7 @@ print(json.dumps({
                 patch.object(
                     engine, "find_program", return_value=str(root / "system/git")
                 ),
-                patch.object(subprocess, "run", side_effect=comfy_cli),
+                patch.object(engine, "wait_for_install", side_effect=comfy_cli),
             ):
                 engine.install_comfy(workspace, "cpu", venv)
             for call in observed:
@@ -339,7 +661,7 @@ print(json.dumps({
                     tagger_node, "installer_output", return_value=nullcontext({})
                 ),
                 patch.object(tagger_node, "verify_tagger_installation"),
-                patch.object(subprocess, "run") as run,
+                patch.object(tagger_node, "run_install_command") as run,
             ):
                 tagger_node.install_tagger(
                     root,

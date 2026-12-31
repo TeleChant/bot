@@ -18,6 +18,8 @@ class StartRequest:
     after: object = None  # What to show once the group is active.
     # Whether ComfyUI must restart: "own" if the Bot can do it, or a key of STEPS.
     restart: str | None = None
+    installation: object = None
+    retry_options: bool = False
     note: str = ""  # What was repaired. The next messages in this place repeat it.
 
     @property
@@ -55,3 +57,7 @@ class ProgressUpdate:
     fields: dict | None
     due: float = 0
     attempts: int = 0
+    live: bool = False
+    final: bool = False
+    disconnected: bool = False
+    step: object = None

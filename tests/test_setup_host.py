@@ -433,7 +433,7 @@ class HostSetupTest(unittest.TestCase):
                         setup_host, "install_comfy", side_effect=install
                     ) as reinstall,
                     patch.object(
-                        setup_engine.subprocess, "run", side_effect=checks
+                        setup_engine, "run_install_command", side_effect=checks
                     ) as run,
                 ):
                     if final is failed:
@@ -500,8 +500,8 @@ class HostSetupTest(unittest.TestCase):
                     * 2,
                 ),
                 patch.object(
-                    setup_engine.subprocess,
-                    "run",
+                    setup_engine,
+                    "run_install_command",
                     side_effect=[
                         outcome,
                         CompletedProcess([], 0, b"", b""),
@@ -535,8 +535,8 @@ class HostSetupTest(unittest.TestCase):
                     setup_engine, "environments", return_value=[(venv, venv / "python")]
                 ),
                 patch.object(
-                    setup_engine.subprocess,
-                    "run",
+                    setup_engine,
+                    "run_install_command",
                     side_effect=PermissionError("launch blocked"),
                 ),
                 self.assertRaises(SetupError) as failure,

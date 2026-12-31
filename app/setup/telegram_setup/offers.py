@@ -8,6 +8,7 @@ from app.messaging.topic_sessions import positive_id
 from app.setup.setup_host import TaggerWorkflowError
 from app.setup.space import SpaceError
 from app.setup.telegram_setup.host_run import failure_reason
+from app.setup.telegram_setup.progress import installation_failure
 from app.setup.telegram_setup.requests import InstallOffer, Restart
 from app.setup.telegram_setup.texts import (
     OFFER_SECONDS,
@@ -187,6 +188,7 @@ class Offers:
         ):
             return tr("setup_expired"), None  # No message has such a button.
         start.choice, start.note = choice, ""
+        self.remember_install(start)
         self.job = (
             start,
             True,
@@ -199,7 +201,9 @@ class Offers:
                 lambda key, **values: self.events.put((start, key, values)),
             ),
         )
-        return tr("setup_installing"), lambda: self.show(start, "setup_installing")
+        return tr("setup_installing"), lambda: self.show(
+            start, "setup_installing", live=True
+        )
 
     # Results
 
@@ -245,9 +249,11 @@ class Offers:
 
     def show_result(self, start, failures):
         """List what was installed and what was not, with a button to try again."""
-        if not start.choice or not self.owns(start):
-            if start.optional:
-                self.show(start)
+        if not self.owns(start):
+            self.show_denied(start)
+            return
+        if not start.choice:
+            self.show(start, "install_complete")
             return
         tr, failed = start.group.tr, 0
         lines = [tr("setup_result")]
@@ -259,7 +265,18 @@ class Offers:
             else:
                 failed |= bit
                 reason, values = failure_reason(error)
-                lines += ["", f"❌ {tr(f'setup_{key}')}", tr(reason, **values)]
+                progress, stopped = (
+                    start.installation.failures.get(name, (None, None))
+                    if start.installation
+                    else (None, None)
+                )
+                lines += [
+                    "",
+                    tr(f"setup_{key}"),
+                    installation_failure(
+                        start, reason, values, True, progress=progress, stopped=stopped
+                    ),
+                ]
         if start.restart:
             waits = Restart(start, "\n".join(lines), failed)
             if start.restart in STEPS:
@@ -275,5 +292,6 @@ class Offers:
 
     def retry_button(self, start, choice):
         start.choice = choice
+        start.retry_options = True
         token = self.offer(start, None, RETRY_SECONDS)
         return [[button(start.group.tr("setup_retry"), f"host-setup:{token}:r")]]

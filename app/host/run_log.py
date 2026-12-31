@@ -2,17 +2,20 @@
 
 import logging
 import os
+import stat
 import subprocess
 import sys
 import time
 import traceback
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from logging.handlers import RotatingFileHandler
 
 from app.host.live import CONTROL, Live, can_draw
 from app.storage.data_files import DATA
 
 INSTALL_LOG = "install.log"
+_install_folder = ContextVar("install_folder", default=None)
 WARNING_SECONDS = 20
 HOME = os.path.expanduser("~").rstrip("/")
 
@@ -132,16 +135,42 @@ def drawing(shown):
             handler.drawing = shown
 
 
+def rotate_install_log(folder):
+    previous = folder / INSTALL_LOG
+    try:
+        if not stat.S_ISREG(previous.lstat().st_mode):
+            return
+        if os.name != "nt":
+            previous.chmod(0o600)
+        previous.replace(folder / "install.old.log")
+    except OSError:
+        pass
+
+
 @contextmanager
-def installer_output(folder=DATA):
+def installation_log(folder):
+    rotate_install_log(folder)
+    token = _install_folder.set(folder)
+    try:
+        yield
+    finally:
+        _install_folder.reset(token)
+
+
+@contextmanager
+def installer_output(folder=None):
     """Return where an installer writes. On the terminal it would break the drawing."""
+    current = _install_folder.get()
+    folder = folder or current or DATA
+    if current != folder:
+        rotate_install_log(folder)
     if not isinstance(sys.stdout, Live):
         yield {}
         return
     try:
         log = open(
             folder / INSTALL_LOG,
-            "wb",
+            "ab" if current == folder else "wb",
             opener=lambda path, flags: os.open(path, flags, 0o600),
         )
     except OSError as error:

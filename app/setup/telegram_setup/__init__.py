@@ -4,6 +4,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from queue import SimpleQueue
 
+from app.setup.install_progress import ProgressWarning
 from app.setup.telegram_setup.groups import Groups
 from app.setup.telegram_setup.jobs import SetupJobs
 from app.setup.telegram_setup.offers import Offers
@@ -29,9 +30,11 @@ class TelegramSetup(ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, 
         files=None,
         initial_language=lambda user: None,
         activation_finished=lambda group, succeeded: None,
+        submit=None,
     ):
         self.api = api
         self.request = request
+        self.submit = submit
         self.activate = activate
         self.activation_finished = activation_finished
         self.initial_language = initial_language
@@ -48,6 +51,13 @@ class TelegramSetup(ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, 
         self.offers = {}
         self.panels = {}
         self.progress = {}
+        self.progress_inflight = {}
+        self.install_messages = {}
+        self.install_file = (files or root / "data") / "setup-install.local.json"
+        self.install_warning = ProgressWarning()
+        self.install_text = None
+        self.install_sent = None
+        self.install_fields = None
         self.cooldown = {}
         self.events = SimpleQueue()
         self.activations = {}

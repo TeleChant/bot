@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 
 from app.messaging.telegram_api import telegram_error
 from app.messaging.topic_sessions import positive_id
+from app.setup.telegram_setup.progress import installation_failure
 from app.setup.telegram_setup.requests import StartRequest
 
 
@@ -28,7 +29,27 @@ class Groups:
         # A lost connection also ends the check for administrators. An installation
         # already passed that check, so the owner still learns why it stopped.
         if (installed and self.owns(start)) or self.allowed(start):
-            self.show(start, key, keyboard=keyboard, **values)
+            if installed:
+                progress = start.installation.current if start.installation else None
+                self.show(
+                    start,
+                    text=installation_failure(
+                        start,
+                        key,
+                        values,
+                        bool(keyboard),
+                        progress=progress,
+                        stopped=(
+                            start.installation.finished if start.installation else None
+                        ),
+                    ),
+                    keyboard=keyboard,
+                )
+            else:
+                self.show(start, key, keyboard=keyboard, **values)
+        elif installed:
+            denied = "setup_denied" if self.has_owner() else "setup_needs_owner"
+            self.show(start, text=installation_failure(start, denied, {}))
         else:
             self.show_denied(start)
 
@@ -118,7 +139,12 @@ class Groups:
                 ),
             )
         else:
-            self.show(start, None if activated else "setup_failed")
+            if activated and start.after and start.after[0] == "result":
+                _, failures = start.after
+                start.after = None
+                self.show_result(start, failures)
+            else:
+                self.show(start, None if activated else "setup_failed")
         self.show_after(start)
         self.activation_finished(
             start.group, activated and not start.group.start_panel_pending

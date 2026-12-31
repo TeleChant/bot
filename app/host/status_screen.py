@@ -132,6 +132,19 @@ def status_lines(
             if item
             else tr(state, percent=share)
         )
+    elif (
+        state == "fix"
+        and snapshot.installation
+        and snapshot.installation.step != "model"
+    ):
+        progress = snapshot.installation
+        seconds = max(0, int(now - progress.started))
+        elapsed = (
+            tr("install_minutes", count=seconds // 60)
+            if seconds >= 60
+            else tr("install_seconds", count=seconds)
+        )
+        text = tr("install_" + progress.step) + " · " + elapsed
     else:
         text = tr(state)
     if jobs and state != "stop":
@@ -264,6 +277,11 @@ class StatusScreen:
         until = math.inf
         if snapshot.state == "offline":
             until = snapshot.started + int(now - snapshot.started) + 1
+        elif snapshot.state == "fix" and snapshot.installation:
+            started = snapshot.installation.started
+            elapsed = max(0, now - started)
+            unit = 60 if elapsed >= 60 else 1
+            until = started + (int(elapsed // unit) + 1) * unit
         if columns < WIDTH or rows < HEIGHT // 2 + 4:
             if self.change is not None or character is not self.character:
                 self.select(None)

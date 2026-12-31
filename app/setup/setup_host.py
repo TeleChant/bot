@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from tempfile import gettempdir
+from time import monotonic
 
 from app.cli import BotArguments
 from app.setup import portable_git
@@ -52,6 +53,7 @@ from app.setup.engine import (
     install_marker,
     check_workspace_start,
 )
+from app.setup.install_progress import ProgressWarning, check_install_stop
 from app.setup.releases import is_link
 from app.setup.repair import (
     RepairChangedError,
@@ -86,6 +88,7 @@ from app.storage.data_files import (
     data_folder,
     prepare_data,
 )
+from app.status import status
 from app.storage.files import SetupError
 from app.workflow.workflow_defaults import (
     HIRES_UPSCALER,
@@ -178,6 +181,21 @@ def failure_text(error):
 
 
 def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
+    tracker = status.installation
+    warn = tracker.warn if tracker is not None else ProgressWarning()
+
+    def report(key, **values):
+        check_install_stop()
+        if progress is not None:
+            try:
+                progress(key, **values)
+            except Exception:
+                warn()
+
+    def engine_progress(step, amount):
+        tracker.engine_events = True
+        tracker.update(step, amount)
+
     place = getattr(args, "files", None) or data_folder(root)
     config = root / ".env"
     original = config.read_bytes() if config.is_file() else None
@@ -214,8 +232,9 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     cpu_flag = False
 
     def check_start():
-        if progress is not None:
-            progress("setup_startup_check")
+        if tracker is not None:
+            tracker.update("check")
+        report("setup_startup_check")
         language = system_language()
         say(
             translate(language, "setup_startup_check")
@@ -397,24 +416,27 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                     raise SetupError(
                         f"Could not remove {venv}: {error}. Close programs using it or move it aside, then retry setup."
                     ) from None
-            if progress is not None:
-                progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
+            if tracker is not None:
+                tracker.backend = backend
+            report("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
             install_comfy(
                 workspace,
                 backend,
                 environment,
                 restore=workspace.exists(),
                 **({"git": git} if git else {}),
+                **({"progress": engine_progress, "warn": warn} if tracker else {}),
             )
             check_start()
+            if tracker is not None:
+                tracker.engine_done = True
 
     python, cwd, process_env, catalog = inspect_workspace(workspace, flags, port)
     models = Path(catalog["models"])
     loaders = catalog["loaders"]
 
     def install(asset, target):
-        if progress is not None:
-            progress("setup_progress", item=asset_label(asset))
+        report("setup_progress", item=asset_label(asset))
         install_asset(asset, target)
 
     if repairs := getattr(args, "repairs", None):
@@ -744,8 +766,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     for asset, target in todo:
         install(asset, target)
     save_workflow(with_models(None))
-    if progress is not None:
-        progress("setup_configuring")
+    report("setup_configuring")
     # The base is complete here. Whatever happens to an option, it stays.
     write_env(config, original, updates)
     marker.unlink(missing_ok=True)
@@ -756,8 +777,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
         save_workflow(with_models(upscaler))
 
     def prepare_tagger():
-        if progress is not None:
-            progress("setup_progress", item="WDTagger")
+        report("setup_progress", item="WDTagger")
         if bundled:
             install_tagger(
                 asset_root, options["WDTagger"], tagger, python, cwd, process_env, flags
@@ -772,6 +792,9 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                 prepare()
             except Exception as error:
                 failures[name] = error
+                if tracker is not None:
+                    tracker.failures[name] = tracker.current, monotonic()
+    check_install_stop()
     say(
         "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleChant."
     )

@@ -127,6 +127,7 @@ class RepairPanel:
             return None, lambda: self.show_replacement(token)
         if refused := self.refuses(start):
             return refused, None
+        self.remember_install(start)
         self.job = (
             start,
             True,
@@ -138,7 +139,9 @@ class RepairPanel:
                 lambda key, **values: self.events.put((start, key, values)),
             ),
         )
-        return tr("repair_running"), lambda: self.show(start, "repair_running")
+        return tr("repair_running"), lambda: self.show(
+            start, "repair_running", live=True
+        )
 
     def replace_token(self, token):
         new = uuid4().hex

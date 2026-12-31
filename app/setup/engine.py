@@ -6,9 +6,14 @@ import platform
 import re
 import subprocess
 import sys
+from contextlib import contextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic
+
+import psutil
 
 from app.comfy.comfy_launch import (
     child_environment,
@@ -22,6 +27,12 @@ from app.comfy.comfy_launch import (
 from app.host.run_log import installer_output
 from app.setup import portable_git
 from app.setup.assets import missing_file
+from app.setup.install_progress import (
+    ProgressWarning,
+    STAGES,
+    check_install_stop,
+    install_stopping,
+)
 from app.setup.releases import find_program, program_directories, uv_environment
 from app.setup.space import GIB
 from app.storage.files import SetupError
@@ -38,6 +49,9 @@ ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have the
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 # Estimates on the safe side, because Python packages differ by platform.
 ENGINE_SPACE = {"mac": 4 * GIB, "cpu": 4 * GIB, "nvidia": 12 * GIB, "amd": 24 * GIB}
+_install_lock = Lock()
+_install_processes = {}
+
 CATALOG = """
 import itertools, json
 from pathlib import Path
@@ -75,10 +89,10 @@ print(json.dumps({
 # workspace should not change an existing CLI workspace or Manager setting.
 # comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
 # A Python that uv must download goes into the workspace, on the disk that was checked.
-INSTALL = """
-import os, subprocess, sys
+INSTALL = r"""
+import inspect, os, subprocess, sys
 from comfy_cli import constants, resolve_python
-config, python, folder = (sys.argv.pop(1) for _ in range(3))
+config, python, folder, events = (sys.argv.pop(1) for _ in range(4))
 constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
 def chosen_environment(workspace):
     found = resolve_python._get_python_binary(folder)
@@ -103,6 +117,69 @@ def chosen_environment(workspace):
         )
     return found
 resolve_python.ensure_workspace_python = chosen_environment
+def report_failure():
+    try:
+        print("Could not report installation steps", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+def instrument():
+    from comfy_cli.command import install
+    clone, ensure, dependencies = (
+        install.clone_comfyui, install.ensure_workspace_python,
+        install.pip_install_comfyui_dependencies,
+    )
+    inspect.signature(clone).bind(url=None, repo_dir=None)
+    inspect.signature(ensure).bind(None)
+    signature = inspect.signature(dependencies)
+    call = signature.bind(*([None] * 6), python=None, rocm_version=None, cuda_tag=None)
+    flags = ("skip_requirement", "skip_torch_or_directml")
+    if not all(flag in call.arguments for flag in flags):
+        raise ValueError
+    with open(events, "a", encoding="ascii"):
+        pass
+    enabled = True
+
+    def step(name):
+        nonlocal enabled
+        if enabled:
+            try:
+                with open(events, "a", encoding="ascii") as file:
+                    file.write(name + "\n")
+            except OSError:
+                enabled = False
+                report_failure()
+        return enabled
+
+    def source(*args, **kwargs):
+        step("source")
+        return clone(*args, **kwargs)
+
+    def python_step(*args, **kwargs):
+        step("python")
+        return ensure(*args, **kwargs)
+
+    def packages(*args, **kwargs):
+        if not step("torch"):
+            return dependencies(*args, **kwargs)
+        call = signature.bind(*args, **kwargs)
+        skip = call.arguments["skip_requirement"]
+        call.arguments["skip_requirement"] = True
+        dependencies(*call.args, **call.kwargs)
+        step("packages")
+        call.arguments["skip_requirement"] = skip
+        call.arguments["skip_torch_or_directml"] = True
+        return dependencies(*call.args, **call.kwargs)
+
+    install.clone_comfyui = source
+    install.ensure_workspace_python = python_step
+    install.pip_install_comfyui_dependencies = packages
+
+if events:
+    try:
+        instrument()
+    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+        report_failure()
 from comfy_cli.cmdline import app
 app()
 """
@@ -266,7 +343,166 @@ def git_executable():
     return executable
 
 
-def install_comfy(workspace, backend, environment, restore=False, git=None):
+def temporary_size(folder, deadline):
+    total = 0
+    folders = [folder]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if monotonic() > deadline:
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.path)
+                else:
+                    total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+
+def installer_children(process):
+    if process.returncode is not None:
+        return ()
+    with suppress(psutil.Error, OSError):
+        return psutil.Process(process.pid).children(recursive=True)
+    return ()
+
+
+class InstallerCommandError(subprocess.CalledProcessError):
+    pass
+
+
+def kill_installer(process, children):
+    with suppress(OSError):
+        if process.returncode is None:
+            process.kill()
+    for child in children:
+        with suppress(psutil.Error, OSError):
+            child.kill()
+    with suppress(psutil.Error, OSError):
+        psutil.wait_procs(children, timeout=1)
+
+
+def abort_installers():
+    install_stopping.set()
+    with _install_lock:
+        active = [
+            (process, known | set(installer_children(process)))
+            for process, known in _install_processes.items()
+        ]
+    for process, children in active:
+        kill_installer(process, children)
+
+
+@contextmanager
+def installer_process(command, **options):
+    with _install_lock:
+        check_install_stop()
+        process = subprocess.Popen(command, **options)
+        children = _install_processes[process] = set()
+    try:
+        with process:
+            try:
+                yield process, children
+            except BaseException:
+                kill_installer(process, children | set(installer_children(process)))
+                raise
+    finally:
+        with _install_lock:
+            del _install_processes[process]
+
+
+def wait_for_install(command, cwd, env, output, events, scratch, progress, warn):
+    with installer_process(command, cwd=cwd, env=env, **output) as (process, children):
+        watch_installer(process, events, scratch, progress, warn, children)
+        check_install_stop()
+        if process.returncode:
+            raise InstallerCommandError(process.returncode, process.args)
+
+
+def run_install_command(
+    command, *, timeout=None, capture_output=False, check=False, **options
+):
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with installer_process(command, **options) as (process, children):
+        deadline = monotonic() + timeout if timeout is not None else float("inf")
+        while True:
+            check_install_stop()
+            children.update(installer_children(process))
+            try:
+                stdout, stderr = process.communicate(
+                    timeout=min(0.5, max(0, deadline - monotonic()))
+                )
+            except subprocess.TimeoutExpired:
+                if monotonic() >= deadline:
+                    raise
+            else:
+                check_install_stop()
+                result = subprocess.CompletedProcess(
+                    command, process.returncode, stdout, stderr
+                )
+                if check and result.returncode:
+                    raise InstallerCommandError(result.returncode, command)
+                return result
+
+
+def watch_installer(process, events, scratch, progress, warn, children):
+    stage = baseline = None
+    seen = 0
+    measured = -float("inf")
+    interval = 2
+    while True:
+        if events is not None and progress is not None:
+            try:
+                lines = events.read_text(encoding="ascii").splitlines()
+                for latest in lines[seen:]:
+                    if latest in STAGES[:4] and latest != stage:
+                        stage, baseline = latest, None
+                        progress(stage, 0)
+                seen = len(lines)
+            except Exception:
+                warn()
+            now = monotonic()
+            if stage is not None and now - measured >= interval:
+                measured = now
+                try:
+                    size = temporary_size(scratch, now + 0.2)
+                except FileNotFoundError:
+                    size = None
+                except Exception:
+                    size = None
+                    warn()
+                duration = monotonic() - now
+                if duration > 0.2:
+                    interval = 10
+                amount = None
+                if size is not None and duration <= 0.2:
+                    if baseline is None:
+                        baseline = size
+                    amount = max(0, size - baseline)
+                try:
+                    progress(stage, amount)
+                except Exception:
+                    warn()
+        if process.returncode is not None:
+            break
+        check_install_stop()
+        children.update(installer_children(process))
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def install_comfy(
+    workspace,
+    backend,
+    environment,
+    restore=False,
+    git=None,
+    *,
+    progress=None,
+    warn=None,
+):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
@@ -278,11 +514,22 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
         env = package.environment(env, package.destination(home))
     else:
         env["GIT_PYTHON_GIT_EXECUTABLE"] = git_executable()
+    warn = warn or ProgressWarning()
     with (
         TemporaryDirectory(prefix="telechant-cli-") as config,
         installer_output() as output,
     ):
-        subprocess.run(
+        scratch = Path(config) / "downloads"
+        events = Path(config) / "steps"
+        try:
+            scratch.mkdir()
+            events.touch()
+        except OSError:
+            warn()
+            events = None
+        else:
+            env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch)))
+        wait_for_install(
             [
                 sys.executable,
                 "-I",
@@ -291,6 +538,7 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
                 config,
                 ENGINE_PYTHON,
                 str(environment),
+                str(events) if events is not None else "",
                 "--skip-prompt",
                 "--workspace",
                 str(workspace),
@@ -305,10 +553,13 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
                 GPU_FLAGS[backend],
                 *(["--restore"] if restore else []),
             ],
-            cwd=workspace.parent,
-            env=env,
-            check=True,
-            **output,
+            workspace.parent,
+            env,
+            output,
+            events,
+            scratch,
+            progress,
+            warn,
         )
     if git_value(workspace, "rev-parse", "HEAD", git=git or ()) != COMFY_COMMIT:
         raise SetupError(
@@ -394,7 +645,7 @@ def check_workspace_start(workspace, args):
     env = launch_environment(os.environ, environment, workspace=workspace)
     try:
         with TemporaryDirectory(prefix="telechant-comfy-check-") as scratch:
-            result = subprocess.run(
+            result = run_install_command(
                 [
                     str(python),
                     "-E",

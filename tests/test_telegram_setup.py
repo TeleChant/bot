@@ -3,7 +3,9 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import Future
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
@@ -20,11 +22,14 @@ from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.setup.assets import AssetVerificationError
 from app.setup.engine import EnvironmentsError
+from app.setup.install_progress import Installation, InstallProgress
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import OptionPlan, SetupPlan
 from app.setup.space import SpaceError
 from app.setup.telegram_setup import TelegramSetup, host_run
 from app.setup.telegram_setup import jobs as setup_jobs
+from app.setup.telegram_setup.progress import installation_failure, installation_text
+from app.setup.telegram_setup.requests import StartRequest
 from app.storage.files import SetupError
 
 INSTALLED = OptionPlan(installed=True)
@@ -219,6 +224,221 @@ class SetupCase(unittest.TestCase):
 
 
 class TelegramSetupTest(SetupCase):
+    def test_installation_layout_in_all_languages(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        tracker = start.installation = Installation(
+            self.root, self.root / "install.log"
+        )
+        tracker.started = 0
+        tracker.backend = "nvidia"
+        tracker.engine_events = True
+        step = InstallProgress("torch", 3, 60, 0, 1_400_000_000, None, None, 60)
+        self.clock = 361
+        for language, fraction in {
+            "en": " (3/5)",
+            "ja": "（3/5）",
+            "zh-Hant": "（3／5）",
+            "zh-Hans": "（3／5）",
+        }.items():
+            with self.subTest(language=language):
+                group.language = language
+                tr = group.tr
+                text = installation_text(start, step, "setup_installing", {})
+                lines = text.splitlines()
+                self.assertEqual(
+                    lines[0],
+                    tr("install_engine", version="ComfyUI v0.50.0") + fraction,
+                )
+                for line, icon, name in zip(
+                    lines[1:6],
+                    ("✅", "✅", "⏳", "▫️", "▫️"),
+                    ("source", "python", "torch", "packages", "check"),
+                ):
+                    self.assertTrue(
+                        line.startswith(f"{icon} {tr('host_status_install_' + name)}")
+                    )
+                self.assertIn("1.4 GB", lines[3])
+                self.assertIn(tr("install_elapsed", minutes=6), text)
+                self.assertIn(tr("install_large", hardware="NVIDIA"), text)
+                self.assertTrue(text.endswith(tr("install_stalled", minutes=5)))
+                text = installation_text(
+                    start, replace(step, downloaded=222_400_000), "setup_installing", {}
+                )
+                self.assertIn("222 MB", text)
+                for size in (None, 0, 999_999, 1_000_000):
+                    text = installation_text(
+                        start, replace(step, downloaded=size), "setup_installing", {}
+                    )
+                    active = tr("host_status_install_torch")
+                    if size == 1_000_000:
+                        active += tr("install_downloaded", size="1 MB")
+                    self.assertEqual(text.splitlines()[3], f"⏳ {active}")
+                self.assertNotIn(
+                    tr("install_stalled", minutes=5),
+                    installation_text(
+                        start,
+                        replace(step, activity=self.clock),
+                        "setup_installing",
+                        {},
+                    ),
+                )
+                tracker.engine_events = False
+                fallback = installation_text(start, None, "setup_installing", {})
+                self.assertEqual(len(fallback.splitlines()), 2)
+                self.assertNotIn(fraction, fallback)
+                self.assertEqual(
+                    fallback,
+                    installation_text(
+                        start,
+                        replace(step, step="check", order=5),
+                        "setup_installing",
+                        {},
+                    ),
+                )
+                tracker.engine_events = True
+                tracker.backend = "cpu"
+                self.assertIn(
+                    tr("install_wait"),
+                    installation_text(start, step, "setup_installing", {}),
+                )
+                tracker.backend = "nvidia"
+                tracker.engine_done = True
+                model = replace(
+                    step,
+                    step="model",
+                    order=6,
+                    model="sd_xl_base_1.0.safetensors",
+                    downloaded=6_900_000_000,
+                    total=6_900_000_000,
+                    activity=self.clock,
+                )
+                shown = installation_text(start, model, "setup_installing", {})
+                self.assertEqual(shown.splitlines()[0], "✅ ComfyUI v0.50.0")
+                self.assertIn("▓▓▓▓▓▓▓▓▓░ 99%", shown)
+                self.assertIn(
+                    "▓▓▓▓▓░░░░░ 48%",
+                    installation_text(
+                        start,
+                        replace(model, downloaded=3_330_000_000),
+                        "setup_installing",
+                        {},
+                    ),
+                )
+                self.assertNotIn(".safetensors", shown)
+                self.assertIn(
+                    "100%",
+                    installation_text(
+                        start, replace(model, complete=True), "setup_installing", {}
+                    ),
+                )
+                self.assertNotIn(
+                    "%",
+                    installation_text(
+                        start, replace(model, total=None), "setup_installing", {}
+                    ),
+                )
+                tracker.engine_done = False
+                model_only = installation_text(start, model, "setup_installing", {})
+                self.assertEqual(
+                    model_only.splitlines()[0],
+                    tr("install_downloading_model", name="sd_xl_base_1.0"),
+                )
+                tiny = installation_text(
+                    start, replace(model, downloaded=999_999), "setup_installing", {}
+                )
+                self.assertEqual(tiny.splitlines()[1], "░░░░░░░░░░ 0%")
+                for seconds in (59, 60):
+                    failure = installation_failure(
+                        start,
+                        "setup_failed_download",
+                        {},
+                        progress=step,
+                        stopped=seconds,
+                    )
+                    expected = (
+                        tr(
+                            "install_stopped_at",
+                            step=tr("host_status_install_torch"),
+                            minute=1,
+                        )
+                        if seconds == 60
+                        else tr(
+                            "install_stopped_at_step",
+                            step=tr("host_status_install_torch"),
+                        )
+                    )
+                    self.assertEqual(failure.splitlines()[1], expected)
+                failure = installation_failure(
+                    start, "setup_failed_download", {}, True, progress=model
+                )
+                self.assertIn(
+                    tr("install_download_model", name="sd_xl_base_1.0"), failure
+                )
+                self.assertTrue(failure.endswith(tr("install_network_retry")))
+                for reason, values in (
+                    ("setup_failed_space", {"missing": "3 GiB"}),
+                    (
+                        "setup_failed_python",
+                        {"environments": ".venv", "needed": "3.10–3.14"},
+                    ),
+                    ("setup_needs_git", {"command": "telechant setup"}),
+                    ("setup_startup_timeout", {}),
+                    ("setup_failed_asset", {}),
+                    ("setup_denied", {}),
+                ):
+                    failure = installation_failure(start, reason, values, progress=step)
+                    self.assertTrue(failure.startswith(tr("install_failed")))
+                    self.assertTrue(failure.endswith(tr(reason, **values)))
+                with patch.object(setup_jobs.time, "monotonic", return_value=30):
+                    self.assertIn(
+                        tr("install_just_started"),
+                        installation_text(start, None, "setup_installing", {}),
+                    )
+
+    def test_engine_completion_and_configuration_edit_the_same_panel(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        self.route.panels[start.panel] = 123
+        tracker = start.installation = Installation(
+            self.root, self.root / "install.log"
+        )
+        tracker.backend = "cpu"
+        tracker.engine_events = True
+        check = InstallProgress("check", 5, 80, 40, None, None, None, 90)
+        self.route.install_text = "setup_startup_check", {}
+        self.route.show_installation(start, check)
+        tracker.engine_done = True
+        self.route.show_installation(start, check)
+        messages = self.methods("editMessageText")
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(
+            messages[-1]["text"].splitlines()[:2],
+            ["✅ ComfyUI v0.50.0", group.tr("setup_checking")],
+        )
+
+        model = replace(
+            check,
+            step="model",
+            order=6,
+            started=95,
+            downloaded=10**9,
+            total=10**9,
+            model="sd_xl_base_1.0.safetensors",
+        )
+        self.route.install_text = "setup_progress", {"item": model.model}
+        self.route.show_installation(start, model)
+        self.route.install_text = "setup_configuring", {}
+        self.route.show_installation(start, replace(model, complete=True))
+        messages = self.methods("editMessageText")
+        self.assertEqual(len(messages), 4)
+        self.assertEqual(
+            messages[-1]["text"].splitlines()[:2],
+            ["✅ ComfyUI v0.50.0", group.tr("setup_configuring")],
+        )
+        self.assertEqual({entry["message_id"] for entry in messages}, {123})
+        self.assertFalse(self.methods("sendMessage"))
+
     def test_install_confirmation_fits_button_rows_in_every_language(self):
         token = self.offer().split(":")[1]
         group = self.route.offers[token].start.group
@@ -303,7 +523,7 @@ class TelegramSetupTest(SetupCase):
             translations.translate("zh-Hant", "group_activation_denied"),
         )
 
-    def test_non_general_install_edits_one_panel_and_only_deletes_that_panel(self):
+    def test_non_general_install_keeps_the_same_panel_for_the_result(self):
         data = self.offer(thread=83)
         panel = self.route.panels[-101]
         self.assertEqual(len(self.methods("sendMessage")), 1)
@@ -325,9 +545,8 @@ class TelegramSetupTest(SetupCase):
         self.tick_after_job()
         self.assertEqual(len(self.install_calls), 1)
         self.assertTrue(self.groups[-101].initialized)
-        self.assertEqual(
-            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
-        )
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertEqual(self.methods("editMessageText")[-1]["message_id"], panel)
         self.assertTrue(
             all(x["message_id"] == panel for x in self.methods("editMessageText"))
         )
@@ -339,6 +558,100 @@ class TelegramSetupTest(SetupCase):
         self.assertEqual(set(x["chat_id"] for x in self.methods("sendMessage")), {-101})
         self.confirm(data, panel=panel)
         self.assertIsNone(self.route.job)
+
+    def test_unchanged_install_progress_is_skipped_and_steps_bypass_the_interval(self):
+        token = self.offer().split(":")[1]
+        start = self.route.offers[token].start
+        self.route.install_file.parent.mkdir()
+        self.route.remember_install(start)
+        step = InstallProgress("source", 1, 100, 100, 0, None, None, 100)
+        self.route.install_text = "setup_progress", {"item": "ComfyUI"}
+        self.route.show_installation(start, step)
+        count = len(self.methods("editMessageText"))
+        self.route.show_installation(start, replace(step, downloaded=10))
+        self.assertEqual(len(self.methods("editMessageText")), count)
+        self.route.install_text = "setup_progress", {"item": "ComfyUI v0.50.0"}
+        self.route.show_installation(start, step)
+        self.assertEqual(len(self.methods("editMessageText")), count)
+        self.clock += 1
+        self.route.install_text = "setup_startup_check", {}
+        self.route.show_installation(
+            start, replace(step, step="check", order=5, started=self.clock)
+        )
+        self.assertEqual(len(self.methods("editMessageText")), count + 1)
+        self.assertEqual(
+            self.methods("editMessageText")[-1]["text"],
+            "⏳ Test startup\nJust started",
+        )
+
+    def test_install_progress_timeout_does_not_delay_the_result(self):
+        self.route.install_file.parent.mkdir()
+        data = self.offer()
+        panel = self.route.panels[-101]
+        pending = []
+
+        def submit(api, method, fields, timeout):
+            future = Future()
+            pending.append((method, fields, future))
+            return future
+
+        self.route.submit = submit
+        self.confirm(data)
+        self.assertTrue(self.install_begun.wait(1))
+        self.assertLessEqual(self.route.poll_timeout(), 5)
+        self.assertEqual(
+            json.loads(self.route.install_file.read_text(encoding="utf-8")),
+            [{"chat_id": -101, "message_id": panel, "panel": "start"}],
+        )
+        self.route.tick()
+        self.assertEqual(len(pending), 1)
+        pending[0][2].set_exception(TimeoutError())
+        self.route.tick()
+        self.clock += 59
+        self.route.tick()
+        self.assertEqual(len(pending), 1)
+        self.failure = OSError()
+        self.pending.set()
+        self.tick_after_job()
+        self.assertEqual(len(pending), 2)
+        method, result, future = pending[-1]
+        self.assertEqual(method, "editMessageText")
+        self.assertEqual(
+            (result["message_id"], result["text"]),
+            (
+                panel,
+                "❌ Installation did not finish\n"
+                + translations.translate("en", "setup_failed"),
+            ),
+        )
+        self.assertTrue(self.route.install_file.exists())
+        future.set_result({"ok": True})
+        self.route.tick()
+        self.assertFalse(self.route.install_file.exists())
+        self.assertEqual(self.route.poll_timeout(), 25)
+
+    def test_interrupted_install_reuses_panel_and_discards_invalid_records(self):
+        path = self.route.install_file
+        path.parent.mkdir()
+        path.write_text(
+            json.dumps([{"chat_id": -101, "message_id": 123, "panel": "options"}]),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.route.restore_interrupted(self.create_group), {(-101, "options")}
+        )
+        self.assertEqual(self.methods("editMessageText")[-1]["message_id"], 123)
+        self.assertEqual(
+            self.methods("editMessageText")[-1]["text"],
+            translations.translate("en", "install_interrupted"),
+        )
+        self.assertFalse(path.exists())
+        self.assertEqual(self.route.restore_interrupted(self.create_group), set())
+        self.assertEqual(len(self.methods("editMessageText")), 1)
+        for bad in ("{", '[{"chat_id": -101, "message_id": true, "panel": "start"}]'):
+            path.write_text(bad, encoding="utf-8")
+            self.assertEqual(self.route.restore_interrupted(self.create_group), set())
+            self.assertFalse(path.exists())
 
     def test_confirmation_requires_both_roles_and_exact_general_panel(self):
         for user, extra in ((8, {}), (7, {"sender_chat": {"id": -101}})):
@@ -398,9 +711,8 @@ class TelegramSetupTest(SetupCase):
         self.tick_after_job()
         self.assertTrue(self.groups[-101].initialized)
         self.assertIs(self.groups[-102], other)
-        self.assertEqual(
-            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
-        )
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertEqual(self.methods("editMessageText")[-1]["message_id"], panel)
 
     def test_existing_ready_host_activates_without_install_access(self):
         self.ready = True
@@ -494,29 +806,29 @@ class TelegramSetupTest(SetupCase):
         panel = self.route.panels[-101]
         self.tick_after_job()
         self.assertTrue(self.groups[-101].initialized)
-        # The activation removes its own message. The result has another one.
-        self.assertEqual(
-            self.methods("deleteMessage"), [{"chat_id": -101, "message_id": panel}]
-        )
-        result = self.methods("sendMessage")[-1]
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertEqual(self.methods("editMessageText")[-1]["message_id"], panel)
+        result = self.methods("editMessageText")[-1]
         self.assertNotIn("/secret", str(self.calls))
         self.assertIn(
-            "❌ Hires upscaling\nThe host needs at least 3.0 GiB", result["text"]
+            "Hires upscaling\n❌ Installation did not finish\nThe host needs at least 3.0 GiB",
+            result["text"],
         )
-        self.assertIn("❌ Image to tags\nHost setup could not finish", result["text"])
+        self.assertIn(
+            "Image to tags\n❌ Installation did not finish\nHost setup could not finish",
+            result["text"],
+        )
         [[retry]] = result["reply_markup"]["inline_keyboard"]
         self.ready_plan = plan()
         data, action = retry["callback_data"].rsplit(":", 1)
-        self.confirm(data, panel=self.route.panels[-101, "options"], action=action)
+        self.confirm(data, panel=panel, action=action)
         self.tick_after_job()
         # What failed is chosen again, and nothing is installed without a press.
         shown = self.methods("editMessageText")[-1]
         self.assertEqual(len(self.install_calls), 1)
         self.assertEqual(self.chosen(shown), 3)
         self.options = {}
-        self.confirm(
-            self.data(shown), panel=self.route.panels[-101, "options"], action="i3"
-        )
+        self.confirm(self.data(shown), panel=panel, action="i3")
         self.tick_after_job()
         shown = self.methods("editMessageText")[-1]
         self.assertIn("✅ Hires upscaling", shown["text"])
@@ -544,13 +856,13 @@ class TelegramSetupTest(SetupCase):
         self.assertFalse(target.exists())
         self.assertFalse(list(self.root.glob(".telechant-*")))
         for error, expected in (
-            (interrupted.exception, "download was interrupted"),
+            (interrupted.exception, "Check the computer’s connection"),
             (host_run.HostSetupBusy("/secret/lock"), "Another process"),
             (AssetVerificationError("/secret/model"), "failed verification"),
             (WorkflowAccessError("/secret"), "permissions and links"),
             (RepairChangedError("/secret"), "changed after you confirmed"),
             (RestoreError(Path("/secret/workflow.old-1.json")), "workflow.old-1.json"),
-            (URLError("/secret/downloader"), "download was interrupted"),
+            (URLError("/secret/downloader"), "Check the computer’s connection"),
             (SpaceError("/secret", 3 * 2**30), "at least 3.0 GiB more"),
             (
                 EnvironmentsError([(Path("/secret/.venv"), "3.15.1")]),

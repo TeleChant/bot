@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+from http.client import HTTPResponse
 from math import prod
 from pathlib import Path
 from urllib.request import urlopen
 from zipfile import is_zipfile
 
 from app.status import status
+from app.setup.install_progress import check_install_stop
 from app.storage.files import SetupError, atomic_new
 
 REMOTE = "https://huggingface.co"
@@ -69,6 +71,11 @@ TAGGER_ASSETS = (
         308468,
         "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217",
     ),
+)
+
+
+BUILTIN_MODELS = frozenset(
+    asset.name for asset in (CHECKPOINT, UPSCALER, *TAGGER_ASSETS)
 )
 
 
@@ -133,10 +140,16 @@ def install_asset(asset, target):
 
     @status.doing("download", asset.name)
     def download(file):
+        tracker = status.installation
+        if tracker is not None and asset.name in BUILTIN_MODELS:
+            tracker.update("model", 0, asset.size, asset.name)
         digest = hashlib.sha256()
         length = 0
+        check_install_stop()
         with urlopen(asset.url, timeout=60) as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            read = stream.read1 if isinstance(stream, HTTPResponse) else stream.read
+            for chunk in iter(lambda: read(1024 * 1024), b""):
+                check_install_stop()
                 length += len(chunk)
                 status.progress(length, asset.size)
                 if length > asset.size:
@@ -145,10 +158,17 @@ def install_asset(asset, target):
                     )
                 digest.update(chunk)
                 file.write(chunk)
+        check_install_stop()
         if length != asset.size or digest.hexdigest() != asset.sha256:
             raise AssetVerificationError(f"Download verification failed: {asset.name}")
 
     atomic_new(target, download)
+    if (
+        (tracker := status.installation) is not None
+        and tracker.current
+        and tracker.current.model == asset.name
+    ):
+        tracker.complete_model()
 
 
 def safetensors_header(path):

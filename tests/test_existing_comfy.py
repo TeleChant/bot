@@ -423,7 +423,7 @@ class ExistingComfyFilesTest(test_repair.RepairCase):
             with (
                 patch.object(tagger_node, "has_tagger_packages", return_value=False),
                 patch.object(tagger_node, "verify_tagger_installation"),
-                patch.object(tagger_node.subprocess, "run") as pip,
+                patch.object(tagger_node, "run_install_command") as pip,
             ):
                 result = setup_host.setup(config, self.project, asset_root=ASSETS)
             self.assertFalse(result.failures)
