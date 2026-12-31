@@ -25,7 +25,7 @@ def read_settings(path, *, case_insensitive=(), include_environment=True):
         )
 
     values = {}
-    for key, value in canonical(DotEnv(path, override=False).dict()):
+    for key, value in canonical(DotEnv(path, encoding="utf-8", override=False).dict()):
         if value is None and key in case_insensitive:
             continue
         values.setdefault(key, value)  # As load_dotenv: the first spelling counts.

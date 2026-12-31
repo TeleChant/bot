@@ -391,6 +391,23 @@ class HostSetupTest(unittest.TestCase):
                 else:
                     self.assertEqual(self.config.read_bytes(), original)
 
+    def test_env_paths_use_utf8_with_a_windows_default_encoding(self):
+        old_path = (self.root / "中文工作區").as_posix()
+        new_path = (self.root / "中文 日本語フォルダー").as_posix()
+        original = f'COMFYUI_DIR="{old_path}"\n'.encode("utf-8")
+        self.config.write_bytes(original)
+
+        def open_with_windows_default(path, *args, encoding=None, **kwargs):
+            return open(path, *args, encoding=encoding or "cp1252", **kwargs)
+
+        with patch("dotenv.main.open", open_with_windows_default, create=True):
+            values = setup_host.read_settings(self.config, include_environment=False)
+            self.assertEqual(values["COMFYUI_DIR"], old_path)
+            setup_host.write_env(self.config, original, {"COMFYUI_DIR": new_path})
+            values = setup_host.read_settings(self.config, include_environment=False)
+            self.assertEqual(values["COMFYUI_DIR"], new_path)
+        self.assertIn(new_path.encode("utf-8"), self.config.read_bytes())
+
     def test_existing_workspace_saves_explicit_gpu_only_for_matching_pytorch(self):
         self.existing_workspace()
         previous = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
