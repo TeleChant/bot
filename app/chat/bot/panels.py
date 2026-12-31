@@ -268,6 +268,8 @@ class Panels:
                 time.time() + self.idle.deadline - time.monotonic()
             )
             text = self.tr("idle", time=time.strftime("%H:%M", closing))
+        if state.GPU_NOTICE is not None:
+            text += "\n" + self.tr(state.GPU_NOTICE)
         return text, [
             [
                 button(self.tr("power_on"), "power:on"),
@@ -324,6 +326,9 @@ class Panels:
                 for value in choices
             ],
             2,
+        )
+        keyboard.append(
+            [button(self.tr("gpu_title"), f"launch-gpu:{self.chat_id:x}:open")]
         )
         keyboard.append([button(self.tr("power_on"), prefix + "power:on")])
         return title, keyboard

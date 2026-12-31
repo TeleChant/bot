@@ -45,7 +45,15 @@ class HostSetupBusy(TimeoutError):
 
 
 def host_setup(
-    root, plan=None, choice=0, authorize=None, progress=None, repairs=None, files=None
+    root,
+    plan=None,
+    choice=0,
+    authorize=None,
+    progress=None,
+    repairs=None,
+    files=None,
+    *,
+    gpu_card=None,
 ):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
     if not state.COMFY_CLI:
@@ -59,6 +67,7 @@ def host_setup(
             else root / "ComfyUI"
         ),
         backend=None,
+        gpu_card=gpu_card,
         checkpoint=None,
         upscale=plan is None or "Upscaler" in names,
         tagger=plan is None or "WDTagger" in names,

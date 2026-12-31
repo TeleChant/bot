@@ -10,7 +10,10 @@ from unittest.mock import Mock, patch
 
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
-from app.setup import engine, gpus
+from app.setup import comfy_screen, engine, gpus, setup_host
+from app.host.live import width
+from app.translations import CATALOGS, translate
+from types import SimpleNamespace
 from app.storage.files import SetupError
 from tests.bot_files import bot_files
 
@@ -96,8 +99,10 @@ class DetectionTest(unittest.TestCase):
                     self.assertNotIn("\x1b", card.name)
                     self.assertEqual(len(card.name), 120)
                     self.assertIsNone(card.memory)
-        self.assertEqual(NVIDIA.label, "NVIDIA GeForce RTX 3060（12 GB）")
-        self.assertEqual(gpus.GPU("amd", "AMD", 3 * gpus.GIB // 2).label, "AMD（2 GB）")
+        self.assertEqual(NVIDIA.label(), "NVIDIA GeForce RTX 3060 (12 GB)")
+        self.assertEqual(
+            gpus.GPU("amd", "AMD", 3 * gpus.GIB // 2).label("ja"), "AMD（2 GB）"
+        )
 
     def test_program_lookup_ignores_current_directory_and_prefers_system32(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -201,6 +206,21 @@ class DetectionTest(unittest.TestCase):
                             engine.host_backend("Windows", "AMD64", None), backend
                         )
 
+    def test_pci_nvidia_reports_the_smi_failure(self):
+        pci = gpus.GPU("nvidia", "GeForce", reason="driver")
+        for reason in ("timeout", "failed", "driver"):
+            with (
+                patch.object(
+                    gpus, "nvidia", return_value=gpus.GPUResult(reason=reason)
+                ),
+                patch.object(
+                    gpus, "windows_cards", return_value=gpus.GPUResult((pci,))
+                ),
+            ):
+                result = gpus.query_gpus("Windows")
+                self.assertEqual(result.cards[0].reason, reason)
+                self.assertEqual(result.usable, ())
+
     def test_queries_overlap_and_subprocess_timeout_kills(self):
         barrier = Barrier(2, timeout=5)
 
@@ -262,7 +282,7 @@ class DetectionTest(unittest.TestCase):
                     [card.vendor for card in result.cards], ["nvidia", "amd", "intel"]
                 )
                 self.assertEqual(result.usable[1].id, AMD_ID)
-                self.assertEqual(result.usable[1].label, "AMD（8 GB）")
+                self.assertEqual(result.usable[1].label("zh-Hant"), "AMD（8 GB）")
                 run.reset_mock()
                 self.assertEqual(
                     gpus.query_gpus("Linux", vendor="amd", sys=sys).usable,
@@ -311,7 +331,7 @@ class SelectionTest(unittest.TestCase):
             with self.assertRaisesRegex(engine.GPUChoiceRequired, "--gpu") as required:
                 engine.host_backend("Linux", "x86_64", None)
             self.assertIs(required.exception.result, self.result)
-            self.assertIn(NVIDIA.label, str(required.exception))
+            self.assertIn(NVIDIA.label(), str(required.exception))
             self.assertIn(AMD_ID, str(required.exception))
             self.assertFalse(self.path.exists())
             gpus.remember_choice(self.data, gpus.GPUResult((NVIDIA,)), NVIDIA)
@@ -329,9 +349,11 @@ class SelectionTest(unittest.TestCase):
             {"vendor": "amd", "id": AMD_ID, "name": AMD.name},
         )
 
-    def test_invalid_or_missing_choice_warns_without_file_details(self):
+    def test_only_invalid_choice_warns_without_file_details(self):
+        with patch.object(gpus.logging, "warning") as warning:
+            self.assertIsNone(gpus.read_choice(self.data))
+        warning.assert_not_called()
         for value in (
-            None,
             b"\xff",
             b"[]",
             b"[" * 2000,
@@ -339,8 +361,7 @@ class SelectionTest(unittest.TestCase):
             b'{"vendor":"nvidia","name":"SECRET","id":"0"}',
         ):
             with self.subTest(value=value), self.assertLogs(level="WARNING") as logs:
-                if value is not None:
-                    self.path.write_bytes(value)
+                self.path.write_bytes(value)
                 self.assertIsNone(gpus.read_choice(self.data))
                 self.assertEqual(len(logs.output), 1)
                 self.assertNotIn(str(self.path), logs.output[0])
@@ -396,6 +417,88 @@ class SelectionTest(unittest.TestCase):
                     ({"CUDA_VISIBLE_DEVICES": NVIDIA_ID}, None),
                 )
 
+    def test_gpu_pages_scroll_in_four_languages_in_a_small_window(self):
+        keys = {key for key in CATALOGS["en"] if key.startswith("gpu_")}
+        for lang, catalog in CATALOGS.items():
+            with self.subTest(lang=lang):
+                self.assertTrue(keys <= catalog.keys())
+
+                def tr(key, **values):
+                    return translate(lang, key, **values)
+
+                self.assertEqual(NVIDIA.label(lang).endswith("(12 GB)"), lang == "en")
+                for plain in (True, False):
+                    options = [(i, f"GPU {i} " + "長" * 100) for i in range(1, 4)]
+                    page = comfy_screen.Page(
+                        "gpu_choose",
+                        lambda: options,
+                        tr,
+                        notes=[tr("gpu_intel"), tr("gpu_partial")],
+                        gpu_page=True,
+                    )
+                    page.refresh_options()
+                    live = SimpleNamespace(stream=None, drawing=not plain)
+                    page.handle(["3"], live, None)
+                    lines = page.text_frame(
+                        39 if plain else 40, 9 if plain else 10, plain=plain
+                    )
+                    self.assertTrue(all(width(line) <= 40 for line in lines))
+                    self.assertTrue(
+                        any(line.lstrip("> ").startswith("3.") for line in lines)
+                    )
+                    self.assertEqual(page.handle(["\r"], live, None), 3)
+
+    def test_terminal_gpu_retry_and_interactive_numbered_selection(self):
+        result = gpus.GPUResult((NVIDIA, AMD, gpus.GPU("amd", "Radeon")))
+        pages = Mock(side_effect=["retry", 2])
+        query = Mock(side_effect=[gpus.GPUResult(reason="timeout"), result])
+
+        def tr(key, **values):
+            return translate("en", key, **values)
+
+        self.assertEqual(
+            comfy_screen.choose_gpu(pages, tr, "en", self.data, query, installing=True),
+            (result, result.usable[2]),
+        )
+        self.assertIn(tr("gpu_timeout"), pages.call_args_list[0].kwargs["notes"])
+        with (
+            patch("builtins.input", side_effect=["invalid", "3"]),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(setup_host.choose_install_gpu(result), result.usable[2])
+
+    def test_terminal_settings_are_lazy_and_explain_backend_mismatch(self):
+        def setup():
+            return comfy_screen.choose_comfy(
+                self.root,
+                self.root / "ComfyUI",
+                "8188",
+                "en",
+                None,
+                None,
+                setup=True,
+                external=False,
+                revisit=True,
+                stop=None,
+                owns_port=None,
+                data=self.data,
+            )
+
+        with (
+            patch.object(comfy_screen, "picker_command", return_value=None),
+            patch.object(comfy_screen, "running_workspaces"),
+            patch.object(comfy_screen, "check_gpus") as check,
+            patch.object(comfy_screen, "run_page", return_value="keep") as page,
+        ):
+            self.assertEqual(setup(), (None, None))
+            check.assert_not_called()
+            check.side_effect = [self.result, ("nvidia",)]
+            page.side_effect = ["gpu", 1, "back", "keep"]
+            self.assertEqual(setup(), (None, None))
+            self.assertFalse(self.path.exists())
+            message_screen = page.call_args_list[3].args[0]
+            self.assertIn(translate("en", "gpu_reinstall"), message_screen.notes)
+
     def test_no_choice_preserves_probe_command_and_environment(self):
         workspace = self.root / "ComfyUI"
         python = workspace / ".venv/bin/python"
@@ -406,7 +509,6 @@ class SelectionTest(unittest.TestCase):
         with (
             patch.object(subprocess, "run", return_value=output(b'"nvidia"\n')) as run,
             patch.object(gpus, "query_gpus") as query,
-            self.assertLogs(level="WARNING"),
         ):
             plan = comfy_launch.select_launch(
                 workspace,

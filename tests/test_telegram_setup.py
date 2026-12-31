@@ -22,7 +22,8 @@ from app.host.live import width
 from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.setup.assets import AssetVerificationError
-from app.setup.engine import EnvironmentsError
+from app.setup import gpu_selection, gpus
+from app.setup.engine import EnvironmentsError, GPUChoiceRequired, GPUUnavailable
 from app.setup.install_progress import Installation, InstallProgress
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import OptionPlan, SetupPlan
@@ -229,6 +230,112 @@ class SetupCase(unittest.TestCase):
 
 
 class TelegramSetupTest(SetupCase):
+    def test_gpu_offer_retries_and_checks_owner_expiry_and_inventory(self):
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        )
+        result = gpus.GPUResult(
+            (card, gpus.GPU("amd", "Radeon"), gpus.GPU("nvidia", "RTX 4090"))
+        )
+        failed = gpus.GPUResult(reason="timeout")
+        with (
+            patch.object(
+                self.route,
+                "run_setup",
+                side_effect=[
+                    GPUUnavailable(failed, "timeout"),
+                    GPUChoiceRequired(result),
+                    GPUChoiceRequired(result),
+                    (self.plan, None),
+                ],
+            ) as run,
+            patch.object(
+                gpus,
+                "query_gpus",
+                side_effect=[gpus.GPUResult(result.cards[1:]), result],
+            ),
+        ):
+            self.start()
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            timed_out = "host-setup:" + next(iter(self.route.offers))
+            self.assertIn("30 seconds", self.methods("editMessageText")[-1]["text"])
+            self.confirm(timed_out, action="r")
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            prefix = "host-setup:" + next(iter(self.route.offers))
+            shown = self.methods("editMessageText")[-1]
+            self.assertEqual(len(shown["reply_markup"]["inline_keyboard"]), 4)
+            self.assertNotIn(card.id, str(shown))
+            self.confirm(prefix, user=8, action="g0")
+            self.assertIsNone(self.route.job)
+            self.confirm(prefix, action="g2")
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            refreshed = "host-setup:" + next(iter(self.route.offers))
+            self.confirm(prefix, action="g0")
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                translations.translate("en", "setup_expired"),
+            )
+            self.confirm(refreshed, action="g1")
+            self.tick_after_job()
+            self.assertEqual(run.call_args.args[0].gpu_card, result.cards[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+
+    def test_gpu_launch_panel_denies_admin_and_keeps_choice_on_backend_mismatch(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        card = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((card, gpus.GPU("nvidia", "RTX 3060")))
+        entry = "launch-gpu:-65:open"
+
+        def press(data, user):
+            prefix, _, action = data.rpartition(":")
+            self.confirm(
+                prefix,
+                user=user,
+                panel=123,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "reply_markup": {"inline_keyboard": [[{"callback_data": data}]]},
+                },
+            )
+
+        def finish():
+            pending = self.route.gpu_pending[(-101, 123)]
+            pending[2].result(timeout=3)
+            self.route.tick()
+
+        with (
+            patch.object(gpus, "query_gpus", return_value=result) as scan,
+            patch.object(
+                gpu_selection, "installed_backend", return_value="nvidia"
+            ) as backend,
+            patch.object(group, "edit") as edit,
+        ):
+            press(entry, 8)
+            scan.assert_not_called()
+            press(entry, 7)
+            finish()
+            select = edit.call_args.args[2][0][0]["callback_data"]
+            press(select, 7)
+            finish()
+            self.assertIn(group.tr("gpu_reinstall"), edit.call_args.args[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+            press(select, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("setup_expired"),
+            )
+            backend.return_value = "amd"
+            press(edit.call_args.args[2][0][0]["callback_data"], 7)
+            finish()
+            self.assertIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            self.assertTrue(gpus.read_choice(self.root / "data").matches(card))
+
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)

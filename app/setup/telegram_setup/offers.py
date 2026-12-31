@@ -45,6 +45,13 @@ class Offers:
         lines = [tr("setup_select")]
         if plan.base:
             lines += ["", tr("setup_select_base")]
+            if plan.gpu:
+                lines.append(
+                    "• "
+                    + tr("gpu_line", name=plan.gpu.label(offer.start.group.language))
+                )
+            if plan.gpu_incomplete:
+                lines.append(tr("gpu_partial"))
             base = plan.base
             if plan.engine is not None:
                 version, backend, disk = plan.engine
@@ -169,12 +176,17 @@ class Offers:
             return tr("setup_installing"), None
         if time.monotonic() >= offer.deadline:
             return tr("setup_expired"), None
-        kind, choice = action[:1], action[1:]
-        index = int(choice) if choice.isdecimal() and choice.isascii() else 0
+        kind, number = action[:1], action[1:]
+        valid_index = number.isascii() and number.isdecimal() and len(number) <= 6
+        index = int(number) if valid_index else 0
         choice = index if index < 4 else 0
         if kind == "x":
             self.discard_offer(start)
             return None, lambda: self.show(start)
+        if offer.gpus is not None:
+            return self.press_install_gpu(
+                token, offer, kind, index if valid_index else -1
+            )
         if offer.repair is not None:
             return self.press_repair(token, offer, kind, index)
         if kind == "s" and offer.plan is not None:

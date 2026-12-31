@@ -176,6 +176,8 @@ class SetupPlan:
     space: dict = field(default_factory=dict, compare=False)
     # Version, backend and disk bytes for the Telegram description of the first item.
     engine: tuple[str, str, int] | None = field(default=None, compare=False)
+    gpu: gpus.GPU | None = field(default=None, compare=False)
+    gpu_incomplete: bool = field(default=False, compare=False)
 
 
 def failure_text(error):
@@ -234,6 +236,8 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     confirmed = args.yes
     cpu_flag = False
     selected_gpu = None
+    gpu_card = None
+    gpu_result = None
 
     def check_start():
         if tracker is not None:
@@ -271,20 +275,38 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                 )
         else:
             gpu_id = getattr(args, "gpu", None)
+            system = platform.system()
+            gpu_card = getattr(args, "gpu_card", None)
+            if not args.backend and not gpu_card and system in {"Windows", "Linux"}:
+                gpu_result = gpus.query_gpus(system)
             try:
                 backend = host_backend(
-                    platform.system(),
+                    system,
                     platform.machine(),
-                    args.backend,
+                    gpu_card.vendor if gpu_card else args.backend,
                     data=place,
                     gpu_id=gpu_id,
+                    result=gpu_result,
                 )
             except GPUChoiceRequired as error:
-                if gpu_id is None:
+                if gpu_id is not None:
+                    gpu_card = error.select(gpu_id)
+                elif getattr(args, "interactive_gpu", False):
+                    gpu_card = choose_install_gpu(error.result)
+                else:
                     raise
-                card = error.select(gpu_id)
-                selected_gpu = error.result, card
-                backend = card.vendor
+                selected_gpu = error.result, gpu_card
+                backend = gpu_card.vendor
+            if gpu_result and gpu_card is None:
+                usable = gpu_result.usable
+                if len(usable) == 1:
+                    gpu_card = usable[0]
+                elif usable:
+                    saved = gpus.read_choice(place)
+                    gpu_card = next(
+                        (card for card in usable if saved and saved.matches(card)), None
+                    )
+
         if workspace.exists() and (
             not restore
             or git_value(workspace, "config", "--get", "remote.origin.url", git=git)
@@ -399,6 +421,8 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                     option_plans,
                     missing_space(base_sizes, sizes),
                     engine=(COMFY_VERSION, backend, engine_space),
+                    gpu=gpu_card,
+                    gpu_incomplete=bool(gpu_result and gpu_result.incomplete),
                 )
             confirm(
                 [
@@ -828,6 +852,30 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     return SetupPlan((), updates, failures)
 
 
+def choose_install_gpu(result):
+    language = system_language()
+    print(translate(language, "gpu_choose"))
+    for index, card in enumerate(result.usable, 1):
+        print(f"{index}. {card.label(language)}")
+    while True:
+        selected = input(
+            translate(language, "host_setup_confirm")
+            + " [1–"
+            + str(len(result.usable))
+            + "] "
+        ).strip()
+        if not selected:
+            raise SetupError("Setup left unchanged.")
+        if (
+            selected.isascii()
+            and selected.isdecimal()
+            and len(selected) <= len(str(len(result.usable)))
+        ):
+            index = int(selected)
+            if 1 <= index <= len(result.usable):
+                return result.usable[index - 1]
+
+
 def main(argv=None):
     parser = BotArguments(prog=command("install"), description=__doc__)
     parser.add_argument(
@@ -855,6 +903,7 @@ def main(argv=None):
         help="Confirm the advertised host installation (automation)",
     )
     args = parser.parse_args(argv)
+    args.interactive_gpu = not args.yes and sys.stdin.isatty() and sys.stdout.isatty()
 
     require_home()
     data = data_folder(HOME)

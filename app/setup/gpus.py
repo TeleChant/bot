@@ -7,7 +7,7 @@ import re
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -22,6 +22,8 @@ GPU_FILE = "gpu.local.json"
 VENDORS = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
 LABELS = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}
 REASONS = {
+    "timeout": "The NVIDIA query timed out.",
+    "failed": "The NVIDIA query failed.",
     "driver": "Install the NVIDIA driver first.",
     "amd_windows": "Use an existing ComfyUI workspace for AMD on Windows.",
     "intel": "Use an existing ComfyUI workspace for Intel.",
@@ -48,7 +50,7 @@ $cards = @(Get-CimInstance Win32_VideoController | ForEach-Object {
             $value = (Get-ItemProperty -LiteralPath "$class\$driver" -Name HardwareInformation.qwMemorySize).'HardwareInformation.qwMemorySize'
             if ($value -is [byte[]] -and $value.Length -eq 8) {
                 $memory = [BitConverter]::ToUInt64($value, 0)
-            } elseif ($value -is [long] -or $value -is [ulong] -or $value -is [int] -or $value -is [uint]) {
+            } elseif ($value -is [int64] -or $value -is [uint64] -or $value -is [int] -or $value -is [uint32]) {
                 $memory = $value
             }
         } catch {}
@@ -69,10 +71,16 @@ ConvertTo-Json -InputObject $cards -Compress
 
 
 def clean_name(name, vendor):
-    return (
-        "".join(c for c in name if category(c)[0] != "C").strip()[:120]
-        or LABELS[vendor]
-    )
+    name = "".join(c for c in name if category(c)[0] != "C").strip()
+    # Host-reported names are also displayed in Telegram.
+    if re.search(
+        r"(?:^|\s)(?:[A-Za-z]:[\\/]|\\\\|/\S)|[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|GPU-[0-9a-f]{16}",
+        name,
+        re.IGNORECASE,
+    ):
+        return LABELS[vendor]
+    return name[:120] or LABELS[vendor]
 
 
 def valid_id(vendor, value):
@@ -93,16 +101,26 @@ class GPU:
     pci: tuple[int, ...] | None = None
 
     @property
-    def label(self):
+    def display_name(self):
         vendor = LABELS[self.vendor]
         name = self.name
         if name.casefold() != vendor.casefold() and not name.casefold().startswith(
             vendor.casefold() + " "
         ):
             name = f"{vendor} {name}"
-        if self.memory is not None:
-            name += f"（{(self.memory + GIB // 2) // GIB} GB）"
         return name
+
+    def label(self, language="en"):
+        if self.memory is None:
+            return self.display_name
+        from app.translations import translate
+
+        return translate(
+            language,
+            "gpu_memory",
+            name=self.display_name,
+            gb=(self.memory + GIB // 2) // GIB,
+        )
 
 
 @dataclass(frozen=True)
@@ -147,8 +165,10 @@ def read_choice(data):
         ):
             raise ValueError
         return choice
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, RecursionError):
-        logging.warning("Saved GPU selection is missing or invalid.")
+        logging.warning("Saved GPU selection is invalid.")
         return None
 
 
@@ -372,13 +392,16 @@ def query_gpus(system, *, vendor=None, sys=Path("/sys")):
 
     # Pair one PCI row with each SMI card. Fall back to the name when a
     # Windows driver does not expose PCI location through PnP properties.
-    cards = list(other.cards)
+    smi_reason = found.reason or "failed"
+    cards = [
+        replace(card, reason=smi_reason) if card.vendor == "nvidia" else card
+        for card in other.cards
+    ]
     for card in found.cards:
         for match in (
             lambda row: row.pci == card.pci,
             lambda row: row.pci is None
-            and row.label.split("（", 1)[0].casefold()
-            == card.label.split("（", 1)[0].casefold(),
+            and row.display_name.casefold() == card.display_name.casefold(),
         ):
             index = next(
                 (

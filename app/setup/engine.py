@@ -328,10 +328,16 @@ class GPUChoiceRequired(SetupError):
 
 def gpu_details(card):
     detail = gpus.REASONS[card.reason] if card.reason else card.id
-    return f"  {card.label}" + (f"  {detail}" if detail else "")
+    return f"  {card.label()}" + (f"  {detail}" if detail else "")
 
 
-def host_backend(system, machine, requested, *, data=None, gpu_id=None):
+class GPUUnavailable(SetupError):
+    def __init__(self, result, message):
+        self.result = result
+        super().__init__(message)
+
+
+def host_backend(system, machine, requested, *, data=None, gpu_id=None, result=None):
     supported = {
         "Darwin": (
             {"mac", "cpu"} if machine.lower() in ("arm64", "aarch64") else {"cpu"}
@@ -347,7 +353,8 @@ def host_backend(system, machine, requested, *, data=None, gpu_id=None):
         )
     if "mac" in supported:
         return "mac"
-    result = gpus.query_gpus(system)
+    if result is None:
+        result = gpus.query_gpus(system)
     usable = result.usable
     if len(usable) == 1:
         card = usable[0]
@@ -378,7 +385,7 @@ def host_backend(system, machine, requested, *, data=None, gpu_id=None):
         if choices
         else " Supply an existing workspace."
     )
-    raise SetupError(f"{reason}{hint}{details}")
+    raise GPUUnavailable(result, f"{reason}{hint}{details}")
 
 
 def python_version(python):

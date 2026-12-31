@@ -226,6 +226,7 @@ class LaunchTest(unittest.TestCase):
                     f"started:launch:{chat:x}:auto",
                     f"started:launch:{chat:x}:amd",
                     f"started:launch:{chat:x}:nvidia",
+                    f"launch-gpu:{chat:x}:open",
                     "started:power:on",
                 },
             )

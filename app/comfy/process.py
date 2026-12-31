@@ -148,7 +148,7 @@ def comfy_queue():
     return busy
 
 
-def ensure_comfy(plan=None):
+def ensure_comfy():
     if comfy_queue() is not None:
         check_ready_comfy()
         use_comfy_folders()
@@ -159,17 +159,17 @@ def ensure_comfy(plan=None):
         wait_for_comfy()
         use_comfy_folders()
         return
-    if plan is None:
-        try:
-            plan = select_launch(
-                state.COMFY_DIR,
-                load_profile(state.COMFY_PROFILE),
-                state.COMFY_ARGS,
-                state.COMFY_PORT,
-                data=state.DATA,
-            )
-        except LaunchError as error:
-            raise ComfyError(str(error)) from None
+    try:
+        plan = select_launch(
+            state.COMFY_DIR,
+            load_profile(state.COMFY_PROFILE),
+            state.COMFY_ARGS,
+            state.COMFY_PORT,
+            data=state.DATA,
+        )
+    except LaunchError as error:
+        raise ComfyError(str(error)) from None
+    state.GPU_NOTICE = getattr(plan, "gpu_notice", None)
     with status.doing("start"):
         logging.info("Starting ComfyUI")
         settings, pid = comfy_settings(), None
@@ -518,7 +518,7 @@ def restart_comfy(allowed, commit):
     if blocker := restart_blocker():
         return blocker
     try:  # The installation may have broken a package.
-        plan = select_launch(
+        select_launch(
             state.COMFY_DIR,
             load_profile(state.COMFY_PROFILE),
             state.COMFY_ARGS,
@@ -548,7 +548,7 @@ def restart_comfy(allowed, commit):
                 logging.error("ComfyUI still answers after it was stopped")
                 raise ComfyError("stop_failed")
             time.sleep(0.5)
-        ensure_comfy(plan)
+        ensure_comfy()
         for _ in range(5):
             if (loaded := tagger_loaded()) is not None:
                 break

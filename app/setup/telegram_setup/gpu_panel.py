@@ -1,0 +1,203 @@
+"""Owner-only GPU selection for installation and launch settings."""
+
+import platform
+import time
+from uuid import uuid4
+
+from app.comfy import state
+from app.messaging.telegram_api import button
+from app.setup import gpu_selection, gpus
+from app.setup.telegram_setup.texts import OFFER_SECONDS, clip
+from app.storage.data_files import data_folder
+
+
+class GPUPanels:
+    @property
+    def gpu_data(self):
+        return self.files or data_folder(self.root)
+
+    def gpu_view(self, group, result, prefix, *, settings=False):
+        tr, language = group.tr, group.language
+        usable = result.usable
+        saved = gpus.read_choice(self.gpu_data) if settings else None
+        keyboard = []
+        if len(usable) >= 2:
+            lines = [
+                tr("gpu_choose" if settings else "gpu_owner_choose", count=len(usable))
+            ]
+            for index, card in enumerate(usable):
+                selected = bool(saved and saved.matches(card))
+                keyboard.append(
+                    [
+                        button(
+                            clip(card.label(language), 60),
+                            f"{prefix}g{index}",
+                            selected,
+                        )
+                    ]
+                )
+        elif settings and usable:
+            lines = [tr("gpu_single"), usable[0].label(language)]
+        else:
+            lines = [tr(gpu_selection.result_text(result))]
+        notes = gpu_selection.result_notes(result, tr, language)
+        if notes:
+            lines.extend(["", *notes])
+        if settings:
+            lines.extend(["", tr("gpu_next")])
+        if len(usable) != 1 or not settings:
+            keyboard.append([button(tr("gpu_retry"), f"{prefix}r")])
+        return "\n".join(lines), keyboard
+
+    def show_install_gpus(self, start, result):
+        if start.quiet:
+            self.drop_panel(start)
+            start.quiet = False
+        token = self.offer(start, None)
+        self.offers[token].gpus = result
+        text, keyboard = self.gpu_view(start.group, result, f"host-setup:{token}:")
+        self.show(start, text=text, keyboard=keyboard)
+
+    def press_install_gpu(self, token, offer, kind, index):
+        start = offer.start
+        usable = offer.gpus.usable
+        if kind != "r" and (kind != "g" or not 0 <= index < len(usable)):
+            return start.group.tr("setup_expired"), None
+        if refused := self.refuses(start):
+            return refused, None
+        del self.offers[token]
+
+        def check():
+            if kind == "r":
+                start.gpu_card = None
+                self.check(start)
+                return
+            self.show(start, "gpu_checking")
+            self.job = (
+                start,
+                False,
+                self.executor.submit(
+                    self.confirm_install_gpu, start, offer.gpus, index
+                ),
+            )
+
+        return None, check
+
+    def confirm_install_gpu(self, start, expected, index):
+        result = gpus.query_gpus(platform.system())
+        start.gpu_card = None
+        if result == expected:
+            from app.setup.telegram_setup.host_run import SetupDenied
+
+            if not self.allowed(start):
+                raise SetupDenied
+            card = result.usable[index]
+            gpus.remember_choice(self.gpu_data, result, card)
+            start.gpu_card = card
+        return self.run_setup(start, None)
+
+    def handle_gpu_settings(self, group, query):
+        message = query["message"]
+        user = query.get("from") or {}
+        owner = user.get("id")
+        message_id = message.get("message_id")
+        data = query.get("data", "")
+        _, _, action = data.partition(":")
+        tr = group.tr
+        scope = (group.chat_id, message_id)
+        answer = {"callback_query_id": query["id"]}
+        next_job = None
+        if not self.is_owner(owner) or user.get("is_bot"):
+            answer["text"] = tr("setup_denied")
+        elif (
+            not message.get("date")
+            or not group.tuning.own_message(message)
+            or not any(
+                entry.get("callback_data") == data
+                for row in message.get("reply_markup", {}).get("inline_keyboard", [])
+                for entry in row
+            )
+        ):
+            answer["text"] = tr("setup_expired")
+        elif action == f"{group.chat_id:x}:open":
+            next_job = (None, None)
+        else:
+            token, _, pick = action.partition(":")
+            offer = self.gpu_settings.get(token)
+            if (
+                offer is None
+                or offer[:2] != (scope, owner)
+                or offer[2] <= time.monotonic()
+            ):
+                answer["text"] = tr("setup_expired")
+            else:
+                result = offer[3]
+                if pick == "r":
+                    next_job = (None, None)
+                elif (
+                    pick.startswith("g")
+                    and pick[1:].isascii()
+                    and pick[1:].isdecimal()
+                    and len(pick) <= 7
+                ):
+                    index = int(pick[1:])
+                    if 0 <= index < len(result.usable):
+                        next_job = (result, index)
+                if next_job is None:
+                    answer["text"] = tr("setup_expired")
+        self.request(self.api, "answerCallbackQuery", answer, timeout=5)
+        if next_job is None or scope in self.gpu_pending:
+            return
+        self.gpu_settings = {
+            token: offer
+            for token, offer in self.gpu_settings.items()
+            if offer[0] != scope
+        }
+        group.edit(message_id, tr("gpu_checking"), [])
+        self.gpu_pending[scope] = (
+            group,
+            owner,
+            self.executor.submit(self.scan_gpu_settings, owner, *next_job),
+        )
+
+    def scan_gpu_settings(self, owner, expected, index):
+        result = gpus.query_gpus(platform.system())
+        if expected is None or result != expected:
+            return result, None
+        card = result.usable[index]
+        backend = gpu_selection.installed_backend(state.COMFY_DIR, state.COMFY_ARGS)
+        if backend and backend != card.vendor:
+            return result, "gpu_reinstall"
+        if not self.is_owner(owner):
+            return result, "setup_denied"
+        if card.id is None:
+            return result, "gpu_no_id"
+        try:
+            gpus.remember_choice(self.gpu_data, result, card)
+        except OSError:
+            return result, "gpu_save_failed"
+        return result, "gpu_saved"
+
+    def tick_gpu_settings(self, now):
+        self.gpu_settings = {
+            token: offer for token, offer in self.gpu_settings.items() if now < offer[2]
+        }
+        for scope, (group, owner, future) in list(self.gpu_pending.items()):
+            if not future.done():
+                continue
+            del self.gpu_pending[scope]
+            if not self.is_owner(owner):
+                continue
+            if future.exception() is not None:
+                result, notice = gpus.GPUResult(reason="failed"), None
+            else:
+                result, notice = future.result()
+            token = uuid4().hex
+            self.gpu_settings[token] = (scope, owner, now + OFFER_SECONDS, result)
+            text, keyboard = self.gpu_view(
+                group, result, f"launch-gpu:{token}:", settings=True
+            )
+            if notice:
+                text = group.tr(notice) + "\n\n" + text
+            keyboard.append([group.launch_entry()])
+            group.edit(scope[1], text, keyboard)
