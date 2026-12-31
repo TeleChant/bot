@@ -77,6 +77,7 @@ if os.environ.get("WINDOWS_ENV_CASE"):
 if os.environ.get("WATCH_ENV_TEMP"):
     import errno, stat
     open_file, publish_file = os.open, os.replace
+    replace_path = Path.replace
 
     def checked_open(path, flags, *args, **kwargs):
         fd = open_file(path, flags, *args, **kwargs)
@@ -88,16 +89,25 @@ if os.environ.get("WATCH_ENV_TEMP"):
                 (root / "env-temp-checked").touch()
         return fd
 
-    def publish(path, target, *args, **kwargs):
+    def check_publish(path, target):
         if Path(target) == root / ".env":
             assert not stat.S_IMODE(Path(path).stat().st_mode) & ~stat.S_IMODE(
                 Path(target).stat().st_mode
             )
             if os.environ.get("FAIL_ENV_PUBLISH"):
                 raise OSError(errno.ENOSPC, "Test disk is full")
+
+    def publish(path, target, *args, **kwargs):
+        check_publish(path, target)
         return publish_file(path, target, *args, **kwargs)
 
+    def publish_path(path, target):
+        check_publish(path, target)
+        return replace_path(path, target)
+
+    # Python 3.10's pathlib caches os.replace before this fixture patches it.
     os.open, os.replace = checked_open, publish
+    Path.replace = publish_path
 
 if os.environ.get("PRIVATE_CLOCK"):
     clock_file = root / "private-clock"
