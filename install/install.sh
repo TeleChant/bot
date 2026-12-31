@@ -23,7 +23,8 @@ telechant_install() (
     tmp=$(mktemp -d) || fail "Could not create a temporary folder. Check your temporary folder permissions, then try again."
     trap 'rm -rf "$tmp"' 0
     trap 'exit 130' INT
-    trap 'exit 1' HUP TERM
+    trap 'exit 1' HUP
+    trap 'exit 143' TERM
 
     find_uv() {
         command -v uv && return
@@ -51,7 +52,8 @@ telechant_install() (
             https://telechant.com/install.py -o "$installer" 2>/dev/null ||
             fail "Could not download the TeleChant installer from telechant.com. Check your connection, then run the same command again."
     fi
-    TELECHANT_INSTALL_STATUS=$tmp/explained "$uv_bin" run --no-project --no-config --python 3.13 "$installer" </dev/null || {
+    TELECHANT_INSTALL_STATUS=$tmp/explained \
+        "$uv_bin" run --no-project --no-config --python 3.13 "$installer" </dev/null || {
         status=$?
         [ ! -f "$tmp/explained" ] ||
             exit "$status"

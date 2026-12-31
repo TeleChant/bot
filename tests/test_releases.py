@@ -1,11 +1,14 @@
+import hashlib
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
@@ -25,13 +28,22 @@ with open(os.environ['TEST_UV_LOG'], 'a', encoding='utf-8') as log:
 if args == ['tool', 'dir', '--bin']:
     print(os.environ['TEST_UV_BIN'])
 elif args == ['tool', 'update-shell']:
-    pass
+    home = pathlib.Path(os.environ['TELECHANT_HOME'])
+    current = (home / 'current').read_text().strip()
+    assert (home / 'versions' / current / '.complete').is_file()
+    if os.environ.get('TEST_PATH_FAIL'):
+        sys.exit(2)
 elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
     assert 'VIRTUAL_ENV' not in os.environ
     assert 'UV_PROJECT_ENVIRONMENT' not in os.environ
     assert 'UV_PYTHON' not in os.environ
     assert pathlib.Path.cwd().parent.name == 'versions'
     print('simulated uv progress', file=sys.stderr, flush=True)
+    if os.environ.get('TEST_BLOCK') == 'sync':
+        import signal, time
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+        pathlib.Path(os.environ['TEST_CHECKPOINT']).write_text(str(os.getpid()))
+        time.sleep(60)
     if os.environ.get('TEST_SYNC_FAIL'):
         sys.exit('simulated sync error')
     python = pathlib.Path('.venv/bin/python')
@@ -47,6 +59,12 @@ else:
 ARGV_FIXTURE = b"""
 import json
 import sys
+import os
+if os.environ.get("TEST_BLOCK") == "verify":
+    import time
+    from pathlib import Path
+    Path(os.environ["TEST_CHECKPOINT"]).write_text(str(os.getpid()))
+    time.sleep(60)
 if sys.argv[1:2] == ["--fixture"]:
     print(json.dumps(sys.argv[2:]))
     sys.exit(37)
@@ -271,18 +289,119 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(failed.returncode, 1)
             self.assertIn("Reinstall TeleChant", failed.stderr)
 
-    def test_interrupted_extraction_can_resume(self):
-        with (
-            patch.dict(os.environ, self.env),
-            patch.object(releases, "unpack", side_effect=KeyboardInterrupt),
-        ):
-            self.assertEqual(releases.main(), 130)
-        self.assertFalse((self.home / "current").exists())
-        (pending,) = (self.home / "versions").iterdir()
-        self.assertFalse((pending / ".complete").exists())
-        (pending / "partial").touch()
-        self.assertEqual(self.assert_installed(self.run_install()), pending)
-        self.assertFalse((pending / "partial").exists())
+    def test_path_update_is_best_effort(self):
+        for on_path, fail in ((True, False), (False, False), (False, True)):
+            with self.subTest(on_path=on_path, fail=fail):
+                updates = (
+                    self.log.read_text().count("tool update-shell")
+                    if self.log.exists()
+                    else 0
+                )
+                source = self.archive(f"path-{on_path}-{fail}")
+                path = self.env["PATH"]
+                if on_path:
+                    path = os.pathsep.join((str(self.bin), path))
+                result = self.run_install(
+                    TELECHANT_SOURCE=str(source),
+                    TEST_PATH_FAIL="1" if fail else "",
+                    PATH=path,
+                )
+                self.assert_installed(result)
+                self.assertEqual(
+                    self.log.read_text().count("tool update-shell"),
+                    updates + (not on_path),
+                )
+                self.assertEqual("Reopen your terminal" in result.stdout, not on_path)
+                self.assertEqual(
+                    "If telechant is still unavailable after reopening"
+                    in result.stdout,
+                    fail,
+                )
+                if not on_path:
+                    self.assertIn(str(self.launcher), result.stdout)
+
+    def test_signals_cancel_each_stage_and_allow_retry(self):
+        extract = """
+import os, sys, time
+from pathlib import Path
+from app.setup import releases
+
+def pause(_source, _output, _length=0):
+    Path(os.environ["TEST_CHECKPOINT"]).write_text(str(os.getpid()))
+    time.sleep(60)
+
+releases.shutil.copyfileobj = pause
+sys.exit(releases.main())
+"""
+        previous = self.assert_installed(self.run_install())
+        current = self.home / "current"
+        checkpoint = self.root / "checkpoint"
+        for stage in ("extract", "sync", "verify"):
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(stage=stage, signal=sig.name):
+                    checkpoint.unlink(missing_ok=True)
+                    source = self.archive(f"{stage}-{sig.name}")
+                    env = {
+                        **self.env,
+                        "TELECHANT_SOURCE": str(source),
+                        "TEST_BLOCK": stage,
+                        "TEST_CHECKPOINT": str(checkpoint),
+                        "PYTHONPATH": str(PROJECT),
+                    }
+                    if stage == "extract":
+                        command = [sys.executable, "-c", extract]
+                    elif stage == "sync":
+                        command = [
+                            shutil.which("dash") or "/bin/sh",
+                            PROJECT / "install/install.sh",
+                        ]
+                    else:
+                        command = [sys.executable, releases.__file__]
+                    updates = self.log.read_text().count("tool update-shell")
+                    with subprocess.Popen(
+                        command,
+                        env=env,
+                        cwd=self.root,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True,
+                    ) as process:
+                        try:
+                            for _ in range(500):
+                                if (
+                                    checkpoint.exists() and checkpoint.stat().st_size
+                                ) or process.poll() is not None:
+                                    break
+                                time.sleep(0.02)
+                            self.assertTrue(checkpoint.exists(), stage)
+                            child = int(checkpoint.read_text())
+                            os.killpg(process.pid, sig)
+                            _, stderr = process.communicate(timeout=10)
+                            expected = (
+                                (128 + sig, -sig) if stage == "sync" else (128 + sig,)
+                            )
+                            self.assertIn(process.returncode, expected, stderr)
+                            self.assertIn("Installation interrupted", stderr)
+                            self.assertNotIn("Traceback", stderr)
+                            with self.assertRaises(ProcessLookupError):
+                                os.kill(child, 0)
+                        finally:
+                            if process.poll() is None:
+                                os.killpg(process.pid, signal.SIGKILL)
+                    self.assertEqual(current.read_text().strip(), previous.name)
+                    self.assertEqual(
+                        self.log.read_text().count("tool update-shell"), updates
+                    )
+                    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+                    pending = self.home / "versions" / f"test-{digest}"
+                    self.assertFalse((pending / ".complete").exists())
+                    (pending / "partial").touch()
+                    previous = self.assert_installed(
+                        self.run_install(TELECHANT_SOURCE=str(source))
+                    )
+                    self.assertFalse((previous / "partial").exists())
 
     def test_sync_failure_preserves_old_version(self):
         previous = self.assert_installed(self.run_install())
@@ -300,6 +419,7 @@ class InstallTest(unittest.TestCase):
         previous = self.assert_installed(self.run_install())
         source = self.archive("another")
         before = self.launcher.read_bytes()
+        updates = self.log.read_text().count("tool update-shell")
         write = releases.atomic_write
 
         def fail_launcher(path, *args):
@@ -317,6 +437,7 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(releases.main(), 1)
         self.assertEqual((self.home / "current").read_text().strip(), previous.name)
         self.assertEqual(self.launcher.read_bytes(), before)
+        self.assertEqual(self.log.read_text().count("tool update-shell"), updates)
         self.assertEqual(
             list(self.home.glob("versions/*/.complete")), [previous / ".complete"]
         )

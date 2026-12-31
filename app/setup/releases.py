@@ -10,6 +10,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -91,6 +92,12 @@ MESSAGES = {
         "請重開終端機，或立即執行：{command}",
         "请重新打开终端，或立即执行：{command}",
         "端末を開き直すか、今すぐ実行してください：{command}",
+    ),
+    "manual_path": (
+        "If telechant is still unavailable after reopening, add this directory to PATH: {path}",
+        "重開終端機後若仍找不到 telechant，請將這個資料夾加入 PATH：{path}",
+        "重新打开终端后若仍找不到 telechant，请将此文件夹加入 PATH：{path}",
+        "端末を開き直しても telechant が見つからない場合は、このフォルダーを PATH に追加してください：{path}",
     ),
     "empty": (
         "No releases have been published yet.",
@@ -513,25 +520,37 @@ def find_uv():
     raise InstallError(message("no_uv"))
 
 
-def run(arguments, *, live=False, **options):
-    result = subprocess.run(
+def run(arguments, *, live=False, timeout=None, **options):
+    stream = None if live else subprocess.PIPE
+    with subprocess.Popen(
         arguments,
         stdin=subprocess.DEVNULL,
-        capture_output=not live,
+        stdout=stream,
+        stderr=stream,
         encoding="utf-8",
         errors="replace",
         **options,
-    )
-    if result.returncode:
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise
+    if process.returncode:
         operation = (
             Path(options["executable"]).name
             if isinstance(arguments, str)
             else " ".join(str(arg) for arg in arguments[1:3])
         )
-        lines = (result.stderr or result.stdout or "").strip().splitlines()
+        lines = (stderr or stdout or "").strip().splitlines()
         detail = lines[-1][:1000] if lines else ""
-        raise InstallError(f"{operation}: exit {result.returncode}\n{detail}".rstrip())
-    return (result.stdout or "").rstrip("\r\n")
+        raise InstallError(f"{operation}: exit {process.returncode}\n{detail}".rstrip())
+    return (stdout or "").rstrip("\r\n")
 
 
 def build_environment(uv, directory, release, home):
@@ -741,6 +760,15 @@ def on_path(directory):
     return any(Path(item).resolve() == directory for item in os.get_exec_path() if item)
 
 
+def update_path(uv, directory):
+    try:
+        if not on_path(directory):
+            run([uv, "tool", "update-shell"], timeout=30)
+    except (Exception, KeyboardInterrupt):
+        return False
+    return True
+
+
 def resolve_release(archive):
     source = os.environ.get("TELECHANT_SOURCE")
     if source is None:
@@ -845,18 +873,19 @@ def install(home, uv):
         print(message("latest", version=display_version(release.version)))
         return
     launcher_dir.mkdir(parents=True, exist_ok=True)
-    if not on_path(launcher_dir):
-        run([uv, "tool", "update-shell"])
     switch(home, release, launcher, manifest)
+    path_updated = update_path(uv, launcher_dir)
     print(message("ready"))
     active = shutil.which("telechant")
-    if not active or Path(active).resolve() != launcher:
+    if not path_updated or not active or Path(active).resolve() != launcher:
         command = (
             "& '" + str(launcher).replace("'", "''") + "'"
             if WINDOWS
             else shlex.quote(str(launcher))
         )
         print(message("restart", command=command))
+    if not path_updated:
+        print(message("manual_path", path=launcher_dir))
 
 
 def report_failure(text):
@@ -869,18 +898,28 @@ def report_failure(text):
             pass
 
 
+class Terminated(KeyboardInterrupt):
+    pass
+
+
 def main():
+    def terminate(_signum, _frame):
+        raise Terminated
+
+    previous = signal.signal(signal.SIGTERM, terminate)
     try:
         home = install_home()
         with install_lock(home):
             install(home, find_uv())
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
         report_failure(message("interrupted"))
-        return 130
+        return 143 if isinstance(error, Terminated) else 130
     except Exception as error:
         text = str(error) or type(error).__name__
         report_failure(message("failed", detail=text))
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     return 0
 
 
