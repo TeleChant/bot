@@ -464,7 +464,7 @@
   "host_token_step_4": "ID の末尾を bot にして Create Bot を押す",
   "host_token_step_5": "Copy を押し、ここに戻って貼り付ける",
   "host_token_start": "開始",
-  "host_token_paste": "BotFather のトークンを貼り付ける",
+  "host_token_paste": "Bot のトークンを貼り付ける",
   "host_token_bad": "無効なトークンです。全文をコピーして貼り直してください。",
   "host_token_offline": "Telegram に接続できません。回線を確認し Enter で再試行。",
   "host_token_check": "確認",

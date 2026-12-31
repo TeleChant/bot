@@ -464,7 +464,7 @@
   "host_token_step_4": "End the username in bot, then tap Create Bot.",
   "host_token_step_5": "Tap Copy, then come back and paste here.",
   "host_token_start": "START",
-  "host_token_paste": "Paste your BotFather token here",
+  "host_token_paste": "Paste your bot's token here",
   "host_token_bad": "Invalid token. Copy the whole token and paste it again.",
   "host_token_offline": "Can't reach Telegram. Check your connection and press Enter.",
   "host_token_check": "Check",

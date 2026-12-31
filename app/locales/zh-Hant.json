@@ -464,7 +464,7 @@
   "host_token_step_4": "填好後按 Create Bot，帳號結尾要是 bot",
   "host_token_step_5": "按 Copy，回到這裡貼上",
   "host_token_start": "開始",
-  "host_token_paste": "在這裡貼上 BotFather 的 token",
+  "host_token_paste": "在這裡貼上你的 Bot token",
   "host_token_bad": "Token 無效，請重新複製完整的 token 再貼上。",
   "host_token_offline": "連不上 Telegram，請檢查網路後按 Enter 重試。",
   "host_token_check": "驗證",

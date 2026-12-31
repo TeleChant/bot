@@ -97,7 +97,7 @@ class TokenTerminalTest(TerminalCase):
         self.read()
         self.assertEqual(self.files(), [".env.example"])
         self.resize(80, 24)
-        self.read("╭─ Paste your BotFather token here")
+        self.read("╭─ Paste your bot's token here")
         self.read("8123••••••••")
         started = time.monotonic()
         self.type(f"{TOKEN[12:]} \r\nsecond line\n".encode())
@@ -236,6 +236,10 @@ class TokenFrameTest(unittest.TestCase):
                                 ),
                             )
                             self.assertIn(BOTFATHER, shown)
+                            if state in ("wait", "watch", "typing"):
+                                self.assertIn(
+                                    translate(language, "host_token_paste"), shown
+                                )
                             if state != "ok":
                                 self.assertIn(f"{step}/5", shown)
                                 action = translate(language, f"host_token_step_{step}")
