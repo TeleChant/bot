@@ -2,6 +2,7 @@
 
 import math
 from functools import lru_cache
+from itertools import groupby
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ GOLD = (255, 214, 92)
 ERROR = (255, 150, 150)
 SUCCESS = (105, 235, 192)
 RULE = (89, 96, 129)
+GLINT = (255, 246, 190)
 PEOPLE = ASSETS / "host" / "people"
 
 
@@ -61,6 +63,7 @@ def hints(runs, x, row, pairs):
 
 
 def option(pixels, runs, row, number, label, active, pad=0):
+    extra = len(str(number)) - 1
     if active:
         for dy, length in enumerate((1, 2, 3, 2, 1), -1):
             for dx in range(length):
@@ -69,9 +72,9 @@ def option(pixels, runs, row, number, label, active, pad=0):
         [
             (39 + pad, row, f"{number}.", GOLD if active else SECONDARY),
             (
-                42 + pad + max(0, len(str(number)) - 2),
+                42 + pad + extra,
                 row,
-                tail(label, 37 - pad - max(0, len(str(number)) - 2)),
+                tail(label, 37 - pad - extra),
                 GOLD if active else FOREGROUND,
             ),
         ]
@@ -99,21 +102,76 @@ def field(runs, x, row, columns, title, content, shade, *, cursor=True):
         runs.append((x + 4 + width(content), row + 1, "█", ACCENT))
 
 
-def compose(portrait, pixels, runs):
-    """Overlay text, using separate Live spans for art, pixels and text."""
+def fill(pixels, x, y, columns, rows, shade):
+    for row in range(y, y + rows):
+        for column in range(x, x + columns):
+            if shade is None:
+                pixels.pop((column, row), None)
+            else:
+                pixels[column, row] = shade
+
+
+def rounded(pixels, x, y, columns, rows, shade):
+    fill(pixels, x + 1, y, columns - 2, rows, shade)
+    fill(pixels, x, y + 1, columns, rows - 2, shade)
+
+
+def phone_shell(pixels, x, y, columns, rows):
+    rounded(pixels, x, y, columns, rows, RULE)
+    rounded(pixels, x + 1, y, columns - 2, rows - 1, SECONDARY)
+    rounded(pixels, x + 1, y + 1, columns - 2, rows - 3, None)
+    center = x + (columns - 5) // 2
+    for bar in (y + 1, y + rows - 2):
+        fill(pixels, center, bar, 5, 1, RULE)
+
+
+def circle(pixels, x, y, columns, rows, shade):
+    # These small badges have a flat middle and rounded ends.
+    inset = 2 if columns >= 7 else 1
+    fill(pixels, x + inset, y, columns - 2 * inset, rows, shade)
+    fill(pixels, x, y + 1, columns, rows - 2, shade)
+
+
+def phone_button(pixels, runs, x, row, columns, label, tick):
+    top = 2 * row - 2
+    for y in (top, top + 5):
+        fill(pixels, x + 1, y, columns - 2, 1, GOLD)
+    for edge in (x, x + columns - 1):
+        fill(pixels, edge, top + 1, 1, 4, GOLD)
+    glint = tick % 16
+    if glint < columns - 3:
+        fill(pixels, x + 1 + glint, top, 2, 1, GLINT)
+    runs.append((x + (columns - width(label)) // 2, row, label, GOLD))
+
+
+def pixel_spans(pixels):
+    """Keep each contiguous piece of a pixel row in its own terminal span."""
     lines = [[] for _ in range(ROWS)]
+    for row in range(ROWS):
+        top = row * 2
+        columns = sorted({x for x, y in pixels if y in (top, top + 1)})
+        for _, group in groupby(enumerate(columns), key=lambda pair: pair[1] - pair[0]):
+            piece = [x for _, x in group]
+            grid = [[pixels.get((x, y)) for x in piece] for y in (top, top + 1)]
+            lines[row].append((piece[0] + 1, halves(grid)[0]))
+    return lines
+
+
+def compose(portrait, pixels, runs, *, spans=None):
+    """Overlay text, using separate Live spans for art, pixels and text."""
+    lines = [line.copy() for line in spans] if spans else [[] for _ in range(ROWS)]
     for x, row, text, shade in runs:
         if text:
             lines[row].append((x + 1, color(text, shade)))
-    for row, spans in enumerate(lines):
+    for row, line in enumerate(lines):
         # Draw the portrait as one fixed-width span so frame changes never
         # move any text. A border can cover the last column of the portrait.
-        spans.sort()
+        line.sort()
         if portrait and portrait[row]:
-            end = spans[0][0] - 1 if spans else COLUMNS
-            art = [line[:end] for line in portrait[row]]
+            end = line[0][0] - 1 if line else COLUMNS
+            art = [strip[:end] for strip in portrait[row]]
             if art:
-                spans.insert(0, (1, halves(art)[0]))
+                line.insert(0, (1, halves(art)[0]))
     for row in {y // 2 for _, y in pixels}:
         grid = [
             [pixels.get((x, row * 2 + dy)) for x in range(COLUMNS)] for dy in (0, 1)
@@ -162,7 +220,7 @@ class Portrait:
         self.leaving = False
 
     @lru_cache(maxsize=3)
-    def picture(self, number, shift, end):
+    def picture(self, number, shift, end, row=2):
         actions = self.player.actions
         pixels = actions.pixels[number * PICTURE : (number + 1) * PICTURE]
         if len(pixels) != PICTURE:
@@ -172,9 +230,11 @@ class Portrait:
             [palette[value] for value in pixels[row + shift : row + shift + end]]
             for row in range(0, PICTURE, WIDTH)
         ]
-        return [None, None, *zip(grid[::2], grid[1::2]), None, None]
+        return [None] * row + list(zip(grid[::2], grid[1::2])) + [None] * (4 - row)
 
-    def draw(self, state, seconds, shift, end, pixels, runs):
+    def draw(
+        self, state, seconds, shift, end, pixels, runs, *, row=2, spans=None, now=None
+    ):
         art, until = None, math.inf
         if self.path is not None and self.player is None:
             actions = people(self.path)
@@ -182,20 +242,20 @@ class Portrait:
             if actions is not None:
                 self.player = Playback(actions)
         if self.player is not None:
-            now = monotonic()
+            now = monotonic() if now is None else now
             try:
                 frame = self.player.frame(
                     SimpleNamespace(state=state, share=None), now, leave=self.leaving
                 )
                 if frame is not None:
-                    art = self.picture(frame.picture, shift, end)
+                    art = self.picture(frame.picture, shift, end, row)
                     until = seconds + (frame.until - now)
                 else:
                     self.finished.set()
             except (ArithmeticError, IndexError, KeyError, TypeError, ValueError):
                 self.player = None
                 self.finished.set()
-        return Timed(compose(art, pixels, runs), until)
+        return Timed(compose(art, pixels, runs, spans=spans), until)
 
     def small(self):
         if self.player is not None:

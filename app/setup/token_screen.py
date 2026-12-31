@@ -6,42 +6,31 @@ The token must not reach a log, an error, or the terminal's history.
 import codecs
 import io
 import logging
+import math
 import os
 import re
 import select
 import signal
 import sys
 import time
-from collections import Counter
 from contextlib import contextmanager, suppress
 from unicodedata import category
 
 from dotenv.parser import parse_stream
 
-from app.host.host_screen import (
-    DARK,
-    GRAY,
-    GREEN,
-    LIGHT,
-    NEEDED,
-    RED,
-    STEP,
-    VIOLET,
-    YELLOW,
-    color,
-    dialogue_box,
-    halves,
-    fits,
-    shared_actor,
-)
+from app.host import setup_layout as layout
+from app.host import token_art
+from app.host.host_screen import NEEDED, shared_actor
 from app.host.live import (
     Live,
-    beside,
+    Timed,
     can_draw,
     clusters,
+    display_name,
     in_front,
     pad,
     say,
+    shorten,
     terminal_size,
     width,
 )
@@ -52,12 +41,20 @@ from app.translations import DEFAULT_LANGUAGE, translate
 BOTFATHER = "https://t.me/BotFather"
 TOKEN = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,100}")
 LONGEST = 128
-TEXT = 30  # Columns of the words beside the character.
 CALM_SECONDS = 3 * 60
 STEP_SECONDS = 2.4
-WIDE_COLUMNS = 113
-PHONE_ROWS = 20
-QR_MARGIN = 2
+STEP_HOLD = 2 * STEP_SECONDS
+PHONE_FRAME = 0.14
+ARROWS = {"\033[D": -1, "\033OD": -1, "\033[C": 1, "\033OC": 1}
+POSES = {
+    "wait": "guide",
+    "watch": "watch",
+    "typing": "privacy",
+    "check": "inspect",
+    "bad": "oops",
+    "offline": "signal",
+    "ok": "linked",
+}
 DONE_SECONDS = 1.6
 MISSING = (
     "Set TELEGRAM_BOT_TOKEN in .env, or start the bot in a terminal to enter the token."
@@ -70,109 +67,6 @@ KEYS = re.compile(r"\033(?:\[[0-?]*[ -/]*[@-~]|O.|.)?|.", re.DOTALL)
 ESC = "\x1b"
 ESC_PREFIX = re.compile(r"\033(?:\[[0-?]*[ -/]*|O)?")
 ESC_WAIT = 0.15
-
-PHONE_STEPS = (
-    (
-        (
-            "<    BotFather",
-            "────────────────────",
-            "",
-            "",
-            "╭──────────────────╮",
-            "│ Create new bots  │",
-            "│ and manage them. │",
-            "╰──────────────────╯",
-            "",
-            "",
-            "",
-            "",
-            "╭──────────────────╮",
-            "│      START       │",
-            "╰──────────────────╯",
-        ),
-        (12, 14, 0, 19),
-    ),
-    (
-        (
-            "<    BotFather",
-            "────────────────────",
-            "",
-            " /newbot",
-            " /mybots",
-            " /token",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "────────────────────",
-            "╭──────╮ ╭─────────╮",
-            "│ Open │ │ Message │",
-            "╰──────╯ ╰─────────╯",
-        ),
-        (12, 14, 0, 7),
-    ),
-    (
-        (
-            "x",
-            "────────────────────",
-            "      ( o_o )",
-            "     BotFather",
-            "",
-            "╭──────────────────╮",
-            "│ Search           │",
-            "╰──────────────────╯",
-            "",
-            " My bots",
-            "",
-            "╭──────────────────╮",
-            "│ +Create a New Bot│",
-            "╰──────────────────╯",
-            "",
-        ),
-        (11, 13, 0, 19),
-    ),
-    (
-        (
-            "< Back",
-            "────────────────────",
-            "      New bot",
-            "╭──────────────────╮",
-            "│ My Bot           │",
-            "╰──────────────────╯",
-            "╭──────────────────╮",
-            "│ About            │",
-            "╰──────────────────╯",
-            "╭──────────────────╮",
-            "│ t.me/your_bot    │",
-            "╰──────────────────╯",
-            "╭──────────────────╮",
-            "│    Create Bot    │",
-            "╰──────────────────╯",
-        ),
-        (12, 14, 0, 19),
-    ),
-    (
-        (
-            "< Back",
-            "────────────────────",
-            "       ( My )",
-            "       My Bot",
-            "",
-            "",
-            "╭──────────────────╮",
-            "│ key :.::.:.:.    │",
-            "╰──────────────────╯",
-            "",
-            "╭───────╮ ╭────────╮",
-            "│ Copy  │ │ Revoke │",
-            "╰───────╯ ╰────────╯",
-            "",
-            "",
-        ),
-        (10, 12, 0, 8),
-    ),
-)
 
 
 def interactive_terminal():
@@ -212,7 +106,7 @@ class Entry:
 
     def masked(self, room):
         number = self.text.partition(":")[0]
-        prefix = number[:4]
+        prefix = re.match(r"[0-9]{0,4}", number).group()
         shown = prefix + "•" * (len(self.text) - len(prefix))
         return shown if len(shown) <= room else shown[: room - 1] + "…"
 
@@ -229,7 +123,12 @@ def keyboard():
         def key():
             typed = msvcrt.getwch()
             if typed in ("\0", "\xe0"):
-                return {"H": "\033[A", "P": "\033[B"}.get(msvcrt.getwch(), "")
+                return {
+                    "H": "\033[A",
+                    "P": "\033[B",
+                    "K": "\033[D",
+                    "M": "\033[C",
+                }.get(msvcrt.getwch(), "")
             return typed
 
         def read(timeout=None):
@@ -334,7 +233,7 @@ def page_can_draw():
     return interactive_terminal() and can_draw(sys.stdout, NEEDED)
 
 
-def run_page(screen, keys, *, refresh=False):
+def run_page(screen, keys, *, refresh=False, finish=None):
     """Run a terminal page until its key handler returns a result."""
     try:
         read, drop = keys
@@ -384,7 +283,7 @@ def run_page(screen, keys, *, refresh=False):
                         else:
                             say("\n" + line)
                         previous = line
-                keys = read(0.1) if refresh else read()
+                keys = read(0.1) if refresh and (update or not drawn) else read()
                 if not keys:
                     continue
                 if "\x03" in keys:
@@ -396,7 +295,10 @@ def run_page(screen, keys, *, refresh=False):
                 if result is not None:
                     if drawn and (portrait := getattr(screen, "portrait", None)):
                         leaving = True
-                        portrait.leave(live)
+                        if finish is not None and result:
+                            finish(read, live)
+                        else:
+                            portrait.leave(live)
                     return result
         finally:
             if drawn:
@@ -431,205 +333,158 @@ class MenuSelection:
                     self.index = int(self.number) - 1
 
 
-def small_actor(grid):
-    """Keep dark outlines when downsampling each square of four pixels."""
-    reduced = []
-    for upper, lower in zip(grid[::2], grid[1::2]):
-        row = []
-        for x in range(0, len(upper), 2):
-            square = upper[x : x + 2] + lower[x : x + 2]
-            opaque = [pixel for pixel in square if pixel is not None]
-            dark = [pixel for pixel in opaque if sum(pixel) < 200]
-            common, count = Counter(square).most_common(1)[0]
-            row.append(
-                dark[0]
-                if len(dark) >= 2
-                else common if count > 1 else next(iter(opaque), None)
-            )
-        reduced.append(row)
-    return reduced
-
-
-def botfather_code():
-    import segno
-
-    matrix = segno.make(BOTFATHER, error="l", micro=False).matrix
-    edge = [LIGHT] * QR_MARGIN
-    side = len(matrix) + 2 * QR_MARGIN
-    blank = [LIGHT] * side
-    grid = (
-        [blank] * QR_MARGIN
-        + [edge + [DARK if cell else LIGHT for cell in row] + edge for row in matrix]
-        + [blank] * QR_MARGIN
-    )
-    if side % 2:
-        grid.append([None] * side)
-    return halves(grid), side
-
-
-def phone_step(step):
-    rows, (top, bottom, left, right) = PHONE_STEPS[step]
-    lines = ["╭" + "─" * 20 + "╮", "│       ━━━━━━       │"]
-    for number, row in enumerate(rows):
-        row = pad(row, 20)
-        if top <= number <= bottom:
-            row = row[:left] + color(row[left : right + 1], YELLOW) + row[right + 1 :]
-        lines.append("│" + row + "│")
-    return [*lines, "╰───────━━━━━━───────╯"]
-
-
 class TokenScreen:
     """Ask for the token. `check` returns the bot's name, or None for a wrong token."""
 
     def __init__(
         self, check, save, actor=None, language=DEFAULT_LANGUAGE, *, back=False
     ):
-        self.check, self.save, self.actor = check, save, actor
-        self.language = language
-        self.back = back
+        self.check, self.save = check, save
+        self.language, self.back = language, back
+        self.portrait = layout.Portrait(actor)
         self.entry, self.state, self.name = Entry(), "wait", None
         self.idle_since = 0
+        self.shown_step, self.manual = 1, None
+        self.rejected = ""
         try:
-            self.code = botfather_code()
+            self.qr = token_art.qr_spans(BOTFATHER)
         except ImportError:
-            self.code = None
+            self.qr = [[] for _ in range(layout.ROWS)]
 
-    def words(self, state, language, seconds):
-        """Return the color, what the character says, and the lines beside it."""
+    def tr(self, key):
+        return translate(self.language, f"host_token_{key}")
 
-        def tr(key):
-            return translate(language, f"host_token_{key}")
+    def watch(self):
+        return self.state, self.entry.masked(71), self.manual, self.portrait.leaving
 
-        if state == "bad":
-            return RED, "bad", [tr("bad"), tr("bad_copy"), tr("again")]
-        if state == "offline":
-            return RED, "offline", [tr("offline"), tr("offline_again")]
-        if state == "ok":
-            name = f"@{self.name}"
-            name = name if len(name) <= TEXT else name[: TEXT - 1] + "…"
-            return GREEN, "ok", [tr("found"), name, tr("saved"), tr("next")]
-        if state == "check":
-            return VIOLET, "typing", [tr("checking")]
-        steps = [
-            f"{n}/5 {tr(f'step_{n}')} — {tr(f'step_{n}_detail')}"
-            for n in range(1, len(PHONE_STEPS) + 1)
-        ]
-        if self.entry.text:
-            return VIOLET, "typing", steps
-        if seconds < CALM_SECONDS:
-            return VIOLET, "calm", steps
-        return VIOLET, "hurry" if (seconds - CALM_SECONDS) // 2 % 2 else "hey", steps
+    def guide(self, seconds, state, idle_since):
+        if (manual := self.manual) is not None:
+            step, start = manual
+            if start is None:
+                start = seconds
+                self.manual = step, start
+            end = start + STEP_HOLD
+            if seconds < end:
+                return step, end
+            if state not in ("wait", "watch"):
+                return 5, math.inf
+            count = math.floor((seconds - end) / STEP_SECONDS)
+            return (step + count) % 5 + 1, end + (count + 1) * STEP_SECONDS
+        if state not in ("wait", "watch"):
+            return 5, math.inf
+        count = math.floor((seconds - idle_since) / STEP_SECONDS)
+        return count % 5 + 1, idle_since + (count + 1) * STEP_SECONDS
 
-    def frame(self, seconds, columns, rows):
-        state, idle_since = self.state, self.idle_since
-        if columns < 10:
-            return None
+    def key_pairs(self, state):
+        pairs = [] if state == "ok" else [("← →", self.tr("steps"))]
+        if state != "check":
+            label = {"offline": "retry", "ok": "continue"}.get(state, "check")
+            pairs.append(("Enter", self.tr(label)))
+        if self.back and state != "ok":
+            pairs.append(("Esc", translate(self.language, "host_setup_back")))
+        pairs.append(("Ctrl+C", self.tr("quit")))
+        return pairs
+
+    def __call__(self, seconds, columns, rows):
+        if columns < layout.SMALL_COLUMNS or rows < layout.SMALL_ROWS:
+            self.portrait.small()
+            enlarge = translate(self.language, "host_setup_enlarge")
+            return Timed(layout.compact_page((enlarge,), columns, rows), math.inf)
+
+        state = self.state
+        shown = self.rejected if state == "bad" else self.entry.masked(71)
+        if state == "wait" and shown:
+            state = "typing"
+        idle_since = self.idle_since
         if idle_since is None:
             self.idle_since = idle_since = seconds
-        elapsed = seconds - idle_since
-        shade, mood, words = self.words(state, self.language, elapsed)
-        text = [color(words[0], YELLOW), *words[1:]]
-        link = ["", color(BOTFATHER, GRAY)] if state not in ("check", "ok") else []
-        full = text + link
-        text_layouts = [full]
+        step, until = self.guide(seconds, state, idle_since)
+        self.shown_step = step
         if state == "wait":
-            compact = [line.split(" — ", 1)[0] for line in text]
-            text_layouts.extend((compact + link, compact))
-
-        box_width = min(columns - 1, 100)
-        plain_box = self.box(state, self.language, shade, seconds, box_width)
-        layouts = [(text_layouts, plain_box)]
-        if self.actor:
-            speech = self.actor.says(self.language, mood)
-            box = self.box(state, self.language, shade, seconds, box_width, speech)
-            pictures = self.actor_layouts(
-                state, seconds, elapsed, mood, columns, rows - len(box), [full]
-            )
-            layouts.insert(0, (pictures, box))
-        for bodies, box in layouts:
-            for body in bodies:
-                drawn = body + box
-                if fits(drawn, columns, rows):
-                    return drawn
-        return None
-
-    def actor_layouts(self, state, seconds, elapsed, mood, columns, rows, options):
-        looks = {"bad": "bad", "offline": "bad", "ok": "ok"}.get(
-            state, "wait" if mood in ("hey", "hurry") else "scan"
-        )
-        wide = columns >= WIDE_COLUMNS
-        sizes = (True, False) if state in ("bad", "offline", "ok") else (wide,)
-        for short in sizes:
-            if short:
-                picture = self.actor.block(looks, seconds, short=True)
+            watch_at = idle_since + CALM_SECONDS
+            if seconds >= watch_at:
+                state = "watch"
             else:
-                grid = small_actor(self.actor.grid(looks, int(seconds / STEP)))
-                picture = halves(grid), len(grid[0])
-            if rows >= PHONE_ROWS:
-                if state == "wait":
-                    yield from self.phone_layouts(picture, elapsed, wide)
-                elif state == "check":
-                    art, side = picture
-                    picture = [""] * (PHONE_ROWS - len(art)) + art, side
-            for lines in options:
-                yield beside(picture, (lines, max(map(width, lines))), gap=1)
+                until = min(until, watch_at)
 
-    def phone_layouts(self, picture, elapsed, wide):
-        step = (
-            len(PHONE_STEPS) - 1
-            if self.entry.text
-            else int(elapsed / STEP_SECONDS) % len(PHONE_STEPS)
+        tick = int(seconds / PHONE_FRAME)
+        title = self.tr(
+            {
+                "wait": "paste",
+                "watch": "paste",
+                "typing": "paste",
+                "check": "checking",
+                "ok": "success",
+            }.get(state, state)
         )
-        key = f"host_token_step_{step + 1}"
-        heading = [
-            color(f"{step + 1}/5", YELLOW) + " " + translate(self.language, key),
-            "    " + color(translate(self.language, key + "_detail"), GRAY),
-        ]
-        heading = [pad(line, TEXT) for line in heading]
-        phone = phone_step(step)
-        art, actor_width = picture
-        bottom = [""] * (PHONE_ROWS - len(art)) + art
-        if self.code:
-            qr, side = self.code
-            if wide:
-                scan = translate(self.language, "host_token_qr")
-                middle = ([scan, "", "", *qr, "", ""], side + 1)
-                guide = (heading + ["   " + line for line in phone], TEXT)
-                yield beside((bottom, actor_width + 1), middle, guide, gap=0)
-            else:
-                middle = (["", "", "", *qr, "", ""], side + 2)
-                right = beside(middle, (["", "", *phone], 22), gap=0)
-                right[:2] = heading
-                yield beside((bottom, actor_width), (right, side + 24), gap=0)
-        yield beside((bottom, actor_width), (heading + phone, TEXT), gap=1)
+        if state == "check":
+            title += "." * (1 + tick // 3 % 3)
+        action = self.tr(f"step_{step}")
+        number = f"{step}/5"
+        found = self.tr("found") + "  @" + display_name(self.name or "")
+        pairs = self.key_pairs(state)
+        if columns < layout.COLUMNS or rows < layout.ROWS:
+            self.portrait.small()
+            footer = "   ".join(f"{key} {label}" for key, label in pairs)
+            items = [
+                shorten(found, columns) if state == "ok" else f"{number} {action}",
+                BOTFATHER,
+                title,
+                "> " + shorten(shown, columns - 2),
+                footer,
+            ]
+            if state == "check":
+                until = min(until, (tick // 3 + 1) * 3 * PHONE_FRAME)
+            return Timed(layout.compact_page(items, columns, rows), until)
 
-    def box(self, state, language, shade, seconds, columns, speech=""):
-        typed = f" > {self.entry.masked(columns - 8)}"
-        if state in ("wait", "bad", "offline") and int(seconds * 2) % 2 == 0:
-            typed += "█"
-        return dialogue_box(
-            columns,
-            shade,
-            speech,
-            self.instructions,
-            self.keys(language).split("   ", 1)[0],
-            [typed],
+        pixels, runs = token_art.phone_step(step, tick, self.tr("start"))
+        layout.meter(pixels, 62, 5, 3)
+        runs.append((27, 2, BOTFATHER, layout.SECONDARY))
+        if state == "ok":
+            runs.append((27, 1, shorten(found, 52), layout.SUCCESS))
+        else:
+            runs.extend(((27, 1, number, layout.GOLD), (32, 1, action, layout.ACCENT)))
+        shade = {"bad": layout.ERROR, "offline": layout.ERROR, "ok": layout.SUCCESS}
+        layout.field(
+            runs,
+            1,
+            20,
+            78,
+            title,
+            shown,
+            shade.get(state, layout.ACCENT),
+            cursor=state not in ("ok", "check", "offline"),
         )
-
-    @property
-    def instructions(self):
-        return self.keys(self.language)
-
-    def keys(self, language):
-        keys = translate(language, "host_token_keys")
-        if self.back:
-            keys += "   " + translate(language, "host_token_back")
-        return keys
+        layout.hints(runs, 2, 23, pairs)
+        phone = layout.pixel_spans(pixels)
+        spans = [qr + line for qr, line in zip(self.qr, phone)]
+        portrait = self.portrait.draw(
+            POSES[state], seconds, 9, 26, {}, runs, row=0, spans=spans, now=seconds
+        )
+        return Timed(
+            portrait.lines, min(portrait.until, until, (tick + 1) * PHONE_FRAME)
+        )
 
     @property
     def plain(self):
+        try:
+            columns, rows = terminal_size(sys.stdout)
+        except OSError:
+            columns, rows = layout.COLUMNS, layout.ROWS
+
         def message(language):
-            return f"{translate(language, 'host_token_plain')}\n{self.keys(language)}\n"
+            if columns < layout.SMALL_COLUMNS or rows < layout.SMALL_ROWS:
+                enlarge = translate(language, "host_setup_enlarge")
+                return (
+                    "\n".join(layout.compact_page((enlarge,), columns, rows)).rstrip()
+                    + "\n"
+                )
+            tr = lambda key: translate(language, f"host_token_{key}")
+            steps = [f"{step}/5 {tr(f'step_{step}')}" for step in range(1, 6)]
+            keys = f"Enter {tr('check')}   Ctrl+C {tr('quit')}"
+            if self.back:
+                keys += "   Esc " + translate(language, "host_setup_back")
+            return "\n".join([*steps, BOTFATHER, tr("paste"), keys, ""])
 
         return readable(message(self.language), message(DEFAULT_LANGUAGE))
 
@@ -644,6 +499,7 @@ class TokenScreen:
             self.state = "offline"  # The token stays, so that Enter tries it again.
             return False
         if self.name is None:
+            self.rejected = self.entry.masked(71)
             self.entry.text = ""
             self.state = "bad"
             return False
@@ -653,23 +509,51 @@ class TokenScreen:
 
     def tell(self):
         """Print the result as plain text, for a terminal without a drawing."""
-        keys = {"ok": ("found", "saved"), "bad": ("bad", "bad_copy")}
-        keys = keys.get(self.state, ("offline", "offline_again"))
-        name = f" @{self.name}" if self.state == "ok" else ""
 
         def message(language):
-            first, second = (translate(language, f"host_token_{key}") for key in keys)
-            return f"{first}{name}. {second}.\n"
+            if self.state == "ok":
+                found = translate(language, "host_token_found")
+                name = shorten("@" + display_name(self.name), 52 - width(found) - 2)
+                saved = translate(language, "host_token_saved")
+                return f"{found}  {name}. {saved}\n"
+            return translate(language, f"host_token_{self.state}") + "\n"
 
         say(readable(message(self.language), message(DEFAULT_LANGUAGE)))
 
+    def finish(self, read, live):
+        if not live.drawing:
+            return
+        until = time.monotonic() + DONE_SECONDS
+        while (remaining := until - time.monotonic()) > 0:
+            keys = read(remaining)
+            if "\x03" in keys:
+                raise KeyboardInterrupt
+            if "\x04" in keys:
+                raise SystemExit("The terminal was closed.")
+            if any(key in ("\r", "\n") for key in keys) and layout.can_choose(live):
+                break
+
     def handle(self, keys, live, drop):
-        if self.state == "offline" and any(key.strip() for key in keys):
+        allowed = layout.can_choose(live)
+        edits = []
+        for key in keys:
+            if key in ARROWS:
+                if allowed and live.drawing and not edits:
+                    manual = self.manual
+                    step = (
+                        manual[0] if manual and manual[1] is None else self.shown_step
+                    )
+                    self.manual = (step - 1 + ARROWS[key]) % 5 + 1, None
+            elif allowed or key not in ("\r", "\n"):
+                edits.append(key)
+        if not edits:
+            return None
+        if self.state == "offline" and any(key.strip() for key in edits):
             self.entry.text = ""  # Only Enter tries the same token again.
         previous = self.entry.text
-        action = self.entry.feed(keys, self.back)
+        action = self.entry.feed(edits, self.back)
         if previous or self.entry.text or self.state != "wait":
-            self.idle_since = None
+            self.idle_since = self.manual = None
         if action == ESC:
             return ""
         if action is None:
@@ -680,8 +564,6 @@ class TokenScreen:
         live.wake.set()
         if not live.drawing:
             self.tell()
-        elif done:
-            time.sleep(DONE_SECONDS)
         if done:
             return self.entry.text
 
@@ -795,6 +677,6 @@ def ask_token(
 
     screen = TokenScreen(check, save, actor or shared_actor(), language, back=back)
     if keys is not None:
-        return run_page(screen, keys)
-    with keyboard() as keys:
-        return run_page(screen, keys)
+        return run_page(screen, keys, refresh=True, finish=screen.finish)
+    with keyboard() as keyboard_keys:
+        return run_page(screen, keyboard_keys, refresh=True, finish=screen.finish)

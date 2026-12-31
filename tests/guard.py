@@ -139,6 +139,9 @@ def install():
         pid = listener_pids.get(port)
         return psutil.Process(pid) if pid is not None else None
 
+    def guarded_process_iter(*args, **kwargs):
+        block("A test tried to enumerate host processes")
+
     def guarded_connect(self, address):
         check(address)
         return connect(self, address)
@@ -183,5 +186,6 @@ def install():
     socket.socket.bind = guarded_bind
     socket.getaddrinfo = guarded_find
     comfy_launch.listener_process = guarded_listener
+    psutil.process_iter = guarded_process_iter
     unittest.TestCase.run = guarded_run
     sys.addaudithook(audit)

@@ -23,7 +23,6 @@ from app.host.live import (
     beside,
     can_draw,
     extent,
-    pad,
     say,
     shorten,
     terminal_size,
@@ -118,16 +117,16 @@ def halves(grid):
     return lines
 
 
-def draw_code(link):
+def draw_code(link, *, quiet=QUIET_ZONE, lower=LIGHT):
     """Return a QR code as lines and its width. Each line holds two of its rows."""
     import segno  # Only here, so that the Bot starts without it.
 
     made = segno.make(link, error="l", micro=False)
     cells = [[DARK if cell else LIGHT for cell in row] for row in made.matrix]
-    side = len(cells) + 2 * QUIET_ZONE
-    empty, edge = [LIGHT] * side, [LIGHT] * QUIET_ZONE
-    grid = [empty] * QUIET_ZONE + [edge + row + edge for row in cells]
-    grid += [empty] * (QUIET_ZONE + side % 2)
+    side = len(cells) + 2 * quiet
+    empty, edge = [LIGHT] * side, [LIGHT] * quiet
+    grid = [empty] * quiet + [edge + row + edge for row in cells]
+    grid += [empty] * quiet + [[lower] * side] * (side % 2)
     return halves(grid), side
 
 
@@ -219,13 +218,10 @@ def dialogue_box(
     speech,
     keys,
     short_keys,
-    typed=(),
     *,
     voice=None,
-    ink=GREEN,
-    note=None,
 ):
-    """Draw the dialogue borders and, when present, the input between them."""
+    """Draw the top and bottom of the dialogue box."""
     inner = columns - 2
     label = f" {speech} " if speech and inner >= 5 else ""
     if label and width(label) > inner - 2:
@@ -236,15 +232,7 @@ def dialogue_box(
     )
     top = color("╭─", shade) + color(label, voice or shade)
     top += color("─" * (inner - 1 - width(label)) + "╮", shade)
-    side = color("│", shade)
-    body = [(2, color(pad(line, inner), ink)) for line in typed]
-    if note is not None:
-        body.append((2, pad(note, inner)))
-    return [
-        top,
-        *([(1, side), line, (columns, side)] for line in body),
-        color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade),
-    ]
+    return top, color("╰─" + keys + "─" * (inner - 1 - width(keys)) + "╯", shade)
 
 
 def framed(picture, side, seconds):

@@ -67,7 +67,7 @@ class TextColumnsTest(unittest.TestCase):
         )
         self.assertEqual(
             comfy_screen.full_path(PurePosixPath("abc👍🏽🇹🇼"), 7, " (7)"),
-            ["abc👍🏽", "🇹🇼 (7)"],
+            ["abc👍🏽🇹🇼", "(7)"],
         )
 
     def test_comfy_confirmation_shows_invisible_path_characters(self):
@@ -152,16 +152,12 @@ class TextColumnsTest(unittest.TestCase):
 
         mixed = "中日e\u0301👨‍👩‍👧‍👦👍🏽🇹🇼1️⃣"
         columns = 46
-        top, body, bottom = host_screen.dialogue_box(
-            columns, host_screen.VIOLET, mixed * 30, "Enter", "Esc", [mixed]
+        top, bottom = host_screen.dialogue_box(
+            columns, host_screen.VIOLET, mixed * 30, "Enter", "Esc"
         )
         self.assertEqual(live.CONTROL.sub("", top), f"╭─ {mixed * 3}… ─╮")
         self.assertEqual(live.CONTROL.sub("", bottom)[-1], "╯")
-        self.assertEqual(body[-1][0], columns)
-        self.assertEqual(body[1][0] + live.width(body[1][1]), columns)
-        self.assertEqual(
-            [live.extent(row) for row in (top, body, bottom)], [columns] * 3
-        )
+        self.assertEqual([live.extent(row) for row in (top, bottom)], [columns] * 2)
 
     def test_wrap_options_at_cluster_boundaries(self):
         from app.setup import comfy_screen

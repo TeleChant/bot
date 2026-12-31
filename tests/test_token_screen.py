@@ -10,6 +10,7 @@ import traceback
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import HTTPException
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -18,18 +19,20 @@ import segno
 from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.host.host_screen import Actor, fits
-from app.host.live import CONTROL, parts
-from app.setup.token_screen import TokenScreen
+from app.host.live import CONTROL, parts, redraw, width
+from app.setup.token_screen import BOTFATHER, STEP_HOLD, TokenScreen
 from app.translations import LANGUAGES, translate
 
 SECRET = "MADE_up-secret_0123456789_abcdefghi"
 TOKEN = f"8123456789:{SECRET}"
 OTHER = f"9123456789:{SECRET}"
 PROGRAM = """
-import logging, pathlib, sys, time
+import logging, os, pathlib, sys, time
 import tests
 logging.basicConfig(level=logging.DEBUG)
 from app.setup import token_screen
+if os.environ.get("LONG_SUCCESS"):
+    token_screen.DONE_SECONDS = 10
 def fail(*_, **__):
     raise OSError("made up")
 # FAILURE
@@ -69,8 +72,8 @@ class TokenTerminalTest(TerminalCase):
         return sorted(item.name for item in self.root.iterdir())
 
     def check_secret(self):
-        self.assertNotIn(SECRET[:12], self.output)
-        self.assertNotIn(TOKEN[4:14], self.output)
+        self.assertFalse(SECRET[:12] in self.output)
+        self.assertFalse(TOKEN[4:14] in self.output)
 
     def saved(self):
         path = self.root / ".env"
@@ -80,10 +83,19 @@ class TokenTerminalTest(TerminalCase):
 
     def test_a_pasted_token_is_checked_and_saved(self):
         self.ask(columns=9, lines=5)
-        self.read("BotFather")
-        self.type(f"  \n {TOKEN[:12]}".encode())
+        self.read("The")
+        self.type(f"  \n {TOKEN[:12]}\r".encode())
+        self.read()
+        self.assertEqual(self.files(), [".env.example"])
+        self.resize(40, 10)
+        self.read("8123••••••••")
+        self.resize(30, 8)
+        self.read("Enlarge it")
+        self.type(b"\r")
+        self.read()
+        self.assertEqual(self.files(), [".env.example"])
         self.resize(80, 24)
-        self.read("╰───────━━━━━━───────╯")
+        self.read("╭─ Paste your BotFather token here")
         self.read("8123••••••••")
         self.type(f"{TOKEN[12:]} \r\nsecond line\n".encode())
         self.read("GOT")
@@ -91,13 +103,35 @@ class TokenTerminalTest(TerminalCase):
         self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
         self.assertNotIn("second line", self.output)
         self.check_secret()
-        self.assertEqual(
-            self.saved(), EXAMPLE.replace(b"TOKEN=", b"TOKEN=" + TOKEN.encode())
+        self.assertTrue(
+            self.saved() == EXAMPLE.replace(b"TOKEN=", b"TOKEN=" + TOKEN.encode())
         )
 
     def test_wrong_tokens_and_a_lost_network_can_be_tried_again(self):
-        self.ask(failures=1)
+        self.ask(
+            failures=1, environment={"COLORTERM": "truecolor", "LONG_SUCCESS": "1"}
+        )
         self.read("BotFather")
+        self.read()
+        start = len(self.output)
+        self.type(b"\x1b[D")
+        self.read()
+        updates = re.findall(
+            r"\033\[(\d+);1H(.*?)(?=\033\[\d+;1H|\Z)",
+            self.output[start:],
+            re.S,
+        )
+        self.assertTrue(any("\033[1G" in line for _, line in updates))
+        self.assertTrue(
+            any(
+                re.search(r"\033\[(?:59|6[0-9]|7[0-9])G", line)
+                for row, line in updates
+                if 4 <= int(row) <= 19
+            )
+        )
+        self.assertFalse(
+            any("\033[28G" in line for row, line in updates if 5 <= int(row) <= 19)
+        )
         for typed, key in (
             ("hello\n", "bad"),
             (f"{TOKEN}\n", "offline"),
@@ -107,11 +141,15 @@ class TokenTerminalTest(TerminalCase):
             self.type(typed.encode())
             self.read(translate("en", f"host_token_{key}"))
             self.assertEqual(self.files(), [".env.example"])
+            self.check_secret()
         self.type(b"\x1b[A\x1b[D" + TOKEN.encode() + b"xy\x7f\x7f\r")
-        self.read("GOT")
+        self.read(translate("en", "host_token_success"))
+        self.type(b"\r")
+        self.read("GOT", seconds=3)
         self.assertEqual(self.ended(), 0)
         self.assertIn("CHECKED 3", self.plain)
-        self.assertIn(TOKEN.encode(), self.saved())
+        self.assertTrue(TOKEN.encode() in self.saved())
+        self.check_secret()
 
     def test_leaving_keeps_nothing(self):
         self.ask(wait=1)
@@ -128,18 +166,75 @@ class TokenTerminalTest(TerminalCase):
 
 class TokenFrameTest(unittest.TestCase):
     @patch.dict(os.environ, {"COLORTERM": "truecolor"})
-    def test_phone_fits_in_every_language_and_stops_on_copy_when_typing(self):
-        code = segno.make("https://t.me/BotFather", error="l", micro=False)
+    def test_phone_steps_fit_every_state_and_language_in_both_layouts(self):
+        fake_entry = TOKEN
+        for language in LANGUAGES:
+            for state in ("wait", "watch", "typing", "check", "bad", "offline", "ok"):
+                screen = TokenScreen(None, None, Actor(0), language, back=True)
+                screen.name = "a" * 80
+                screen.state = "wait" if state in ("watch", "typing") else state
+                if state not in ("wait", "watch", "bad"):
+                    screen.entry.text = fake_entry
+                screen.rejected = "8123" + "•" * (len(fake_entry) - 4)
+                for step in range(1, 6):
+                    seconds = (180 if state == "watch" else 0) + (step - 1) * 2.4 + 0.01
+                    screen.manual = step, seconds
+                    for columns, rows in ((80, 24), (40, 10)):
+                        with self.subTest(
+                            language=language, state=state, step=step, columns=columns
+                        ):
+                            lines = screen(seconds, columns, rows).lines
+                            self.assertEqual(len(lines), rows)
+                            if columns == 80:
+                                self.assertTrue(fits(lines, columns, rows))
+                            for line in lines:
+                                end = 0
+                                for start, span in parts(line):
+                                    self.assertGreater(start, end)
+                                    end = start - 1 + width(span)
+                                self.assertLessEqual(end, columns)
+                            shown = CONTROL.sub(
+                                "",
+                                "\n".join(
+                                    "".join(span for _, span in parts(line))
+                                    for line in lines
+                                ),
+                            )
+                            self.assertIn(BOTFATHER, shown)
+                            if state != "ok":
+                                self.assertIn(f"{step}/5", shown)
+                                action = translate(language, f"host_token_step_{step}")
+                                self.assertIn(
+                                    "".join(action.split()), "".join(shown.split())
+                                )
+                            if state not in ("wait", "watch"):
+                                self.assertIn("8123••••", shown)
+                            for secret in (SECRET[:12], fake_entry[4:10]):
+                                self.assertFalse(secret in shown)
+                            if state == "ok":
+                                found = translate(language, "host_token_found")
+                                heading = (
+                                    lines[0]
+                                    if columns == 40
+                                    else CONTROL.sub("", dict(parts(lines[1]))[28])
+                                )
+                                self.assertTrue(heading.startswith(found + "  @a"))
+                                self.assertTrue(heading.endswith("…"))
+                                self.assertNotIn(f"{step}/5", shown)
+
+    @patch.dict(os.environ, {"COLORTERM": "truecolor"})
+    def test_qr_modules_stay_fixed_while_the_portrait_and_phone_update(self):
         expected = [
             [(0, 0, 0) if cell else (255, 255, 255) for cell in row]
-            for row in code.matrix_iter(border=2)
+            for row in segno.make(BOTFATHER, error="l", micro=False).matrix_iter(
+                border=2
+            )
         ]
-        expected.append([None] * 29)
 
-        def qr_pixels(lines, left):
+        def qr_pixels(lines):
             pixels = []
-            for line in lines:
-                tile = dict(parts(line))[left]
+            for line in lines[4:19]:
+                tile = dict(parts(line))[28]
                 foreground = background = None
                 upper, lower = [], []
                 for style, glyph in re.findall(r"\x1b\[([0-9;]+)m|([ ▀▄])", tile):
@@ -153,105 +248,51 @@ class TokenFrameTest(unittest.TestCase):
                         upper.append(foreground if glyph == "▀" else background)
                         lower.append(foreground if glyph == "▄" else background)
                 pixels.extend((upper, lower))
-            return pixels
+            return pixels[:-1]
 
-        for language in LANGUAGES:
-            with self.subTest(language=language, columns=56):
-                screen = TokenScreen(None, None, Actor(0), language, back=True)
-                lines = screen.frame(0, 56, 18)
-                self.assertTrue(fits(lines, 56, 18))
-                text = CONTROL.sub(
-                    "", "\n".join(text for line in lines for _, text in parts(line))
-                )
-                self.assertNotIn("╰───────━━━━━━───────╯", text)
-                for step in (4, 5):
-                    self.assertIn(
-                        translate(language, f"host_token_step_{step}_detail"), text
-                    )
-
-            for columns, qr_left, title_left in ((80, 27, 27), (113, 50, 80)):
-                with self.subTest(language=language, columns=columns):
-                    screen = TokenScreen(None, None, Actor(0), language, back=True)
-
-                    def shown(seconds, step):
-                        lines = screen.frame(seconds, columns, 24)
-                        self.assertTrue(fits(lines, columns, 24))
-                        title = CONTROL.sub("", dict(parts(lines[0]))[title_left])
-                        self.assertEqual(
-                            title.strip(),
-                            f"{step}/5 {translate(language, f'host_token_step_{step}')}",
-                        )
-                        self.assertIn(
-                            "╰───────━━━━━━───────╯",
-                            [text.strip() for line in lines for _, text in parts(line)],
-                        )
-                        self.assertEqual(qr_pixels(lines[3:18], qr_left), expected)
-
-                    for step, seconds in enumerate((0, 2.4, 4.8, 7.21, 9.6), 1):
-                        shown(seconds, step)
-                    screen.handle(["8"], Mock(), Mock())
-                    shown(24, 5)
-                    shown(27, 5)
-
-    def test_idle_expression_resets_after_clearing_or_retrying(self):
-        actor = Actor(0)
-        screen = TokenScreen(Mock(side_effect=OSError), Mock(), actor)
-        live = Mock()
-
-        def shows(seconds, state, speech, columns=113):
-            lines = screen.frame(seconds, columns, 24)
-            self.assertEqual(
-                [dict(parts(line))[1] for line in lines[:20]],
-                actor.block(state, seconds, short=True)[0],
+        screen = TokenScreen(None, None, Actor(0), back=True)
+        previous = screen(0, 80, 24).lines
+        self.assertEqual(qr_pixels(previous), expected)
+        both_updated = False
+        for seconds in (0.15, 0.3, 0.8, 1.0, 2.41, 4.81, 7.21, 9.61):
+            current = screen(seconds, 80, 24).lines
+            delta = [redraw(before, after) for before, after in zip(previous, current)]
+            both_updated |= any("\033[1G" in line for line in delta[:19]) and any(
+                re.search(r"\033\[(?:59|6[0-9]|7[0-9])G", line) for line in delta[3:19]
             )
-            self.assertIn(actor.says("en", speech), lines[-3])
-            return lines
+            self.assertFalse(any("\033[28G" in line for line in delta[4:19]))
+            self.assertEqual(qr_pixels(current), expected)
+            previous = current
+        self.assertTrue(both_updated)
 
-        def visible(lines):
-            return CONTROL.sub(
-                "", "\n".join(text for line in lines for _, text in parts(line))
-            )
+    def test_idle_expression_and_manual_step_timing(self):
+        screen = TokenScreen(Mock(side_effect=OSError), Mock(), Actor(0))
+        live = SimpleNamespace(drawing=True, stream=None, wake=Mock())
+        drop = Mock()
+        with patch.object(screen.portrait, "draw", wraps=screen.portrait.draw) as draw:
 
-        shows(179.9, "scan", "calm")
-        shows(180, "wait", "hey")
-        shows(182, "wait", "hurry")
-        screen.handle(["8"], live, Mock())
-        self.assertIn("5/5 ", visible(shows(183, "scan", "typing")))
-        screen.handle(["\x15"], live, Mock())
-        shows(200, "scan", "calm")
-        shows(379.9, "scan", "calm")
-        shows(380, "wait", "hey")
-        screen.handle(list("wrong\n"), live, Mock())
-        shows(400, "bad", "bad", columns=80)
-        for columns, height in ((80, 23), (60, 17), (35, 8)):
-            error = screen.frame(400, columns, 24)
-            self.assertEqual(len(error), height)
-            contents = visible(error)
-            self.assertIn(translate("en", "host_token_bad_copy"), contents)
-            self.assertIn("https://t.me/BotFather", contents)
-            self.assertIn("╭─", error[-3])
-            self.assertIn(" > ", parts(error[-2])[1][1])
-            self.assertIn("╰─", error[-1])
-            self.assertNotIn("╰───────━━━━━━───────╯", contents)
-        screen.handle(["\x15"], live, Mock())
-        shows(401, "scan", "calm")
-        screen.handle(list(TOKEN + "\n"), live, Mock())
-        self.assertIn(
-            "https://t.me/BotFather", visible(shows(600, "bad", "offline", 80))
-        )
-        screen.handle(["\x15"], live, Mock())
-        shows(601, "scan", "calm")
+            def shown(seconds, pose, step):
+                lines = screen(seconds, 80, 24).lines
+                self.assertEqual(draw.call_args.args[0], pose)
+                self.assertIn(f"{step}/5", dict(parts(lines[1]))[28])
 
-        def checking(_):
-            contents = visible(shows(602, "scan", "typing"))
-            self.assertIn(translate("en", "host_token_checking"), contents)
-            self.assertNotIn("https://t.me/BotFather", contents)
-            return "test_bot"
-
-        screen.check.side_effect = checking
-        with patch("app.setup.token_screen.time.sleep"):
-            screen.handle(list(TOKEN + "\n"), live, Mock())
-        self.assertNotIn("https://t.me/BotFather", visible(shows(603, "ok", "ok", 80)))
+            for step in range(1, 6):
+                shown((step - 1) * 2.4 + 0.01, "guide", step)
+            screen.handle(["\033[D"], live, drop)
+            shown(10, "guide", 4)
+            shown(10 + STEP_HOLD - 0.01, "guide", 4)
+            shown(10 + STEP_HOLD + 0.01, "guide", 5)
+            screen.handle(["8"], live, drop)
+            shown(20, "privacy", 5)
+            screen.handle(["\x15"], live, drop)
+            shown(21, "guide", 1)
+            shown(201, "watch", 1)
+            screen.handle(list("wrong\n"), live, drop)
+            shown(202, "oops", 5)
+            screen.handle(list(TOKEN + "\n"), live, drop)
+            shown(203, "signal", 5)
+            screen.handle(["\x15"], live, drop)
+            shown(204, "guide", 1)
 
 
 class TokenFileTest(unittest.TestCase):
@@ -285,7 +326,7 @@ class TokenFileTest(unittest.TestCase):
                     self.assertIsNone(raised.__cause__)
                     text = "".join(traceback.format_exception(raised)) + repr(raised)
                 for place in (text, logs.getvalue(), shown.getvalue()):
-                    self.assertNotIn(SECRET, place)
+                    self.assertFalse(SECRET in place)
 
 
 if __name__ == "__main__":

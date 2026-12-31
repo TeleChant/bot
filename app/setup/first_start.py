@@ -173,7 +173,7 @@ class LanguageScreen(MenuSelection):
             self.portrait.small()
             footer = "   ".join(f"{key} {label}" for key, label in pairs)
             if columns < layout.SMALL_COLUMNS or rows < layout.SMALL_ROWS:
-                items = [translate(language, "host_comfy_enlarge")]
+                items = [translate(language, "host_setup_enlarge")]
             else:
                 items = [
                     title,

@@ -110,6 +110,16 @@ bot.use_comfy_folders = lambda: None
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
 bot.bot_name = lambda _: "test_bot"
+if os.environ.get("TOKEN_RETRY"):
+    def check_token(token):
+        if token.startswith("9"):
+            return None
+        while not (root / "token-checked").exists():
+            time.sleep(0.02)
+        if not (root / "token-online").exists():
+            raise OSError("fake network failure")
+        return "test_bot"
+    bot.bot_name = check_token
 bot.telegram_transport = nullcontext
 def poll(api, idle, workers, *, actor=None, language="en", languages=None, access=None, screen=None, stopping=None, on_delivery=None):
     registration = OwnerRegistration(
@@ -295,7 +305,7 @@ class FirstStartTerminalTest(TerminalCase):
     def test_first_start_accepts_a_dragged_parent_path(self):
         self.root = folder(self)
         workspace = self.workspace('測試 # "space"/Portable/ComfyUI')
-        self.launch_comfy()
+        self.launch_comfy(TOKEN_RETRY="1")
         dragged = (
             str(workspace.parent)
             .replace(" ", "\\ ")
@@ -313,7 +323,26 @@ class FirstStartTerminalTest(TerminalCase):
         self.assertNotIn("Bot launch settings may change", self.plain)
         self.type(b"\r")
         self.read(translate("en", "host_token_step_1"))
+
+        def masked(prefix, state=None):
+            if state is not None:
+                self.read(translate("en", f"host_token_{state}"))
+            self.read(prefix + "•••••")
+            self.assertFalse("56789:" in self.output)
+            self.assertFalse("x" * 12 in self.output)
+
+        self.type(b"9" + TOKEN_ENTRY[1:-1])
+        masked("9234")
+        self.type(b"\r")
+        masked("9234", "bad")
         self.type(TOKEN_ENTRY)
+        masked("1234", "checking")
+        (self.root / "token-checked").touch()
+        masked("1234", "offline")
+        (self.root / "token-online").touch()
+        self.type(b"\r")
+        masked("1234", "success")
+        self.type(b"\r\r")
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
         self.assert_true_token_saved()
@@ -340,7 +369,7 @@ class FirstStartTerminalTest(TerminalCase):
             with self.subTest(page=page, check="only the enlargement prompt"):
                 self.assertEqual(
                     "".join(shown().split()),
-                    "".join(translate(language, "host_comfy_enlarge").split()),
+                    "".join(translate(language, "host_setup_enlarge").split()),
                 )
             self.type(b"\r")
             self.read()
@@ -366,7 +395,16 @@ class FirstStartTerminalTest(TerminalCase):
         self.read("> 14. Type another path…")
         shrink_and_press_enter("menu")
         self.assertIn("Choose your ComfyUI folder", shown())
-        self.assertTrue(any("14." in line for line in self.screen_lines))
+        self.assertTrue(
+            any("14. Type another path…" in line for line in self.screen_lines)
+        )
+        self.type(b"15")
+        self.read("15.")
+        self.read()
+        self.assertTrue(
+            any("15. Install a new ComfyUI" in line for line in self.screen_lines)
+        )
+        self.type(b"14")
         self.resize(40, 10)
         self.read()
         self.assertIn("> 14. Type another path…", shown())
@@ -542,7 +580,7 @@ class FirstStartTerminalTest(TerminalCase):
                 art=False,
             )
             self.assertEqual(
-                "".join(too_small.split()), "".join(tr("host_comfy_enlarge").split())
+                "".join(too_small.split()), "".join(tr("host_setup_enlarge").split())
             )
             for kind, number in actors.items():
                 with self.subTest(language=language, actor=kind):
@@ -768,8 +806,9 @@ server.serve_forever()
                 self.read("Use this ComfyUI?")
                 self.read("Use folder")
                 confirmation = self.plain.split("Use this ComfyUI?", 1)[1]
-                self.assertIn(
-                    f"{workspace} ({port})", "".join(confirmation.splitlines())
+                self.assertRegex(
+                    "".join(confirmation.splitlines()),
+                    re.escape(str(workspace.resolve())) + rf" ?\({port}\)",
                 )
                 if args and args[-1] == str(output):
                     self.assertIn("Images will be saved to", confirmation)
@@ -1073,6 +1112,7 @@ class FirstStartTest(unittest.TestCase):
                 live = SimpleNamespace(drawing=True, stream=None)
                 screen(0, 40, 6)
                 self.assertIsNone(screen.handle(["\r"], live, None))
+                self.assertIsNone(screen.small_confirmation(39, 6))
                 for plain in (False, True):
                     lines = (
                         screen.text_frame(39, 9, plain=True)
@@ -1082,8 +1122,27 @@ class FirstStartTest(unittest.TestCase):
                     self.assertIn(str(workspace), "".join(lines))
                     self.assertIn(str(output), "".join(lines))
                     self.assertIn("(12345)", "".join(lines))
+                    limit = 39 if plain else 40
+                    label = translate(language, "host_comfy_output")
+                    self.assertEqual(lines[lines.index(label) + 1], str(output)[:limit])
+                    start = lines.index(str(workspace)[:limit])
+                    self.assertEqual(
+                        lines[start + 1], str(workspace)[limit : 2 * limit]
+                    )
+                    self.assertEqual(
+                        lines[start + 2],
+                        "UI (12345)" if plain else "(12345)",
+                    )
                     live.drawing = not plain
                     self.assertEqual(screen.handle(["\r"], live, None), "yes")
+                screen.confirmation.output = Path("/" + "b" * 200)
+                enlarged = screen(0, 40, 10).lines
+                self.assertIn(
+                    "".join(translate(language, "host_setup_enlarge").split()),
+                    "".join("".join(enlarged).split()),
+                )
+                live.drawing = True
+                self.assertIsNone(screen.handle(["\r"], live, None))
 
     def test_language_order_and_preselection_follow_the_computer(self):
         common = ("en", "ja", "zh-Hant", "zh-Hans")
