@@ -32,15 +32,17 @@ from app.host.live import CONTROL, extent, parts, redraw, width
 from app.host.setup_layout import PEOPLE
 from app.host.playback import Actions, PICTURE, WIDTH
 from app.setup import comfy_screen
-from app.setup.first_start import LanguageScreen
+from app.setup.first_start import LanguageScreen, runtime_lock
 from app.setup.private_screen import CHOICES, TIMES, PrivateScreen, private_step
 from app.setup.token_screen import BotIdentity
 from app.translations import LANGUAGES, translate
 
 PROGRAM = """
-import os, runpy, shutil, sys, threading, time
-from contextlib import nullcontext
+import os, runpy, shutil, signal, sys, threading, time
+from contextlib import contextmanager, nullcontext
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 import tests
 from tests.guard import allow_port
 from app.comfy import comfy_launch
@@ -69,6 +71,44 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
+if os.environ.get("WINDOWS_ENV_CASE"):
+    from app.setup import setting_files
+    setting_files.platform = SimpleNamespace(system=lambda: "Windows")
+if os.environ.get("WATCH_ENV_TEMP"):
+    import errno, stat
+    open_file, publish_file = os.open, os.replace
+    replace_path = Path.replace
+
+    def checked_open(path, flags, *args, **kwargs):
+        fd = open_file(path, flags, *args, **kwargs)
+        if isinstance(path, (str, Path)) and flags & os.O_EXCL:
+            path = Path(path)
+            if path.parent == root and path.name.startswith((".telechant-", ".tmp_")):
+                mode = stat.S_IMODE(os.fstat(fd).st_mode)
+                assert not mode & ~stat.S_IMODE((root / ".env").stat().st_mode)
+                (root / "env-temp-checked").touch()
+        return fd
+
+    def check_publish(path, target):
+        if Path(target) == root / ".env":
+            assert not stat.S_IMODE(Path(path).stat().st_mode) & ~stat.S_IMODE(
+                Path(target).stat().st_mode
+            )
+            if os.environ.get("FAIL_ENV_PUBLISH"):
+                raise OSError(errno.ENOSPC, "Test disk is full")
+
+    def publish(path, target, *args, **kwargs):
+        check_publish(path, target)
+        return publish_file(path, target, *args, **kwargs)
+
+    def publish_path(path, target):
+        check_publish(path, target)
+        return replace_path(path, target)
+
+    # Python 3.10's pathlib caches os.replace before this fixture patches it.
+    os.open, os.replace = checked_open, publish
+    Path.replace = publish_path
+
 if os.environ.get("PRIVATE_CLOCK"):
     clock_file = root / "private-clock"
     private_screen.monotonic = lambda: float(clock_file.read_text())
@@ -97,6 +137,10 @@ if os.environ.get("LINK_ERROR"):
 if os.environ.get("NO_POSIX_MODES"):
     storage_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
 state.DIRECTORY = root
+if "EXTERNAL_TEST_TOKEN" in os.environ:
+    os.environ["TELEGRAM_BOT_TOKEN"] = os.environ.pop("EXTERNAL_TEST_TOKEN")
+if os.environ.get("EXTERNAL_COMFY_TEST"):
+    os.environ["COMFYUI_DIR"] = str(root / "external")
 state.load_bot_env(root / ".env")
 state.DATA = root / "data"
 state.ROOMS_FILE = state.DATA / "rooms.json"
@@ -111,7 +155,9 @@ pid = os.environ.get("FAKE_PID")
 port = os.environ.get("FAKE_PORT")
 comfy_launch.psutil.process_iter = lambda: [psutil.Process(int(pid))] if pid else []
 occupied = comfy_screen.occupied
-comfy_screen.occupied = lambda candidate: candidate == port and occupied(candidate)
+comfy_screen.occupied = lambda candidate: (
+    (root / "port-occupied").exists() or (candidate == port and occupied(candidate))
+)
 if os.environ.get("MANY_COMFY"):
     def list_workspaces(deadline, found, workspace=None):
         if workspace is None:
@@ -125,14 +171,50 @@ if os.environ.get("NO_PORTRAIT"):
 bot.use_comfy_folders = lambda: None
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
+real_poll = os.environ.get("REAL_POLL")
+failures = os.environ.get("GET_ME_FAILURES", "").split()
+def rejected_token(api, code):
+    body = ('{"ok": false, "error_code": %d}' % code).encode()
+    return HTTPError(api, code, "", {}, BytesIO(body))
+
 def telegram(api, method, fields, **kwargs):
     with (root / "telegram-methods").open("a") as calls:
         print(method, file=calls)
     if method == "getMe":
-        return {"result": {"username": "test_bot", "first_name": "Display-Only Bot"}}
+        if real_poll and api.split("/bot")[-1].startswith("987654321:"):
+            raise rejected_token(api, 401)
+        if failures:
+            failure = failures.pop(0)
+            if failure == "offline":
+                raise OSError(api)
+            if failure == "timeout":
+                raise TimeoutError(api)
+            if failure == "html404":
+                raise HTTPError(api, 404, "", {}, BytesIO(b"<html>Proxy login</html>"))
+            if failure.startswith("telegram"):
+                raise rejected_token(api, int(failure.removeprefix("telegram")))
+            raise HTTPError(api, int(failure), "", {}, None)
+        return {"result": {"id": 123456789, "username": "test_bot",
+                           "first_name": "Display-Only Bot", "can_join_groups": False}}
     if method == "setMySettings":
         assert fields == {"can_join_groups": False}
         return {"result": True}
+    if real_poll:
+        if method == "getWebhookInfo":
+            return {"result": {"url": ""}}
+        if method == "getUpdates":
+            if expected := os.environ.get("EXPECTED_COMFY"):
+                assert state.COMFY_DIR == Path(expected)
+            assert api.endswith(os.environ["TELEGRAM_BOT_TOKEN"])
+            from app.comfy.comfy_launch import child_environment
+            assert all(os.environ["TELEGRAM_BOT_TOKEN"] not in value
+                       for value in child_environment(os.environ).values())
+            assert "OLD_ALIAS" not in child_environment(os.environ)
+            print("Polling fake Telegram", flush=True)
+            signal.getsignal(signal.SIGTERM)()
+            return {"result": []}
+        if method in {"deleteMyCommands", "setMyCommands"}:
+            return {"result": True}
     raise AssertionError(method)
 bot.telegram_request = telegram
 if os.environ.get("TOKEN_RETRY"):
@@ -168,12 +250,33 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None, acces
     print("POLL", language, flush=True)
     if os.environ.get("HOLD"):
         threading.Event().wait()
-bot.poll_bot = poll
+if real_poll:
+    from app.chat import commands
+    commands.telegram_request = telegram
+
+    @contextmanager
+    def tracked_transport():
+        before = set(threading.enumerate())
+        try:
+            yield
+        finally:
+            # Delivery waits for its future, then tells the executor to exit.
+            for worker in set(threading.enumerate()) - before:
+                if worker.name.startswith("telegram-delivery"):
+                    worker.join(timeout=1)
+            remaining = set(threading.enumerate()) - before
+            assert not remaining, f"Polling left threads behind: {remaining}"
+            print("Transport closed", flush=True)
+    bot.telegram_transport = tracked_transport
+    bot.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None)
+else:
+    bot.poll_bot = poll
 with allow_port(port, pid=int(pid)) if port else nullcontext():
     sys.argv = [str(PROJECT / "bot.py"), *sys.argv[2:]]
     runpy.run_path(sys.argv[0], run_name="__main__")
 """
 TOKEN_ENTRY = b"123456789:" + b"x" * 35 + b"\n"
+REJECTED_TOKEN = b"987654321:" + b"y" * 35
 
 
 class FirstStartTerminalTest(TerminalCase):
@@ -1112,9 +1215,13 @@ server.serve_forever()
         }
         for path, contents in files.items():
             path.write_bytes(contents)
-        self.launch(environment={"CHOOSE_COMFY": "1"})
-        self.read("POLL")
-        self.assertEqual(self.ended(), 0)
+        self.launch(environment={"CHOOSE_COMFY": "1", "REAL_POLL": "1"})
+        self.finish_connection()
+        self.assertEqual(
+            [method for method in self.telegram_methods() if method.startswith("get")],
+            ["getMe", "getWebhookInfo", "getUpdates"],
+        )
+        self.assertEqual(self.telegram_methods().count("getMe"), 1)
         self.assertNotIn("Choose your ComfyUI folder", self.output)
         self.assertNotIn("Welcome! Choose a language.", self.output)
         self.assertNotIn(translate("en", "host_private_title"), self.plain)
@@ -1126,6 +1233,388 @@ server.serve_forever()
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
         for path, contents in files.items():
             self.assertEqual(path.read_bytes(), contents)
+
+    def telegram_methods(self):
+        return (self.root / "telegram-methods").read_text().splitlines()
+
+    def finish_connection(self):
+        self.read("Polling fake Telegram")
+        self.assertEqual(self.ended(), 0, self.plain[-1200:])
+
+    def token_fixture(self, *, token=REJECTED_TOKEN):
+        self.root = folder(self)
+        path = self.root / ".env"
+        path.write_bytes(
+            b"# keep\r\nexport TELEGRAM_BOT_TOKEN = '"
+            + token
+            + b"'  # inline\r\nMIXED=other\nLAST=value"
+        )
+        path.chmod(0o640)
+        return path
+
+    def assert_tokens_private(self):
+        contents = [self.output.encode()]
+        contents.extend(
+            path.read_bytes()
+            for path in (self.root / "data").iterdir()
+            if path.is_file()
+        )
+        for token in (REJECTED_TOKEN, TOKEN_ENTRY.strip()):
+            self.assertTrue(all(token not in data for data in contents))
+
+    def test_configured_token_with_no_owner(self):
+        cases = (
+            ("choose", False),
+            ("choose_private", False),
+            ("disk_full", False),
+            ("env_changed", False),
+            ("env_case", False),
+            ("workspace_gone", False),
+            ("port_occupied", False),
+            ("external_comfy", False),
+            ("replace", False),
+            ("replace_private", False),
+            ("read_only", False),
+            ("read_only", True),
+            ("linked", False),
+            ("linked", True),
+        )
+        for mode, saved_language in cases:
+            with self.subTest(mode=mode, saved_language=saved_language):
+                replacing = mode in ("replace", "replace_private")
+                save_fails = mode in ("disk_full", "env_changed", "env_case")
+                invalid = mode in ("workspace_gone", "port_occupied")
+                choosing = mode in ("choose", "choose_private") or save_fails or invalid
+                path = self.token_fixture(
+                    token=REJECTED_TOKEN if replacing else TOKEN_ENTRY.strip()
+                )
+                file_mode = (
+                    0o600 if mode in ("choose_private", "replace_private") else 0o640
+                )
+                path.chmod(file_mode)
+                if mode == "env_case":
+                    with path.open("ab") as file:
+                        file.write(b"\ncomfyui_dir=old\n")
+                original = path.read_bytes()
+                environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                if choosing or replacing:
+                    environment["WATCH_ENV_TEMP"] = "1"
+                if mode in ("read_only", "linked"):
+                    environment["CHOOSE_COMFY"] = "1"
+                    if mode == "read_only":
+                        path.chmod(0o440)
+                    else:
+                        target = path.with_name("linked.env")
+                        path.rename(target)
+                        path.symlink_to(target)
+                    if saved_language:
+                        data = self.root / "data"
+                        data.mkdir()
+                        (data / "host-language.local.json").write_text(
+                            '{"language":"en"}'
+                        )
+                clock = self.root / "private-clock"
+                if replacing:
+                    environment["PRIVATE_CLOCK"] = "1"
+                    clock.write_text("0")
+
+                def advance_clock(seconds):
+                    pending = clock.with_suffix(".next")
+                    pending.write_text(str(seconds))
+                    pending.replace(clock)
+
+                if mode == "external_comfy":
+                    environment.update(CHOOSE_COMFY="1", EXTERNAL_COMFY_TEST="1")
+                elif choosing:
+                    environment["CHOOSE_COMFY"] = "1"
+                    workspace = self.workspace("Chosen")
+                    if save_fails:
+                        environment["EXPECTED_COMFY"] = str(workspace.resolve())
+                        if mode == "disk_full":
+                            environment["FAIL_ENV_PUBLISH"] = "1"
+                        if mode == "env_case":
+                            environment["WINDOWS_ENV_CASE"] = "1"
+                self.launch(environment=environment)
+                if not saved_language:
+                    self.read_language("en")
+                    self.type(b"\r")
+                if choosing:
+                    title = translate("en", "host_comfy_title")
+                    self.read(title)
+                    self.enter_comfy_path(1, workspace)
+                    self.read("Use this ComfyUI?")
+                    if mode in ("env_changed", "workspace_gone", "port_occupied"):
+                        original += b"\n# user edit during confirmation\n"
+                        path.write_bytes(original)
+                    if mode == "workspace_gone":
+                        workspace.rename(workspace.with_name("Moved"))
+                    if mode == "port_occupied":
+                        (self.root / "port-occupied").touch()
+                    if invalid:
+                        self.output = ""
+                    self.type(b"\r")
+                    if invalid:
+                        self.read(
+                            "The folder does not exist"
+                            if mode == "workspace_gone"
+                            else "Port 8188 is in use."
+                        )
+                        self.read(title)
+                        self.type(b"\x03")
+                        self.assertEqual(self.ended(), 130)
+                        self.assertNotIn("Bot owner code", self.output)
+                        self.assertTrue(path.read_bytes() == original)
+                        self.assertFalse(list(self.root.glob(".telechant-*")))
+                        continue
+                    if save_fails:
+                        key = (
+                            "host_comfy_env_case"
+                            if mode == "env_case"
+                            else "host_comfy_save_failed"
+                        )
+                        warning = translate("en", key)
+                        self.read(f"WARNING {warning}")
+                        self.read(f"\r\n{warning}")
+                if replacing:
+                    self.read("Invalid token")
+                    self.read("9876••••")
+                    self.assertIn("Transport closed", self.output)
+                    self.assertTrue(path.read_bytes() == original)
+                    self.type(TOKEN_ENTRY)
+                    self.read("Tab Skip")
+                    self.assertEqual(
+                        self.telegram_methods(), ["getMe", "getMe", "setMySettings"]
+                    )
+                    advance_clock(2)
+                    self.type(b"\r")
+                    self.read(translate("en", "host_private_next"))
+                    advance_clock(4)
+                self.read("Bot owner code (valid until")
+                self.finish_connection()
+                self.assertEqual(
+                    self.telegram_methods().count("getMe"), 3 if replacing else 1
+                )
+                if replacing:
+                    self.assertTrue(
+                        path.read_bytes()
+                        == original.replace(REJECTED_TOKEN, TOKEN_ENTRY.strip())
+                    )
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
+                else:
+                    self.assertNotIn("BotFather", self.output)
+                    self.assertNotIn(translate("en", "host_private_title"), self.output)
+                if mode == "external_comfy":
+                    self.assertNotIn(
+                        translate("en", "host_comfy_external"), self.output
+                    )
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                if mode in ("choose", "choose_private"):
+                    self.assertEqual(
+                        dotenv_values(path)["COMFYUI_DIR"], str(workspace.resolve())
+                    )
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
+                if mode in ("read_only", "linked"):
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                    self.assertNotIn(
+                        translate("en", "host_comfy_save_failed"), self.output
+                    )
+                    self.assertTrue(path.read_bytes() == original)
+                    self.assertEqual(path.is_symlink(), mode == "linked")
+                    self.assertEqual(
+                        stat.S_IMODE(path.stat().st_mode),
+                        0o440 if mode == "read_only" else 0o640,
+                    )
+                if saved_language:
+                    self.assertNotIn(
+                        translate("en", "host_language_title"), self.output
+                    )
+                self.assert_tokens_private()
+                if replacing or choosing:
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
+                if save_fails:
+                    self.assertTrue(path.read_bytes() == original)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
+                    path.chmod(0o640)
+                    self.launch(
+                        environment={
+                            "REAL_POLL": "1",
+                            "TERM": "dumb",
+                            "CHOOSE_COMFY": "1",
+                        }
+                    )
+                    self.read("Choose your ComfyUI folder")
+                    self.type(b"\x03")
+                    self.assertEqual(self.ended(), 130)
+                if replacing:
+                    self.launch(environment={"REAL_POLL": "1", "TERM": "dumb"})
+                    self.read("Bot owner code (valid until")
+                    self.finish_connection()
+                    self.assertNotIn(
+                        translate("en", "host_language_title"), self.output
+                    )
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                    self.assertEqual(self.telegram_methods().count("getMe"), 4)
+
+    def test_replaces_token_for_existing_owner_without_setup(self):
+        path = self.token_fixture()
+        original = path.read_bytes()
+        data = self.root / "data"
+        data.mkdir()
+        records = {
+            data / "owner.local.json": b'{"owner_id":42}\n',
+            data / "rooms.-123.json": b'{"initialized":false}\n',
+        }
+        for file, content in records.items():
+            file.write_bytes(content)
+        self.launch(
+            environment={
+                "REAL_POLL": "1",
+                "CHOOSE_COMFY": "1",
+                "OLD_ALIAS": REJECTED_TOKEN.decode(),
+            }
+        )
+        self.read("Invalid token")
+        self.read("9876••••")
+        self.assertIn("Transport closed", self.output)
+        with runtime_lock(data) as held:
+            self.assertFalse(held)
+        self.type(TOKEN_ENTRY)
+        self.read(translate("en", "host_token_success"))
+        self.type(b"\r")
+        self.finish_connection()
+        with runtime_lock(data) as held:
+            self.assertTrue(held)
+        self.assertTrue(
+            path.read_bytes() == original.replace(REJECTED_TOKEN, TOKEN_ENTRY.strip())
+        )
+        for file, content in records.items():
+            self.assertEqual(file.read_bytes(), content)
+        self.assertEqual(self.telegram_methods().count("getMe"), 3)
+        self.assertNotIn("setMySettings", self.telegram_methods())
+        for key in (
+            "host_private_title",
+            "host_scan",
+            "host_language_title",
+            "host_comfy_title",
+        ):
+            self.assertNotIn(translate("en", key), self.output)
+        self.assert_tokens_private()
+
+    def test_initial_telegram_outages_retry_without_token_entry(self):
+        self.token_fixture(token=TOKEN_ENTRY.strip())
+        self.launch(
+            environment={
+                "REAL_POLL": "1",
+                "TERM": "dumb",
+                "GET_ME_FAILURES": "timeout offline 429 503 html404 401",
+            }
+        )
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("Bot owner code (valid until")
+        self.finish_connection()
+        self.assertEqual(self.telegram_methods().count("getMe"), 7)
+        self.assertNotIn("BotFather", self.output)
+        self.assert_tokens_private()
+
+        for code in (401, 404):
+            with self.subTest(code=code):
+                path = self.token_fixture(token=TOKEN_ENTRY.strip())
+                (self.root / "data").mkdir()
+                (self.root / "data/owner.local.json").write_text('{"owner_id": 42}')
+                original = path.read_bytes()
+                self.launch(
+                    environment={
+                        "REAL_POLL": "1",
+                        "TERM": "dumb",
+                        "GET_ME_FAILURES": f"telegram{code} html404",
+                    }
+                )
+                self.read("Invalid token")
+                self.type(TOKEN_ENTRY)
+                self.read(translate("en", "host_token_offline"))
+                self.assertTrue(path.read_bytes() == original)
+                self.type(b"\r")
+                self.finish_connection()
+                self.assertEqual(self.telegram_methods().count("getMe"), 4)
+                self.assert_tokens_private()
+
+    def test_rejected_token_without_input_or_interrupted_replacement(self):
+        for mode in (
+            "redirected",
+            "external",
+            "interrupt",
+            "changed",
+            "complex",
+            "disk",
+        ):
+            with self.subTest(mode=mode):
+                path = self.token_fixture(
+                    token=TOKEN_ENTRY.strip() if mode == "external" else REJECTED_TOKEN
+                )
+                if mode == "complex":
+                    with path.open("ab") as file:
+                        file.write(b"\nTELEGRAM_BOT_TOKEN=" + REJECTED_TOKEN)
+                original = path.read_bytes()
+                environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                if mode == "disk":
+                    environment.update(WATCH_ENV_TEMP="1", FAIL_ENV_PUBLISH="1")
+                if mode == "redirected":
+                    result = subprocess.run(
+                        [sys.executable, "-c", PROGRAM, str(self.root)],
+                        env={**os.environ, **environment},
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.output = result.stdout.decode()
+                    self.assertEqual(
+                        self.output.count(
+                            translate("en", "host_token_replace_terminal")
+                        ),
+                        1,
+                    )
+                else:
+                    if mode == "external":
+                        environment["EXTERNAL_TEST_TOKEN"] = REJECTED_TOKEN.decode()
+                    self.launch(environment=environment)
+                    self.read_language("en")
+                    self.type(b"\r")
+                    if mode == "external":
+                        self.read(translate("en", "host_token_replace_external"))
+                        self.assertNotEqual(self.ended(), 0)
+                    else:
+                        self.read("9876••••")
+                        self.assertNotIn("Esc Back", self.output)
+                        if mode == "interrupt":
+                            self.type(TOKEN_ENTRY[:12] + b"\x03")
+                            self.assertEqual(self.ended(), 130)
+                        else:
+                            if mode == "changed":
+                                original += b"\n# changed during replacement"
+                                path.write_bytes(original)
+                            self.type(TOKEN_ENTRY)
+                            message = {
+                                "changed": ".env changed during setup",
+                                "complex": "Could not read the token back without changing other .env settings.",
+                                "disk": "Test disk is full",
+                            }
+                            self.read(message[mode])
+                            self.assertNotEqual(self.ended(), 0)
+                if mode in ("redirected", "external"):
+                    self.assertNotIn("BotFather", self.output)
+                    self.assertEqual(self.telegram_methods(), ["getMe"])
+                self.assertTrue(path.read_bytes() == original)
+                if mode == "disk":
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
+                self.assert_tokens_private()
 
     def test_path_input_does_not_show_an_accidentally_pasted_token(self):
         for term in ("xterm-256color", "dumb"):

@@ -57,6 +57,7 @@ from app.paths import action_hint, command
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
 from app.setup.first_start import (
     first_start,
+    replace_rejected_token,
     runtime_lock,
     saved_host_language,
     setup_language,
@@ -72,6 +73,26 @@ from app.setup.token_screen import (
 from app.status import status
 from app.storage.data_files import DataFolderError, prepare_data
 from app.translations import DEFAULT_LANGUAGE, translate
+
+
+def telegram_rejected_token(error):
+    """Check a bounded error response for Telegram's invalid-token format."""
+    if error.code not in (401, 404):
+        return False
+    try:
+        with error:
+            body = error.read(4097)
+        if len(body) > 4096:
+            return False
+        response = json.loads(body)
+    except (AttributeError, OSError, HTTPException, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(response, dict)
+        and response.get("ok") is False
+        and type(response.get("error_code")) is int
+        and response["error_code"] == error.code
+    )
 
 
 def bot_name(token):
@@ -92,7 +113,7 @@ def bot_name(token):
                 username, name if isinstance(name, str) and name else username
             )
     except HTTPError as error:
-        if error.code in (401, 404):
+        if telegram_rejected_token(error):
             return None
     except (OSError, HTTPException, KeyError, TypeError, ValueError):
         pass
@@ -151,7 +172,14 @@ def main():
 
 
 def select_host_comfy(
-    language, keys, original, *, actor=None, setup=False, revisit=False
+    language,
+    keys,
+    original,
+    *,
+    actor=None,
+    setup=False,
+    revisit=False,
+    has_token=False,
 ):
     from app.setup.comfy_screen import ChoiceError, choose_comfy
 
@@ -189,6 +217,7 @@ def select_host_comfy(
         owns_port=lambda: own_comfy(remember=False) is not None,
         actor=actor,
         launch_args=state.COMFY_ARGS,
+        has_token=has_token,
     )
     if selection is not False and selection[1]:
         apply_setup_config(selection[1], None)
@@ -233,6 +262,10 @@ def close_terminal_comfy(*, force=False):
 
 class StopPolling(KeyboardInterrupt):
     pass
+
+
+class RejectedToken(Exception):
+    """Telegram rejected the token before the Bot connected."""
 
 
 class PollStop:
@@ -359,10 +392,12 @@ def run_bot(screen=None):
 def run_bot_session(finish_polling, screen=None, *, stopping=None, on_delivery=None):
     interactive = interactive_terminal()
     configured_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    external_token = state.EXTERNAL_TOKEN and bool(configured_token.strip())
     access = None
 
     def token_saved(token):
         nonlocal access
+        os.environ["TELEGRAM_BOT_TOKEN"] = token
         access = group_access(f"https://api.telegram.org/bot{token}")
         if access.choice is None and not has_enabled_groups(state.ROOMS_FILE):
             try:
@@ -381,6 +416,8 @@ def run_bot_session(finish_polling, screen=None, *, stopping=None, on_delivery=N
         token_saved=token_saved,
     )
     host_language = language or DEFAULT_LANGUAGE
+    if token != configured_token:
+        os.environ["TELEGRAM_BOT_TOKEN"] = token
     if screen is not None:
         screen.identity = lambda: (None, host_language)
     check_token_permissions(state.DIRECTORY, host_language, interactive)
@@ -409,28 +446,66 @@ def run_bot_session(finish_polling, screen=None, *, stopping=None, on_delivery=N
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
     except ValueError:
         raise SystemExit("Set a numeric COMFY_IDLE_MINUTES in .env.") from None
-    api = f"https://api.telegram.org/bot{token}"
-    with telegram_transport():
-        with ExitStack() as workers:
-            try:
-                poll_bot(
-                    api,
-                    idle,
-                    workers,
-                    actor=actor,
-                    language=language,
-                    languages=languages,
-                    access=access,
-                    screen=screen,
-                    stopping=stopping,
-                    on_delivery=on_delivery,
+    while True:
+        api = f"https://api.telegram.org/bot{token}"
+        try:
+            with telegram_transport():
+                with ExitStack() as workers:
+                    replacing_token = False
+                    try:
+                        poll_bot(
+                            api,
+                            idle,
+                            workers,
+                            actor=actor,
+                            language=language,
+                            languages=languages,
+                            access=access,
+                            screen=screen,
+                            stopping=stopping,
+                            on_delivery=on_delivery,
+                        )
+                    except RejectedToken:
+                        replacing_token = (
+                            interactive
+                            and not external_token
+                            and (stopping is None or not stopping.is_set())
+                        )
+                        raise
+                    except KeyboardInterrupt:
+                        status.stopping()
+                        raise
+                    finally:
+                        if not replacing_token:
+                            finish_polling()
+                logging.info("Bot stopped")
+        except RejectedToken:
+            if on_delivery is not None:
+                on_delivery(None)
+            if stopping is not None:
+                if stopping.is_set():
+                    break
+                stopping.started = False
+            if external_token or not interactive:
+                key = (
+                    "host_token_replace_external"
+                    if external_token
+                    else "host_token_replace_terminal"
                 )
-            except KeyboardInterrupt:
-                status.stopping()
-                raise
-            finally:
-                finish_polling()
-        logging.info("Bot stopped")
+                logging.error("%s", translate(host_language, key))
+                raise SystemExit(1) from None
+            access = None
+            token = replace_rejected_token(
+                state.DIRECTORY,
+                state.DATA / "owner.local.json",
+                token,
+                bot_name,
+                actor,
+                host_language,
+                token_saved,
+            )
+        else:
+            break
 
 
 def group_access(api):
@@ -472,7 +547,8 @@ def _poll_bot(
 ):
     registration = None
     access = access if access is not None else group_access(api)
-    workers.callback(access.finish, last=True)
+    token_rejected = False
+    workers.callback(lambda: None if token_rejected else access.finish(last=True))
 
     def close_screen():
         if registration is not None:
@@ -690,14 +766,16 @@ def _poll_bot(
         nonlocal graceful
         # A stop can also interrupt an update. Those before it are done.
         graceful = graceful or stopping.is_set()
-        stopping.set()
+        if not token_rejected:
+            stopping.set()
         if registration.screen.live is not None:
             registration.screen.live.stop_keys()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
         command_updates.put(None)
-        access.finish()  # The remaining images can take long.
+        if not token_rejected:
+            access.finish()  # The remaining images can take long.
         while idle.pending_render():  # Windows cannot interrupt joining a thread.
             time.sleep(0.2)
         if command_worker is not None:
@@ -737,7 +815,15 @@ def _poll_bot(
             )
         try:
             if not online:
-                profile = poll_request(api, "getMe", {})["result"]
+                try:
+                    profile = poll_request(api, "getMe", {})["result"]
+                except HTTPError as error:
+                    if error.code in (401, 404):
+                        if telegram_rejected_token(error):
+                            token_rejected = True
+                            raise RejectedToken from None
+                        raise OSError("Telegram gave no answer") from None
+                    raise
                 telegram_offline = False
                 status.offline(False)
                 if poll_request(api, "getWebhookInfo", {})["result"]["url"]:

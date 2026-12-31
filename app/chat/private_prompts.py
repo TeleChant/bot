@@ -351,8 +351,8 @@ class PrivatePromptSettings:
                                 else "cancel"
                             ),
                         )
-                        for label in options
                     ]
+                    for label in options
                 ]
             },
             message_id=message_id,

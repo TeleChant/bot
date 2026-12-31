@@ -5,6 +5,7 @@ import math
 import os
 from contextlib import contextmanager
 
+from app.comfy.comfy_launch import rejected_tokens
 from app.paths import action_hint, command
 from app.storage.data_files import DataFolderError
 from app.host import setup_layout as layout
@@ -243,15 +244,22 @@ def first_start(
     if owner is not None and token:
         return token, None, languages.read(owner), languages
 
-    original = read_env(root / ".env") if not token else None
     saved = languages.read(owner) if owner is not None else languages.host_language()
     if not interactive or (token and any(owner_path.parent.glob("rooms*.json"))):
         return token, None, saved, languages
 
     actor = current_actor(owner_path.parent)
     language = saved
-    if token and language is not None:
+    env = root / ".env"
+    # A choice that cannot be saved must not keep a configured Bot from starting.
+    fixed = bool(token) and (
+        env.is_symlink()
+        or not os.access(root, os.W_OK)
+        or (env.exists() and not os.access(env, os.W_OK))
+    )
+    if fixed and language is not None:
         return token, actor, language, languages
+    original = None if fixed else read_env(env, writable=not token)
 
     with keyboard() as keys:
         choose_language = language is None
@@ -260,15 +268,22 @@ def first_start(
             if choose_language:
                 language = ask_language(actor, language, keys)
                 save_language(languages, owner, language)
-            if token:
+            if fixed:
                 break
             selection = select_comfy(
-                language, keys, original, actor=actor, revisit=revisit
+                language,
+                keys,
+                original,
+                actor=actor,
+                revisit=revisit,
+                has_token=bool(token),
             )
             if selection is False:
                 choose_language = True
                 continue
             original, updates = selection
+            if token:
+                break
             revisit = updates is not None
             token, identity = ask_token(
                 root,
@@ -288,6 +303,33 @@ def first_start(
                 break
             choose_language = not revisit
     return token, actor, language, languages
+
+
+def replace_rejected_token(
+    root, owner_path, rejected, check, actor, language, token_saved
+):
+    try:
+        new_host = read_owner(owner_path) is None and not any(
+            owner_path.parent.glob("rooms*.json")
+        )
+    except OWNER_RECORD_ERRORS:
+        new_host = False
+    with keyboard() as keys:
+        token, identity = ask_token(
+            root,
+            check,
+            actor=actor,
+            language=language,
+            keys=keys,
+            with_identity=True,
+            rejected=rejected,
+        )
+        rejected_tokens.add(rejected.strip())
+        os.environ["TELEGRAM_BOT_TOKEN"] = token
+        if new_host:
+            token_saved(token)
+            ask_private(actor, language, identity, keys)
+    return token
 
 
 def setup_language(owner_path, root, select_comfy):

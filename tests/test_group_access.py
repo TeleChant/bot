@@ -334,7 +334,7 @@ class GroupAccessTest(unittest.TestCase):
             self.assertIs(rights[f"can_{key}"], False)
         self.assertNotIn("can_manage_tags", rights)
         self.assertIn("+manage_tags", join_link("test_bot"))
-        pending = "Adding to groups: not closed yet, retrying"
+        pending = "Adding to groups: open, retrying"
         self.message("/settings")
         self.assertIn("Who can add the Bot: Only me", self.labels())
         self.failures = [OSError("test outage")]
@@ -388,7 +388,7 @@ class GroupAccessTest(unittest.TestCase):
         self.failures = [HTTPError(API, 400, "rejected", {}, io.BytesIO())]
         self.menus()
         self.assertIs(self.access.actual, True)
-        pending = "Adding to groups: not closed yet, retrying"
+        pending = "Adding to groups: open, retrying"
         self.message("/settings")
         self.assertIn(pending, self.labels())
 
@@ -488,14 +488,20 @@ class GroupAccessTest(unittest.TestCase):
         self.press(PREFIX + "toggle", user=OWNER + 1)
         self.assertEqual(self.changes(), [])
 
+        def assert_one_button_per_row():
+            keyboard = self.chat[self.menu_id()]["reply_markup"]["inline_keyboard"]
+            self.assertEqual([len(row) for row in keyboard], [1, 1, 1])
+
         for second in (False, True):
             self.press(PREFIX + "toggle")
             self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+            assert_one_button_per_row()
             if second:
                 self.press(PREFIX + "yes")
                 self.assertEqual(
                     self.labels(), ["Absolutely sure", "No", "Definitely No"]
                 )
+                assert_one_button_per_row()
             self.press(PREFIX + "cancel")
             self.press(PREFIX + "sure")
             self.assertEqual(self.changes(), [])

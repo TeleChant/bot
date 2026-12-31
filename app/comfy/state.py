@@ -23,10 +23,11 @@ from app.workflow.workflow_defaults import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW
 
 
 def load_bot_env(path):
-    global EXTERNAL_COMFY
+    global EXTERNAL_COMFY, EXTERNAL_TOKEN
     EXTERNAL_COMFY = any(key in os.environ for key in ("COMFYUI_DIR", "COMFYUI_PORT"))
     key = "TELEGRAM_BOT_TOKEN"
-    if not os.environ.get(key, "").strip():
+    EXTERNAL_TOKEN = bool(os.environ.get(key, "").strip())
+    if not EXTERNAL_TOKEN:
         os.environ.pop(key, None)
     load_dotenv(path)
 
