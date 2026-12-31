@@ -82,6 +82,10 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
 - uv sets up Python for you. The installed version uses Python 3.13, and a Git checkout supports Python 3.10 or later. A new ComfyUI installation uses its own Python 3.13.
 - Installing a new ComfyUI requires Git. If it is missing, macOS and Windows ask whether to download a copy for TeleChant’s use only and leave system settings as they are. On Linux, install Git with your package manager. Git is optional when you use your own ComfyUI.
 - If you use your own ComfyUI, the ComfyUI project recommends Python 3.12 through 3.14.
+- With your own ComfyUI, TeleChant does not delete or overwrite your existing images, models, or workflows. It only adds the following, which stays in ComfyUI even after you remove TeleChant.
+  - Generated images and `TeleChant-Location.txt`, a small file that identifies where images are stored. Both go in `output/TeleChant/`.
+  - Models that the owner agrees to install.
+  - The `telechant_wd_tagger` node, if the owner agrees to install image tagging. The packages it needs are installed into ComfyUI’s Python environment.
 - If a previous installation did not finish and the folder already contains a Python environment, Python 3.10 through 3.14 is supported. If the version is outside that range, setup stops and shows which folder to remove.
 - On Windows, open the Bot in [Windows Terminal](https://aka.ms/terminal) to see the character animations. The older console shows a text-only screen. Follow the prompts to enter a number and paste the token.
 - To use [WSL](https://learn.microsoft.com/windows/wsl/install) on Windows, open a WSL terminal and run the install command for macOS, Linux, and WSL. So far, installation has been tested on Linux but not inside WSL, and graphics card support in WSL has not been checked.

@@ -50,7 +50,9 @@ If you leave setup partway through, run `telechant` again to resume where you le
 
 <img src="docs/images/2-comfyui.en.gif" width="830" alt="Select Running ComfyUI or Choose a folder, or enter the path to the folder containing main.py. Check the location, version, and where images will be saved, then press Enter">
 
-If you already have ComfyUI, keep it running so it appears in the list. Otherwise, choose **Install a new ComfyUI** (still being tested on Windows and Linux). If Git is needed, TeleChant asks before downloading it. ComfyUI Desktop cannot be selected here yet.
+If you already have ComfyUI, keep it running so it appears in the list. **During the beta, we strongly recommend using your own ComfyUI. Your output images, models, and workflows will not be deleted.**
+
+Otherwise, choose **Install a new ComfyUI**. If Git is needed, TeleChant asks before downloading it. ComfyUI Desktop cannot be selected here yet.
 
 ### 3. Paste your Bot token
 

@@ -82,6 +82,10 @@ uv run --locked --no-dev bot.py
 - Python 由 uv 自動準備，不需要自己安裝。安裝版使用 Python 3.13，用 git clone 時支援 3.10 以上。新裝的 ComfyUI 另外使用 Python 3.13。
 - 安裝新的 ComfyUI 需要 Git。電腦沒有時，macOS 與 Windows 會詢問是否下載一份只給 TeleChant 使用的 Git，不更改系統設定。Linux 請用套件管理工具安裝。沿用自己的 ComfyUI 時不需要 Git。
 - 沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。
+- 沿用自己的 ComfyUI 時，不會刪除或覆寫你原有的圖片、模型與工作流，只會新增這些東西。移除 TeleChant 後，它們仍會留在 ComfyUI 裡：
+  - 生成的圖片，以及辨認圖片位置用的 `TeleChant-Location.txt`，都放在 `output/TeleChant/`。
+  - 主人同意後安裝的模型。
+  - 主人同意安裝圖片轉標籤時，會加入 `telechant_wd_tagger` 節點，並在 ComfyUI 的 Python 環境安裝它需要的套件。
 - 上次安裝沒有完成、資料夾裡已有環境時，支援 Python 3.10 到 3.14。版本不合時會停下，並說明要移除哪個資料夾。
 - Windows 請用 [Windows Terminal](https://aka.ms/terminal) 開啟，才會顯示角色動畫。舊的主控台視窗使用文字版畫面，請依提示輸入編號並貼上 token。
 - 在 Windows 使用 [WSL](https://learn.microsoft.com/windows/wsl/install) 時，開啟 WSL 的終端機，執行 macOS、Linux、WSL 的安裝指令。目前只在 Linux 測試過安裝，還沒有在 WSL 裡測試，也沒有確認 WSL 能使用顯示卡。

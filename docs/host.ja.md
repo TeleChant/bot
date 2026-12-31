@@ -82,6 +82,10 @@ uv run --locked --no-dev bot.py
 - Python は uv が用意します。インストール版は Python 3.13、git clone 版は 3.10 以降に対応します。新しくインストールする ComfyUI は、別の Python 3.13 を使います。
 - 新しい ComfyUI をインストールするには Git が必要です。Git がない場合、macOS と Windows では TeleChant 専用の Git をダウンロードするか確認します。システム設定は変わりません。Linux ではパッケージ管理ツールでインストールしてください。既存の ComfyUI を使う場合は Git は不要です。
 - 既存の ComfyUI を使う場合、ComfyUI 公式は Python 3.12 から 3.14 を推奨しています。
+- 既存の ComfyUI を使う場合、もとからある画像、モデル、ワークフローを削除したり上書きしたりすることはありません。追加されるのは次のものだけで、TeleChant を削除した後も ComfyUI に残ります。
+  - 生成した画像と、画像の保存場所を識別する `TeleChant-Location.txt`。どちらも `output/TeleChant/` に入ります。
+  - 所有者が同意してインストールしたモデル。
+  - 所有者が画像のタグ付けのインストールに同意した場合は、`telechant_wd_tagger` ノード。必要なパッケージは ComfyUI の Python 環境に入ります。
 - 前回のインストールが完了せず、フォルダー内に環境が残っている場合は、Python 3.10 から 3.14 に対応します。対応外のバージョンでは処理を中止し、削除が必要なフォルダーを表示します。
 - Windows でキャラクターのアニメーションを見るには、[Windows Terminal](https://aka.ms/terminal) で開いてください。従来のコンソールではテキスト画面が表示されるので、案内に従って番号を入力し、トークンを貼り付けます。
 - Windows で [WSL](https://learn.microsoft.com/windows/wsl/install) を使う場合は、WSL のターミナルを開き、macOS、Linux、WSL 用のインストールコマンドを実行します。インストールは Linux で確認済みですが、WSL 上ではまだ確認していません。WSL で GPU を使えるかどうかも未確認です。
