@@ -26,18 +26,27 @@ ROOT = PROJECT
 class ChildProcessTest(unittest.TestCase):
     def test_comfy_cli_finds_scripts_in_current_conda_environment(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            scripts = root / "Scripts"
-            scripts.mkdir()
-            python = root / "python.exe"
+            root = Path(directory).resolve()
+            conda = root / "conda"
+            scripts = conda / "Scripts"
+            working = root / "working"
+            path_bin = root / "path-bin"
+            for folder in (scripts, working, path_bin):
+                folder.mkdir(parents=True)
+                fake = folder / state._COMFY_NAME
+                fake.touch()
+                fake.chmod(0o755)
+            python = conda / "python.exe"
             python.touch()
             comfy = scripts / state._COMFY_NAME
-            comfy.touch()
-            comfy.chmod(0o755)
+            path_comfy = path_bin / comfy.name
             with (
                 patch.dict(
                     os.environ,
-                    {"CONDA_PREFIX": str(root), "PATH": str(scripts)},
+                    {
+                        "CONDA_PREFIX": str(conda),
+                        "PATH": os.pathsep.join((str(path_bin), str(scripts))),
+                    },
                     clear=True,
                 ),
                 patch.object(sys, "executable", str(python)),
@@ -45,8 +54,18 @@ class ChildProcessTest(unittest.TestCase):
                 patch("app.paths.HOME", root),
                 patch("app.storage.data_files.DATA", root / "data"),
             ):
-                self.assertIsNone(releases.find_program(comfy.name))
-                self.assertEqual(runpy.run_path(state.__file__)["COMFY_CLI"], comfy)
+                previous = Path.cwd()
+                os.chdir(working)
+                try:
+                    self.assertEqual(releases.find_program(comfy.name), str(path_comfy))
+                    self.assertEqual(runpy.run_path(state.__file__)["COMFY_CLI"], comfy)
+
+                    comfy.unlink()
+                    path_comfy.unlink()
+                    os.environ["PATH"] = os.pathsep.join((".", ""))
+                    self.assertIsNone(runpy.run_path(state.__file__)["COMFY_CLI"])
+                finally:
+                    os.chdir(previous)
 
     def test_app_child_commands_do_not_search_for_bare_names(self):
         # These commands come from workspace interpreters, bundled paths or
