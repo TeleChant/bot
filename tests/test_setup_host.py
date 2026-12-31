@@ -21,7 +21,9 @@ from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
-from app.setup import gpus, setup_host, space, tagger_node
+from app.setup import gpus, install_report, setup_host, space, tagger_node
+from app.status import status
+from app.translations import LANGUAGES, translate
 from app.setup.telegram_setup.host_run import failure_reason
 from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
@@ -261,6 +263,149 @@ class HostSetupTest(unittest.TestCase):
             query.assert_not_called()
             self.assertEqual(install.call_args.args[1], "nvidia")
             self.assertEqual(gpus.read_choice(self.project).id, identifier)
+
+    def test_install_report_keeps_timed_steps_when_install_fails_or_is_interrupted(
+        self,
+    ):
+        class Stop(SetupError):
+            pass
+
+        for error, result in (
+            (Stop("/secret/path"), "failed"),
+            (KeyboardInterrupt(), "interrupted"),
+        ):
+            workspace = self.workspace = self.root / result
+            self.args.workspace = str(workspace)
+
+            def install(*args, progress, **kwargs):
+                tracker = status.installation
+                tracker.update("source", downloaded=1024, at=100)
+                tracker.finish_step("finished", 112.5)
+                tracker.update("torch", at=114)
+                raise error
+
+            with (
+                patch.object(setup_host, "install_comfy", side_effect=install),
+                patch.object(setup_host, "confirm"),
+                status.installing(),
+                self.assertRaises(type(error)),
+                patch("app.setup.install_progress.monotonic", return_value=120),
+            ):
+                self.apply()
+            report = install_report.read(self.project)
+            self.assertEqual(report["backend"], "cpu")
+            self.assertEqual(report["result"], result)
+            self.assertEqual(
+                report["steps"],
+                [
+                    {
+                        "step": "source",
+                        "seconds": 12.5,
+                        "result": "finished",
+                        "downloaded": 1024,
+                    },
+                    {"step": "torch", "seconds": 6.0, "result": result},
+                ],
+            )
+            self.assertNotIn(
+                "/secret", (self.project / install_report.FILE).read_text()
+            )
+
+    def test_startup_check_records_only_comfy_reported_device(self):
+        env = self.workspace / ".venv"
+        output = CompletedProcess(
+            [],
+            0,
+            b"ignored /fixture/path\n",
+            b"Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n",
+        )
+        with (
+            status.installing() as tracker,
+            patch.object(
+                setup_engine, "environments", return_value=[(env, env / "python")]
+            ),
+            patch.object(setup_engine, "run_install_command", return_value=output),
+        ):
+            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+            tracker.update("check")
+            setup_engine.check_workspace_start(self.workspace, ())
+            tracker.finish_report("finished")
+        summary = install_report.read(self.project)
+        self.assertEqual(summary["device"], "NVIDIA GeForce RTX 3060")
+        self.assertEqual(summary["steps"][0]["result"], "finished")
+        self.assertNotIn("fixture", (self.project / install_report.FILE).read_text())
+
+    def test_report_schema_redacts_names_both_when_written_and_when_read(self):
+        data = self.project
+        token = "123456789:abc_ABC-abcdef123456789"
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        with patch.object(
+            install_report, "private_words", return_value=("private-user",)
+        ):
+            report = install_report.Report(data, "0.2.0b2", "0.50.0")
+            card = gpus.GPU("nvidia", "RTX 3060", 12 * gpus.GIB, identifier)
+            report.cards = (
+                card,
+                gpus.GPU("amd", "/home/private-user/hidden"),
+                gpus.GPU("intel", token, reason="intel"),
+            )
+            report.selected = card
+            report.device = install_report.device_from_output(
+                "Other line ignored\nDevice: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
+            )
+            report.steps = [{"step": "check", "seconds": 25.5, "result": "finished"}]
+            report.save("finished")
+            path = data / install_report.FILE
+            raw = path.read_text()
+            for private in ("private-user", identifier, token, "/home"):
+                self.assertNotIn(private, raw)
+            index = json.loads(raw)
+            self.assertEqual(
+                set(index),
+                {
+                    "telechant",
+                    "comfyui",
+                    "system",
+                    "python",
+                    "backend",
+                    "result",
+                    "gpus",
+                    "steps",
+                    "device",
+                },
+            )
+            self.assertEqual(
+                index["gpus"][0],
+                {"name": "NVIDIA RTX 3060", "selected": True, "memory": 12 * gpus.GIB},
+            )
+            for lang in LANGUAGES:
+                display = install_report.summary(install_report.read(data), lang)
+                self.assertIn(
+                    translate(lang, "report_device", name="NVIDIA GeForce RTX 3060"),
+                    display,
+                )
+                self.assertIn(translate(lang, "report_finished"), display)
+                self.assertNotIn("MiB", display)
+            for private in (
+                "private-user",
+                "/home/hidden",
+                token,
+                identifier,
+                "x" * 121,
+            ):
+                index["device"] = private
+                path.write_text(json.dumps(index))
+                self.assertEqual(install_report.read(data)["device"], "…")
+            index["steps"][0]["downloaded"] = "/home/user"
+            path.write_text(json.dumps(index))
+            self.assertIsNone(install_report.read(data))
+            path.write_bytes(b"{invalid")
+            self.assertIsNone(install_report.read(data))
+            with patch.object(
+                install_report, "write_json", side_effect=OSError("disk full")
+            ):
+                report.save("finished")
+            self.assertEqual(path.read_bytes(), b"{invalid")
 
     def test_fresh_install_can_prepare_first_workflow_without_hires(self):
         def install(workspace, backend, environment, *, restore):

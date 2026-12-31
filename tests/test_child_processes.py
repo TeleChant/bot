@@ -468,12 +468,20 @@ print(json.dumps({
                 )
                 if missing is None:
                     self.assertEqual(
-                        events.read_text(encoding="ascii").split(),
                         [
-                            "source",
-                            "python",
-                            "torch",
-                            "packages",
+                            (fields[0], fields[2])
+                            for line in events.read_text(encoding="ascii").splitlines()
+                            if (fields := line.split())
+                        ],
+                        [
+                            ("source", "0"),
+                            ("source", "1"),
+                            ("python", "0"),
+                            ("python", "1"),
+                            ("torch", "0"),
+                            ("torch", "1"),
+                            ("packages", "0"),
+                            ("packages", "1"),
                         ],
                     )
 

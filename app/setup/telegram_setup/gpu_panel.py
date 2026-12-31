@@ -69,7 +69,7 @@ class GPUPanels:
 
         def check():
             if kind == "r":
-                start.gpu_card = None
+                start.gpu_card = start.gpu_inventory = None
                 self.check(start)
                 return
             self.show(start, "gpu_checking")
@@ -85,7 +85,7 @@ class GPUPanels:
 
     def confirm_install_gpu(self, start, expected, index):
         result = gpus.query_gpus(platform.system())
-        start.gpu_card = None
+        start.gpu_card = start.gpu_inventory = None
         if result == expected:
             from app.setup.telegram_setup.host_run import SetupDenied
 
@@ -93,7 +93,7 @@ class GPUPanels:
                 raise SetupDenied
             card = result.usable[index]
             gpus.remember_choice(self.gpu_data, result, card)
-            start.gpu_card = card
+            start.gpu_card, start.gpu_inventory = card, result
         return self.run_setup(start, None)
 
     def handle_gpu_settings(self, group, query):

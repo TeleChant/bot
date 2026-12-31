@@ -21,6 +21,7 @@ class StartRequest:
     installation: object = None
     retry_options: bool = False
     gpu_card: object = None
+    gpu_inventory: object = None
     note: str = ""  # What was repaired. The next messages in this place repeat it.
 
     @property

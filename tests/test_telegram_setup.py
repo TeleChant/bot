@@ -942,7 +942,7 @@ class TelegramSetupTest(SetupCase):
         original = self.methods("editMessageText")[-1]
         tr = start.group.tr
         self.assertEqual(
-            original["text"], f"{tr('install_complete')}\n{tr('setup_try_again')}"
+            original["text"], f"{tr('install_complete')}\n{tr('setup_try_start_again')}"
         )
         self.assertNotIn(-101, self.groups)
         self.assert_replayed_result(original)

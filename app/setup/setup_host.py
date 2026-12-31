@@ -12,7 +12,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import gettempdir
 from time import monotonic
 
-from app.cli import BotArguments
+from app.cli import BotArguments, version
 from app.setup import gpus, portable_git
 from app.comfy.comfy_launch import (
     comfy_folders,
@@ -54,6 +54,7 @@ from app.setup.engine import (
     install_marker,
     check_workspace_start,
 )
+from app.setup.install_report import Report
 from app.setup.install_progress import ProgressWarning, check_install_stop
 from app.setup.releases import is_link
 from app.setup.repair import (
@@ -186,7 +187,24 @@ def failure_text(error):
 
 
 def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
-    tracker = status.installation
+    tracker = status.installation if not preview else None
+    result = "failed"
+    try:
+        plan = _setup(
+            args, root, asset_root=asset_root, preview=preview, progress=progress
+        )
+        result = "failed" if plan.failures else "finished"
+        return plan
+    except (KeyboardInterrupt, EOFError):
+        result = "interrupted"
+        raise
+    finally:
+        if tracker is not None:
+            tracker.finish_report(result)
+
+
+def _setup(args, root, *, asset_root, preview, progress):
+    tracker = status.installation if not preview else None
     warn = tracker.warn if tracker is not None else ProgressWarning()
 
     def report(key, **values):
@@ -241,7 +259,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
 
     def check_start():
         if tracker is not None:
-            tracker.update("check")
+            tracker.update("check", at=monotonic())
         report("setup_startup_check")
         language = system_language()
         say(
@@ -249,13 +267,32 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             + " "
             + translate(language, "setup_startup_cancel")
         )
-        check_workspace_start(workspace, flags, data=place)
+        try:
+            check_workspace_start(workspace, flags, data=place)
+        except Exception:
+            if tracker is not None:
+                tracker.finish_step("failed")
+            raise
+        else:
+            if tracker is not None:
+                tracker.finish_step("finished")
 
     if marker.exists() or is_link(marker) or not (workspace / "main.py").is_file():
         if is_link(marker) or (marker.exists() and not marker.is_file()):
             raise SetupError(
                 "Unexpected setup marker. Review the destination before retrying."
             )
+        if tracker is not None:
+            try:
+                tracker.report = Report(
+                    place,
+                    version(),
+                    COMFY_VERSION,
+                    secret=values.get("TELEGRAM_BOT_TOKEN") or "",
+                )
+                tracker.report.save("running")
+            except Exception:
+                pass
         package = portable_git.check_git(root)
         git = (package, root) if package is not None else ()
         restore = marker.is_file()
@@ -279,6 +316,13 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             gpu_card = getattr(args, "gpu_card", None)
             if not args.backend and not gpu_card and system in {"Windows", "Linux"}:
                 gpu_result = gpus.query_gpus(system)
+            observed = gpu_result or getattr(args, "gpu_inventory", None)
+            if (
+                tracker is not None
+                and tracker.report is not None
+                and observed is not None
+            ):
+                tracker.report.cards = observed.cards
             try:
                 backend = host_backend(
                     system,
@@ -306,6 +350,11 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                     gpu_card = next(
                         (card for card in usable if saved and saved.matches(card)), None
                     )
+
+        if tracker is not None and tracker.report is not None:
+            tracker.report.header["backend"] = backend
+            tracker.report.selected = gpu_card
+            tracker.report.save("running")
 
         if workspace.exists() and (
             not restore
@@ -841,6 +890,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                 failures[name] = error
                 if tracker is not None:
                     tracker.failures[name] = tracker.current, monotonic()
+                    tracker.finish_step("failed")
     check_install_stop()
     say(
         "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleChant."
@@ -911,7 +961,8 @@ def main(argv=None):
     try:
         with file_lock(HOST_LOCK, timeout=0):
             prepare_data(data)
-            failures = setup(args, HOME).failures
+            with status.installing():
+                failures = setup(args, HOME).failures
     except DataFolderError as error:
         raise SystemExit(f"Setup failed: {error}") from None
     except (

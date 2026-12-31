@@ -172,7 +172,11 @@ class SetupJobs:
             progress,
             repairs,
             self.files,
-            **({"gpu_card": start.gpu_card} if start.gpu_card is not None else {}),
+            **(
+                {"gpu_card": start.gpu_card, "gpu_inventory": start.gpu_inventory}
+                if start.gpu_card is not None
+                else {}
+            ),
         )
         if plan is None:
             tagger = result.options.get("WDTagger")
@@ -298,7 +302,7 @@ class SetupJobs:
                 self.finish_activation(start)
             else:
                 denied = (
-                    "setup_try_again"
+                    "setup_try_start_again"
                     if administrator is None
                     else "setup_denied" if self.has_owner() else "setup_needs_owner"
                 )

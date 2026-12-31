@@ -233,12 +233,12 @@ def instrument():
         pass
     enabled = True
 
-    def step(name):
+    def step(name, done=False):
         nonlocal enabled
         if enabled:
             try:
                 with open(events, "a", encoding="ascii") as file:
-                    file.write(name + "\n")
+                    file.write(f"{name} {time.monotonic()} {int(done)}\n")
             except OSError:
                 enabled = False
                 report_failure()
@@ -246,11 +246,15 @@ def instrument():
 
     def source(*args, **kwargs):
         step("source")
-        return clone(*args, **kwargs)
+        result = clone(*args, **kwargs)
+        step("source", done=True)
+        return result
 
     def python_step(*args, **kwargs):
         step("python")
-        return ensure(*args, **kwargs)
+        result = ensure(*args, **kwargs)
+        step("python", done=True)
+        return result
 
     def packages(*args, **kwargs):
         if not step("torch"):
@@ -259,10 +263,13 @@ def instrument():
         skip = call.arguments["skip_requirement"]
         call.arguments["skip_requirement"] = True
         dependencies(*call.args, **call.kwargs)
+        step("torch", done=True)
         step("packages")
         call.arguments["skip_requirement"] = skip
         call.arguments["skip_torch_or_directml"] = True
-        return dependencies(*call.args, **call.kwargs)
+        result = dependencies(*call.args, **call.kwargs)
+        step("packages", done=True)
+        return result
 
     install.clone_comfyui = source
     install.ensure_workspace_python = python_step
@@ -657,10 +664,29 @@ def watch_installer(
     while True:
         if events is not None and progress is not None:
             try:
-                lines = events.read_text(encoding="ascii").splitlines()
-                for latest in lines[seen:]:
-                    if latest in ENGINE_STAGES and latest != stage:
+                lines = events.read_text(encoding="ascii").split("\n")[:-1]
+                for line in lines[seen:]:
+                    latest, *timing = line.split() if line.strip() else ("",)
+                    if latest not in ENGINE_STAGES:
+                        continue
+                    at, done = (
+                        (float(timing[0]), timing[1] == "1")
+                        if timing
+                        else (None, False)
+                    )
+                    if done:
+                        if tracker is not None and tracker.report is not None:
+                            tracker.finish_step("finished", at)
+                            tracker.report.save("running")
+                        continue
+                    if latest != stage:
                         stage, baseline, work_peak = latest, None, 0
+                        if (
+                            tracker is not None
+                            and tracker.report is not None
+                            and at is not None
+                        ):
+                            tracker.update(stage, at=at)
                         progress(stage, None)
                 seen = len(lines)
             except Exception:
@@ -900,6 +926,10 @@ def check_workspace_start(workspace, args, *, data=None):
             f"Could not run the ComfyUI startup check: {error}"
         ) from None
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace")
+    if (tracker := status.installation) is not None and tracker.report is not None:
+        from app.setup.install_report import device_from_output
+
+        tracker.report.device = device_from_output(output)
     failed = [line for line in output.splitlines() if "IMPORT FAILED:" in line]
     if result.returncode or failed:
         last = (output.strip().splitlines() or ["No diagnostic output."])[-1]

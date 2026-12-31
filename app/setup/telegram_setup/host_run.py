@@ -54,6 +54,7 @@ def host_setup(
     files=None,
     *,
     gpu_card=None,
+    gpu_inventory=None,
 ):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
     if not state.COMFY_CLI:
@@ -68,6 +69,7 @@ def host_setup(
         ),
         backend=None,
         gpu_card=gpu_card,
+        gpu_inventory=gpu_inventory,
         checkpoint=None,
         upscale=plan is None or "Upscaler" in names,
         tagger=plan is None or "WDTagger" in names,

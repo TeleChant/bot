@@ -41,7 +41,7 @@ class BotArguments(argparse.ArgumentParser):
 
 def cli(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] in ("watch", "setup", "install", "update"):
+    if args and args[0] in ("watch", "setup", "install", "update", "report"):
         args[0] = "--" + args[0]
 
     if "--watch" in args:
@@ -65,6 +65,9 @@ def cli(argv=None):
     mode.add_argument(
         "--setup", action="store_true", help="choose the host language and ComfyUI"
     )
+    mode.add_argument(
+        "--report", action="store_true", help="print the latest installation summary"
+    )
     mode.add_argument("--version", action="store_true", help="print the version")
     mode.add_argument(
         "--update", action="store_true", help="update an installed copy (also: update)"
@@ -74,6 +77,10 @@ def cli(argv=None):
         "Set TELECHANT_TEXT=1 in the environment or .env to disable terminal animation."
     )
     options = parser.parse_args(args)
+    if options.report:
+        from app.setup.install_report import main
+
+        return main(DATA)
     if options.version:
         print(version_text(version(), system_language()))
         return

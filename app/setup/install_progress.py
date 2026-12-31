@@ -64,23 +64,34 @@ class Installation:
         self.current = None
         self.lock = Lock()
         self.warn = ProgressWarning()
+        self.report = None
+        self.report_active = False
 
-    def update(self, step, downloaded=None, total=None, model=None):
+    def update(self, step, downloaded=None, total=None, model=None, *, at=None):
         try:
             now = monotonic()
             with self.lock:
                 old = self.current
-                if old is None or (step, model) != (old.step, old.model):
+                if (
+                    old is None
+                    or (step, model) != (old.step, old.model)
+                    or at is not None
+                ):
+                    started = at if at is not None else now
+                    self.finish_step("finished", started)
                     self.current = InstallProgress(
                         step,
                         STAGES.index(step) + 1,
-                        now,
+                        started,
                         self.started,
                         downloaded,
                         total,
                         model,
                         now,
                     )
+                    if self.report is not None:
+                        self.report_active = True
+                        self.report.save("running", self.report_row("running", now))
                 elif downloaded is not None and downloaded > (old.downloaded or 0):
                     self.current = replace(
                         old,
@@ -94,7 +105,32 @@ class Installation:
 
     def complete_model(self):
         with self.lock:
-            self.current = replace(self.current, complete=True, activity=monotonic())
+            now = monotonic()
+            self.current = replace(self.current, complete=True, activity=now)
+            self.finish_step("finished", now)
+
+    def report_row(self, result, at):
+        current = self.current
+        row = {
+            "step": current.step,
+            "seconds": round(max(0, at - current.started), 3),
+            "result": result,
+        }
+        if current.downloaded is not None:
+            row["downloaded"] = current.downloaded
+        return row
+
+    def finish_step(self, result, at=None):
+        if self.report_active:
+            self.report.steps.append(
+                self.report_row(result, monotonic() if at is None else at)
+            )
+            self.report_active = False
+
+    def finish_report(self, result):
+        if self.report is not None:
+            self.finish_step(result)
+            self.report.save(result)
 
     def engine_activity(self, now):
         with self.lock:
