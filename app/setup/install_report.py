@@ -38,7 +38,11 @@ TOKEN = r"[0-9]{5,}:[-A-Za-z0-9_]{15,}"
 def private_words():
     words = [os.environ.get(key, "") for key in ("USER", "USERNAME", "LOGNAME")]
     try:
-        words.extend((getpass.getuser(), Path.home().name))
+        words.append(getpass.getuser())
+    except (ImportError, OSError, KeyError, RuntimeError):
+        pass
+    try:
+        words.append(Path.home().name)
     except (OSError, KeyError, RuntimeError):
         pass
     return tuple(word for word in words if word)

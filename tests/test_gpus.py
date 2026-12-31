@@ -4,7 +4,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
@@ -256,24 +256,26 @@ class DetectionTest(unittest.TestCase):
     def test_linux_sysfs_and_partial_result(self):
         with tempfile.TemporaryDirectory() as directory:
             sys = Path(directory)
+            targets = {}
+            resolve = Path.resolve
+
+            def resolve_device(path, *args, **kwargs):
+                if path in targets:
+                    return targets[path]
+                return resolve(path, *args, **kwargs)
+
             for number, address, vendor in (
                 (0, "0001:02:03.1", "0x1002"),
                 (1, "0000:01:00.0", "0x10de"),
                 (2, "0000:03:00.0", "0x8086"),
             ):
-                pci = sys / "devices" / address
-                pci.mkdir(parents=True)
-                card = sys / "class/drm" / f"card{number}"
-                card.mkdir(parents=True)
-                try:
-                    (card / "device").symlink_to(pci, target_is_directory=True)
-                except OSError as error:
-                    self.skipTest(
-                        f"Cannot create fixture symlink ({type(error).__name__})"
-                    )
-                (pci / "vendor").write_text(vendor)
+                device = sys / "class/drm" / f"card{number}" / "device"
+                device.mkdir(parents=True)
+                # The PCI address belongs to a Linux link target, not a host path.
+                targets[device] = PurePosixPath("/sys/devices") / address
+                (device / "vendor").write_text(vendor)
                 if number == 0:
-                    (pci / "mem_info_vram_total").write_text(str(8 * gpus.GIB))
+                    (device / "mem_info_vram_total").write_text(str(8 * gpus.GIB))
 
             node = sys / "class/kfd/kfd/topology/nodes/1"
             node.mkdir(parents=True)
@@ -281,6 +283,9 @@ class DetectionTest(unittest.TestCase):
                 f"domain 1\nlocation_id 537\nunique_id {int(AMD_ID[4:], 16)}\n"
             )
             with (
+                patch.object(
+                    Path, "resolve", autospec=True, side_effect=resolve_device
+                ),
                 patch.object(gpus, "program", return_value="/trusted/nvidia-smi"),
                 patch.object(
                     subprocess, "run", return_value=output(NVIDIA_LINE.encode())
@@ -300,12 +305,13 @@ class DetectionTest(unittest.TestCase):
                 run.assert_not_called()
 
             with (
-                patch.object(gpus, "nvidia", return_value=result),
+                patch.object(gpus, "nvidia", return_value=gpus.GPUResult((NVIDIA,))),
                 patch.object(gpus, "linux_cards", side_effect=PermissionError),
             ):
                 result = gpus.query_gpus("Linux", sys=sys)
                 self.assertTrue(result.incomplete)
                 self.assertEqual(result.reason, "failed")
+                self.assertEqual(result.cards, (NVIDIA,))
 
     def test_linux_sysfs_timeout_does_not_discard_nvidia(self):
         release = Event()

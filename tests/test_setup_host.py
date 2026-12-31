@@ -374,6 +374,18 @@ class HostSetupTest(unittest.TestCase):
         for language in LANGUAGES:
             self.assertNotIn("MiB", install_report.summary(saved, language))
 
+    def test_report_keeps_home_name_when_getuser_cannot_import_pwd(self):
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(
+                install_report.getpass,
+                "getuser",
+                side_effect=ModuleNotFoundError("pwd"),
+            ),
+            patch.object(Path, "home", return_value=self.root / "home-user"),
+        ):
+            self.assertEqual(install_report.private_words(), ("home-user",))
+
     def test_report_schema_redacts_names_both_when_written_and_when_read(self):
         data = self.project
         token = "123456789:abc_ABC-abcdef123456789"
