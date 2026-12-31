@@ -193,23 +193,27 @@ elif failure in ("write", "recover", "persistent"):
             self.write_real = write
 
         def write(self, data):
-            if failure == "write" and live.ENTER.encode() in data and self.remaining:
+            data = bytes(data)
+            frame = (
+                isinstance(sys.stdout, live.Live)
+                and data.startswith(live.SYNC.encode()) and live.LEAVE.encode() not in data
+            )
+            if failure == "write" and frame and live.ENTER.encode() in data and self.remaining:
                 self.remaining -= 1
                 self.injected = True
                 raise OSError("private failure detail")
-            if failure == "persistent" and live.CLEAR.encode() in data:
+            if failure == "persistent" and frame:
                 if self.painted:
                     self.injected = True
                     raise OSError("private failure detail")
+                written = self.write_real(data)
                 self.painted = True
+                return written
             if (
-                failure == "persistent" and self.painted
-                and data.startswith(live.SYNC.encode()) and live.LEAVE.encode() not in data
-                and live.CLEAR.encode() not in data
+                failure == "recover" and not self.recovered
+                and isinstance(sys.stdout, live.Live)
+                and b"Console recovery warning" in data
             ):
-                self.injected = True
-                raise OSError("private failure detail")
-            if failure == "recover" and not self.recovered and b"Console recovery warning" in data:
                 self.recovered = self.injected = True
                 end = data.index(b"Console recovery warning") + len(b"Console rec")
                 written = self.write_real(data[:end])
@@ -557,7 +561,15 @@ class WindowsTerminalTest(unittest.TestCase):
 
     def test_legacy_console_code_page_950_shows_traditional_chinese_in_text_mode(self):
         with self.session(page=950, language="zh-TW", legacy=True):
-            self.see("host_language_title", "zh-Hant")
+            self.see("host_language_title", "en")
+            self.wait_for(
+                lambda: "1. Traditional Chinese" in self.visible,
+                "English language menu",
+            )
+            self.assertNotIn("\ufffd", self.visible)
+            self.assertNotRegex(self.visible, r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})")
+            self.type("1\r")
+            self.see("host_comfy_title", "zh-Hant")
             self.stop_and_reuse()
             self.assertEqual(self.screen.enters, 0)
 
