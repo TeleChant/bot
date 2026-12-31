@@ -334,10 +334,19 @@ class GroupAccessTest(unittest.TestCase):
             self.assertIs(rights[f"can_{key}"], False)
         self.assertNotIn("can_manage_tags", rights)
         self.assertIn("+manage_tags", join_link("test_bot"))
+        pending = "Adding to groups: not closed yet, retrying"
+        self.message("/settings")
+        self.assertIn("Who can add the Bot: Only me", self.labels())
+        self.failures = [OSError("test outage")]
         with self.assertLogs(level="INFO") as logs:
             self.message(
                 "", chat_shared={"chat_id": GROUP, "request_id": GROUP_REQUEST_ID}
             )
+            self.access.tick()
+            self.message("/settings")
+            self.assertIn(pending, self.labels())
+            self.clock += group_access.RETRY
+            self.access.tick()
             self.access.tick()
         self.setup.begin.assert_called_once()
         self.assertFalse(self.open)
@@ -350,16 +359,62 @@ class GroupAccessTest(unittest.TestCase):
         self.access.tick()
         self.assertTrue(self.open)
         self.assertEqual(self.access.poll_timeout(), 1)
+        self.message("/settings")
+        self.assertIn("Who can add the Bot: Only me", self.labels())
+        self.failures = [OSError("test outage")]
         self.clock += 1
         self.access.tick()
         self.access.tick()
+        self.message("/settings")
+        self.assertIn(pending, self.labels())
+        self.clock += group_access.RETRY
+        self.access.tick()
+        self.access.tick()
         self.assertFalse(self.open)
+        self.assertIn(pending, self.labels())
+        self.message("/settings")
+        self.assertIn("Who can add the Bot: Only me", self.labels())
         self.press(PICK_GROUP)
         self.assertTrue(self.open)
         self.profile_override = [False]
         self.poll(stop_after=4)
         self.assertFalse(self.open)
-        self.assertEqual(self.changes(), [True, True, False, True, False, True, False])
+        self.assertEqual(
+            self.changes(), [True, True, False, False, True, False, False, True, False]
+        )
+
+    def test_owner_menu_shows_pending_close_between_and_during_retries(self):
+        self.choice.write_text('{"bot": "TEST", "open": false, "asked": false}')
+        self.failures = [HTTPError(API, 400, "rejected", {}, io.BytesIO())]
+        self.menus()
+        self.assertIs(self.access.actual, True)
+        pending = "Adding to groups: not closed yet, retrying"
+        self.message("/settings")
+        self.assertIn(pending, self.labels())
+
+        self.private.show_groups(OWNER + 1, "en")
+        visitor_menu = self.fields("sendMessage")[-1]
+        self.assertEqual(visitor_menu["chat_id"], OWNER + 1)
+        self.assertNotIn(PREFIX + "toggle", str(visitor_menu.get("reply_markup")))
+
+        self.press(PREFIX + "toggle")
+        self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+        self.press(PREFIX + "yes")
+        self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+        self.assertEqual(self.changes(), [False])
+
+        future = Future()
+        self.access.submit = Mock(return_value=future)
+        self.clock += group_access.RETRY
+        self.access.tick()
+        self.assertIsNone(self.access.retry)
+        self.message("/settings")
+        self.assertIn(pending, self.labels())
+        future.set_exception(OSError("test outage"))
+        self.access.tick()
+        self.assertIsNone(self.access.actual)
+        self.message("/settings")
+        self.assertIn(pending, self.labels())
 
     def test_shutdown_closes_group_access_before_images_finish_and_retries(self):
         self.owner_file.write_text(json.dumps({"owner_id": OWNER}))

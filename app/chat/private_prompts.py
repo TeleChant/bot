@@ -301,6 +301,8 @@ class PrivatePromptSettings:
         if access is None:
             return []
         status = {True: "open", False: "closed", None: "unknown"}[access.preferred]
+        if access.closing_pending:
+            status = "closing_pending"
         return [
             [button(tr(f"group_access_{status}"), GROUP_ACCESS_CALLBACK + "toggle")]
         ]
