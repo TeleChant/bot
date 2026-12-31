@@ -462,13 +462,18 @@ def interpreter(workspace, system, env):
     raise LaunchError("launch_python")
 
 
+rejected_tokens = set()
+
+
 def child_environment(env):
     """Return the variables for a child process. Only the Bot needs its token."""
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    secrets = rejected_tokens | ({token} if token else set())
     return {
         key: value
         for key, value in env.items()
-        if key != "TELEGRAM_BOT_TOKEN" and not (token and token in value)
+        if key != "TELEGRAM_BOT_TOKEN"
+        and not any(secret in value for secret in secrets)
     }
 
 

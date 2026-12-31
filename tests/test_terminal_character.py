@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -238,17 +239,20 @@ with (
                 path = data / CHARACTER_FILE
                 path.write_bytes(record)
                 (data / HOST_FILE).write_text('{"language": "en"}')
-                with patch(
-                    "app.host.mascot.random.choice",
-                    side_effect=lambda options: options[-1],
-                ) as choose:
+                with (
+                    patch(
+                        "app.host.mascot.random.choice",
+                        side_effect=lambda options: options[-1],
+                    ) as choose,
+                    patch("app.setup.first_start.keyboard", nullcontext),
+                ):
                     _, actor, _, _ = first_start(
                         self.data,
                         data / "owner.local.json",
                         "test-token",
                         None,
                         interactive=True,
-                        select_comfy=None,
+                        select_comfy=lambda *args, **kwargs: (None, None),
                     )
                 choose.assert_called_once()
                 self.assertEqual(actor.character.id, "butler-3")

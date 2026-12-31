@@ -32,15 +32,16 @@ from app.host.live import CONTROL, extent, parts, redraw, width
 from app.host.setup_layout import PEOPLE
 from app.host.playback import Actions, PICTURE, WIDTH
 from app.setup import comfy_screen
-from app.setup.first_start import LanguageScreen
+from app.setup.first_start import LanguageScreen, runtime_lock
 from app.setup.private_screen import CHOICES, TIMES, PrivateScreen, private_step
 from app.setup.token_screen import BotIdentity
 from app.translations import LANGUAGES, translate
 
 PROGRAM = """
-import os, runpy, shutil, sys, threading, time
-from contextlib import nullcontext
+import os, runpy, shutil, signal, sys, threading, time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from urllib.error import HTTPError
 import tests
 from tests.guard import allow_port
 from app.comfy import comfy_launch
@@ -97,6 +98,10 @@ if os.environ.get("LINK_ERROR"):
 if os.environ.get("NO_POSIX_MODES"):
     storage_files.fstat = lambda _: SimpleNamespace(st_mode=0o700)
 state.DIRECTORY = root
+if "EXTERNAL_TEST_TOKEN" in os.environ:
+    os.environ["TELEGRAM_BOT_TOKEN"] = os.environ.pop("EXTERNAL_TEST_TOKEN")
+if os.environ.get("EXTERNAL_COMFY_TEST"):
+    os.environ["COMFYUI_DIR"] = str(root / "external")
 state.load_bot_env(root / ".env")
 state.DATA = root / "data"
 state.ROOMS_FILE = state.DATA / "rooms.json"
@@ -125,14 +130,40 @@ if os.environ.get("NO_PORTRAIT"):
 bot.use_comfy_folders = lambda: None
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
+real_poll = os.environ.get("REAL_POLL")
+failures = os.environ.get("GET_ME_FAILURES", "").split()
 def telegram(api, method, fields, **kwargs):
     with (root / "telegram-methods").open("a") as calls:
         print(method, file=calls)
     if method == "getMe":
-        return {"result": {"username": "test_bot", "first_name": "Display-Only Bot"}}
+        if real_poll and api.split("/bot")[-1].startswith("987654321:"):
+            raise HTTPError(api, 401, "", {}, None)
+        if failures:
+            failure = failures.pop(0)
+            if failure == "offline":
+                raise OSError(api)
+            if failure == "timeout":
+                raise TimeoutError(api)
+            raise HTTPError(api, int(failure), "", {}, None)
+        return {"result": {"id": 123456789, "username": "test_bot",
+                           "first_name": "Display-Only Bot", "can_join_groups": False}}
     if method == "setMySettings":
         assert fields == {"can_join_groups": False}
         return {"result": True}
+    if real_poll:
+        if method == "getWebhookInfo":
+            return {"result": {"url": ""}}
+        if method == "getUpdates":
+            assert api.endswith(os.environ["TELEGRAM_BOT_TOKEN"])
+            from app.comfy.comfy_launch import child_environment
+            assert all(os.environ["TELEGRAM_BOT_TOKEN"] not in value
+                       for value in child_environment(os.environ).values())
+            assert "OLD_ALIAS" not in child_environment(os.environ)
+            print("Polling fake Telegram", flush=True)
+            signal.getsignal(signal.SIGTERM)()
+            return {"result": []}
+        if method in {"deleteMyCommands", "setMyCommands"}:
+            return {"result": True}
     raise AssertionError(method)
 bot.telegram_request = telegram
 if os.environ.get("TOKEN_RETRY"):
@@ -168,12 +199,28 @@ def poll(api, idle, workers, *, actor=None, language="en", languages=None, acces
     print("POLL", language, flush=True)
     if os.environ.get("HOLD"):
         threading.Event().wait()
-bot.poll_bot = poll
+if real_poll:
+    from app.chat import commands
+    commands.telegram_request = telegram
+
+    @contextmanager
+    def tracked_transport():
+        before = set(threading.enumerate())
+        try:
+            yield
+        finally:
+            assert set(threading.enumerate()) <= before, "Polling left threads behind"
+            print("Transport closed", flush=True)
+    bot.telegram_transport = tracked_transport
+    bot.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None)
+else:
+    bot.poll_bot = poll
 with allow_port(port, pid=int(pid)) if port else nullcontext():
     sys.argv = [str(PROJECT / "bot.py"), *sys.argv[2:]]
     runpy.run_path(sys.argv[0], run_name="__main__")
 """
 TOKEN_ENTRY = b"123456789:" + b"x" * 35 + b"\n"
+REJECTED_TOKEN = b"987654321:" + b"y" * 35
 
 
 class FirstStartTerminalTest(TerminalCase):
@@ -1112,9 +1159,13 @@ server.serve_forever()
         }
         for path, contents in files.items():
             path.write_bytes(contents)
-        self.launch(environment={"CHOOSE_COMFY": "1"})
-        self.read("POLL")
-        self.assertEqual(self.ended(), 0)
+        self.launch(environment={"CHOOSE_COMFY": "1", "REAL_POLL": "1"})
+        self.finish_connection()
+        self.assertEqual(
+            [method for method in self.telegram_methods() if method.startswith("get")],
+            ["getMe", "getWebhookInfo", "getUpdates"],
+        )
+        self.assertEqual(self.telegram_methods().count("getMe"), 1)
         self.assertNotIn("Choose your ComfyUI folder", self.output)
         self.assertNotIn("Welcome! Choose a language.", self.output)
         self.assertNotIn(translate("en", "host_private_title"), self.plain)
@@ -1126,6 +1177,236 @@ server.serve_forever()
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
         for path, contents in files.items():
             self.assertEqual(path.read_bytes(), contents)
+
+    def telegram_methods(self):
+        return (self.root / "telegram-methods").read_text().splitlines()
+
+    def finish_connection(self):
+        self.read("Polling fake Telegram")
+        self.assertEqual(self.ended(), 0, self.plain[-1200:])
+
+    def token_fixture(self, *, token=REJECTED_TOKEN):
+        self.root = folder(self)
+        path = self.root / ".env"
+        path.write_bytes(
+            b"# keep\r\nexport TELEGRAM_BOT_TOKEN = '"
+            + token
+            + b"'  # inline\r\nMIXED=other\nLAST=value"
+        )
+        path.chmod(0o640)
+        return path
+
+    def assert_tokens_private(self):
+        contents = [self.output.encode()]
+        contents.extend(
+            path.read_bytes()
+            for path in (self.root / "data").iterdir()
+            if path.is_file()
+        )
+        for token in (REJECTED_TOKEN, TOKEN_ENTRY.strip()):
+            self.assertTrue(all(token not in data for data in contents))
+
+    def test_configured_token_with_no_owner(self):
+        for mode in ("choose", "external_comfy", "replace"):
+            with self.subTest(mode=mode):
+                replacing = mode == "replace"
+                path = self.token_fixture(
+                    token=REJECTED_TOKEN if replacing else TOKEN_ENTRY.strip()
+                )
+                original = path.read_bytes()
+                environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                clock = self.root / "private-clock"
+                if replacing:
+                    environment["PRIVATE_CLOCK"] = "1"
+                    clock.write_text("0")
+
+                def advance_clock(seconds):
+                    pending = clock.with_suffix(".next")
+                    pending.write_text(str(seconds))
+                    pending.replace(clock)
+
+                if mode == "external_comfy":
+                    environment.update(CHOOSE_COMFY="1", EXTERNAL_COMFY_TEST="1")
+                elif mode == "choose":
+                    environment["CHOOSE_COMFY"] = "1"
+                    workspace = self.workspace("Chosen")
+                self.launch(environment=environment)
+                self.read_language("en")
+                self.type(b"\r")
+                if mode == "choose":
+                    self.read("Choose your ComfyUI folder")
+                    self.enter_comfy_path(1, workspace)
+                    self.read("Use this ComfyUI?")
+                    self.type(b"\r")
+                if replacing:
+                    self.read("Invalid token")
+                    self.read("9876••••")
+                    self.assertIn("Transport closed", self.output)
+                    self.assertTrue(path.read_bytes() == original)
+                    self.type(TOKEN_ENTRY)
+                    self.read("Tab Skip")
+                    self.assertEqual(
+                        self.telegram_methods(), ["getMe", "getMe", "setMySettings"]
+                    )
+                    advance_clock(2)
+                    self.type(b"\r")
+                    self.read(translate("en", "host_private_next"))
+                    advance_clock(4)
+                self.read("Bot owner code (valid until")
+                self.finish_connection()
+                self.assertEqual(
+                    self.telegram_methods().count("getMe"), 3 if replacing else 1
+                )
+                if replacing:
+                    self.assertTrue(
+                        path.read_bytes()
+                        == original.replace(REJECTED_TOKEN, TOKEN_ENTRY.strip())
+                    )
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+                else:
+                    self.assertNotIn("BotFather", self.output)
+                    self.assertNotIn(translate("en", "host_private_title"), self.output)
+                if mode == "external_comfy":
+                    self.assertNotIn(
+                        translate("en", "host_comfy_external"), self.output
+                    )
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                if mode == "choose":
+                    self.assertEqual(
+                        dotenv_values(path)["COMFYUI_DIR"], str(workspace.resolve())
+                    )
+                self.assert_tokens_private()
+                if replacing:
+                    self.launch(environment={"REAL_POLL": "1", "TERM": "dumb"})
+                    self.read("Bot owner code (valid until")
+                    self.finish_connection()
+                    self.assertNotIn(
+                        translate("en", "host_language_title"), self.output
+                    )
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                    self.assertEqual(self.telegram_methods().count("getMe"), 4)
+
+    def test_replaces_token_for_existing_owner_without_setup(self):
+        path = self.token_fixture()
+        original = path.read_bytes()
+        data = self.root / "data"
+        data.mkdir()
+        records = {
+            data / "owner.local.json": b'{"owner_id":42}\n',
+            data / "rooms.-123.json": b'{"initialized":false}\n',
+        }
+        for file, content in records.items():
+            file.write_bytes(content)
+        self.launch(
+            environment={
+                "REAL_POLL": "1",
+                "CHOOSE_COMFY": "1",
+                "OLD_ALIAS": REJECTED_TOKEN.decode(),
+            }
+        )
+        self.read("Invalid token")
+        self.read("9876••••")
+        self.assertIn("Transport closed", self.output)
+        with runtime_lock(data) as held:
+            self.assertFalse(held)
+        self.type(TOKEN_ENTRY)
+        self.read(translate("en", "host_token_success"))
+        self.type(b"\r")
+        self.finish_connection()
+        with runtime_lock(data) as held:
+            self.assertTrue(held)
+        self.assertTrue(
+            path.read_bytes() == original.replace(REJECTED_TOKEN, TOKEN_ENTRY.strip())
+        )
+        for file, content in records.items():
+            self.assertEqual(file.read_bytes(), content)
+        self.assertEqual(self.telegram_methods().count("getMe"), 3)
+        self.assertNotIn("setMySettings", self.telegram_methods())
+        for key in (
+            "host_private_title",
+            "host_scan",
+            "host_language_title",
+            "host_comfy_title",
+        ):
+            self.assertNotIn(translate("en", key), self.output)
+        self.assert_tokens_private()
+
+    def test_initial_telegram_outages_retry_without_token_entry(self):
+        self.token_fixture(token=TOKEN_ENTRY.strip())
+        self.launch(
+            environment={
+                "REAL_POLL": "1",
+                "TERM": "dumb",
+                "GET_ME_FAILURES": "timeout offline 429 503",
+            }
+        )
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("Bot owner code (valid until")
+        self.finish_connection()
+        self.assertEqual(self.telegram_methods().count("getMe"), 5)
+        self.assertNotIn("BotFather", self.output)
+        self.assert_tokens_private()
+
+    def test_rejected_token_without_input_or_interrupted_replacement(self):
+        for mode in ("redirected", "external", "interrupt", "changed", "complex"):
+            with self.subTest(mode=mode):
+                path = self.token_fixture(
+                    token=TOKEN_ENTRY.strip() if mode == "external" else REJECTED_TOKEN
+                )
+                if mode == "complex":
+                    with path.open("ab") as file:
+                        file.write(b"\nTELEGRAM_BOT_TOKEN=" + REJECTED_TOKEN)
+                original = path.read_bytes()
+                environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                if mode == "redirected":
+                    result = subprocess.run(
+                        [sys.executable, "-c", PROGRAM, str(self.root)],
+                        env={**os.environ, **environment},
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.output = result.stdout.decode()
+                    self.assertEqual(
+                        self.output.count(
+                            translate("en", "host_token_replace_terminal")
+                        ),
+                        1,
+                    )
+                else:
+                    if mode == "external":
+                        environment["EXTERNAL_TEST_TOKEN"] = REJECTED_TOKEN.decode()
+                    self.launch(environment=environment)
+                    self.read_language("en")
+                    self.type(b"\r")
+                    if mode == "external":
+                        self.read(translate("en", "host_token_replace_external"))
+                        self.assertNotEqual(self.ended(), 0)
+                    else:
+                        self.read("9876••••")
+                        self.assertNotIn("Esc Back", self.output)
+                        if mode == "interrupt":
+                            self.type(TOKEN_ENTRY[:12] + b"\x03")
+                            self.assertEqual(self.ended(), 130)
+                        else:
+                            if mode == "changed":
+                                original += b"\n# changed during replacement"
+                                path.write_bytes(original)
+                            self.type(TOKEN_ENTRY)
+                            self.read(
+                                ".env changed during setup"
+                                if mode == "changed"
+                                else "Could not read the token back without changing other .env settings."
+                            )
+                            self.assertNotEqual(self.ended(), 0)
+                if mode in ("redirected", "external"):
+                    self.assertNotIn("BotFather", self.output)
+                    self.assertEqual(self.telegram_methods(), ["getMe"])
+                self.assertTrue(path.read_bytes() == original)
+                self.assert_tokens_private()
 
     def test_path_input_does_not_show_an_accidentally_pasted_token(self):
         for term in ("xterm-256color", "dumb"):

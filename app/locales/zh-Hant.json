@@ -465,6 +465,8 @@
   "host_token_offline": "連不上 Telegram，請檢查網路後按 Enter 重試。",
   "host_token_check": "驗證",
   "host_token_retry": "重試",
+  "host_token_replace_external": "Telegram 拒絕了 token。請更新環境變數 TELEGRAM_BOT_TOKEN，再重新啟動。",
+  "host_token_replace_terminal": "Telegram 拒絕了 token。請更改 .env 中的 TELEGRAM_BOT_TOKEN，或在終端機啟動 Bot 並貼上新的 token。",
   "host_token_checking": "正在向 Telegram 驗證",
   "host_token_success": "驗證成功！即將進入下一步。",
   "host_token_continue": "立即繼續",

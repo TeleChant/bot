@@ -10,6 +10,7 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import sys
 import time
@@ -63,6 +64,11 @@ MISSING = (
 TOKEN_KEY = "TELEGRAM_BOT_TOKEN"
 EMPTY_TOKEN_LINE = re.compile(
     r"\s*(?:export[^\S\r\n]+)?TELEGRAM_BOT_TOKEN[^\S\r\n]*=[^\S\r\n]*(?=[\r\n]|$)"
+)
+REPLACEABLE_TOKEN_LINE = re.compile(
+    r"\s*(?:export[^\S\r\n]+)?(?:TELEGRAM_BOT_TOKEN|'TELEGRAM_BOT_TOKEN')"
+    r"[^\S\r\n]*=[^\S\r\n]*(?P<quote>['\"]?)(?P<value>[!-~]+?)"
+    r"(?P=quote)[^\S\r\n]*(?:#[^\r\n]*)?(?:\r\n|\n|\r)?"
 )
 KEYS = re.compile(r"\033(?:\[[0-?]*[ -/]*[@-~]|O.|.)?|.", re.DOTALL)
 ESC = "\x1b"
@@ -346,7 +352,14 @@ class TokenScreen:
     """Ask for the token. `check` returns its bot identity or None for a wrong token."""
 
     def __init__(
-        self, check, save, actor=None, language=DEFAULT_LANGUAGE, *, back=False
+        self,
+        check,
+        save,
+        actor=None,
+        language=DEFAULT_LANGUAGE,
+        *,
+        back=False,
+        rejected="",
     ):
         self.check, self.save = check, save
         self.language, self.back = language, back
@@ -356,6 +369,12 @@ class TokenScreen:
         self.idle_since = 0
         self.shown_step, self.manual = 1, None
         self.rejected = ""
+        if rejected:
+            self.entry.text = rejected
+            self.rejected = self.entry.masked(71)
+            self.entry.text = ""
+            self.state = "bad"
+        self.initial_rejection = self.rejected
         try:
             self.qr = token_art.qr_spans(BOTFATHER)
         except ImportError:
@@ -504,7 +523,12 @@ class TokenScreen:
             keys = f"Enter {tr('check')}   Ctrl+C {tr('quit')}"
             if self.back:
                 keys += "   Esc " + translate(language, "host_setup_back")
-            return "\n".join([*steps, BOTFATHER, tr("paste"), keys, ""])
+            rejected = (
+                [tr("bad"), "> " + self.initial_rejection]
+                if self.initial_rejection
+                else []
+            )
+            return "\n".join([*steps, BOTFATHER, tr("paste"), keys, *rejected, ""])
 
         return readable(message(self.language), message(DEFAULT_LANGUAGE))
 
@@ -592,8 +616,8 @@ class TokenScreen:
             return self.entry.text
 
 
-def with_token(data, token):
-    """Fill a simple empty token setting or append one, preserving existing text."""
+def with_token(data, token, *, rejected=""):
+    """Update the token setting while preserving the rest of the file."""
     try:
         text = data.decode("utf-8")
     except UnicodeError:
@@ -602,26 +626,41 @@ def with_token(data, token):
     bindings = []
     empty_count = 0
     position = None
+    token_count = 0
+    replacement = None
     for binding in parse_stream(io.StringIO(text)):
         original = binding.original.string
         if binding.key is not None:
             bindings.append((binding.key, binding.value))
         if binding.key == TOKEN_KEY:
+            token_count += 1
+            if rejected and binding.value == rejected:
+                line = REPLACEABLE_TOKEN_LINE.fullmatch(original)
+                if line and line["value"] == rejected and "${" not in rejected:
+                    start, end = line.span("value")
+                    replacement = offset + start, offset + end
             match = EMPTY_TOKEN_LINE.match(original)
             position = offset + match.end() if match else None
             empty_count += match is not None
         offset += len(original)
 
-    newline = re.search(r"\r\n|\n|\r", text)
-    end = newline.group() if newline else "\n"
-    separator = end if text and not text.endswith(("\r", "\n")) else ""
-    appended = text + separator + f"{TOKEN_KEY}={token}" + end
-    if empty_count == 1 and position is not None:
-        filled = text[:position] + token + text[position:]
-        if keeps_settings(bindings, filled, {TOKEN_KEY: token}):
-            return filled.encode("utf-8")
-    if keeps_settings(bindings, appended, {TOKEN_KEY: token}):
-        return appended.encode("utf-8")
+    if rejected:
+        if token_count == 1 and replacement is not None:
+            start, end = replacement
+            updated = text[:start] + token + text[end:]
+            if keeps_settings(bindings, updated, {TOKEN_KEY: token}):
+                return updated.encode("utf-8")
+    else:
+        newline = re.search(r"\r\n|\n|\r", text)
+        end = newline.group() if newline else "\n"
+        separator = end if text and not text.endswith(("\r", "\n")) else ""
+        appended = text + separator + f"{TOKEN_KEY}={token}" + end
+        if empty_count == 1 and position is not None:
+            filled = text[:position] + token + text[position:]
+            if keeps_settings(bindings, filled, {TOKEN_KEY: token}):
+                return filled.encode("utf-8")
+        if keeps_settings(bindings, appended, {TOKEN_KEY: token}):
+            return appended.encode("utf-8")
     raise SetupError(
         "Could not read the token back without changing other .env settings."
     )
@@ -673,6 +712,7 @@ def ask_token(
     keys=None,
     original=_READ_ENV,
     with_identity=False,
+    rejected="",
 ):
     """Return the saved token (or an empty string), optionally with the bot identity."""
     if not interactive_terminal():
@@ -688,7 +728,13 @@ def ask_token(
 
     def save(token):
         try:
-            replace_env(path, original, with_token(data, token))
+            updated = with_token(data, token, rejected=rejected)
+            if rejected:
+                replace_env(
+                    path, original, updated, lambda temp: shutil.copymode(path, temp)
+                )
+            else:
+                replace_env(path, original, updated)
         except (OSError, SetupError) as error:
             reason = (
                 str(error)
@@ -700,7 +746,9 @@ def ask_token(
                 f"{reason} Check the file, then start again."
             ) from None
 
-    screen = TokenScreen(check, save, actor or shared_actor(), language, back=back)
+    screen = TokenScreen(
+        check, save, actor or shared_actor(), language, back=back, rejected=rejected
+    )
     if keys is not None:
         token = run_page(screen, keys, refresh=True, finish=screen.finish)
     else:

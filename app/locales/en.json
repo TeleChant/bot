@@ -465,6 +465,8 @@
   "host_token_offline": "Can't reach Telegram. Check your connection and press Enter.",
   "host_token_check": "Check",
   "host_token_retry": "Retry",
+  "host_token_replace_external": "Telegram rejected the token. Update the TELEGRAM_BOT_TOKEN environment variable and restart.",
+  "host_token_replace_terminal": "Telegram rejected the token. Update TELEGRAM_BOT_TOKEN in .env or start the Bot in a terminal to enter a new token.",
   "host_token_checking": "Checking with Telegram",
   "host_token_success": "Token verified! Continuing shortly.",
   "host_token_continue": "Continue now",

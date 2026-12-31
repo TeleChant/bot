@@ -696,6 +696,7 @@ def choose_comfy(
     owns_port,
     actor=None,
     launch_args=(),
+    quiet_external=False,
 ):
     """Return the updated .env snapshot, or False to go back to language."""
 
@@ -705,7 +706,8 @@ def choose_comfy(
         )
 
     if external:
-        say(tr("host_comfy_external") + "\n")
+        if not quiet_external:
+            say(tr("host_comfy_external") + "\n")
         return original, None
 
     default = root / "ComfyUI"
