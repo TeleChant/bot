@@ -23,7 +23,7 @@ from dotenv.parser import parse_stream
 from app.host import live as host_live
 from app.host import setup_layout as layout
 from app.host import token_art
-from app.host.enter_key import drop_windows_keys
+from app.host.enter_key import WindowsKeys
 from app.host.host_screen import NEEDED, shared_actor
 from app.host.live import (
     Live,
@@ -132,8 +132,6 @@ def keyboard():
     Afterwards, the terminal is as it was before.
     """
     if host_live.WINDOWS:
-        import msvcrt
-
         restore = None
         try:
             restore = host_live.change_console_mode(
@@ -142,53 +140,26 @@ def keyboard():
         except Exception as error:
             host_live.windows_fallback(error)
 
-        high = ""
-        arrows = {"H": "\033[A", "P": "\033[B", "K": "\033[D", "M": "\033[C"}
+        keys = WindowsKeys(sys.stdin)
 
         def read(timeout=None):
-            nonlocal high
             deadline = None if timeout is None else time.monotonic() + timeout
-            keys = []
             while True:
-                if msvcrt.kbhit():
-                    typed = msvcrt.getwch()
-                    if typed == "\x03":
-                        raise KeyboardInterrupt
-                    if typed in ("\0", "\xe0"):
-                        # kbhit() cannot see the scan code in getwch()'s buffer.
-                        scan = msvcrt.getwch()
-                        if scan in arrows:
-                            keys.append(arrows[scan])
-                    elif "\ud800" <= typed <= "\udbff":
-                        high = typed
-                    else:
-                        if high and "\udc00" <= typed <= "\udfff":
-                            typed = chr(
-                                0x10000
-                                + ((ord(high) - 0xD800) << 10)
-                                + ord(typed)
-                                - 0xDC00
-                            )
-                        high = ""
-                        keys.append(typed)
-                    continue
-                if keys:
-                    return keys
+                batch = keys.read()
+                if "\x03" in batch:
+                    raise KeyboardInterrupt
+                if batch:
+                    return batch
                 remaining = 0.025 if deadline is None else deadline - time.monotonic()
                 if remaining <= 0:
-                    return keys
+                    return []
                 time.sleep(min(0.025, remaining))
 
-        def drop():
-            nonlocal high
-            high = ""
-            drop_windows_keys()
-
         try:
-            yield read, drop
+            yield read, keys.drop
         finally:
             with suppress(Exception):
-                drop()
+                keys.drop()
             if restore is not None:
                 with suppress(Exception):
                     restore()

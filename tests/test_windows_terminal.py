@@ -34,7 +34,7 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -55,6 +55,42 @@ from app.host import owner_screen
 from app.setup import comfy_screen
 from app.setup.first_start import LanguageScreen
 from app.setup.owner import OwnerRegistration
+
+from collections import Counter, deque
+from app.host.windows_console import ConsoleInput, KEY_EVENT, VK_MENU
+
+recent = deque(maxlen=12)
+read_events = ConsoleInput.events
+
+def traced_events(console):
+    records = read_events(console)
+    if not records:
+        return records
+    counts = Counter()
+    for record in records:
+        if record.EventType == KEY_EVENT:
+            key = record.Event.KeyEvent
+            if key.wVirtualKeyCode == 0x0d or key.uChar.UnicodeChar in (10, 13):
+                edge = "down" if key.bKeyDown else "up"
+                kind = f"Enter {edge}" + (" with character" if key.uChar.UnicodeChar else "")
+            elif not key.bKeyDown and key.wVirtualKeyCode == VK_MENU and key.uChar.UnicodeChar:
+                kind = "Alt release with character"
+            else:
+                edge = "down" if key.bKeyDown else "up"
+                kind = f"key {edge}" + (" with character" if key.uChar.UnicodeChar else "")
+        else:
+            kind = {2: "mouse", 4: "resize", 8: "menu", 16: "focus"}.get(
+                record.EventType, "other"
+            )
+        counts[kind] += 1
+    recent.append(", ".join(f"{kind}: {count}" for kind, count in sorted(counts.items())))
+    with suppress(OSError):
+        pending = root / "input-events.next"
+        pending.write_text("\n".join(recent), encoding="utf-8")
+        pending.replace(root / "input-events.log")
+    return records
+
+ConsoleInput.events = traced_events
 
 state.DIRECTORY = root
 state.DATA = root / "data"
@@ -224,6 +260,14 @@ class WindowsTerminalTest(unittest.TestCase):
                 )
                 self.assertTrue(spawned)
                 yield
+            except Exception:
+                trace = self.root / "input-events.log"
+                try:
+                    events = trace.read_text(encoding="utf-8")
+                except OSError:
+                    events = "(none)"
+                print(f"Recent console input batches:\n{events}", file=sys.stderr)
+                raise
             finally:
                 terminal, self.terminal = self.terminal, None
                 if spawned and terminal.isalive():

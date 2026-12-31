@@ -290,18 +290,9 @@ def windows_fallback(error):
 
 
 def console_mode(stream):
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
+    from app.host.windows_console import console_mode
 
-    handle = msvcrt.get_osfhandle(stream.fileno())
-    mode = wintypes.DWORD()
-    console = ctypes.windll.kernel32
-    console.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-    console.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    if not console.GetConsoleMode(handle, ctypes.byref(mode)):
-        raise OSError("GetConsoleMode")
-    return console, handle, mode.value
+    return console_mode(stream)
 
 
 def change_console_mode(stream, *, enable=0, disable=0):
@@ -788,6 +779,8 @@ class Live:
             self.restore_console()
 
     def draw(self, frame, seconds):
+        if WINDOWS and _windows_text:
+            self.text_only = True
         if self.failed or (WINDOWS and self.text_only):
             self.due = seconds + POLL
             return False

@@ -12,12 +12,74 @@ from app.host import live
 from app.host.live import in_front
 
 
-def drop_windows_keys():
-    import msvcrt
+class WindowsKeys:
+    """Read a batch of complete keys, using the CRT if console events fail."""
 
-    while msvcrt.kbhit():
-        if msvcrt.getwch() in ("\0", "\xe0"):
-            msvcrt.getwch()
+    def __init__(self, stream):
+        self.high = ""
+        self.console = None
+        try:
+            from app.host.windows_console import ConsoleInput
+
+            self.console = ConsoleInput(stream)
+        except Exception as error:
+            live.windows_fallback(error)
+
+    def units(self):
+        if self.console is not None:
+            try:
+                return self.console.read()
+            except Exception as error:
+                self.console = None
+                live.windows_fallback(error)
+        import msvcrt
+
+        keys = []
+        arrows = {"H": "\033[A", "P": "\033[B", "K": "\033[D", "M": "\033[C"}
+        for _ in range(4096):
+            if not msvcrt.kbhit():
+                break
+            typed = msvcrt.getwch()
+            if typed in ("\0", "\xe0"):
+                typed = arrows.get(msvcrt.getwch(), "")
+            if typed:
+                keys.append(typed)
+            if typed == "\x03":
+                break
+        return keys
+
+    def read(self):
+        keys = []
+        for unit in self.units():
+            if len(unit) == 1 and "\ud800" <= unit <= "\udbff":
+                self.high = unit
+                continue
+            if self.high and len(unit) == 1 and "\udc00" <= unit <= "\udfff":
+                unit = chr(
+                    0x10000 + ((ord(self.high) - 0xD800) << 10) + ord(unit) - 0xDC00
+                )
+            self.high = ""
+            keys.append(unit)
+        return keys
+
+    def drop(self):
+        self.high = ""
+        if self.console is not None:
+            try:
+                self.console.drop()
+                return
+            except Exception as error:
+                self.console = None
+                live.windows_fallback(error)
+        import msvcrt
+
+        while msvcrt.kbhit():
+            if msvcrt.getwch() in ("\0", "\xe0"):
+                msvcrt.getwch()
+
+
+def drop_windows_keys(keys=None):
+    (WindowsKeys(sys.stdin) if keys is None else keys).drop()
 
 
 class EnterKey:
@@ -26,6 +88,7 @@ class EnterKey:
         self.lock = RLock()
         self.settings = None
         self.closed = False
+        self.keys = None
 
     def prepare(self, active):
         """Disable echo before the page becomes visible."""
@@ -38,6 +101,7 @@ class EnterKey:
                         self.stream, disable=live.VT_INPUT
                     )
                     self.settings = (restore,)
+                    self.keys = self.keys or WindowsKeys(self.stream)
                 return True
             try:
                 if self.stream.isatty() and in_front(self.stream):
@@ -93,20 +157,12 @@ class EnterKey:
         return False
 
     def _windows(self):
-        import msvcrt
-
         entered = False
-        for _ in range(4096):
-            if not msvcrt.kbhit():
-                break
-            key = msvcrt.getwch()
+        for key in self.keys.read():
             if key == "\x03":
                 _thread.interrupt_main()
-                break
-            if key in ("\0", "\xe0"):
-                msvcrt.getwch()
-            else:
-                entered |= key in ("\r", "\n")
+                return False
+            entered |= key in ("\r", "\n")
         return entered
 
     def restore(self, *, close=False):
@@ -120,7 +176,7 @@ class EnterKey:
         if live.WINDOWS:
             (restore,), self.settings = self.settings, None
             with suppress(Exception):
-                drop_windows_keys()
+                drop_windows_keys(self.keys)
             if restore is not None:
                 with suppress(Exception):
                     restore()

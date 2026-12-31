@@ -1672,18 +1672,21 @@ handle_base = 1 << 40
 ready = select.poll()
 ready.register(0, select.POLLIN)
 decode = codecs.getincrementaldecoder("utf-8")()
+from app.host.windows_console import ARROWS, INPUT_RECORD
+
 keys = deque()
+events = deque()
 wide_scan = None
+cursor_keys = {sequence: vk for vk, sequence in ARROWS.items()}
+
+def read_pty():
+    return decode.decode(os.read(0, 8192)) if ready.poll(0) else ""
 
 def kbhit():
     if wide_scan is not None:
         return False
-    if not keys and ready.poll(0):
-        text = decode.decode(os.read(0, 8192))
-        if not modes[0] & live.VT_INPUT:
-            text = text.replace("\\x1b[A", "\\xe0H").replace("\\x1b[B", "\\xe0P")
-        units = text.encode("utf-16-le")
-        keys.extend(chr(int.from_bytes(units[i:i+2], "little")) for i in range(0, len(units), 2))
+    if not keys:
+        keys.extend(read_pty())
     return bool(keys)
 
 def getwch():
@@ -1696,6 +1699,49 @@ def getwch():
     if key in ("\\0", "\\xe0"):
         wide_scan = keys.popleft()
     return key
+
+def key_event(char="", vk=0, down=True, repeat=1):
+    record = INPUT_RECORD()
+    record.EventType = 1
+    key = record.Event.KeyEvent
+    key.bKeyDown, key.wRepeatCount, key.wVirtualKeyCode = down, repeat, vk
+    key.uChar.UnicodeChar = ord(char) if char else 0
+    return record
+
+def count_events(handle, count):
+    assert handle == handle_base
+    if not events:
+        typed = read_pty()
+        while typed:
+            if typed[:3] in cursor_keys and not modes[0] & live.VT_INPUT:
+                events.append(key_event(vk=cursor_keys[typed[:3]]))
+                typed = typed[3:]
+                continue
+            char, typed = typed[0], typed[1:]
+            units = char.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                unit = chr(int.from_bytes(units[i:i+2], "little"))
+                if "\\u4e00" <= char <= "\\u9fff":
+                    events.extend((key_event(vk=0x12), key_event(unit, vk=0x12, down=False)))
+                else:
+                    events.append(key_event(unit))
+    count._obj.value = len(events)
+    return True
+
+def read_events(handle, records, length, count):
+    assert handle == handle_base and 0 < length <= len(events)
+    for i in range(length):
+        records[i] = events.popleft()
+    count._obj.value = length
+    return True
+
+def flush_events(handle):
+    assert handle == handle_base
+    events.clear()
+    while read_pty():
+        pass
+    return True
+
 
 def get_mode(handle, mode):
     assert get_mode.argtypes[0] is wintypes.HANDLE
@@ -1718,7 +1764,7 @@ def check_console():
     assert modes == {0: live.VT_INPUT | 7, 1: 4} and not duplicate, changed
     if failure is None and os.environ.get("EXPECT_DRAW"):
         assert (0, 7) in changed and (1, live.VT_OUTPUT) in changed, changed
-    assert wide_scan is None and not kbhit(), "Keys left for the shell"
+    assert not events and wide_scan is None and not kbhit(), "Keys left for the shell"
     stream.write("Console modes and input restored\\n")
     stream.flush()
 
@@ -1728,6 +1774,8 @@ sys.modules["msvcrt"] = SimpleNamespace(
 )
 ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(
     GetConsoleWindow=lambda: 0, GetConsoleMode=get_mode, SetConsoleMode=set_mode,
+    GetNumberOfConsoleInputEvents=count_events, ReadConsoleInputW=read_events,
+    FlushConsoleInputBuffer=flush_events,
 ))
 
 def forbidden(*_):
@@ -1815,30 +1863,58 @@ class WindowsTerminalTest(TerminalCase):
         self.assertEqual(self.ended(), code)
         self.assertIn("Console modes and input restored", self.plain)
 
-    def test_windows_enter_and_drop_consume_buffered_scan_codes(self):
+    def test_windows_keyboard_records_and_crt_fallback(self):
         self.launch_windows(
             """
 from app.host.enter_key import EnterKey, drop_windows_keys
+from app.setup.token_screen import keyboard
+
+assert ctypes.sizeof(INPUT_RECORD) == 20
+with keyboard() as (read, drop):
+    mouse, focus = INPUT_RECORD(), INPUT_RECORD()
+    mouse.EventType, focus.EventType = 2, 16
+    events.extend((mouse, key_event(vk=0x28), key_event("à"), focus,
+                   key_event("x", repeat=2), key_event(vk=0x12),
+                   key_event("中", vk=0x12, down=False), key_event("q", down=False),
+                   key_event(chr(0xd83d))))
+    assert read(0) == ["\\x1b[B", "à", "x", "x", "中"]
+    events.extend((focus, key_event(chr(0xde00)), key_event("\\r")))
+    assert read(0) == ["😀", "\\r"]
+    events.append(key_event("x"))
+    drop()
+    assert not read(0)
+    events.append(key_event("\\x03"))
+    try:
+        read(0)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("Ctrl+C was not delivered")
+    ctypes.windll.kernel32.ReadConsoleInputW = lambda *_: False
+    events.append(key_event("x"))
+    keys.extend(("\\xe0", "H", "z", "\\r"))
+    assert read(0) == ["\\x1b[A", "z", "\\r"]
+    events.clear()
 
 enter = EnterKey(sys.stdin)
-for prefix in ("\\0", "\\xe0"):
-    keys.extend((prefix, "\\r"))
-    assert not enter.poll(lambda: True)
-    assert wide_scan is None
-    keys.extend((prefix, "P", "\\r"))
-    assert enter.poll(lambda: True)
-    keys.extend((prefix, "H"))
-    drop_windows_keys()
-    assert wide_scan is None
+ctypes.windll.kernel32.ReadConsoleInputW = read_events
+events.extend((key_event(vk=0x28), key_event("\\r", down=False)))
+assert not enter.poll(lambda: True)
+events.append(key_event("\\r"))
+assert enter.poll(lambda: True)
+events.append(key_event("x"))
+drop_windows_keys()
+assert not events
 enter.restore(close=True)
 """,
             bot=False,
         )
         self.assert_console_restored(0)
+        self.assertIn("Could not draw (OSError)", self.plain)
 
     def test_windows_first_start_and_status(self):
         self.launch_windows(WT_SESSION="test", EXPECT_DRAW="1")
-        workspace = self.root / "測試 空間 😀"
+        workspace = self.root / "測試 空間 àx 😀"
         (workspace / ".venv/bin").mkdir(parents=True)
         (workspace / ".venv/bin/python").touch()
         (workspace / "main.py").touch()
