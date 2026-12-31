@@ -572,11 +572,15 @@ def wait_for_install(
 
 def poll_installer(process, deadline):
     # Avoid wait(timeout), which can hang after Ctrl+C on Windows Python 3.10.
+    tracker = status.installation
     while True:
         check_install_stop()
+        now = monotonic()
+        if tracker is not None:
+            tracker.refresh_report(now)
         if process.poll() is not None:
             return True
-        remaining = deadline - monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             return False
         sleep(min(remaining, 0.025))
@@ -679,7 +683,7 @@ def watch_installer(
                     if done:
                         if tracker is not None and tracker.report is not None:
                             tracker.finish_step("finished", at)
-                            tracker.report.save("running")
+                            tracker.save_running(monotonic())
                         continue
                     if latest != stage:
                         stage, baseline, work_peak = latest, None, 0

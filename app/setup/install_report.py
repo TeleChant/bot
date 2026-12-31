@@ -10,7 +10,9 @@ import re
 import stat
 import sys
 import unicodedata
+from datetime import date
 from pathlib import Path
+from time import time
 
 from app.setup.install_progress import STAGES
 from app.setup.releases import is_link
@@ -113,11 +115,15 @@ def checked(value, secret=""):
             "result",
             "gpus",
             "steps",
+            "updated_at",
         ),
         ("device",),
     )
     cards = value["gpus"]
     steps = value["steps"]
+    updated_at = value["updated_at"]
+    if type(updated_at) not in (int, float) or not 0 <= updated_at <= 253402214400:
+        raise ValueError
     if (
         not isinstance(cards, list)
         or len(cards) > 256
@@ -134,6 +140,7 @@ def checked(value, secret=""):
         "result": enum(value["result"], RESULTS),
         "gpus": [],
         "steps": [],
+        "updated_at": updated_at,
     }
     for card in cards:
         card = mapping(card, ("name", "selected"), ("memory", "reason"))
@@ -218,6 +225,7 @@ class Report:
             value = {
                 **self.header,
                 "result": result,
+                "updated_at": time(),
                 "gpus": [
                     {
                         "name": card.display_name,
@@ -287,24 +295,41 @@ def summary(value, language):
             name += " — " + tr("gpu_" + card["reason"])
         lines.append(tr("gpu_line", name=name))
     backend = BACKENDS[value["backend"]] or tr("host_comfy_unknown")
-    lines.append(
-        f"ComfyUI {value['comfyui']} · {backend} · {tr('report_' + value['result'])}"
-    )
+    result = value["result"]
+    age = max(0, time() - value["updated_at"]) if result == "running" else 0
+    stale = age > 90
+    if stale:
+        result = "interrupted"
+    lines.append(f"ComfyUI {value['comfyui']} · {backend} · {tr('report_' + result)}")
     for step in value["steps"]:
         key = (
             "report_model"
             if step["step"] == "model"
             else "host_status_install_" + step["step"]
         )
-        fields = [tr(key), tr("report_seconds", seconds=f"{step['seconds']:.1f}")]
+        seconds, step_result = step["seconds"], step["result"]
+        if value["result"] == "running" and step_result == "running":
+            if stale:
+                step_result = "interrupted"
+            else:
+                seconds += age
+        fields = [tr(key), tr("report_seconds", seconds=f"{seconds:.1f}")]
         if step.get("downloaded"):
             fields.append(
                 tr("report_download", amount=f"{step['downloaded'] / 1024**2:.1f} MiB")
             )
-        fields.append(tr("report_" + step["result"]))
+        fields.append(tr("report_" + step_result))
         lines.append("  " + " · ".join(fields))
     if "device" in value:
         lines.append(tr("report_device", name=value["device"]))
+    if stale:
+        when = tr("report_minutes_ago", minutes=int(age // 60))
+        if age > 86400:
+            try:
+                when = date.fromtimestamp(value["updated_at"]).isoformat()
+            except (OSError, OverflowError, ValueError):
+                pass
+        lines.append(tr("report_last_updated", when=when))
     return "\n".join(lines)
 
 

@@ -8,6 +8,7 @@ import unittest
 from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
@@ -21,7 +22,14 @@ from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
-from app.setup import gpus, install_report, setup_host, space, tagger_node
+from app.setup import (
+    gpus,
+    install_progress,
+    install_report,
+    setup_host,
+    space,
+    tagger_node,
+)
 from app.status import status
 from app.translations import LANGUAGES, translate
 from app.setup.telegram_setup.host_run import failure_reason
@@ -615,6 +623,106 @@ class HostSetupTest(unittest.TestCase):
         for language in LANGUAGES:
             self.assertNotIn("MiB", install_report.summary(saved, language))
 
+    def test_stalled_installer_refreshes_report_and_reader_detects_interruption(self):
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with (
+            patch.object(install_progress, "monotonic", lambda: now),
+            patch.object(setup_engine, "monotonic", lambda: now),
+            patch.object(setup_engine, "sleep", sleep),
+            patch.object(install_report, "time", lambda: 10000 + now),
+            status.installing() as tracker,
+        ):
+            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+            tracker.update("check")
+            self.assertFalse(setup_engine.poll_installer(Mock(poll=lambda: None), 7))
+            saved = install_report.read(self.project)
+            self.assertGreaterEqual(saved["steps"][0]["seconds"], 5)
+            self.assertIn("7.0 s · In progress", install_report.summary(saved, "en"))
+            now = 4
+            self.assertIn("5.0 s · In progress", install_report.summary(saved, "en"))
+            now = saved["updated_at"] - 10000 + 90
+            self.assertIn("95.0 s · In progress", install_report.summary(saved, "en"))
+            for age, minutes in (
+                (91, 1),
+                (120, 2),
+                (86401, None),
+            ):
+                now = saved["updated_at"] - 10000 + age
+                for lang in LANGUAGES:
+                    text = install_report.summary(saved, lang)
+                    self.assertIn(translate(lang, "report_interrupted"), text)
+                    self.assertIn(
+                        translate(lang, "report_seconds", seconds="5.0"), text
+                    )
+                    when = (
+                        translate(lang, "report_minutes_ago", minutes=minutes)
+                        if minutes is not None
+                        else date.fromtimestamp(saved["updated_at"]).isoformat()
+                    )
+                    self.assertIn(
+                        translate(lang, "report_last_updated", when=when), text
+                    )
+
+            with patch.object(
+                install_report, "write_json", side_effect=OSError
+            ) as write:
+                tracker.refresh_report(now)
+                tracker.refresh_report(now + 1)
+                write.assert_called_once()
+            self.assertEqual(install_report.read(self.project), saved)
+
+    def test_model_progress_refreshes_report_at_the_interval(self):
+        now = 0
+        model = model_assets.CHECKPOINT
+        with (
+            patch.object(install_progress, "monotonic", lambda: now),
+            patch.object(install_report, "time", lambda: 10000 + now),
+            status.installing() as tracker,
+            status.doing("download", model.name),
+        ):
+            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+            tracker.update("model", 0, model.size, model.name)
+            now = 4
+            status.progress(1024, model.size)
+            self.assertNotIn(
+                "downloaded", install_report.read(self.project)["steps"][0]
+            )
+            now = 5
+            status.progress(2048, model.size)
+            saved = install_report.read(self.project)
+            self.assertEqual(saved["updated_at"], 10005)
+            self.assertEqual(saved["steps"][0]["downloaded"], 2048)
+            self.assertEqual(saved["steps"][0]["seconds"], 5)
+
+    def test_preview_carries_other_cards_only_for_an_automatic_single_choice(self):
+        usable = gpus.GPU("nvidia", "RTX 3060")
+        other = gpus.GPU("nvidia", "RTX 4090")
+        unavailable = (
+            gpus.GPU("amd", "Radeon 780M", reason="amd_windows"),
+            gpus.GPU("intel", "UHD 770", reason="intel"),
+            gpus.GPU("nvidia", "RTX A2000", reason="failed"),
+            gpus.GPU("nvidia", "RTX A4000", reason="driver"),
+        )
+        self.args.backend = None
+        with (
+            patch.object(setup_host.platform, "system", return_value="Windows"),
+            patch.object(gpus, "query_gpus") as query,
+        ):
+            query.return_value = gpus.GPUResult((usable, *unavailable))
+            plan = self.apply(preview=True)
+            self.assertEqual(plan.gpu_unavailable, unavailable[:3])
+            self.assertEqual(plan, replace(plan, gpu_unavailable=()))
+            query.return_value = gpus.GPUResult((usable,))
+            self.assertFalse(self.apply(preview=True).gpu_unavailable)
+            self.args.gpu_card = usable
+            self.args.gpu_inventory = gpus.GPUResult((usable, other, *unavailable))
+            self.assertFalse(self.apply(preview=True).gpu_unavailable)
+
     def test_report_keeps_home_name_when_getuser_cannot_import_pwd(self):
         with (
             patch.dict(os.environ, clear=True),
@@ -663,6 +771,7 @@ class HostSetupTest(unittest.TestCase):
                     "result",
                     "gpus",
                     "steps",
+                    "updated_at",
                     "device",
                 },
             )
@@ -692,6 +801,14 @@ class HostSetupTest(unittest.TestCase):
                 path.write_text(json.dumps(index))
                 self.assertEqual(install_report.read(data)["device"], "…")
             index["steps"][0]["downloaded"] = "/home/user"
+            path.write_text(json.dumps(index))
+            self.assertIsNone(install_report.read(data))
+            index["steps"][0].pop("downloaded")
+            for invalid in (None, True, float("inf"), -1, "10000"):
+                index["updated_at"] = invalid
+                path.write_text(json.dumps(index))
+                self.assertIsNone(install_report.read(data))
+            del index["updated_at"]
             path.write_text(json.dumps(index))
             self.assertIsNone(install_report.read(data))
             path.write_bytes(b"{invalid")

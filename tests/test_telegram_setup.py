@@ -679,6 +679,53 @@ class TelegramSetupTest(SetupCase):
             self.assertIn(group.tr("gpu_no_id"), show.call_args.kwargs["text"])
             self.assertIn(group.tr("gpu_clear_failed"), show.call_args.kwargs["text"])
 
+    def test_install_options_list_other_cards_below_the_automatic_choice(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        nvidia = gpus.GPU("nvidia", "RTX 3060", 12 * GIB)
+        amd = gpus.GPU("amd", "AMD Radeon(TM) 780M", reason="amd_windows")
+        long_name = gpus.GPU("intel", "UHD " + "Long " * 20, reason="intel")
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        private = gpus.GPU("nvidia", f"private/path/{identifier}", reason="driver")
+        single = replace(self.plan, gpu=nvidia)
+        mixed = replace(single, gpu_unavailable=(amd, long_name, private))
+
+        with patch.object(self.route, "show") as show:
+            for language in translations.LANGUAGES:
+                with self.subTest(language=language):
+                    group.language = language
+                    self.route.show_choice(self.route.offer(start, mixed), 0)
+                    text = show.call_args.kwargs["text"]
+                    lines = text.splitlines()
+                    selected = "• " + group.tr("gpu_line", name=nvidia.label(language))
+                    first = lines.index(selected) + 1
+                    expected = [
+                        group.tr(
+                            "gpu_detected_unavailable",
+                            name=label,
+                            reason=group.tr("gpu_" + card.reason),
+                        )
+                        for card, label in (
+                            (amd, "AMD Radeon 780M"),
+                            (long_name, long_name.label(language, columns=60)),
+                            (private, "NVIDIA"),
+                        )
+                    ]
+                    self.assertEqual(lines[first : first + 3], expected)
+                    self.assertNotIn("private/path", text)
+                    self.assertNotIn(identifier, text)
+
+                    for inventory in (
+                        None,
+                        gpus.GPUResult((nvidia, gpus.GPU("nvidia", "RTX 4090"), amd)),
+                    ):
+                        start.gpu_inventory = inventory
+                        self.route.show_choice(self.route.offer(start, single), 0)
+                        text = show.call_args.kwargs["text"]
+                        self.assertIn(selected, text)
+                        self.assertTrue(all(line not in text for line in expected))
+                    start.gpu_inventory = None
+
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)

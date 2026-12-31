@@ -16,6 +16,7 @@ def check_install_stop():
 STAGES = ("source", "python", "torch", "packages", "check", "model")
 ENGINE_STAGES = STAGES[:4]
 STALL_SECONDS = 300
+REPORT_INTERVAL = 5
 
 
 def model_percent(downloaded, total, complete=False):
@@ -66,6 +67,7 @@ class Installation:
         self.warn = ProgressWarning()
         self.report = None
         self.report_active = False
+        self.report_written = self.started
 
     def update(self, step, downloaded=None, total=None, model=None, *, at=None):
         try:
@@ -91,7 +93,7 @@ class Installation:
                     )
                     if self.report is not None:
                         self.report_active = True
-                        self.report.save("running", self.report_row("running", now))
+                        self.save_running(now)
                 elif downloaded is not None and downloaded > (old.downloaded or 0):
                     self.current = replace(
                         old,
@@ -100,6 +102,7 @@ class Installation:
                     )
                 elif old.downloaded is None and downloaded == 0:
                     self.current = replace(old, downloaded=0)
+                self.refresh_report(now)
         except Exception:
             self.warn()
 
@@ -131,6 +134,15 @@ class Installation:
         if self.report is not None:
             self.finish_step(result)
             self.report.save(result)
+
+    def save_running(self, now):
+        self.report_written = now
+        row = self.report_row("running", now) if self.report_active else None
+        self.report.save("running", row)
+
+    def refresh_report(self, now):
+        if self.report is not None and now - self.report_written >= REPORT_INTERVAL:
+            self.save_running(now)
 
     def engine_activity(self, now):
         with self.lock:

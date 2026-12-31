@@ -180,6 +180,7 @@ class SetupPlan:
     gpu: gpus.GPU | None = field(default=None, compare=False)
     gpu_incomplete: bool = field(default=False, compare=False)
     gpu_overridden: bool = field(default=False, compare=False)
+    gpu_unavailable: tuple[gpus.GPU, ...] = field(default=(), compare=False)
 
 
 def failure_text(error):
@@ -329,7 +330,7 @@ def _setup(args, root, *, asset_root, preview, progress):
                     COMFY_VERSION,
                     secret=values.get("TELEGRAM_BOT_TOKEN") or "",
                 )
-                tracker.report.save("running")
+                tracker.save_running(monotonic())
             except Exception:
                 pass
         package = portable_git.check_git(root)
@@ -437,7 +438,7 @@ def _setup(args, root, *, asset_root, preview, progress):
             )
             if restore and gpu_result is not None:
                 tracker.report.cards = gpu_result.cards
-            tracker.report.save("running")
+            tracker.save_running(monotonic())
 
         if workspace.exists() and (
             not restore
@@ -563,6 +564,11 @@ def _setup(args, root, *, asset_root, preview, progress):
                     missing_space(base_sizes, sizes),
                     engine=(COMFY_VERSION, backend, engine_space),
                     gpu=None if gpu_overridden else gpu_card,
+                    gpu_unavailable=(
+                        tuple(card for card in gpu_result.cards if card.reason)[:3]
+                        if gpu_result is not None and len(gpu_result.usable) == 1
+                        else ()
+                    ),
                     gpu_incomplete=bool(gpu_result and gpu_result.incomplete),
                     gpu_overridden=gpu_overridden,
                 )

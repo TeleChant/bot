@@ -1,10 +1,12 @@
 """Show and handle Telegram installation offers."""
 
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
+from app.setup import gpus
 from app.setup.setup_host import TaggerWorkflowError
 from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup.host_run import failure_reason
@@ -52,6 +54,18 @@ class Offers:
                     "• "
                     + tr("gpu_line", name=plan.gpu.label(offer.start.group.language))
                 )
+                language = offer.start.group.language
+                for card in plan.gpu_unavailable:
+                    # Reject path fragments before applying the usual GPU name rules.
+                    name = "" if "/" in card.name or "\\" in card.name else card.name
+                    label = replace(card, name=gpus.clean_name(name, card.vendor))
+                    lines.append(
+                        tr(
+                            "gpu_detected_unavailable",
+                            name=label.label(language, columns=60),
+                            reason=tr("gpu_" + card.reason),
+                        )
+                    )
                 if plan.gpu.id is None and offer.start.gpu_inventory is not None:
                     lines.append(tr("gpu_no_id"))
                 if offer.start.gpu_save_failed:
