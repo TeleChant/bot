@@ -465,21 +465,26 @@ def interpreter(workspace, system, env):
 rejected_tokens = set()
 
 
-def child_environment(env):
+def child_environment(env, *, workspace=None):
     """Return the variables for a child process. Only the Bot needs its token."""
     token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
     secrets = rejected_tokens | ({token} if token else set())
-    return {
+    prepared = {
         key: value
         for key, value in env.items()
         if key != "TELEGRAM_BOT_TOKEN"
         and not any(secret in value for secret in secrets)
     }
+    if workspace is not None:
+        from app.setup.portable_git import workspace_environment
+
+        return workspace_environment(prepared, workspace)
+    return prepared
 
 
-def launch_environment(env, environment=None):
+def launch_environment(env, environment=None, *, workspace=None):
     """Return the variables for a process that runs in a Python environment."""
-    prepared = child_environment(env)
+    prepared = child_environment(env, workspace=workspace)
     for key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
         prepared.pop(key, None)
     if environment is not None:

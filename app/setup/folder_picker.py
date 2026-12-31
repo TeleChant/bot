@@ -6,13 +6,14 @@ import signal
 import subprocess
 import time
 from contextlib import suppress
-from shutil import which
+from pathlib import Path
 from tempfile import TemporaryFile
 
 from app.comfy.comfy_launch import child_environment
 from app.setup.token_screen import ESC
 
 TIMEOUT = 300
+OSASCRIPT = Path("/usr/bin/osascript")
 TITLE = "Choose a ComfyUI folder"
 APPLE = f"""
 try
@@ -27,8 +28,8 @@ def picker_command():
     """Return the dialog argv without running it."""
     if any(key in os.environ for key in ("SSH_CONNECTION", "SSH_TTY")):
         return None
-    if platform.system() == "Darwin" and (command := which("osascript")):
-        return [command, "-e", APPLE]
+    if platform.system() == "Darwin" and OSASCRIPT.is_file():
+        return [str(OSASCRIPT), "-e", APPLE]
     return None
 
 

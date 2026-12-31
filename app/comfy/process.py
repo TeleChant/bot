@@ -33,6 +33,7 @@ from app.comfy.comfy_launch import (
     write_json,
 )
 from app.comfy.folders import use_comfy_folders
+from app.setup.portable_git import comfy_cli_environment
 from app.status import status
 
 _cli_lock = threading.Lock()
@@ -75,6 +76,9 @@ def comfy(*args, timeout=120, progress=None, environment=None):
     env["PATH"] = os.pathsep.join(
         (str(Path(state.COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
+    env = comfy_cli_environment(
+        child_environment(env, workspace=state.COMFY_DIR), state.DATA
+    )
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -90,7 +94,7 @@ def comfy(*args, timeout=120, progress=None, environment=None):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            env=child_environment(env),
+            env=env,
             **group,
         )
         _cli_processes.add(process)
@@ -189,7 +193,7 @@ def ensure_comfy():
                     process = subprocess.Popen(
                         command,
                         cwd=cwd,
-                        env=launch_environment(os.environ),
+                        env=launch_environment(os.environ, workspace=state.COMFY_DIR),
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=subprocess.STDOUT,

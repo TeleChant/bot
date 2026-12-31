@@ -14,14 +14,16 @@ import threading
 import time
 import unittest
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 import tests
+import psutil
 from PIL import Image, PngImagePlugin
+from tests.process_helpers import kill_tree, send_ctrl_c, watch_ctrl_c
 from tests.test_tuning import graph as tune_graph
 
 from app import main
@@ -351,8 +353,19 @@ class Session:
         return []
 
 
+def four_states_ready(records):
+    return (
+        [job["stage"] for job in records]
+        == ["rendered", "rendered", "running", "queued"]
+        and records[0]["result"]["images"][0]["message_id"] is not None
+        and records[2]["prompt_id"] == "prompt-3"
+    )
+
+
 def worker(root):
     session = Session(root)
+    jobs = []
+    ready = root / "jobs-ready"
     session.settings(GROUP)
     session.on_upload = lambda number, index: (
         None
@@ -370,10 +383,29 @@ def worker(root):
             group.queue_image_reply(
                 reply(seed), workflow(seed), group.render_and_reply, owner=7
             )
+        jobs[:] = sorted(
+            (progress.saved for _, progress in group.running.values()),
+            key=lambda job: job.path,
+        )
         return True
+
+    def saved_states_ready():
+        with ExitStack() as locks:
+            for job in jobs:
+                # SavedJob holds this lock until its write completes.
+                if not job.lock.acquire(blocking=False):
+                    return False
+                locks.callback(job.lock.release)
+                if job.done:
+                    return False
+            return four_states_ready([job.data for job in jobs])
 
     def poll(fields):
         time.sleep(0.01)
+        if not ready.exists() and saved_states_ready():
+            # Avoid polling job files while the worker runs. On Windows a read can
+            # block the Bot's save, after which it stops saving that job (#92, still open).
+            ready.touch()
         return [] if fields["offset"] else [{"update_id": 1}]
 
     session.on_poll = poll
@@ -383,17 +415,30 @@ def worker(root):
 
 def cli_worker(root):
     session = Session(root)
-    cli = root / "comfy"
-    cli.write_text(
-        f"#!{sys.executable}\n"
-        "import os, time\n"
+    script = root / ("comfy.py" if os.name == "nt" else "comfy")
+    script.write_text(
+        ("" if os.name == "nt" else f"#!{sys.executable}\n") + "import os, time\n"
         "from pathlib import Path\n"
         "parent = os.getppid()\n"
+        "Path('cli-pid').write_text(str(os.getpid()))\n"
         "Path('cli-ready').touch()\n"
         "while os.getppid() == parent:\n"
         "    time.sleep(0.02)\n"
     )
-    cli.chmod(0o700)
+    script.chmod(0o700)
+    cli = Path(sys._base_executable) if os.name == "nt" else script
+    popen = subprocess.Popen
+
+    def launch_fixture(argv, *args, **kwargs):
+        if argv[0] == cli:
+            argv = [cli, script, *argv[1:]]
+        return popen(argv, *args, **kwargs)
+
+    launch = (
+        patch.object(subprocess, "Popen", side_effect=launch_fixture)
+        if os.name == "nt"
+        else nullcontext()
+    )
     session.settings(GROUP)
     session.on_poll = lambda fields: [] if fields["offset"] else [{"update_id": 1}]
     request, close = session.request, main.close_terminal_comfy
@@ -417,6 +462,7 @@ def cli_worker(root):
 
     session.request = record_request
     with (
+        launch,
         patch.multiple(state, COMFY_CLI=cli, COMFY_DIR=root),
         patch.multiple(
             comfy_jobs,
@@ -470,7 +516,7 @@ def stop_worker(root, where):
         # Reproduce the window between acquiring Future's lock and establishing
         # the cleanup that releases it.
         future._condition.acquire()
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         future._condition.release()
         future.set_result(None)
         (root / "unlocked").touch()
@@ -594,7 +640,11 @@ def update_worker(root, mode):
                     }
                 if mode == "covers":
                     (root / "waiting").touch()
-                await asyncio.sleep(20)
+                if os.name == "nt" and mode == "covers":
+                    while not (root / "release").exists():
+                        await asyncio.sleep(0.01)
+                else:
+                    await asyncio.sleep(20)
                 return {"result": []}
             if method == "getChatMember" and mode == "tuning":
                 return {
@@ -685,18 +735,20 @@ class SavedJobsTest(unittest.TestCase):
         ) as child:
             try:
                 wait_for(lambda: (root / "waiting").exists())
-                child.send_signal(signal.SIGINT)
+                send_ctrl_c(child, root)
                 status = root / "status.local"
-                wait_for(
-                    lambda: status.exists()
-                    and json.loads(status.read_text())["state"] == "stop"
-                )
+                # Windows reports stopping after the blocked Telegram request returns.
+                if os.name != "nt":
+                    wait_for(
+                        lambda: status.exists()
+                        and json.loads(status.read_text())["state"] == "stop"
+                    )
                 (root / "release").touch()
                 _, errors = child.communicate(timeout=8)
                 self.assertEqual(child.returncode, 130, errors.decode())
             finally:
                 if child.poll() is None:
-                    child.kill()
+                    kill_tree(child)
 
     def test_first_ctrl_c_during_cancel_answer_still_cancels(self):
         session = self.session()
@@ -775,14 +827,17 @@ class SavedJobsTest(unittest.TestCase):
                 ) as child:
                     try:
                         wait_for(lambda: (root / "waiting").exists())
-                        child.send_signal(signal.SIGINT)
+                        send_ctrl_c(child, root)
                         self.assertEqual(child.wait(2), 130)
                     finally:
                         if child.poll() is None:
-                            child.kill()
+                            kill_tree(child)
 
     def test_forced_terminal_exit_preserves_failed_cli_render_for_restart(self):
-        for signum in (signal.SIGINT, signal.SIGHUP):
+        signals = [signal.SIGINT]
+        if hasattr(signal, "SIGHUP"):
+            signals.append(signal.SIGHUP)
+        for signum in signals:
             with self.subTest(signum=signum):
                 session = self.session()
                 root = session.root
@@ -793,19 +848,32 @@ class SavedJobsTest(unittest.TestCase):
                 ) as child:
                     try:
                         wait_for(lambda: (root / "cli-ready").exists())
-                        child.send_signal(signum)
+                        cli_pid = int((root / "cli-pid").read_text())
                         if signum == signal.SIGINT:
+                            send_ctrl_c(child, root)
                             wait_for(
                                 lambda: json.loads((root / "status.local").read_text())[
                                     "state"
                                 ]
                                 == "stop"
                             )
-                            child.send_signal(signal.SIGINT)
+                            send_ctrl_c(child, root)
+                        else:
+                            child.send_signal(signum)
                         self.assertEqual(child.wait(8), 128 + signum)
+                        wait_for(lambda: not psutil.pid_exists(cli_pid))
                     finally:
                         if child.poll() is None:
-                            child.kill()
+                            kill_tree(child)
+                        if (root / "cli-ready").exists():
+                            try:
+                                fixture = psutil.Process(
+                                    int((root / "cli-pid").read_text())
+                                )
+                                fixture.kill()
+                                fixture.wait(timeout=5)
+                            except psutil.NoSuchProcess:
+                                pass
                 self.assertTrue((root / "render-ended").exists())
                 self.assertIn(
                     "comfy CLI returned no output", (root / "bot.log").read_text()
@@ -828,7 +896,17 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertEqual(session.receipts, [(61, 0, GROUP, 11, False)])
 
     def test_real_sigterm_and_sigkill_resume_all_four_states(self):
-        for signum in (signal.SIGTERM, signal.SIGKILL, signal.SIGHUP, signal.SIGINT):
+        if os.name == "nt":
+            # Windows cannot catch SIGTERM or receive SIGHUP. Terminate the tree directly.
+            cases = (("kill", None, 1), ("interrupt", signal.SIGINT, 130))
+        else:
+            cases = (
+                ("terminate", signal.SIGTERM, 0),
+                ("kill", signal.SIGKILL, -9),
+                ("hangup", signal.SIGHUP, 129),
+                ("interrupt", signal.SIGINT, 130),
+            )
+        for mode, signum, exit_code in cases:
             with self.subTest(signum=signum):
                 session = self.session()
                 root = session.root
@@ -843,55 +921,45 @@ class SavedJobsTest(unittest.TestCase):
                 ):
                     try:
 
-                        def ready():
-                            records = [
-                                json.loads(path.read_text())
-                                for path in sorted(session.store.folder.glob("*.json"))
-                            ]
-                            return (
-                                [job["stage"] for job in records]
-                                == ["rendered", "rendered", "running", "queued"]
-                                and records[0]["result"]["images"][0]["message_id"]
-                                is not None
-                                and records[2]["prompt_id"] == "prompt-3"
-                            )
-
-                        wait_for(ready)
-                        child.send_signal(signum)
-                        if signum in (signal.SIGTERM, signal.SIGINT):
+                        wait_for((root / "jobs-ready").exists)
+                        records = [
+                            json.loads(path.read_text(encoding="utf-8"))
+                            for path in sorted(session.store.folder.glob("*.json"))
+                        ]
+                        self.assertTrue(four_states_ready(records))
+                        if signum is None:
+                            kill_tree(child)
+                        elif signum == signal.SIGINT:
+                            send_ctrl_c(child, root)
+                        else:
+                            child.send_signal(signum)
+                        if mode in ("terminate", "interrupt"):
                             wait_for(
                                 lambda: '"state": "stop"'
                                 in (root / "status.local").read_text()
                             )
-                            if signum == signal.SIGTERM:
+                            if mode == "terminate":
                                 (root / "release").touch()
                             else:
-                                child.send_signal(signal.SIGINT)
-                        self.assertEqual(
-                            child.wait(8),
-                            {
-                                signal.SIGTERM: 0,
-                                signal.SIGKILL: -9,
-                                signal.SIGHUP: 129,
-                                signal.SIGINT: 130,
-                            }[signum],
-                        )
+                                send_ctrl_c(child, root)
+                        self.assertEqual(child.wait(8), exit_code)
                     finally:
                         if child.poll() is None:
-                            child.kill()
+                            kill_tree(child)
                 records = list(session.store.read())
-                self.assertEqual(stat_mode(session.store.folder), 0o700)
-                self.assertTrue(all(stat_mode(item.path) == 0o600 for item in records))
+                if os.name != "nt":
+                    self.assertEqual(stat_mode(session.store.folder), 0o700)
+                    self.assertTrue(
+                        all(stat_mode(item.path) == 0o600 for item in records)
+                    )
                 self.assertNotIn("Fixture group name", records[0].path.read_text())
                 self.assertIn(SECRET, records[0].path.read_text())
                 self.assertTrue(records[0].result().images[0].message_id)
-                self.assertEqual(
-                    records[2].data["interruptions"], int(signum == signal.SIGKILL)
-                )
+                self.assertEqual(records[2].data["interruptions"], int(mode == "kill"))
                 self.assertEqual(records[2].data["argument"]["1"]["inputs"]["seed"], 3)
                 session.poll()
                 self.assertEqual(
-                    session.renders, [4] if signum == signal.SIGTERM else [3, 4]
+                    session.renders, [4] if mode == "terminate" else [3, 4]
                 )
                 self.assertEqual(
                     session.interrupts,
@@ -899,7 +967,7 @@ class SavedJobsTest(unittest.TestCase):
                         [
                             ("interrupt", {"prompt_id": "prompt-3"}),
                         ]
-                        if signum != signal.SIGTERM
+                        if mode != "terminate"
                         else []
                     ),
                 )
@@ -1378,6 +1446,7 @@ def stat_mode(path):
 if __name__ == "__main__":
     modes = {"cli": cli_worker, "review": review_worker}
     mode = sys.argv[2] if len(sys.argv) > 2 else ""
+    watch_ctrl_c(Path(sys.argv[1]))
     if mode.startswith("stop:"):
         stop_worker(Path(sys.argv[1]), mode.partition(":")[2])
     elif mode.startswith("update:"):

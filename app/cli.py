@@ -5,11 +5,13 @@ import os
 import re
 import sys
 
-from app.paths import COMMAND, PROJECT, action_hint, require_home
+from app.paths import COMMAND, INSTALLED, PROJECT, action_hint, require_home
 from app.storage.data_files import DATA, check_data_format
 from app.translations import system_language, translate
 
 _VERSION = os.environ.get("TELECHANT_VERSION")
+if _VERSION is None and INSTALLED and PROJECT.name.startswith("test-"):
+    _VERSION = PROJECT.name
 TEST_VERSION = _VERSION if (_VERSION or "").startswith("test-") else None
 
 
@@ -25,6 +27,9 @@ def version():
 def version_text(number, language):
     if number.startswith("test-"):
         return translate(language, "host_test_version", version=number)
+    beta = re.fullmatch(r"(\d+\.\d+\.\d+)b(\d+)", number)
+    if beta:
+        return f"{beta[1]} beta {beta[2]}"
     return number
 
 
@@ -36,7 +41,7 @@ class BotArguments(argparse.ArgumentParser):
 
 def cli(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] in ("watch", "setup", "install"):
+    if args and args[0] in ("watch", "setup", "install", "update"):
         args[0] = "--" + args[0]
 
     if "--watch" in args:
@@ -61,6 +66,9 @@ def cli(argv=None):
         "--setup", action="store_true", help="choose the host language and ComfyUI"
     )
     mode.add_argument("--version", action="store_true", help="print the version")
+    mode.add_argument(
+        "--update", action="store_true", help="update an installed copy (also: update)"
+    )
     parser.epilog = (
         f"Use {action_hint('watch')} on its own to view a running Bot. "
         "Set TELECHANT_TEXT=1 in the environment or .env to disable terminal animation."
@@ -69,6 +77,16 @@ def cli(argv=None):
     if options.version:
         print(version_text(version(), system_language()))
         return
+    if options.update:
+        from app.setup import releases
+
+        if not INSTALLED:
+            releases.configure_output()
+            print(releases.message("update_checkout"))
+            return
+        from app.setup.update import main
+
+        raise SystemExit(main())
 
     require_home()
     check_data_format(DATA)

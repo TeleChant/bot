@@ -20,9 +20,11 @@ from contextlib import nullcontext
 from unittest.mock import patch
 
 from dotenv import dotenv_values
+import psutil
 
 import tests  # noqa: F401  Install the test guard.
 from tests.terminal import TerminalCase, folder
+from tests.process_helpers import kill_tree
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
@@ -39,7 +41,7 @@ from app.setup.token_screen import BotIdentity
 from app.translations import LANGUAGES, translate
 
 PROGRAM = """
-import os, runpy, shutil, signal, sys, threading, time
+import os, runpy, signal, sys, threading, time
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
@@ -124,7 +126,7 @@ picker_bin = root / "bin"
 if os.environ.get("FAKE_PICKER"):
     folder_picker.platform = SimpleNamespace(system=lambda: "Darwin")
     os.environ["PATH"] = str(picker_bin) + os.pathsep + os.environ["PATH"]
-folder_picker.which = lambda name: shutil.which(name, path=str(picker_bin))
+folder_picker.OSASCRIPT = picker_bin / "osascript"
 def guard_picker(event, args):
     if event == "subprocess.Popen" and Path(args[0]).name == "osascript":
         assert Path(args[0]) == picker_bin / "osascript", "Real folder picker"
@@ -2269,7 +2271,7 @@ class FirstStartTest(unittest.TestCase):
             for screen, snippets in (
                 (
                     review,
-                    (r"Parent\u200b/ComfyUI", r"Out\u202eput", "51000"),
+                    (rf"Parent\u200b{os.sep}ComfyUI", r"Out\u202eput", "51000"),
                 ),
                 (entry, (r"👨\u200d👩\u200d👧\u200d👦",)),
                 (checking, (r"👨\u200d👩\u200d👧\u200d👦",)),
@@ -2358,7 +2360,11 @@ class FirstStartTest(unittest.TestCase):
                 self.assertEqual(
                     " ".join(CONTROL.sub("", row[x]) for x in (45, 48)), number
                 )
-            self.assertEqual(screen.plain.splitlines()[1:5], numbered)
+            with (
+                io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as console,
+                patch.object(sys, "stdout", console),
+            ):
+                self.assertEqual(screen.plain.splitlines()[1:5], numbered)
             with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as console:
                 with patch.object(sys, "stdout", console):
                     fallback = screen.plain
@@ -2586,6 +2592,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     [*command, mode], stdout=subprocess.PIPE, text=True, env=environment
                 ) as bot_process:
                     child = int(bot_process.stdout.readline())
+                    self.assertTrue(psutil.pid_exists(child))
                     try:
                         other = subprocess.run(
                             [*command, "try"],
@@ -2602,9 +2609,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                             else {"bot.lock"}
                         )
                         self.assertEqual(set(os.listdir(root)), expected)
-                        bot_process.kill()
+                        if os.name == "nt":
+                            kill_tree(bot_process)
+                        else:
+                            bot_process.kill()
                         bot_process.wait(timeout=5)
-                        os.kill(child, 0)
+                        if os.name != "nt":
+                            self.assertTrue(psutil.pid_exists(child))
                         restarted = subprocess.run(
                             [*command, "try"],
                             capture_output=True,
@@ -2615,8 +2626,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         self.assertEqual(restarted.returncode, 0, restarted.stderr)
                         self.assertIn("started", restarted.stdout)
                     finally:
-                        import signal
-
-                        os.kill(child, signal.SIGTERM)
                         if bot_process.poll() is None:
-                            bot_process.kill()
+                            kill_tree(bot_process)
+                        try:
+                            fixture = psutil.Process(child)
+                            fixture.terminate()
+                            fixture.wait(timeout=5)
+                        except psutil.NoSuchProcess:
+                            pass

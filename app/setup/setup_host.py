@@ -1,7 +1,9 @@
 """Prepare TeleChant on the host. This entry point never contacts Telegram."""
 
 import json
+import os
 import platform
+import shutil
 import subprocess
 import sys
 from copy import deepcopy
@@ -10,6 +12,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import gettempdir
 
 from app.cli import BotArguments
+from app.setup import portable_git
 from app.comfy.comfy_launch import (
     comfy_folders,
     configured_port,
@@ -40,13 +43,16 @@ from app.setup.engine import (
     COMFY_VERSION,
     ENGINE_SPACE,
     GPU_FLAGS,
+    WorkspaceStartError,
     choose_environment,
     git_value,
     host_backend,
     inspect_workspace,
     install_comfy,
     install_marker,
+    check_workspace_start,
 )
+from app.setup.releases import is_link
 from app.setup.repair import (
     RepairChangedError,
     RepairNeeded,
@@ -64,6 +70,7 @@ from app.setup.setting_files import (
     write_env,
 )
 from app.setup.space import GIB, folder_size, missing_space, options_without_space
+from app.translations import system_language, translate
 from app.setup.tagger_node import (
     NODE_NAME,
     bundled_tagger,
@@ -133,7 +140,7 @@ def file_lock(*args, **kwargs):
 def say(text):
     """Print on any console. Its encoding can lack characters of a path or model."""
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    print(text.encode(encoding, "replace").decode(encoding))
+    print(text.encode(encoding, "replace").decode(encoding), flush=True)
 
 
 def confirm(lines, yes):
@@ -201,16 +208,37 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     marker = install_marker(workspace)
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     lines = [f"ComfyUI workspace: {workspace}"]
-    inspected = None
     failures = {}  # Optional parts that are skipped. Nothing is added back later.
     offered = None  # The downloads that were confirmed before installing ComfyUI.
     confirmed = args.yes
     cpu_flag = False
-    if marker.exists() or not (workspace / "main.py").is_file():
+
+    def check_start():
+        if progress is not None:
+            progress("setup_startup_check")
+        language = system_language()
+        say(
+            translate(language, "setup_startup_check")
+            + " "
+            + translate(language, "setup_startup_cancel")
+        )
+        check_workspace_start(workspace, flags)
+
+    if marker.exists() or is_link(marker) or not (workspace / "main.py").is_file():
+        if is_link(marker) or (marker.exists() and not marker.is_file()):
+            raise SetupError(
+                "Unexpected setup marker. Review the destination before retrying."
+            )
+        package = portable_git.check_git(root)
+        git = (package, root) if package is not None else ()
         restore = marker.is_file()
         if restore:
-            receipt = json.loads(marker.read_text(encoding="utf-8"))
-            backend = receipt.get("backend")
+            marker_text = marker.read_text(encoding="utf-8")
+            try:
+                receipt = json.loads(marker_text)
+            except ValueError:
+                receipt = None
+            backend = receipt.get("backend") if isinstance(receipt, dict) else None
             if (
                 receipt != {"commit": COMFY_COMMIT, "backend": backend}
                 or backend not in GPU_FLAGS
@@ -222,7 +250,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             backend = host_backend(platform.system(), platform.machine(), args.backend)
         if workspace.exists() and (
             not restore
-            or git_value(workspace, "config", "--get", "remote.origin.url")
+            or git_value(workspace, "config", "--get", "remote.origin.url", git=git)
             != COMFY_SOURCE
         ):
             raise SetupError(
@@ -231,19 +259,28 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
         cpu_flag = backend == "cpu"
         if cpu_flag and "--cpu" not in flags:
             flags.append("--cpu")
+        ready = False
+        rebuild = False
+        venv = workspace / ".venv"
+        if is_link(venv):
+            raise SetupError(
+                f"Cannot rebuild {venv} because it is a link. Move it aside, then retry setup."
+            )
         if (
             restore
             and (workspace / "main.py").is_file()
-            and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
+            and git_value(workspace, "rev-parse", "HEAD", git=git) == COMFY_COMMIT
         ):
             try:
-                inspected = inspect_workspace(workspace, flags, port)
-            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-                pass
-        if inspected is None:
+                check_start()
+            except WorkspaceStartError:
+                rebuild = venv.exists()
+            else:
+                ready = True
+        if not ready:
             if getattr(getattr(args, "repairs", None), "chosen", None) is not None:
                 raise RepairChangedError("ComfyUI is not installed any more.")
-            environment = choose_environment(workspace)
+            environment = venv if rebuild else choose_environment(workspace)
             # ComfyUI reports its folders only after it is installed. Until then, a
             # model is counted only if nothing else can turn up to be used instead.
             base, unknown = model_folders(workspace, flags)
@@ -341,13 +378,37 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
+            if rebuild:
+                if (
+                    is_link(marker)
+                    or not marker.is_file()
+                    or marker.read_text(encoding="utf-8") != marker_text
+                    or is_link(venv)
+                    or venv.resolve() != venv
+                    or os.path.ismount(venv)
+                    or not venv.is_dir()
+                ):
+                    raise SetupError(
+                        f"Cannot safely rebuild {venv}. Move it aside, then retry setup."
+                    )
+                try:
+                    shutil.rmtree(venv)
+                except OSError as error:
+                    raise SetupError(
+                        f"Could not remove {venv}: {error}. Close programs using it or move it aside, then retry setup."
+                    ) from None
             if progress is not None:
                 progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
-            install_comfy(workspace, backend, environment, restore=workspace.exists())
+            install_comfy(
+                workspace,
+                backend,
+                environment,
+                restore=workspace.exists(),
+                **({"git": git} if git else {}),
+            )
+            check_start()
 
-    python, cwd, process_env, catalog = inspected or inspect_workspace(
-        workspace, flags, port
-    )
+    python, cwd, process_env, catalog = inspect_workspace(workspace, flags, port)
     models = Path(catalog["models"])
     loaders = catalog["loaders"]
 

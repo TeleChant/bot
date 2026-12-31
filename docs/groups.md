@@ -1,0 +1,87 @@
+# Groups and permissions
+
+**English** · [繁體中文](groups.zh.md) · [日本語](groups.ja.md) · [Back to the README](../README.md)
+
+## Who can do what
+
+| | Group members | Group owners and admins | Bot owner |
+|---|---|---|---|
+| Generate images and view settings | Yes | Yes | Yes |
+| Cancel jobs | Their own | Any in the group | Depends on their role in the group |
+| Change group settings or manually start and stop ComfyUI | Requests are ignored | Yes | Depends on their role in the group |
+| Install on the host, choose the terminal character, and manage all groups | No | No | Yes |
+
+- A job created with an image button belongs to the person who pressed it.
+- Editable group settings include image generation, negative prompts, and image tag thresholds.
+- ComfyUI starts automatically when you generate an image, so an admin does not need to start it first.
+
+Each group only needs to be activated once and has its own control topics, image generation settings, and tag settings. Use `/settings` to change the group language. ComfyUI, the job queue, and manual starts and stops are shared by all groups.
+
+## Who can use the Bot
+
+Any group member who can use the Bot can send jobs to your ComfyUI, using your GPU and the shared queue. TeleChant relies on Telegram’s allowlist to limit access to specific people.
+
+1. Open [BotFather](https://t.me/BotFather), select your Bot, and tap **Bot Settings**.
+2. Scroll to the bottom and turn on **Restrict bot usage**.
+3. Under **Allowed users**, add the accounts that should have access.
+
+Telegram manages this separately from the permissions of group owners and admins. Before using it in a group, try it with a separate test Bot. Test prompts and image buttons from accounts both on and off the list.
+
+Follow applicable laws when deploying the Bot and generating or sharing images.
+
+## Who can add the Bot to groups
+
+By default, only the Bot owner can add it to groups. When the owner taps **Add group** in a private chat with the Bot, adding it is temporarily enabled. Access closes after the Bot is added or 10 minutes have passed.
+
+- Once the first group is set up, the Bot asks the owner in General whether others should also be able to add it. If there is no answer, only the owner can add it.
+- To change this later, send `/start` in a private chat with the Bot and tap **Who can add the Bot: Only me** or **Who can add the Bot: Anyone**, whichever is shown. Opening access requires two confirmations because strangers will be able to use your GPU.
+- If access is closed, other people cannot use the Bot by adding it to a group. If someone tries to use it there, the Bot leaves the group.
+
+## Bot owner
+
+On the first start, the terminal shows a QR code and an 8-character code. Scan it with your phone and tap **Start**, or send the code to the Bot in a private message. The first person to complete this becomes the owner. The QR code is only shown if the terminal is large enough and supports color. Groups that are already active can still generate images and change settings when there is no owner.
+
+**Code**
+- The code is valid for 10 minutes and can only be used once. It expires when you restart the Bot or after five failed attempts.
+- When it expires, press Enter in the terminal to get a new one, or send the old code to the Bot and tap **Request a new code**. The new code is shown only on the host.
+- If people keep entering the wrong code, limit access with **Allowed users** in BotFather and restart the Bot.
+- If the Bot is running in the background, check where its output goes, such as `data/bot.log`. Keep other people from reading that file.
+
+**Change the owner** — Stop the Bot, delete `data/owner.local.json`, and restart it. If that file is damaged, owner permissions and registration are disabled. Restore or delete the file before restarting.
+
+This file stores the owner’s numeric Telegram ID. On macOS and Linux, only the system account running the Bot can read and write it. On Windows, access depends on the TeleChant folder permissions.
+
+## Topic settings and chat-only mode
+
+Send `/topic_settings` in a topic you created.
+
+- You can see the settings currently in effect. Admins can change them one by one or restore the group settings.
+- Set the topic’s negative prompt to `-` to clear it. The group’s required terms still apply.
+- **Chat-only mode** pauses the Bot’s handling of messages in the topic. Only admins can turn it off again with `/topic_settings`. The setting persists after a restart.
+
+Jobs submitted before the switch will still finish and be delivered. While chat-only mode is active, the buttons on those messages do not respond.
+
+## Spoiler mode
+
+Admins can enable **Hide images as spoilers** in the `settings` topic or through `/topic_settings`. A topic can set its own preference or follow the group. When enabled, generated images are hidden until someone taps them. It is off by default.
+
+- While a job is queued or running, use the button next to **✖️ Cancel** in the progress message to toggle all its images. 🙈 means hidden as a spoiler and 🙉 means visible. After delivery, each image has its own button.
+- Only the submitter and admins can toggle it. If the submitter cannot be identified, only admins can toggle it.
+- When generating again, using **✨ High-res redraw**, or using **Tune**, the new image is hidden if the source was hidden or the current default is on.
+- Telegram files do not support spoilers. Images obtained with **📎 Send original** are shown directly.
+
+Known limits
+- If Telegram delays updating the button, wait for it to update before switching back, or toggle it after the image arrives.
+- If the connection drops after Telegram receives an image, it may be sent twice. The progress message button only affects the later copy. Use the other image’s own button to change it.
+- If the Bot restarts just after you toggle the setting, an image made by tuning that image may inherit the earlier state. Use the new image’s own button to change it back.
+
+## Content filter
+
+Admins open **Content filter** from the panel in the `settings` topic. Send a normal text message in that topic to refresh the panel. Start from the [sample blocklist](../app/examples/content-filter.txt), then add the terms you want to block. Tap **Show blocked terms** to see and copy the full list. Each group has its own list and tag threshold. Each job uses the rules in effect when it joined the queue.
+
+- **Prompt filtering** checks the actual positive prompt before generation, including Telegram input, tuning input, and required terms.
+- **Generated-image review** checks the tags on each finished image. First [install image to tags](images.md#turn-images-into-text), then tap **Check WDTagger and enable image review**. The Bot enables review after its test succeeds.
+
+If a check matches the blocklist or cannot finish, none of the images from that job are sent.
+
+Prompt filtering is only guaranteed for standard workflows with a single image output path and the nodes supported in this guide. This includes workflows that produce high-resolution images directly, such as [this example](../app/examples/text-to-image-hires.json). The host owner is responsible for custom workflows. To check the finished images as well, enable generated-image review.

@@ -1,8 +1,8 @@
 """Shared runtime state for the bot and its ComfyUI connection."""
 
 import os
-import shutil
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from app.comfy.comfy_launch import (
     parse_launch_args,
 )
 from app.paths import HOME
+from app.setup.releases import find_program
 from app.storage.data_files import DATA
 from app.workflow.workflow_defaults import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW_NAME
 
@@ -43,9 +44,13 @@ WORKFLOW = DATA / WORKFLOW_NAME
 TAG_WORKFLOW = DATA / TAGGER_WORKFLOW
 ROOMS_FILE = DATA / "rooms.json"
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
-COMFY_CLI = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
+_COMFY_NAME = "comfy.exe" if os.name == "nt" else "comfy"
+COMFY_CLI = Path(sys.executable).with_name(_COMFY_NAME)
 if not COMFY_CLI.is_file():
-    COMFY_CLI = shutil.which("comfy")
+    # Conda on Windows keeps python.exe outside the scripts folder.
+    COMFY_CLI = Path(sysconfig.get_path("scripts")) / _COMFY_NAME
+if not COMFY_CLI.is_file():
+    COMFY_CLI = find_program(_COMFY_NAME)
 COMFY_HOST = "127.0.0.1"
 COMFY_PORT = DEFAULT_PORT
 TIMEOUT = 1800

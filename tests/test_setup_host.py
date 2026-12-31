@@ -9,7 +9,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import DEVNULL, CalledProcessError, CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
@@ -22,12 +22,121 @@ from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
 from app.setup import setup_host, space, tagger_node
+from app.setup.telegram_setup.host_run import failure_reason
 from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
 from app.workflow import upscale as workflow_upscale
 from app.workflow import workflow_defaults
 
 ASSETS = (model_assets.CHECKPOINT, model_assets.UPSCALER, *model_assets.TAGGER_ASSETS)
+
+
+class HostBackendTest(unittest.TestCase):
+    def test_git_and_powershell_require_absolute_path_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = root / "system"
+            system.mkdir()
+            active_bin = root / ".venv" / "Scripts"
+            active_bin.mkdir(parents=True)
+            git = "git.exe" if os.name == "nt" else "git"
+            for directory in (root, system, active_bin):
+                for name in (git, "powershell.exe"):
+                    candidate = directory / name
+                    candidate.touch()
+                    candidate.chmod(0o755)
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with (
+                    patch.dict(
+                        os.environ, {"PATH": ".", "VIRTUAL_ENV": str(root / ".venv")}
+                    ),
+                    patch.object(setup_engine.subprocess, "check_output") as run,
+                ):
+                    with self.assertRaises(FileNotFoundError):
+                        setup_engine.git_value(root, "rev-parse", "HEAD", git=())
+                    with self.assertRaises(SetupError):
+                        setup_engine.host_backend("Windows", "AMD64", None)
+                    run.assert_not_called()
+                    os.environ["PATH"] = os.pathsep.join(
+                        (".", str(active_bin), str(system))
+                    )
+                    run.side_effect = ["revision\n", "PCI\\VEN_10DE"]
+                    self.assertEqual(
+                        setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
+                        "revision",
+                    )
+                    self.assertEqual(
+                        setup_engine.host_backend("Windows", "AMD64", None), "nvidia"
+                    )
+                    self.assertEqual(
+                        [call.args[0][0] for call in run.call_args_list],
+                        [str(system / git), str(system / "powershell.exe")],
+                    )
+            finally:
+                os.chdir(cwd)
+
+    def test_wsl_nvidia_fallback(self):
+        command = ["/usr/lib/wsl/lib/nvidia-smi", "-L"]
+        for vendor, dxg, smi, output, expected in (
+            (None, True, True, b"GPU 0: NVIDIA GeForce\n", "nvidia"),
+            (None, True, True, b"No devices were found\n", None),
+            (None, True, True, CalledProcessError(1, command), None),
+            (None, True, True, TimeoutExpired(command, 10), None),
+            (None, True, False, None, None),
+            (None, False, True, None, None),
+            ("0x1002", True, True, None, "amd"),
+            ("0x10de", True, True, None, "nvidia"),
+        ):
+            with (
+                self.subTest(vendor=vendor, dxg=dxg, smi=smi, output=output),
+                patch.object(
+                    Path,
+                    "glob",
+                    return_value=(
+                        [Mock(**{"read_text.return_value": vendor})] if vendor else []
+                    ),
+                ),
+                patch.object(
+                    Path,
+                    "exists",
+                    autospec=True,
+                    side_effect=lambda path: path == Path("/dev/dxg") and dxg,
+                ),
+                patch.object(
+                    Path,
+                    "is_file",
+                    autospec=True,
+                    side_effect=lambda path: path == Path(command[0]) and smi,
+                ),
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture-token"}),
+                patch.object(setup_engine.subprocess, "check_output") as probe,
+            ):
+                if isinstance(output, Exception):
+                    probe.side_effect = output
+                else:
+                    probe.return_value = output
+                if expected is None:
+                    with self.assertRaisesRegex(
+                        SetupError, "Could not identify one supported GPU"
+                    ):
+                        setup_engine.host_backend("Linux", "x86_64", None)
+                else:
+                    self.assertEqual(
+                        setup_engine.host_backend("Linux", "x86_64", None), expected
+                    )
+                if output is None:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once()
+                    executable, flag = probe.call_args.args[0]
+                    self.assertEqual((Path(executable), flag), (Path(command[0]), "-L"))
+                    self.assertEqual(probe.call_args.kwargs["timeout"], 10)
+                    self.assertEqual(probe.call_args.kwargs["stderr"], DEVNULL)
+                    self.assertNotIn(
+                        "TELEGRAM_BOT_TOKEN", probe.call_args.kwargs["env"]
+                    )
 
 
 class HostSetupTest(unittest.TestCase):
@@ -67,14 +176,20 @@ class HostSetupTest(unittest.TestCase):
         )
         disk.start()
         self.addCleanup(disk.stop)
+        git = patch.object(
+            setup_host.portable_git, "system_git", return_value="/fixture/git"
+        )
+        git.start()
+        self.addCleanup(git.stop)
 
-    def apply(self, args=None, *, preview=False):
-        with patch.dict(os.environ, clear=True):
+    def apply(self, args=None, *, preview=False, progress=None):
+        with patch.dict(os.environ, {"LC_ALL": "en"}, clear=True):
             return setup_host.setup(
                 args or self.args,
                 root=self.project,
                 asset_root=self.asset_root,
                 preview=preview,
+                progress=progress,
             )
 
     def existing_workspace(self):
@@ -158,12 +273,14 @@ class HostSetupTest(unittest.TestCase):
             ),
             patch_users((setup_host, tagger_node), "install_asset") as download,
             patch.object(setup_host, "install_comfy") as install,
+            patch.object(setup_host, "check_workspace_start") as check,
             patch("builtins.print") as console,
         ):
             self.apply()
             self.apply()
         download.assert_not_called()
         install.assert_not_called()
+        check.assert_not_called()
         # Only the example's placeholder changes, in both places that name a model.
         expected = comfy_models.load_workflow(custom)
         loader = workflow_defaults.find_node(expected, "CheckpointLoaderSimple")
@@ -196,17 +313,25 @@ class HostSetupTest(unittest.TestCase):
                 path, Path(self.catalog["models"]) / "checkpoints" / asset.name
             )
 
+        progress = Mock()
         with (
             patch.object(setup_host, "install_comfy", side_effect=install),
+            patch.object(setup_host, "check_workspace_start") as check,
+            patch.object(setup_host, "system_language", return_value="en"),
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
             ) as inspect,
             patch_users(
                 (setup_host, tagger_node), "install_asset", side_effect=download
             ) as assets,
-            patch("builtins.print"),
+            patch("builtins.print") as console,
         ):
-            self.apply()
+            self.apply(progress=progress)
+        check.assert_called_once_with(self.workspace, ["--cpu"])
+        self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
+        self.assertTrue(
+            any("Ctrl+C" in call.args[0] for call in console.call_args_list)
+        )
         assets.assert_called_once()
         self.assertIn("--cpu", inspect.call_args.args[1])
         config = dotenv_values(self.config)
@@ -228,6 +353,266 @@ class HostSetupTest(unittest.TestCase):
         self.assertEqual(
             next(link for link in workflow["links"] if link[0] == image_link)[1], 8
         )
+
+    def unfinished_workspace(self):
+        self.existing_workspace()
+        marker = setup_engine.install_marker(self.workspace)
+        marker.write_text(
+            json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+        )
+        return marker
+
+    def test_unfinished_workspace_rebuilds_after_failed_start(self):
+        marker = self.unfinished_workspace()
+        venv = self.workspace / ".venv"
+        binary = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        keep = [
+            self.workspace / name / "keep"
+            for name in (
+                "venv",
+                ".uv-python",
+                "models",
+                "input",
+                "output",
+                "custom_nodes",
+            )
+        ]
+        for file in keep:
+            file.parent.mkdir()
+            file.touch()
+
+        def install(workspace, backend, environment, *, restore):
+            self.assertEqual(
+                (workspace, backend, environment, restore),
+                (self.workspace, "cpu", venv, True),
+            )
+            self.assertFalse(venv.exists())
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+
+        for error in (
+            b"ModuleNotFoundError: No module named 'torch'",
+            b"ModuleNotFoundError: No module named 'torch._strobelight'",
+            b"ModuleNotFoundError: No module named 'aiohttp'",
+            b"ImportError: DLL load failed while importing _C",
+            b"OSError: libtorch.so: cannot open shared object file",
+            b"OSError: libtorch.so: file too short",
+            b"OSError: libtorch.so: invalid ELF header",
+            b"WARNING IMPORT FAILED: comfy_extras.nodes_canny",
+            None,
+            b"ImportError: still broken",
+        ):
+            with self.subTest(error=error):
+                marker.write_text(
+                    json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+                )
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                if error is None:
+                    binary.unlink(missing_ok=True)
+                else:
+                    binary.touch()
+                dist_info = venv / "torch-1.dist-info"
+                dist_info.mkdir()
+                failed = CompletedProcess(
+                    [], 0 if (error or b"").startswith(b"WARNING") else 1, b"", error
+                )
+                good = CompletedProcess([], 0, b"", b"")
+                final = failed if b"still broken" in (error or b"") else good
+                checks = [final] if error is None else [failed, final]
+                with (
+                    self.inspected(),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=install
+                    ) as reinstall,
+                    patch.object(
+                        setup_engine.subprocess, "run", side_effect=checks
+                    ) as run,
+                ):
+                    if final is failed:
+                        with self.assertRaisesRegex(
+                            SetupError, "startup check failed.*still broken"
+                        ):
+                            self.apply()
+                    else:
+                        self.apply()
+                self.assertEqual(marker.exists(), final is failed)
+                self.assertFalse(dist_info.exists())
+                self.assertTrue(all(file.is_file() for file in keep))
+                reinstall.assert_called_once()
+                self.assertEqual(run.call_count, len(checks))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0][0], str(binary))
+                    for flag in (
+                        "--cpu",
+                        "--quick-test-for-ci",
+                        "--disable-all-custom-nodes",
+                        "--disable-auto-launch",
+                        "--offline",
+                    ):
+                        self.assertIn(flag, call.args[0])
+                    self.assertEqual(call.kwargs["timeout"], 600)
+
+    def test_unfinished_workspace_inconclusive_check_preserves_environment(self):
+        marker = self.unfinished_workspace()
+        venv = self.workspace / ".venv"
+        binary = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"existing environment")
+        previous = marker.read_bytes()
+        for outcome, error, detail in (
+            (
+                TimeoutExpired([], 600),
+                SetupError,
+                "computer may be slow.*Run setup again",
+            ),
+            (PermissionError("launch blocked"), SetupError, "launch blocked"),
+            (
+                CompletedProcess([], -9, b"", b"IMPORT FAILED: old warning"),
+                SetupError,
+                "exit -9",
+            ),
+            (
+                CompletedProcess([], 1, b"", b"RuntimeError: no GPU"),
+                SetupError,
+                "no GPU",
+            ),
+            (KeyboardInterrupt(), KeyboardInterrupt, ""),
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                self.inspected(),
+                patch.object(setup_engine, "system_language", return_value="en"),
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[
+                        setup_engine.COMFY_SOURCE,
+                        setup_engine.COMFY_COMMIT,
+                    ]
+                    * 2,
+                ),
+                patch.object(
+                    setup_engine.subprocess,
+                    "run",
+                    side_effect=[
+                        outcome,
+                        CompletedProcess([], 0, b"", b""),
+                    ],
+                ) as run,
+                patch.object(setup_host, "install_comfy") as install,
+            ):
+                with self.assertRaisesRegex(error, detail):
+                    self.apply()
+                self.assertEqual(marker.read_bytes(), previous)
+                self.assertEqual(binary.read_bytes(), b"existing environment")
+                self.apply()
+                install.assert_not_called()
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.kwargs["timeout"], 600)
+            marker.write_bytes(previous)
+
+    def test_inconclusive_startup_retry_hint_stays_out_of_telegram(self):
+        venv = self.workspace / ".venv"
+        venv.mkdir(parents=True)
+        for language, ending in (
+            ("en", "Your images and models will be unaffected."),
+            ("zh-Hant", "圖片與模型不會受影響。"),
+            ("zh-Hans", "图片和模型不会受到影响。"),
+            ("ja", "画像やモデルには影響しません。"),
+        ):
+            with (
+                self.subTest(language=language),
+                patch.object(setup_engine, "system_language", return_value=language),
+                patch.object(
+                    setup_engine, "environments", return_value=[(venv, venv / "python")]
+                ),
+                patch.object(
+                    setup_engine.subprocess,
+                    "run",
+                    side_effect=PermissionError("launch blocked"),
+                ),
+                self.assertRaises(SetupError) as failure,
+            ):
+                setup_engine.check_workspace_start(self.workspace, ())
+            reason, hint = str(failure.exception).splitlines()
+            self.assertIn("launch blocked", reason)
+            self.assertIn(str(venv), hint)
+            self.assertTrue(hint.endswith(ending))
+            self.assertEqual(failure_reason(failure.exception), ("setup_failed", {}))
+
+    def test_unfinished_workspace_never_removes_linked_environment(self):
+        marker = self.unfinished_workspace()
+        target = self.root / "someone-elses-venv"
+        target.mkdir()
+        (target / "keep").touch()
+        link = self.workspace / ".venv"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("Directory symlinks are unavailable.")
+        with (
+            patch.object(
+                setup_host,
+                "git_value",
+                side_effect=[
+                    setup_engine.COMFY_SOURCE,
+                    setup_engine.COMFY_COMMIT,
+                ],
+            ),
+            patch.object(setup_host, "check_workspace_start") as check,
+            self.assertRaisesRegex(SetupError, r"\.venv.*link.*Move it aside"),
+        ):
+            self.apply()
+        check.assert_not_called()
+        self.assertTrue(
+            marker.is_file() and link.is_symlink() and (target / "keep").is_file()
+        )
+
+    def test_restart_after_interrupted_checkout_or_after_successful_engine_install(
+        self,
+    ):
+        marker = self.unfinished_workspace()
+        for has_main in (False, True):
+            with self.subTest(has_main=has_main):
+                marker.write_text(
+                    json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+                )
+                main = self.workspace / "main.py"
+                if not has_main:
+                    main.unlink()
+                with (
+                    self.inspected(),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(setup_host, "check_workspace_start") as check,
+                    patch.object(
+                        setup_host,
+                        "install_comfy",
+                        side_effect=lambda *a, **k: main.touch(),
+                    ) as install,
+                ):
+                    self.apply()
+                check.assert_called_once()
+                self.assertEqual(check.call_args.args[0], self.workspace)
+                self.assertIn("--cpu", check.call_args.args[1])
+                self.assertEqual(install.call_count, int(not has_main))
+                if not has_main:
+                    self.assertTrue(install.call_args.kwargs["restore"])
+                self.assertFalse(marker.exists())
 
     def test_edit_to_env_during_installation_is_preserved(self):
         self.existing_workspace()
