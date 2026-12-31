@@ -462,7 +462,9 @@ def install():
     )
 
 if mode == "cli":
-    from contextlib import nullcontext, suppress
+    from contextlib import nullcontext
+    # A shell may start the test in the background with SIGINT ignored.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     setup_host.require_home = lambda: None
     setup_host.data_folder = lambda _: root
     setup_host.check_data_format = setup_host.prepare_data = lambda _: None

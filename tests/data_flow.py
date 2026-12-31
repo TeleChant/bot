@@ -79,7 +79,16 @@ def catalog(workspace, flags, port):
     )
 
 
-def install_comfy(workspace, backend, environment, restore=False):
+def install_comfy(
+    workspace,
+    backend,
+    environment,
+    restore=False,
+    git=None,
+    *,
+    progress=None,
+    warn=None,
+):
     for folder in ("models/checkpoints", "models/upscale_models", "models/wd_tagger"):
         (workspace / folder).mkdir(parents=True)
     node = workspace / "custom_nodes/own/__init__.py"
