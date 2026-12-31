@@ -570,7 +570,8 @@ def install_home():
         raise InstallError(message("home_occupied", path=home)) from None
     if is_link(home):
         raise InstallError(message("home_occupied", path=home))
-    if not any(home.iterdir()):
+    entries = list(home.iterdir())
+    if not entries:
         try:
             file = marker.open("xb")
         except FileExistsError:
@@ -582,7 +583,18 @@ def install_home():
             marker.unlink(missing_ok=True)
             raise
     elif not owned_home(marker):
-        raise InstallError(message("home_occupied", path=home))
+        if (
+            entries != [marker]
+            or is_link(marker)
+            or not marker.is_file()
+            or marker.stat().st_size
+        ):
+            raise InstallError(message("home_occupied", path=home))
+        with install_lock(home):
+            if not owned_home(marker):
+                if list(home.iterdir()) != [marker] or marker.stat().st_size:
+                    raise InstallError(message("home_occupied", path=home))
+                marker.write_bytes(MARKER.encode("ascii"))
     return home.resolve()
 
 
@@ -598,7 +610,7 @@ def clean_install_temps(home):
     for path in home.iterdir():
         # TemporaryDirectory appends eight lowercase letters, digits or underscores.
         if (
-            re.fullmatch(r"\.telechant-[a-z0-9_]{8}", path.name)
+            re.fullmatch(r"\.telechant-tmp-[a-z0-9_]{8}", path.name)
             and not is_link(path)
             and path.is_dir()
         ):
@@ -624,16 +636,31 @@ def install_lock(home):
         yield
 
 
+def find_program(name):
+    """Search PATH only. Windows would look in the current folder first."""
+    for folder in os.get_exec_path():
+        directory = Path(folder)
+        if directory.is_absolute():
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+
+
 def find_uv():
     filename = "uv.exe" if WINDOWS else "uv"
     for candidate in (
         os.environ.get("UV"),
-        shutil.which(filename),
+        find_program(filename),
         Path.home() / ".local" / "bin" / filename,
         Path.home() / ".cargo" / "bin" / filename,
     ):
-        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
-            return Path(candidate).absolute()
+        if (
+            candidate
+            and Path(candidate).is_absolute()
+            and Path(candidate).is_file()
+            and os.access(candidate, os.X_OK)
+        ):
+            return Path(candidate)
     raise InstallError(message("no_uv"))
 
 
@@ -684,24 +711,36 @@ def release_environment():
 START_ERRORS = (InstallError, OSError, subprocess.TimeoutExpired)
 
 
+def sync_packages(uv, directory, env):
+    run(
+        [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
+        cwd=directory,
+        env=env,
+        live=True,
+    )
+
+
 def build_environment(uv, directory, release, home):
     env = release_environment()
     venv = directory / ".venv"
     if is_link(venv):
         raise InstallError(message("occupied", path=venv))
+    existed = venv.exists()
     for attempt in range(2):
         print(message("packages"), flush=True)
-        run(
-            [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
-            cwd=directory,
-            env=env,
-            live=True,
-        )
-        print(message("checking"), flush=True)
         try:
+            synced = False
+            sync_packages(uv, directory, env)
+            synced = True
+            print(message("checking"), flush=True)
             check_start(directory, release, home, env)
         except START_ERRORS:
-            if attempt or is_link(venv) or (venv.exists() and not venv.is_dir()):
+            if (
+                attempt
+                or not (synced or existed)
+                or is_link(venv)
+                or (venv.exists() and not venv.is_dir())
+            ):
                 raise
             if venv.is_dir():
                 shutil.rmtree(venv)
@@ -870,7 +909,7 @@ def switch(home, release, launcher, manifest=None):
             )
         if previous != selected:
             atomic_write(current, selected)
-        if old_launcher != replacement:
+        if old_launcher != replacement or not os.access(launcher, os.X_OK):
             atomic_write(launcher, replacement, 0o755)
     except BaseException:
         if manifest is not None:
@@ -1024,7 +1063,10 @@ def switch_release(home, release, launcher, manifest, current):
 
 
 def on_path(directory):
-    return any(Path(item).resolve() == directory for item in os.get_exec_path() if item)
+    return any(
+        Path(item).is_absolute() and Path(item).resolve() == directory
+        for item in os.get_exec_path()
+    )
 
 
 def update_path(uv, directory):
@@ -1086,10 +1128,7 @@ def install_release(home, uv, release, archive, launcher):
             or saved.get("tag") != release.tag
         ):
             raise InstallError(f"Invalid installation marker: {complete}")
-        try:
-            check_start(directory, release, home, release_environment())
-        except START_ERRORS:
-            build_environment(uv, directory, release, home)
+        build_environment(uv, directory, release, home)
         return None
 
     label = display_version(release.version)
@@ -1125,7 +1164,7 @@ def find_launcher(uv):
 
 
 def prepare_release(home, uv, launcher, *, updating=False):
-    with tempfile.TemporaryDirectory(prefix=".telechant-", dir=home) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".telechant-tmp-", dir=home) as temporary:
         archive = Path(temporary) / "release.tar.gz"
         release = resolve_release(archive)
         if release is None:
@@ -1155,13 +1194,14 @@ def install(home, uv):
     release, current, manifest = prepared
     launcher_dir = launcher.parent
 
-    if manifest is None and current == release.version and launcher.is_file():
-        print(message("latest", version=display_version(release.version)))
-        return
+    latest = manifest is None and current == release.version and launcher.is_file()
+    # A run stopped halfway can leave the launcher or PATH unfinished.
     switch_release(home, release, launcher, manifest, current)
     path_updated = update_path(uv, launcher_dir)
+    if latest:
+        print(message("latest", version=display_version(release.version)))
     print(message("ready"))
-    active = shutil.which("telechant")
+    active = find_program(launcher.name)
     if not path_updated or not active or Path(active).resolve() != launcher:
         command = (
             "& '" + str(launcher).replace("'", "''") + "'"

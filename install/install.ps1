@@ -35,11 +35,14 @@ function Install-TeleChant {
         New-Item -ItemType Directory -Path $temp | Out-Null
 
         function Find-Uv {
-            $command = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue
-            if ($command) { return $command.Source }
-            foreach ($subdir in '.local\bin', '.cargo\bin') {
-                $path = Join-Path $env:USERPROFILE "$subdir\uv.exe"
-                if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+            $directories = ($env:Path -split ';') + @(
+                "$env:USERPROFILE\.local\bin", "$env:USERPROFILE\.cargo\bin"
+            )
+            foreach ($directory in $directories) {
+                if ($directory -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+(?:\\|$))') {
+                    $candidate = Join-Path $directory 'uv.exe'
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+                }
             }
         }
 

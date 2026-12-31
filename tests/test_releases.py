@@ -36,6 +36,8 @@ elif args == ['tool', 'update-shell']:
     assert (home / 'versions' / current / '.complete').is_file()
     if os.environ.get('TEST_PATH_FAIL'):
         sys.exit(2)
+    if path_file := os.environ.get('TEST_PATH_FILE'):
+        pathlib.Path(path_file).write_text(os.environ['TEST_UV_BIN'])
 elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
     assert 'VIRTUAL_ENV' not in os.environ
     assert 'UV_PROJECT_ENVIRONMENT' not in os.environ
@@ -49,6 +51,8 @@ elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
         time.sleep(60)
     if os.environ.get('TEST_SYNC_FAIL'):
         sys.exit('simulated sync error')
+    if pathlib.Path('.venv/incomplete').exists():
+        sys.exit('incomplete environment')
     python = pathlib.Path('.venv/bin/python')
     python.parent.mkdir(parents=True, exist_ok=True)
     if pathlib.Path('.venv/stale.dist-info').exists() or os.environ.get('TEST_VERIFY_FAIL'):
@@ -56,6 +60,7 @@ elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
     else:
         python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
     python.chmod(0o755)
+    pathlib.Path('.venv/package').touch()
 elif args[:5] == ['run', '--no-project', '--no-config', '--python', '3.13']:
     os.execv(sys.executable, [sys.executable, args[5]])
 else:
@@ -301,9 +306,8 @@ class InstallTest(unittest.TestCase):
         rerun = self.run_install()
         self.assertEqual(rerun.returncode, 0, rerun.stderr)
         self.assertIn("already up to date", rerun.stdout)
-        self.assertNotIn("Installing", rerun.stdout)
         self.assertEqual((self.home / "current").read_text().strip(), directory.name)
-        self.assertEqual(self.log.read_text().count("sync --locked"), 1)
+        self.assertEqual(self.log.read_text().count("sync --locked"), 2)
         self.assertIn("tool update-shell", self.log.read_text())
         self.assertEqual((directory / "fixture.txt").read_text(), "modified by user")
         for fixture in ("data/keep", "ComfyUI/keep", ".env"):
@@ -357,6 +361,38 @@ class InstallTest(unittest.TestCase):
         self.assertEqual((self.home / "current").read_text().strip(), directory.name)
         self.assertEqual(fixture.read_text(), "modified")
         self.assertEqual(settings.read_text(), "keep")
+
+    @needs_installer
+    def test_repair_rebuilds_after_sync_failure_in_existing_environment(self):
+        directory = self.assert_installed(self.run_install())
+        incomplete = directory / ".venv/incomplete"
+        incomplete.touch()
+        self.assert_installed(self.run_install())
+        self.assertFalse(incomplete.exists())
+        self.assertEqual(self.log.read_text().count("sync --locked"), 3)
+
+    @needs_installer
+    def test_reinstall_syncs_even_when_version_can_start(self):
+        directory = self.assert_installed(self.run_install())
+        package = directory / ".venv/package"
+        package.unlink()
+        self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
+        self.assert_installed(self.run_install())
+        self.assertTrue(package.is_file())
+
+    @needs_installer
+    def test_reinstall_finishes_path_setup_and_restores_launcher_permissions(self):
+        profile = self.root / "profile"
+        self.env["TEST_PATH_FILE"] = str(profile)
+        self.assert_installed(self.run_install())
+        profile.unlink()
+        self.launcher.chmod(0o644)
+        rerun = self.run_install()
+        self.assert_installed(rerun)
+        self.assertEqual(profile.read_text(), str(self.bin))
+        self.assertIn("Reopen your terminal", rerun.stdout)
+        self.assertIn(str(self.launcher), rerun.stdout)
+        self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
 
     @needs_installer
     def test_path_update_is_best_effort(self):
@@ -829,7 +865,7 @@ sys.exit(releases.main())
     def test_second_install_stops_at_lock(self):
         with patch.dict(os.environ, self.env):
             home = releases.install_home()
-            stale = home / ".telechant-1234abcd"
+            stale = home / ".telechant-tmp-1234abcd"
             stale.mkdir()
             with releases.install_lock(home):
                 result = self.run_install()
@@ -842,21 +878,48 @@ sys.exit(releases.main())
         self.home.mkdir()
         with patch.dict(os.environ, self.env):
             self.assertEqual(releases.install_home(), self.home)
-            stale = self.home / ".telechant-ab_23456"
+            stale = self.home / ".telechant-tmp-ab_23456"
             unrelated = self.home / ".telechant-personal-notes"
             stale.mkdir()
             unrelated.mkdir()
-            nested = unrelated / ".telechant-12345678"
+            nested = unrelated / ".telechant-tmp-12345678"
             nested.mkdir()
-            same_name_file = self.home / ".telechant-file1234"
+            same_name_file = self.home / ".telechant-tmp-file1234"
             same_name_file.touch()
-            alias = self.home / ".telechant-link1234"
+            alias = self.home / ".telechant-tmp-link1234"
             alias.symlink_to(unrelated, target_is_directory=True)
             self.assertEqual(releases.run_installer(lambda home, uv: None), 0)
         self.assertFalse(stale.exists())
         self.assertTrue(nested.is_dir())
         self.assertTrue(same_name_file.is_file())
         self.assertTrue(alias.is_symlink())
+
+    def test_interrupted_empty_install_marker_can_be_recovered(self):
+        self.home.mkdir()
+        marker = self.home / releases.HOME_MARKER
+        marker.touch()
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(releases.install_home(), self.home)
+        self.assertEqual(marker.read_text(), releases.MARKER)
+
+    @needs_installer
+    def test_uv_search_and_bootstrap_ignore_relative_path(self):
+        absolute = self.root / "absolute bin"
+        absolute.mkdir()
+        trusted = absolute / "uv"
+        shutil.copy2(self.uv, trusted)
+        self.uv.write_text("#!/bin/sh\nexit 99\n")
+        local = self.root / "relative"
+        local.mkdir()
+        shutil.copy2(self.uv, local / "uv")
+        path = os.pathsep.join(("", ".", "relative", str(absolute), os.defpath))
+        with patch.dict(os.environ, {**self.env, "UV": "./uv", "PATH": path}):
+            self.assertEqual(releases.find_uv(), trusted)
+        sh = shutil.which("dash") or shutil.which("sh")
+        result = self.execute(
+            [sh, PROJECT / "install/install.sh"], PATH=path, UV="./uv"
+        )
+        self.assert_installed(result)
 
     @needs_installer
     def test_bootstrap_dash(self):

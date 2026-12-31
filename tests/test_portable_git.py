@@ -31,7 +31,7 @@ class GitTest(unittest.TestCase):
         developer = self.home / "Developer"
         with (
             patch.object(git.platform, "system", return_value="Darwin"),
-            patch.object(git.shutil, "which", return_value="/usr/bin/git"),
+            patch.object(git, "find_program", return_value="/usr/bin/git"),
             patch.object(git.subprocess, "run") as run,
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-secret"}),
         ):
@@ -49,11 +49,27 @@ class GitTest(unittest.TestCase):
             for call in run.call_args_list:
                 self.assertNotIn("TELEGRAM_BOT_TOKEN", call.kwargs["env"])
         with (
-            patch.object(git.shutil, "which", return_value="/custom/git"),
+            patch.object(git, "find_program", return_value="/custom/git"),
             patch.object(git, "git_works", return_value=True) as works,
         ):
             self.assertIsNone(git.check_git(self.home))
             works.assert_called_once_with("/custom/git")
+
+    def test_system_git_searches_only_absolute_path_entries(self):
+        absolute = self.home / "absolute path"
+        absolute.mkdir()
+        filename = "git.exe" if os.name == "nt" else "git"
+        trusted = absolute / filename
+        trusted.touch(mode=0o755)
+        with (
+            patch.object(
+                os, "get_exec_path", return_value=["", ".", "bin", str(absolute)]
+            ),
+            patch.object(git.shutil, "which", side_effect=AssertionError),
+            patch.object(git, "git_works", return_value=True) as check,
+        ):
+            self.assertEqual(git.system_git(), str(trusted))
+        check.assert_called_once_with(str(trusted))
 
     def test_packages_and_environment(self):
         for system, machine, size, prefix in (

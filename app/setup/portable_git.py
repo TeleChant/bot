@@ -19,6 +19,7 @@ from app.setup.releases import (
     EXTRACT_LIMIT,
     HTTPSRedirects,
     archive_parts,
+    find_program,
     is_link,
     unpack,
 )
@@ -127,7 +128,7 @@ def git_works(executable, env=None):
 
 
 def system_git():
-    git = shutil.which("git")
+    git = find_program("git.exe" if os.name == "nt" else "git")
     if git is None:
         return None
     if platform.system() == "Darwin" and Path(git).resolve() == Path("/usr/bin/git"):

@@ -26,16 +26,27 @@ telechant_install() (
     trap 'exit 1' HUP
     trap 'exit 143' TERM
 
-    find_uv() {
-        command -v uv && return
+    find_uv() (
+        IFS=:
+        set -f
+        for folder in ${PATH-}; do
+            case "$folder" in
+                /*) if [ -f "$folder/uv" ] && [ -x "$folder/uv" ]; then
+                    printf '%s\n' "$folder/uv"
+                    return
+                fi ;;
+            esac
+        done
         for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
-            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-                printf '%s\n' "$candidate"
-                return
-            fi
+            case "$candidate" in
+                /*) if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                    printf '%s\n' "$candidate"
+                    return
+                fi ;;
+            esac
         done
         return 1
-    }
+    )
 
     if ! uv_bin=$(find_uv); then
         curl -LsSf --proto '=https' --proto-redir '=https' --max-time 60 \
