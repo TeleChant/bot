@@ -8,19 +8,25 @@ from concurrent.futures import Future
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 from queue import SimpleQueue
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+
+from PIL import Image
 
 import tests
 from tests.fake_telegram import FakeTransport
 
 from app import main
-from app.chat import group_access, private_prompts
+from app.chat import access_animation, group_access, private_prompts
 from app.chat.bot import Bot
 from app.chat.group_join import GROUP_REQUEST_ID, PICK_GROUP, GroupJoin, join_link
 from app.comfy import state
 from app.comfy.idle import IdleTimer
+from app.host.host_screen import change_character, current_actor
+from app.host.playback import Actions
+from app.messaging.errors import RequestNotSent
 from app.messaging import telegram_api
 from app.setup import first_start
 from app.setup.owner import OwnerRegistration
@@ -46,6 +52,7 @@ class GroupAccessTest(unittest.TestCase):
         self.profile_override = []
         self.failures = []
         self.tag_error = None
+        self.animation = lambda *_: None
         self.calls = []
         self.chat = {}
         self.message_id = 100
@@ -118,9 +125,33 @@ class GroupAccessTest(unittest.TestCase):
             if fields["chat_id"] == OWNER:
                 self.chat[self.message_id] = fields
             return {"result": {"message_id": self.message_id}}
-        elif method == "editMessageText" and fields["chat_id"] == OWNER:
-            self.assertIn(fields["message_id"], self.chat)
-            self.chat[fields["message_id"]] = fields
+        elif method.startswith("editMessage") and fields["chat_id"] == OWNER:
+            message_id = fields["message_id"]
+            if method == "editMessageMedia":
+                self.assertEqual(
+                    kwargs["limit"] if "file" in kwargs else kwargs["timeout"], 10
+                )
+                self.assertTrue(kwargs["background"])
+                self.animation(fields, kwargs.get("file"))
+            old = self.chat.get(message_id)
+            if old is None or method == "editMessageText" and "caption" in old:
+                raise HTTPError(url, 400, "no text to edit", {}, io.BytesIO())
+            if method == "editMessageMedia":
+                media = fields["media"]
+                message = {
+                    "caption": media["caption"],
+                    "animation": {"file_id": f'gif:{media["caption"]}'},
+                    "reply_markup": fields["reply_markup"],
+                }
+            elif method == "editMessageCaption":
+                self.assertIn("caption", old)
+                message = {**old, **fields}
+            elif method == "editMessageReplyMarkup":
+                message = {**old, "reply_markup": fields["reply_markup"]}
+            else:
+                message = fields
+            self.chat[message_id] = message
+            return {"result": message}
         elif method == "deleteMessage" and fields["chat_id"] == OWNER:
             self.chat.pop(fields["message_id"], None)
         elif method == "deleteMessages" and fields["chat_id"] == OWNER:
@@ -179,7 +210,7 @@ class GroupAccessTest(unittest.TestCase):
             main.run_bot_session(lambda: None)
         self.assertEqual(page.call_count, int(new_token))
 
-    def menus(self, *, owner=True):
+    def menus(self, *, owner=True, animate=False):
         if owner:
             self.owner_file.write_text(json.dumps({"owner_id": OWNER}))
         request = telegram_api.request
@@ -191,6 +222,8 @@ class GroupAccessTest(unittest.TestCase):
         self.private = private_prompts.PrivatePromptSettings(
             API, {}, None, self.registration.is_owner, registration=self.registration
         )
+        if not animate:
+            self.private.access_animation._start = Mock()
         self.setup = SimpleNamespace(
             is_owner=self.registration.is_owner,
             pending=lambda _: (),
@@ -216,10 +249,11 @@ class GroupAccessTest(unittest.TestCase):
             self.access.registered()
             self.private.registered(*args)
 
-        if not self.join.handle_update(update) and not self.registration.handle_update(
-            update, on_registered=registered
-        ):
-            self.private.handle_update(update)
+        with self.private.access_animation.observe(update):
+            if not self.join.handle_update(
+                update
+            ) and not self.registration.handle_update(update, on_registered=registered):
+                self.private.handle_update(update)
 
     def message(self, text=None, **fields):
         self.message_id += 1
@@ -237,6 +271,8 @@ class GroupAccessTest(unittest.TestCase):
         )
 
     def press(self, data, user=OWNER, *, message_id=None):
+        message_id = message_id or self.menu_id()
+        message = self.chat.get(message_id)
         self.dispatch(
             {
                 "callback_query": {
@@ -245,7 +281,12 @@ class GroupAccessTest(unittest.TestCase):
                     "data": data,
                     "message": {
                         "chat": {"id": user, "type": "private"},
-                        "message_id": message_id or self.menu_id(),
+                        "message_id": message_id,
+                        **(
+                            {"animation": message["animation"]}
+                            if isinstance(message, dict) and "animation" in message
+                            else {}
+                        ),
                     },
                 }
             }
@@ -520,6 +561,315 @@ class GroupAccessTest(unittest.TestCase):
         self.press(PREFIX + "toggle")
         self.assertFalse(self.open)
         self.assertEqual(self.changes(), [True, False])
+
+    def animated_menu(self):
+        self.open = False
+        self.menus(animate=True)
+        self.stack.enter_context(
+            patch.object(access_animation, "monotonic", side_effect=lambda: self.clock)
+        )
+        self.message("/settings")
+        return self.menu_id()
+
+    def finish_animation(self, message_id=None):
+        scene = self.private.access_animation.scenes[
+            OWNER, message_id or self.menu_id()
+        ]
+        scene.upload.future.result(timeout=3)
+        self.private.access_animation.tick()
+
+    def block_animation(self, caption):
+        entered, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def animate(fields, _file):
+            if fields["media"]["caption"] == caption:
+                entered.set()
+                release.wait(3)
+
+        self.animation = animate
+        return entered, release
+
+    def test_access_animation_flow_and_file_ids(self):
+        original = self.animated_menu()
+        self.assertEqual(self.private.access_animation.poll_timeout(), 25)
+        for answer, result in (("cancel", "closed"), ("sure", "open")):
+            self.press(PREFIX + "toggle")
+            self.assertEqual(self.private.access_animation.poll_timeout(), 1)
+            first_text = self.fields("editMessageText")[-1]
+            self.finish_animation()
+            ask1 = self.chat[original]
+            self.assertEqual(ask1["caption"], translate("en", "group_access_ask"))
+            self.assertEqual(first_text["text"], ask1["caption"])
+            self.assertEqual(first_text["reply_markup"], ask1["reply_markup"])
+            self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+            self.press(PREFIX + "yes")
+            self.finish_animation()
+            ask2 = self.chat[original]
+            caption_edit = self.fields("editMessageCaption")[-1]
+            self.assertEqual(ask2["caption"], translate("en", "group_access_sure"))
+            self.assertEqual(caption_edit["caption"], ask2["caption"])
+            self.assertEqual(caption_edit["reply_markup"], ask2["reply_markup"])
+            self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+            if answer == "sure":
+                self.assertTrue(
+                    self.fields("editMessageMedia")[-1]["media"]["media"].startswith(
+                        "gif:"
+                    )
+                )
+            self.press(PREFIX + answer)
+            self.assertIs(self.open, answer == "sure")
+            self.finish_animation()
+            self.assertEqual(
+                self.chat[original]["caption"],
+                translate("en", f"group_access_{result}"),
+            )
+            self.assertEqual(self.labels(), [])
+            self.clock += 1
+            self.private.access_animation.tick()
+            self.assertEqual(self.menu_id(), original)
+            self.clock += 1
+            self.private.access_animation.tick()
+            self.assertEqual(list(self.chat), [self.menu_id()])
+            self.assertNotEqual(self.menu_id(), original)
+            self.assertEqual(self.private.access_animation.poll_timeout(), 25)
+            original = self.menu_id()
+
+    def test_slow_upload_reconciles_latest_question_and_rejects_old_buttons(self):
+        original = self.animated_menu()
+        entered, release = self.block_animation(translate("en", "group_access_ask"))
+        self.press(PREFIX + "toggle")
+        self.assertTrue(entered.wait(3))
+        self.press(PREFIX + "yes")
+        self.assertEqual(self.menu_text(), translate("en", "group_access_sure"))
+        self.assertEqual(len(self.fields("editMessageMedia")), 1)
+        release.set()
+        self.finish_animation()
+        self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+        self.finish_animation()
+        self.assertEqual(self.menu_id(), original)
+        self.assertEqual(
+            self.chat[original]["caption"], translate("en", "group_access_sure")
+        )
+        self.press(
+            PREFIX + "yes"
+        )  # The first upload briefly exposed this button again.
+        self.press(PREFIX + "sure", message_id=original)
+        self.assertEqual(self.changes(), [])
+        self.assertEqual(list(self.chat), [self.menu_id()])
+
+    def test_input_and_deadline_while_uploading(self):
+        original = self.animated_menu()
+        entered, release = self.block_animation(translate("en", "group_access_ask"))
+        self.press(PREFIX + "toggle")
+        self.assertTrue(entered.wait(3))
+        self.press(PREFIX + "yes")
+        self.press(PREFIX + "sure")
+        self.assertTrue(self.open)
+        self.message("/settings")
+        current = self.menu_id()
+        release.set()
+        self.finish_animation(original)
+        self.assertEqual(list(self.chat), [current])
+        self.assertEqual(len(self.fields("editMessageMedia")), 1)
+
+        for incoming in ("/settings", "hello", "button", None):
+            self.press(PREFIX + "toggle")
+            original = self.menu_id()
+            self.press(PREFIX + "toggle")
+            self.finish_animation()
+            entered, release = self.block_animation(
+                translate("en", "group_access_closed")
+            )
+            self.press(PREFIX + "cancel")
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(self.labels(), [])
+            if incoming == "button":
+                self.press("owner-language:choose")
+                self.assertIn("owner-language:en", str(self.chat[self.menu_id()]))
+            elif incoming:
+                self.message(incoming)
+                if incoming == "hello":
+                    self.assertIn("Who can add the Bot: Only me", self.labels())
+            else:
+                self.clock += 6
+                self.private.access_animation.tick()
+                self.assertIn("Who can add the Bot: Only me", self.labels())
+            self.assertNotIn(original, self.chat)
+            current = self.chat.copy()
+            release.set()
+            self.finish_animation(original)
+            self.clock += 3
+            self.private.access_animation.tick()
+            self.assertEqual(self.chat, current)
+            self.press(PREFIX + "toggle")
+            self.finish_animation()
+            self.press(PREFIX + "yes")
+            self.finish_animation()
+            original = self.menu_id()
+            self.press(PREFIX + "sure")
+            self.finish_animation()
+            self.clock += 2
+            self.private.access_animation.tick()
+
+    def test_group_activity_does_not_cancel_access_result(self):
+        original = self.animated_menu()
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.press(PREFIX + "cancel")
+        self.finish_animation()
+        message = {"chat": {"id": GROUP, "type": "supergroup"}, "message_id": 123}
+        self.dispatch({"message": {**message, "from": {"id": OWNER}, "text": "hello"}})
+        self.dispatch(
+            {
+                "callback_query": {
+                    "id": "group-test",
+                    "data": "force:groups",
+                    "from": {"id": OWNER},
+                    "message": message,
+                }
+            }
+        )
+        self.assertEqual(self.menu_id(), original)
+        self.assertEqual(
+            self.chat[original]["caption"], translate("en", "group_access_closed")
+        )
+        self.clock += 2
+        self.private.access_animation.tick()
+        self.assertNotEqual(self.menu_id(), original)
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertIn("Who can add the Bot: Only me", self.labels())
+
+    def test_animation_errors_keep_text_confirmation(self):
+        original = self.animated_menu()
+        for error in (
+            HTTPError(API, 429, "rate limited", {}, io.BytesIO()),
+            RequestNotSent("connection failed"),
+            HTTPError(API, 400, "edit refused", {}, io.BytesIO()),
+            ValueError("no GIF"),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                self.assertLogs(level="WARNING") as logs,
+            ):
+                self.animation = Mock(side_effect=error)
+                gif_error = error if isinstance(error, ValueError) else None
+                with patch.object(
+                    access_animation,
+                    "gif",
+                    side_effect=gif_error,
+                    wraps=access_animation.gif,
+                ):
+                    for action, caption in (("toggle", "ask"), ("yes", "sure")):
+                        self.press(PREFIX + action)
+                        self.finish_animation()
+                        self.assertEqual(self.menu_id(), original)
+                        self.assertEqual(
+                            self.menu_text(), translate("en", f"group_access_{caption}")
+                        )
+                    self.assertEqual(self.changes(), [])
+                    self.press(PREFIX + "cancel")
+                self.assertEqual(
+                    logs.output,
+                    ["WARNING:root:Could not add the group access animation"] * 2,
+                )
+                self.assertEqual(self.animation.call_count, 0 if gif_error else 2)
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.press(PREFIX + "yes")
+        self.finish_animation()
+        self.press(PREFIX + "sure")
+        self.assertEqual(self.changes(), [True])
+
+    def test_gif_dimensions_timing_and_character_selection(self):
+        self.animated_menu()
+        data = self.registration.path.parent
+        for character in ("girl-1", "cat-1", "butler-1", "girl-2", None):
+            change_character(character, data)
+            expected = character or current_actor(data).character.id
+            self.press(PREFIX + "toggle")
+            scene = self.private.access_animation.scenes[OWNER, self.menu_id()]
+            self.assertEqual(scene.upload.key, (expected, "ask1"))
+            self.finish_animation()
+            self.message("/settings")
+            sheet = Actions.load(access_animation.PEOPLE / f"{expected}.xz")
+            for action in ("ask1", "ask2", "ask_no", "ask_yes"):
+                animation = Image.open(
+                    io.BytesIO(access_animation.gif(expected, action))
+                )
+                segment = sheet.states[action]["loop"]
+                self.assertEqual(animation.size, (500, 400))
+                self.assertEqual(animation.mode, "P")
+                self.assertEqual(animation.info["loop"], 0)
+                self.assertEqual(animation.n_frames, len(segment.rows[0]))
+                for frame in range(animation.n_frames):
+                    animation.seek(frame)
+                    hold = (
+                        2000
+                        if frame == animation.n_frames - 1
+                        and action in ("ask_no", "ask_yes")
+                        else 0
+                    )
+                    self.assertEqual(
+                        animation.info["duration"],
+                        round(segment.interval * 1000) + hold,
+                    )
+        self.assertEqual(access_animation.gif.cache_info().currsize, 4)
+
+    def test_access_error_and_old_animation_return_directly_to_text(self):
+        original = self.animated_menu()
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.menus(animate=True)
+        self.press(PREFIX + "yes", message_id=original)
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertNotEqual(self.menu_id(), original)
+        self.assertEqual(self.changes(), [])
+
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.press(PREFIX + "yes")
+        self.finish_animation()
+        count = len(self.fields("editMessageMedia"))
+        self.failures = [OSError("could not change access")]
+        self.press(PREFIX + "sure")
+        self.assertIn(translate("en", "group_access_network"), self.menu_text())
+        self.assertEqual(len(self.fields("editMessageMedia")), count)
+        self.assertEqual(list(self.chat), [self.menu_id()])
+
+    def test_rejected_cached_file_id_is_forgotten_and_result_failure_returns_to_text(
+        self,
+    ):
+        self.animated_menu()
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.press(PREFIX + "cancel")
+        self.finish_animation()
+        self.clock += 2
+        self.private.access_animation.tick()
+
+        def reject(_fields, _file):
+            raise HTTPError(API, 400, "media refused", {}, io.BytesIO())
+
+        self.animation = reject
+        self.press(PREFIX + "toggle")
+        attempt = self.private.access_animation.scenes[OWNER, self.menu_id()].upload
+        self.assertIsNotNone(attempt.file_id)
+        self.finish_animation()
+        self.assertNotIn(attempt.key, self.private.access_animation.files)
+        self.assertEqual(self.menu_text(), translate("en", "group_access_ask"))
+        self.press(PREFIX + "cancel")
+
+        self.animation = Mock()
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.assertIsNotNone(self.animation.call_args.args[1])
+        self.animation = reject
+        self.press(PREFIX + "cancel")
+        self.finish_animation()
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertIn("Who can add the Bot: Only me", self.labels())
+        self.assertEqual(self.private.access_animation.poll_timeout(), 25)
 
     def test_registration_and_commands_leave_only_the_current_menu(self):
         self.failures = [OSError("test outage")]

@@ -42,20 +42,26 @@ def clear_buttons(api, request, fields):
             error.close()
 
 
-def update_menu(api, request, fields, message_id):
-    """Return the ID of the edited menu or its replacement."""
-    address = {"chat_id": fields["chat_id"], "message_id": message_id}
-    edit = {key: value for key, value in fields.items() if key != "message_thread_id"}
+def edit_menu(api, request, method, fields):
     try:
-        request(api, "editMessageText", {**edit, **address})
+        request(api, method, fields)
     except HTTPError as error:
         with error:
             description, _ = telegram_error(error)
         if error.code == 400 and "message is not modified" in description:
-            return message_id
+            return True
     except (OSError, HTTPException):
         pass
     else:
+        return True
+    return False
+
+
+def update_menu(api, request, fields, message_id):
+    """Return the ID of the edited menu or its replacement."""
+    address = {"chat_id": fields["chat_id"], "message_id": message_id}
+    edit = {key: value for key, value in fields.items() if key != "message_thread_id"}
+    if edit_menu(api, request, "editMessageText", {**edit, **address}):
         return message_id
     replacement = request(api, "sendMessage", fields)["result"]["message_id"]
     clear_buttons(api, request, address)
@@ -70,6 +76,34 @@ class PrivateMenu:
         self.temporary = {}
         self.temporary_view = {}
         self.keyboards = {}
+        self.media = {}
+        self.media_edits = {}
+
+    def note_media(self, user_id, message_id):
+        if self.current.get(user_id, message_id) == message_id:
+            self.media[user_id] = message_id
+
+    def remove(self, user_id, message_id):
+        for tracked in (self.current, self.media, self.media_edits):
+            if tracked.get(user_id) == message_id:
+                del tracked[user_id]
+        discard_message(self.api, self.request, user_id, message_id, menu=True)
+
+    def edit_question(self, user_id, message_id, text, markup):
+        fields = {"chat_id": user_id, "message_id": message_id, "reply_markup": markup}
+        if self.media.get(user_id) != message_id:
+            if edit_menu(
+                self.api, self.request, "editMessageText", {**fields, "text": text}
+            ):
+                return True
+            if self.media_edits.get(user_id) != message_id:
+                return False
+        if edit_menu(
+            self.api, self.request, "editMessageCaption", {**fields, "caption": text}
+        ):
+            self.note_media(user_id, message_id)
+            return True
+        return False
 
     def track_temporary(self, user_id, message_id):
         self.temporary.setdefault(user_id, []).append(message_id)
@@ -99,12 +133,23 @@ class PrivateMenu:
         message_id=None,
         replace_old=False,
         temporary_view=False,
+        question=False,
     ):
         if not temporary_view and user_id in self.temporary_view:
             self.clean_input(user_id)
         markup = {"inline_keyboard": []} if reply_markup is None else reply_markup
-        if message_id is None:
+        media = message_id is not None and message_id in (
+            self.media.get(user_id),
+            self.media_edits.get(user_id),
+        )
+        if message_id is None or (media and not question):
             current = self.send(user_id, text, reply_markup)["message_id"]
+        elif question:
+            current = (
+                message_id
+                if self.edit_question(user_id, message_id, text, markup)
+                else self.send(user_id, text, reply_markup)["message_id"]
+            )
         else:
             current = update_menu(
                 self.api,
@@ -112,14 +157,14 @@ class PrivateMenu:
                 {"chat_id": user_id, "text": text, "reply_markup": markup},
                 message_id,
             )
-        if replace_old and message_id is not None and current != message_id:
-            discard_message(self.api, self.request, user_id, message_id, menu=True)
         previous = self.current.get(user_id)
+        if (replace_old or media) and message_id is not None and current != message_id:
+            self.remove(user_id, message_id)
         self.current[user_id] = current
         if temporary_view:
             self.temporary_view[user_id] = current
         if previous is not None and previous not in (current, message_id):
-            discard_message(self.api, self.request, user_id, previous, menu=True)
+            self.remove(user_id, previous)
 
     def show_keyboard(self, user_id, text, markup, closed):
         self.clean_input(user_id)

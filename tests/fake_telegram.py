@@ -36,8 +36,13 @@ class FakeTransport:
     def __init__(self, handler):
         self.handler = handler
 
-    def request(self, api, method, fields, timeout):
-        return self.handler(f"{api}/{method}", fields, timeout=timeout)
+    def request(self, api, method, fields, timeout, **options):
+        return self.handler(f"{api}/{method}", fields, timeout=timeout, **options)
+
+    def upload(self, api, method, fields, kind, filename, data, **options):
+        return self.handler(
+            f"{api}/{method}", fields, file=(kind, filename, data), **options
+        )
 
     def submit_request(self, api, method, fields, timeout):
         future = Future()

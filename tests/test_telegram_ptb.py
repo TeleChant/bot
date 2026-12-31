@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -19,7 +20,7 @@ import httpx
 from tests.bot_files import bot_files
 from tests.fake_telegram import form, response, transport
 from app import main as bot
-from app.chat import commands
+from app.chat import access_animation, commands
 from app.comfy import state
 from app.messaging import telegram_api
 from app.messaging.errors import RequestNotSent
@@ -33,6 +34,58 @@ LOCAL_API = "https://telegram.test/botTEST"
 
 
 class PtbTransportTest(unittest.TestCase):
+    def test_background_media_deadline_and_shutdown(self):
+        fields = {"media": {"type": "animation", "media": "attach://clip"}}
+        for file_id in ("saved-id", None):
+            with self.subTest(file_id=file_id):
+                fields["media"]["media"] = file_id or "attach://clip"
+                entered, cancelled = threading.Event(), threading.Event()
+
+                async def receive(request):
+                    if file_id:
+                        self.assertEqual(request.extensions["timeout"]["read"], 10)
+                        self.assertEqual(
+                            json.loads(form(request)["media"][0]), fields["media"]
+                        )
+                    else:
+                        self.assertIn(b'filename="character.gif"', request.content)
+                        self.assertIn(b"GIF89a", request.content)
+                    entered.set()
+                    try:
+                        await asyncio.sleep(1)
+                        return response({"animation": {"file_id": "late"}})
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        raise
+
+                with (
+                    transport(receive) as client,
+                    patch.object(telegram_api, "_active_transport", client),
+                    patch.object(access_animation, "gif", return_value=b"GIF89a"),
+                ):
+                    if file_id is None:
+                        with patch.object(access_animation, "LIMIT", 0.05):
+                            self.assertEqual(
+                                access_animation.edit(
+                                    API, fields, ("cat-1", "ask1"), file_id
+                                ),
+                                (None, None),
+                            )
+                        self.assertTrue(entered.is_set())
+                        self.assertTrue(cancelled.is_set())
+                        entered.clear()
+                        cancelled.clear()
+                    worker = threading.Thread(
+                        target=access_animation.edit,
+                        args=(API, fields, ("cat-1", "ask1"), file_id),
+                        daemon=True,
+                    )
+                    worker.start()
+                    self.assertTrue(entered.wait(2))
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(cancelled.is_set())
+
     def test_interruptible_wait_receives_completion_without_waiting_for_timeout(self):
         future = Future()
         result = object()
