@@ -351,12 +351,12 @@ except KeyboardInterrupt:
 
 
 OWNER = """
-import logging, os, pathlib, signal, sys, threading, time
+import logging, os, pathlib, signal, sys, termios, threading, time
 import tests
 logging.basicConfig(level=logging.INFO, format="%(message)s")
-from app.host import host_screen, live
+from app.host import owner_screen
 from app.setup import owner
-host_screen.CHANT_SECONDS = float(os.environ.get("CHANT", "0.3"))
+owner_screen.SUCCESS_SECONDS = float(os.environ.get("CHANT", "0.3"))
 def note(*words):
     with open(sys.argv[2], "a") as file:
         print(*words, file=file)
@@ -399,36 +399,45 @@ class OwnerTerminalTest(TerminalCase):
         self.run_code("""
             registration.open("test_bot")
             note("READY", registration.code)
-            while not pathlib.Path(sys.argv[1], "claim").exists():
-                time.sleep(0.02)
+            root = pathlib.Path(sys.argv[1])
+            def wait_for(name):
+                while not (root / name).exists():
+                    time.sleep(0.02)
+            wait_for("pause")
+            termios.tcflow(1, termios.TCOOFF)
+            note("PAUSED")
+            wait_for("claim")
             say("/start " + registration.code)
             logging.info("logged meanwhile")
             note("LINKED", registration.owner)
+            wait_for("resume")
+            termios.tcflow(1, termios.TCOON)
             threading.Event().wait()
             """)
-        self.read("https://t.me/test_bot?start=")
+        self.read("Scan with your phone")
         code = self.noted("READY").split()[1]
         self.resize(20, 2)
         self.read()
-        self.assertEqual(self.screen_lines[0], code)
-        self.assertNotIn("https://", "".join(self.screen_lines))
-        self.resize(20, 8)
+        self.assertIn("The window is too", " ".join(self.screen_lines))
+        self.assertNotIn(code, "".join(self.screen_lines))
+        self.resize(40, 10)
         self.read()
         lines = self.screen_lines
-        self.assertEqual(lines[0], code)
-        self.assertEqual("".join(lines[1:3]), "https://t.me/test_bot?start=" + code)
-        self.assertEqual(lines[3], "@test_bot")
-        self.assertRegex(lines[4], r"^\d+:\d{2}$")
-        self.assertTrue(all(len(line) <= 20 for line in lines))
+        self.assertIn(code, lines)
+        self.assertIn("https://t.me/test_bot?start=" + code, lines)
+        self.assertIn("@test_bot", lines)
+        self.assertTrue(any(re.fullmatch(r"Time  \d{2}:\d{2}", line) for line in lines))
+        self.assertTrue(all(len(line) <= 40 for line in lines))
         self.assertNotIn(code, self.screen[0])
         mark = len(self.output)
         self.resize(150, 40)
         self.read()
-        self.assertIn("https://t.me/test_bot?start=", self.output[mark:])
-        self.type(b"\x13")  # Ctrl+S
+        self.assertIn("Scan with your phone", self.output[mark:])
+        (self.place / "pause").touch()
+        self.noted("PAUSED")
         (self.place / "claim").touch()
         self.assertIn("LINKED 7", self.noted("LINKED"))
-        self.type(b"\x11")  # Ctrl+Q
+        (self.place / "resume").touch()
         self.read("1. go on")
         self.read("logged meanwhile")
         os.kill(self.pid, signal.SIGINT)

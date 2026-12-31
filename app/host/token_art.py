@@ -1,8 +1,9 @@
 """BotFather's narrow phone and QR mount on the token page."""
 
 from app.host import setup_layout as layout
-from app.host.host_screen import LIGHT, draw_code
+from app.host.host_screen import halves
 
+LIGHT, DARK = (255, 255, 255), (0, 0, 0)
 OAK = (214, 160, 100)
 OAK_LIGHT = (255, 199, 132)
 BROWN = (109, 65, 65)
@@ -11,20 +12,46 @@ SEA = (57, 131, 169)
 PINE = (31, 47, 81)
 
 
-def qr_spans(link):
-    code, columns = draw_code(link, quiet=2, lower=OAK_LIGHT)
-    x, y = 27, 8
+def qr_mount(x, y, side):
     pixels = {}
-    layout.fill(pixels, x - 1, y - 1, columns + 2, 1, OAK)
-    for edge in (x - 1, x + columns):
-        layout.fill(pixels, edge, y, 1, columns, OAK)
-    layout.fill(pixels, x - 2, y + columns + 1, columns + 4, 1, BROWN)
-    for edge in (x - 2, x + columns):
-        layout.fill(pixels, edge, y + columns, 2, 1, OAK_LIGHT)
+    layout.fill(pixels, x - 1, y - 1, side + 2, side + 2, OAK)
+    layout.fill(pixels, x - 2, y + side + 1, side + 4, 1, BROWN)
+    layout.fill(pixels, x - 2, y + side, side + 4, 1, OAK_LIGHT)
+    return pixels
+
+
+def qr_grid(link, quiet, version=None):
+    import segno  # Only here, so that the Bot starts without it.
+
+    made = segno.make(link, error="l", micro=False, version=version)
+    side = len(made.matrix) + 2 * quiet
+    empty, edge = [LIGHT] * side, [LIGHT] * quiet
+    return [
+        *([empty] * quiet),
+        *(edge + [DARK if bit else LIGHT for bit in row] + edge for row in made.matrix),
+        *([empty] * quiet),
+    ]
+
+
+def qr_spans(link):
+    grid = qr_grid(link, 2)
+    x, y, side = 27, 8, len(grid)
+    pixels = qr_mount(x, y, side)
+    layout.fill(pixels, x, y, side, side + 1, None)
     spans = layout.pixel_spans(pixels)
-    for row, line in enumerate(code, y // 2):
+    for row, line in enumerate(halves([*grid, [OAK_LIGHT] * side]), y // 2):
         spans[row].append((x + 1, line))
     return spans
+
+
+def mounted_code(link, x, y, *, quiet, version):
+    """Mount the QR in pixel coordinates, including when y is a lower half-cell."""
+    grid = qr_grid(link, quiet, version)
+    pixels = qr_mount(x, y, len(grid))
+    for top, row in enumerate(grid, y):
+        for column, shade in enumerate(row, x):
+            pixels[column, top] = shade
+    return layout.pixel_spans(pixels)
 
 
 def bot_avatar(pixels, x, y, shade):

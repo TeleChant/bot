@@ -23,7 +23,7 @@ def draw(link):
     """Return a QR code as lines of half blocks, two cells of the code in each."""
     import segno  # Only here, so that the Bot starts without it.
 
-    code = segno.make(link, error="l", micro=False)
+    code = segno.make(link, error="l", micro=False, version=4)
     cells = [[int(bool(cell)) for cell in row] for row in code.matrix]
     side = len(cells) + 2 * QUIET_ZONE
     empty, edge = [0] * side, [0] * QUIET_ZONE
