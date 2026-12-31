@@ -14,8 +14,16 @@ from tests.terminal import TerminalCase, folder
 
 from app.translations import translate
 
+LATE_UPDATES = (
+    ("owner opens the old link", "old", 7),
+    ("stranger opens the old link", "old", 8),
+    ("stranger sends an arbitrary start parameter", "arbitrary", 8),
+    ("owner presses the old button", "renew", 7),
+    ("stranger presses the old button", "renew", 8),
+)
+
 PROGRAM = """
-import os, signal, time
+import json, os, signal, time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -42,6 +50,7 @@ main.run_command_updates = lambda *_: None
 sequence = 0
 registration = None
 first = None
+late_reply = late_update = None
 
 class Registration(OwnerRegistration):
     def open(self, username):
@@ -63,16 +72,42 @@ class RegistrationClock:
 owner.time = RegistrationClock()
 
 def telegram(api, method, fields, **kwargs):
-    global sequence
+    global sequence, late_reply, late_update
     if method == "getMe":
         return {"result": {"username": "example_test_bot_with_long_name", "id": 123}}
     if method == "getWebhookInfo":
         return {"result": {"url": ""}}
+    if method in ("sendMessage", "editMessageText") and late_update:
+        late_reply = fields["text"]
     if method == "sendMessage":
         if fields["text"] == translate("en", "owner_code_invalid"):
             (root / "rejected").touch()
         return {"result": {"message_id": 42}}
     if method == "getUpdates" and not fields.get("limit"):
+        if late_update and fields["offset"] > late_update:
+            (root / "late-result").write_text(late_reply or "")
+            late_reply = late_update = None
+        command = root / "late-update"
+        if command.exists():
+            action, user_id = json.loads(command.read_text())
+            command.unlink()
+            chat = {"id": user_id, "type": "private"}
+            sender = {"id": user_id}
+            sequence += 1
+            late_update = sequence
+            if action == "renew":
+                return {"result": [{
+                    "update_id": sequence,
+                    "callback_query": {
+                        "id": str(sequence), "from": sender, "data": "owner:new",
+                        "message": {"chat": chat, "message_id": 42},
+                    },
+                }]}
+            payload = first if action == "old" else "any-parameter"
+            return {"result": [{
+                "update_id": sequence,
+                "message": {"chat": chat, "from": sender, "text": "/start " + payload},
+            }]}
         if (root / "hold").exists():
             from app.main import StopPolling
             (root / "waiting").touch()
@@ -198,6 +233,26 @@ class OwnerScreenTest(TerminalCase):
                 )
                 self.assertEqual(termios.tcgetattr(self.main), self.before)
                 self.assertIn("1. go on", self.screen[0])
+                for trigger, action, user_id in LATE_UPDATES:
+                    with self.subTest(trigger=trigger):
+                        command = self.root / "late-command"
+                        command.write_text(json.dumps([action, user_id]))
+                        command.replace(self.root / "late-update")
+                        self.wait_file("late-result")
+                        self.read()
+                        result = self.root / "late-result"
+                        reply = (
+                            "owner_already"
+                            if user_id == 7 and action != "renew"
+                            else "owner_code_invalid"
+                        )
+                        self.assertEqual(result.read_text(), translate("en", reply))
+                        result.unlink()
+                        self.assertEqual(
+                            json.loads((self.root / "owner.local.json").read_text()),
+                            {"owner_id": 7},
+                        )
+                        self.assertIn("Finish the setup in Telegram", self.screen_lines)
                 self.type(b"\x03")
                 self.assertEqual(self.ended(), 130)
                 for text in (old, new, "?start="):

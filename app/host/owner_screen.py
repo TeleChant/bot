@@ -213,6 +213,7 @@ class OwnerScreen:
     def __init__(self, actor=None, language=DEFAULT_LANGUAGE, *, data):
         self.live, self.actor, self.language = None, actor, language
         self.data = data
+        self.shows_code = False
         self.registration_page = None
 
     def show(self, frame, text):
@@ -256,6 +257,7 @@ class OwnerScreen:
         if self.live is None and not can_draw(sys.stdout, NEEDED):
             say(text)
             return
+        self.shows_code = True
         try:
             self.actor = self.actor or current_actor(self.data)
             if (
@@ -281,6 +283,7 @@ class OwnerScreen:
             self.live.show(frame, "")
 
     def linked(self, username, language, steps, *, following=None):
+        self.shows_code = False
         page = OwnerPage(self.actor, language, username)
         ready = translate(language, "host_ready", name=page.bot)
         plain = "\n".join([page.tr("done"), "", ready, "", *steps]) + "\n"
@@ -294,8 +297,9 @@ class OwnerScreen:
             )
 
     def give_up(self):
-        if self.live is not None:
+        if self.shows_code and self.live is not None:
             self.live.show(lambda *_: None, "", seconds=0)
+        self.shows_code = False
 
     def close(self):
         if self.live is not None:

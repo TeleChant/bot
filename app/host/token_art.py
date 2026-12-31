@@ -78,7 +78,7 @@ def bot_list(pixels, text, tick):
         shade = layout.GLINT if i - tick % 16 in (0, 1) else layout.GOLD
         text(60 + i, 12, "─", shade)
     text(77, 12, "╮", layout.GOLD)
-    text(59, 13, "│⊕Create a New Bot│", layout.GOLD)
+    text(59, 13, "│+Create a New Bot│", layout.GOLD)
     text(59, 14, "├─────────────────┤", layout.GOLD)
     for row in (15, 16):
         for edge in (59, 77):

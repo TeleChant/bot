@@ -271,6 +271,11 @@ class TokenFrameTest(unittest.TestCase):
             )
             self.assertFalse(any("\033[28G" in line for line in delta[4:19]))
             self.assertEqual(qr_pixels(current), expected)
+            if screen.shown_step == 3:
+                self.assertEqual(
+                    CONTROL.sub("", dict(parts(current[13]))[60]),
+                    "│+Create a New Bot│",
+                )
             previous = current
         self.assertTrue(both_updated)
 
