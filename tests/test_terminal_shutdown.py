@@ -114,6 +114,28 @@ main.setup_stage = lambda: None
 main.next_steps = lambda language: []
 main.telegram_transport = nullcontext
 main.run_command_updates = lambda *args: None
+if (root / "trace-stop").exists():
+    stopping = main.status.stopping
+    finish_session = main.run_bot_session
+    end_polling = main.Delivery.end_polling
+
+    def show_stopping():
+        stopping()
+        print("Stopping status set", flush=True)
+
+    def trace_session(finish, *args, **kwargs):
+        def trace_finish():
+            finish()
+            print("Polling finished", flush=True)
+        return finish_session(trace_finish, *args, **kwargs)
+
+    def trace_cleanup(delivery, *args, **kwargs):
+        print("Background cleanup started", flush=True)
+        return end_polling(delivery, *args, **kwargs)
+
+    main.status.stopping = show_stopping
+    main.run_bot_session = trace_session
+    main.Delivery.end_polling = trace_cleanup
 process.select_launch = lambda *args: SimpleNamespace(environment={}, args=())
 process.use_comfy_folders = lambda: None
 process.forget_background = lambda pid: None
@@ -250,10 +272,18 @@ class TerminalShutdownTest(TerminalCase):
         return child
 
     def test_ctrl_c_finishes_only_the_running_job_then_stops_comfy(self):
-        self.boot()
+        self.boot("trace-stop")
         server, cli = self.child("server-pid"), self.child("run-pid-1")
         self.type(b"\x03")
         self.read("Shutting down", seconds=2)
+        self.assertLess(
+            self.output.index("Stopping status set"),
+            self.output.index("Background cleanup started"),
+        )
+        self.assertLess(
+            self.output.index("Polling finished"),
+            self.output.index("Background cleanup started"),
+        )
         self.assertTrue(self.running(server))
         self.assertTrue(self.running(cli))
         self.assertFalse((self.root / "run-pid-2").exists())

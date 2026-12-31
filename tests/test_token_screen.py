@@ -361,8 +361,61 @@ class TokenFileTest(unittest.TestCase):
     def test_an_error_of_telegram_never_holds_the_token(self):
         address = f"https://api.telegram.org/bot{TOKEN}/getMe"
         for error, known in (
-            (HTTPError(address, 401, address, {}, io.BytesIO()), True),
-            (HTTPError(address, 404, address, {}, io.BytesIO()), True),
+            (
+                HTTPError(
+                    address,
+                    401,
+                    address,
+                    {},
+                    io.BytesIO(b'{"ok":false,"error_code":401}'),
+                ),
+                True,
+            ),
+            (
+                HTTPError(
+                    address,
+                    404,
+                    address,
+                    {},
+                    io.BytesIO(b'{"ok":false,"error_code":404}'),
+                ),
+                True,
+            ),
+            (HTTPError(address, 401, address, {}, io.BytesIO()), False),
+            (
+                HTTPError(address, 404, address, {}, io.BytesIO(b"<html>Login</html>")),
+                False,
+            ),
+            (
+                HTTPError(
+                    address,
+                    401,
+                    address,
+                    {},
+                    io.BytesIO(b'{"ok":false,"error_code":404}'),
+                ),
+                False,
+            ),
+            (
+                HTTPError(
+                    address,
+                    401,
+                    address,
+                    {},
+                    io.BytesIO(b'{"ok":false,"error_code":401.0}'),
+                ),
+                False,
+            ),
+            (
+                HTTPError(
+                    address,
+                    401,
+                    address,
+                    {},
+                    io.BytesIO(b'{"ok":false,"error_code":401}' + b" " * 4096),
+                ),
+                False,
+            ),
             (HTTPError(address, 429, address, {}, io.BytesIO()), False),
             (HTTPError(address, 502, address, {}, io.BytesIO()), False),
             (TimeoutError(address), False),

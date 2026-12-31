@@ -75,6 +75,26 @@ from app.storage.data_files import DataFolderError, prepare_data
 from app.translations import DEFAULT_LANGUAGE, translate
 
 
+def telegram_rejected_token(error):
+    """Check a bounded error response for Telegram's invalid-token format."""
+    if error.code not in (401, 404):
+        return False
+    try:
+        with error:
+            body = error.read(4097)
+        if len(body) > 4096:
+            return False
+        response = json.loads(body)
+    except (AttributeError, OSError, HTTPException, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(response, dict)
+        and response.get("ok") is False
+        and type(response.get("error_code")) is int
+        and response["error_code"] == error.code
+    )
+
+
 def bot_name(token):
     """Return the bot's username and display name, or None for an invalid token.
 
@@ -93,7 +113,7 @@ def bot_name(token):
                 username, name if isinstance(name, str) and name else username
             )
     except HTTPError as error:
-        if error.code in (401, 404):
+        if telegram_rejected_token(error):
             return None
     except (OSError, HTTPException, KeyError, TypeError, ValueError):
         pass
@@ -426,56 +446,66 @@ def run_bot_session(finish_polling, screen=None, *, stopping=None, on_delivery=N
         idle = IdleTimer(float(os.environ.get("COMFY_IDLE_MINUTES", "15")))
     except ValueError:
         raise SystemExit("Set a numeric COMFY_IDLE_MINUTES in .env.") from None
-    try:
-        while True:
-            api = f"https://api.telegram.org/bot{token}"
-            try:
-                with telegram_transport(), ExitStack() as workers:
-                    poll_bot(
-                        api,
-                        idle,
-                        workers,
-                        actor=actor,
-                        language=language,
-                        languages=languages,
-                        access=access,
-                        screen=screen,
-                        stopping=stopping,
-                        on_delivery=on_delivery,
-                    )
-            except RejectedToken:
-                if on_delivery is not None:
-                    on_delivery(None)
-                if stopping is not None:
-                    if stopping.is_set():
-                        break
-                    stopping.started = False
-                if external_token or not interactive:
-                    key = (
-                        "host_token_replace_external"
-                        if external_token
-                        else "host_token_replace_terminal"
-                    )
-                    logging.error("%s", translate(host_language, key))
-                    raise SystemExit(1) from None
-                access = None
-                token = replace_rejected_token(
-                    state.DIRECTORY,
-                    state.DATA / "owner.local.json",
-                    token,
-                    bot_name,
-                    actor,
-                    host_language,
-                    token_saved,
+    while True:
+        api = f"https://api.telegram.org/bot{token}"
+        try:
+            with telegram_transport():
+                with ExitStack() as workers:
+                    replacing_token = False
+                    try:
+                        poll_bot(
+                            api,
+                            idle,
+                            workers,
+                            actor=actor,
+                            language=language,
+                            languages=languages,
+                            access=access,
+                            screen=screen,
+                            stopping=stopping,
+                            on_delivery=on_delivery,
+                        )
+                    except RejectedToken:
+                        replacing_token = (
+                            interactive
+                            and not external_token
+                            and (stopping is None or not stopping.is_set())
+                        )
+                        raise
+                    except KeyboardInterrupt:
+                        status.stopping()
+                        raise
+                    finally:
+                        if not replacing_token:
+                            finish_polling()
+                logging.info("Bot stopped")
+        except RejectedToken:
+            if on_delivery is not None:
+                on_delivery(None)
+            if stopping is not None:
+                if stopping.is_set():
+                    break
+                stopping.started = False
+            if external_token or not interactive:
+                key = (
+                    "host_token_replace_external"
+                    if external_token
+                    else "host_token_replace_terminal"
                 )
-            else:
-                break
-    except KeyboardInterrupt:
-        status.stopping()
-        raise
-    finally:
-        finish_polling()
-    logging.info("Bot stopped")
+                logging.error("%s", translate(host_language, key))
+                raise SystemExit(1) from None
+            access = None
+            token = replace_rejected_token(
+                state.DIRECTORY,
+                state.DATA / "owner.local.json",
+                token,
+                bot_name,
+                actor,
+                host_language,
+                token_saved,
+            )
+        else:
+            break
 
 
 def group_access(api):
@@ -789,9 +819,10 @@ def _poll_bot(
                     profile = poll_request(api, "getMe", {})["result"]
                 except HTTPError as error:
                     if error.code in (401, 404):
-                        token_rejected = True
-                        error.close()
-                        raise RejectedToken from None
+                        if telegram_rejected_token(error):
+                            token_rejected = True
+                            raise RejectedToken from None
+                        raise OSError("Telegram gave no answer") from None
                     raise
                 telegram_offline = False
                 status.offline(False)

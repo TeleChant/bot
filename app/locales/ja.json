@@ -175,7 +175,7 @@
   "group_access_closed": "Bot をグループに追加できる人：自分だけ",
   "group_access_open": "Bot をグループに追加できる人：誰でも",
   "group_access_unknown": "Bot をグループに追加できる人：不明",
-  "group_access_closing_pending": "グループ追加：未停止、自動で再試行します",
+  "group_access_closing_pending": "グループ追加：未停止、自動再試行",
   "group_access_ask": "ほかの人も自分のグループに Bot を追加できるようにしますか？",
   "group_access_sure": "知らない人もあなたの GPU を使えるようになります。",
   "group_access_network": "Telegram に接続できませんでした。もう一度お試しください。",

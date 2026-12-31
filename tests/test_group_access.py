@@ -334,7 +334,7 @@ class GroupAccessTest(unittest.TestCase):
             self.assertIs(rights[f"can_{key}"], False)
         self.assertNotIn("can_manage_tags", rights)
         self.assertIn("+manage_tags", join_link("test_bot"))
-        pending = "Adding to groups: not closed yet, retrying"
+        pending = "Adding to groups: open, retrying"
         self.message("/settings")
         self.assertIn("Who can add the Bot: Only me", self.labels())
         self.failures = [OSError("test outage")]
@@ -388,7 +388,7 @@ class GroupAccessTest(unittest.TestCase):
         self.failures = [HTTPError(API, 400, "rejected", {}, io.BytesIO())]
         self.menus()
         self.assertIs(self.access.actual, True)
-        pending = "Adding to groups: not closed yet, retrying"
+        pending = "Adding to groups: open, retrying"
         self.message("/settings")
         self.assertIn(pending, self.labels())
 

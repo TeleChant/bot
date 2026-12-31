@@ -175,7 +175,7 @@
   "group_access_closed": "Who can add the Bot: Only me",
   "group_access_open": "Who can add the Bot: Anyone",
   "group_access_unknown": "Who can add the Bot: Unknown",
-  "group_access_closing_pending": "Adding to groups: not closed yet, retrying",
+  "group_access_closing_pending": "Adding to groups: open, retrying",
   "group_access_ask": "Do you want other people to be able to add the Bot to their groups?",
   "group_access_sure": "Strangers will be able to use your GPU resources.",
   "group_access_network": "Could not reach Telegram. Try again.",

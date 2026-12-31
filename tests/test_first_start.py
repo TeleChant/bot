@@ -40,6 +40,7 @@ from app.translations import LANGUAGES, translate
 PROGRAM = """
 import os, runpy, shutil, signal, sys, threading, time
 from contextlib import contextmanager, nullcontext
+from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
 import tests
@@ -132,18 +133,26 @@ bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
 real_poll = os.environ.get("REAL_POLL")
 failures = os.environ.get("GET_ME_FAILURES", "").split()
+def rejected_token(api, code):
+    body = ('{"ok": false, "error_code": %d}' % code).encode()
+    return HTTPError(api, code, "", {}, BytesIO(body))
+
 def telegram(api, method, fields, **kwargs):
     with (root / "telegram-methods").open("a") as calls:
         print(method, file=calls)
     if method == "getMe":
         if real_poll and api.split("/bot")[-1].startswith("987654321:"):
-            raise HTTPError(api, 401, "", {}, None)
+            raise rejected_token(api, 401)
         if failures:
             failure = failures.pop(0)
             if failure == "offline":
                 raise OSError(api)
             if failure == "timeout":
                 raise TimeoutError(api)
+            if failure == "html404":
+                raise HTTPError(api, 404, "", {}, BytesIO(b"<html>Proxy login</html>"))
+            if failure.startswith("telegram"):
+                raise rejected_token(api, int(failure.removeprefix("telegram")))
             raise HTTPError(api, int(failure), "", {}, None)
         return {"result": {"id": 123456789, "username": "test_bot",
                            "first_name": "Display-Only Bot", "can_join_groups": False}}
@@ -209,7 +218,12 @@ if real_poll:
         try:
             yield
         finally:
-            assert set(threading.enumerate()) <= before, "Polling left threads behind"
+            # Delivery waits for its future, then tells the executor to exit.
+            for worker in set(threading.enumerate()) - before:
+                if worker.name.startswith("telegram-delivery"):
+                    worker.join(timeout=1)
+            remaining = set(threading.enumerate()) - before
+            assert not remaining, f"Polling left threads behind: {remaining}"
             print("Transport closed", flush=True)
     bot.telegram_transport = tracked_transport
     bot.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None)
@@ -1337,16 +1351,38 @@ server.serve_forever()
             environment={
                 "REAL_POLL": "1",
                 "TERM": "dumb",
-                "GET_ME_FAILURES": "timeout offline 429 503",
+                "GET_ME_FAILURES": "timeout offline 429 503 html404 401",
             }
         )
         self.read_language("en")
         self.type(b"\r")
         self.read("Bot owner code (valid until")
         self.finish_connection()
-        self.assertEqual(self.telegram_methods().count("getMe"), 5)
+        self.assertEqual(self.telegram_methods().count("getMe"), 7)
         self.assertNotIn("BotFather", self.output)
         self.assert_tokens_private()
+
+        for code in (401, 404):
+            with self.subTest(code=code):
+                path = self.token_fixture(token=TOKEN_ENTRY.strip())
+                (self.root / "data").mkdir()
+                (self.root / "data/owner.local.json").write_text('{"owner_id": 42}')
+                original = path.read_bytes()
+                self.launch(
+                    environment={
+                        "REAL_POLL": "1",
+                        "TERM": "dumb",
+                        "GET_ME_FAILURES": f"telegram{code} html404",
+                    }
+                )
+                self.read("Invalid token")
+                self.type(TOKEN_ENTRY)
+                self.read(translate("en", "host_token_offline"))
+                self.assertTrue(path.read_bytes() == original)
+                self.type(b"\r")
+                self.finish_connection()
+                self.assertEqual(self.telegram_methods().count("getMe"), 4)
+                self.assert_tokens_private()
 
     def test_rejected_token_without_input_or_interrupted_replacement(self):
         for mode in ("redirected", "external", "interrupt", "changed", "complex"):
