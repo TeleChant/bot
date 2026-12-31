@@ -571,5 +571,10 @@ class WindowsTerminalTest(unittest.TestCase):
                     lambda: "Bot status in text" in self.output, "text status"
                 )
                 self.stop_and_reuse()
-                self.assertEqual(self.screen.enters, enters)
+                if failure == "read":
+                    self.assertLessEqual(self.screen.enters, 1)
+                    self.assertEqual(self.screen.enters, self.screen.leaves)
+                    self.assertFalse(self.screen.alternate)
+                else:
+                    self.assertEqual(self.screen.enters, enters)
                 self.assertFalse("private failure detail" in self.output)

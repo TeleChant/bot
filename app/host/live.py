@@ -862,7 +862,7 @@ class Live:
                     self.keyboard.prepare(self.accepts_keys)
                 self.output("", self.cached, clear=resized)
                 self.write_failures = 0
-            return bool(self.cached)
+            return bool(self.cached) and not (WINDOWS and self.text_only)
         except OSError as error:
             if WINDOWS:
                 self.write_failures += 1
@@ -948,6 +948,10 @@ class Live:
                     self.waiting.appendleft(printed)
             raise
         if start or changed:
+            if WINDOWS and not self.alternate and _windows_text:
+                # Keyboard input may have failed while this frame was being built.
+                self.text_only = True
+                return
             self.alternate = self.partial = True
             self.send(SYNC + start + changed + UNSYNC)
             self.partial = False
