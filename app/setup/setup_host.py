@@ -254,6 +254,11 @@ def _setup(args, root, *, asset_root, preview, progress):
     confirmed = args.yes
     cpu_flag = False
     selected_gpu = None
+    # Set device overrides on ComfyUI's children without loading .env globally.
+    device_env = {
+        key: values[key] for key in gpus.OVERRIDE_ENV if values.get(key) is not None
+    }
+    launch_options = {"env": device_env | os.environ.copy()} if device_env else {}
     gpu_card = None
     gpu_result = None
 
@@ -268,7 +273,7 @@ def _setup(args, root, *, asset_root, preview, progress):
             + translate(language, "setup_startup_cancel")
         )
         try:
-            check_workspace_start(workspace, flags, data=place)
+            check_workspace_start(workspace, flags, data=place, **launch_options)
         except Exception:
             if tracker is not None:
                 tracker.finish_step("failed")
@@ -312,6 +317,7 @@ def _setup(args, root, *, asset_root, preview, progress):
                 )
         else:
             gpu_id = getattr(args, "gpu", None)
+            interactive_gpu = getattr(args, "interactive_gpu", False)
             system = platform.system()
             gpu_card = getattr(args, "gpu_card", None)
             if not args.backend and not gpu_card and system in {"Windows", "Linux"}:
@@ -335,7 +341,7 @@ def _setup(args, root, *, asset_root, preview, progress):
             except GPUChoiceRequired as error:
                 if gpu_id is not None:
                     gpu_card = error.select(gpu_id)
-                elif getattr(args, "interactive_gpu", False):
+                elif interactive_gpu:
                     gpu_card = choose_install_gpu(error.result)
                 else:
                     raise
@@ -477,6 +483,11 @@ def _setup(args, root, *, asset_root, preview, progress):
                 [
                     *lines,
                     f"Install official {engine}",
+                    *(
+                        [translate(system_language(), "gpu_no_id")]
+                        if selected_gpu is not None and gpu_card.id is None
+                        else []
+                    ),
                     *[f"Download: {item}" for item in planned_items],
                     *[
                         f"Skip {name}: {failure_text(error)}"
@@ -488,7 +499,10 @@ def _setup(args, root, *, asset_root, preview, progress):
             confirmed = True
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if selected_gpu is not None:
-                gpus.remember_choice(place, *selected_gpu)
+                try:
+                    gpus.remember_choice(place, *selected_gpu)
+                except OSError:
+                    say(translate(system_language(), "gpu_save_failed"))
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
             if rebuild:
@@ -526,7 +540,7 @@ def _setup(args, root, *, asset_root, preview, progress):
                 tracker.engine_done = True
 
     python, cwd, process_env, catalog = inspect_workspace(
-        workspace, flags, port, data=place
+        workspace, flags, port, data=place, **launch_options
     )
     models = Path(catalog["models"])
     loaders = catalog["loaders"]

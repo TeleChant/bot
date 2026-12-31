@@ -260,6 +260,7 @@ def summary(value, language):
         return tr("report_missing")
     number = value["telechant"]
     lines = [
+        tr("report_title"),
         tr(
             "report_header",
             version=(

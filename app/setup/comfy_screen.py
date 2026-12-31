@@ -215,6 +215,7 @@ class Confirmation:
     notes: list
     gpu: Callable[[int], str] | None = None
     unavailable: tuple[Callable[[int], str], ...] = ()
+    gpu_note: str = ""
 
 
 class Page(MenuSelection):
@@ -326,10 +327,13 @@ class Page(MenuSelection):
         version = self.tr("host_comfy_version", version=confirm.version)
         facts = []
         if confirm.gpu is not None:
-            if room < 1:
+            gpu_lines = [confirm.gpu(columns)]
+            if confirm.gpu_note:
+                gpu_lines.extend(wrapped(confirm.gpu_note, columns))
+            if len(gpu_lines) > room:
                 return None
-            facts.append(confirm.gpu(columns))
-            room -= 1
+            facts.extend(gpu_lines)
+            room -= len(gpu_lines)
         items = (version, confirm.models, *confirm.notes)
         for item in items:
             lines = list(wrapped(item, columns))
@@ -484,6 +488,7 @@ class Page(MenuSelection):
                 *place,
                 *(line for detail in info for line in wrapped(detail, 42)),
                 confirm.gpu(42),
+                *(wrapped(confirm.gpu_note, 42) if confirm.gpu_note else ()),
                 *(
                     [*wrapped(self.tr("host_comfy_output"), 42), *output]
                     if output
@@ -840,6 +845,10 @@ def choose_gpu(page, tr, language, data, query, *, installing=False):
         notes = gpu_selection.result_notes(result, tr, language)
         if len(usable) < 2:
             key = "gpu_single" if usable else gpu_selection.result_text(result)
+            if key == "gpu_unsupported" and gpu_selection.needs_linux_driver_hint(
+                result
+            ):
+                key = "gpu_driver"
             options = [("retry", tr("gpu_retry"))] if not usable else []
             notes[:0] = [tr(key), *(gpu_line(card, tr, language) for card in usable)]
         else:
@@ -1021,15 +1030,13 @@ def choose_comfy(
                         continue
                     if backend[0] and backend[0] != card.vendor:
                         key = "gpu_reinstall"
-                    elif card.id is None:
-                        key = "gpu_no_id"
                     else:
                         try:
                             gpus.remember_choice(data, result, card)
                         except OSError:
                             key = "gpu_save_failed"
                         else:
-                            key = "gpu_saved"
+                            key = "gpu_no_id" if card.id is None else "gpu_saved"
                     page(
                         "gpu_title",
                         lambda: [("back", tr("host_setup_back"))],
@@ -1132,6 +1139,7 @@ def choose_comfy(
             note = ""
             summary = []
             gpu = None
+            gpu_note = ""
             unavailable = ()
             if selected_gpu:
                 result, card = selected_gpu
@@ -1143,6 +1151,10 @@ def choose_comfy(
                 )
                 if result.incomplete:
                     summary.append(tr("gpu_partial"))
+                if gpu_selection.needs_linux_driver_hint(result):
+                    summary.append(tr("gpu_driver_linux"))
+                if card.id is None and len(result.usable) > 1:
+                    gpu_note = tr("gpu_no_id")
             if not running and choice != "new":
                 summary.append(tr("host_comfy_stopped"))
             summary.append(tr("host_comfy_installs"))
@@ -1162,6 +1174,7 @@ def choose_comfy(
                     summary,
                     gpu,
                     unavailable,
+                    gpu_note,
                 ),
                 gpu_page=selected_gpu is not None,
             ):
@@ -1255,12 +1268,15 @@ def choose_comfy(
                     )
                     logging.warning("%s", translate("en", key))
                     say(tr(key) + "\n")
-                    return original, updates
+                    saved = original
             else:
                 before_replace()
                 saved = original
             if selected_gpu:
-                gpus.remember_choice(data, *selected_gpu)
+                try:
+                    gpus.remember_choice(data, *selected_gpu)
+                except OSError:
+                    say(tr("gpu_save_failed") + "\n")
             return saved, updates
         except EnvCaseError:
             note = tr("host_comfy_env_case")

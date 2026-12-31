@@ -50,6 +50,10 @@ class Offers:
                     "• "
                     + tr("gpu_line", name=plan.gpu.label(offer.start.group.language))
                 )
+                if plan.gpu.id is None and offer.start.gpu_inventory is not None:
+                    lines.append(tr("gpu_no_id"))
+                if offer.start.gpu_save_failed:
+                    lines.append(tr("gpu_save_failed"))
             if plan.gpu_incomplete:
                 lines.append(tr("gpu_partial"))
             base = plan.base

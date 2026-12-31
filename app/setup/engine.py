@@ -386,6 +386,8 @@ def host_backend(system, machine, requested, *, data=None, gpu_id=None, result=N
     else:
         reason = "No graphics cards were found."
     details = "".join(f"\n{gpu_details(card)}" for card in result.cards)
+    if system == "Linux" and any(card.reason == "driver" for card in result.cards):
+        details += "\n" + translate("en", "gpu_driver_linux")
     choices = ", ".join(sorted(supported))
     hint = (
         f" Choose --backend from {choices}, or supply an existing workspace."
@@ -842,7 +844,7 @@ class WorkspaceStartTimeout(SetupError):
     """The startup check could not finish in the allotted time."""
 
 
-def check_workspace_start(workspace, args, *, data=None):
+def check_workspace_start(workspace, args, *, data=None, env=None):
     system = platform.system()
     found = environments(workspace, system)
     expected = workspace / ".venv"
@@ -886,7 +888,9 @@ def check_workspace_start(workspace, args, *, data=None):
             "--help",
         }:
             options.append(arg)
-    env = launch_environment(os.environ, environment, workspace=workspace)
+    env = launch_environment(
+        os.environ if env is None else env, environment, workspace=workspace
+    )
     visibility, _ = saved_gpu_visibility(data, options, env, system)
     if visibility:
         _, visibility, _ = validate_gpu_visibility(
@@ -954,11 +958,10 @@ def check_workspace_start(workspace, args, *, data=None):
         raise inconclusive(reason)
 
 
-def inspect_workspace(workspace, args, port=None, *, data=None):
-    python, environment, portable = interpreter(
-        workspace, platform.system(), os.environ
-    )
-    env = launch_environment(os.environ, environment, workspace=workspace)
+def inspect_workspace(workspace, args, port=None, *, data=None, env=None):
+    env = os.environ if env is None else env
+    python, environment, portable = interpreter(workspace, platform.system(), env)
+    env = launch_environment(env, environment, workspace=workspace)
     cwd = workspace.parent if portable else workspace
     if not running_workspace(
         workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))

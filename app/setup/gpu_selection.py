@@ -19,8 +19,14 @@ def result_text(result):
     return "gpu_unsupported" if result.cards else "gpu_empty"
 
 
+def needs_linux_driver_hint(result):
+    return platform.system() == "Linux" and any(
+        card.reason == "driver" for card in result.cards
+    )
+
+
 def result_notes(result, tr, language):
-    notes = []
+    notes = [tr("gpu_driver_linux")] if needs_linux_driver_hint(result) else []
     unavailable = [card for card in result.cards if card.reason]
     if unavailable:
         notes.append(tr("gpu_unavailable"))

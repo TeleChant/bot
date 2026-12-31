@@ -113,34 +113,78 @@ class DetectionTest(unittest.TestCase):
             self.assertIn("96 GB", label)
 
     def test_program_lookup_ignores_current_directory_and_prefers_system32(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            trusted = root / "PATH"
-            system32 = root / "System32"
-            trusted.mkdir()
-            system32.mkdir()
-            for folder in (root, trusted, system32):
-                candidate = folder / "nvidia-smi.exe"
-                candidate.touch()
-                candidate.chmod(0o755)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        trusted = root / "PATH"
+        system32 = root / "System32"
+        fake = root / "current"
+        smi = "nvidia-smi.exe"
+        shell = "powershell.exe"
+        preferred = (system32 / smi, system32 / "WindowsPowerShell/v1.0" / shell)
+        for path in (
+            *preferred,
+            trusted / smi,
+            trusted / shell,
+            fake / smi,
+            fake / shell,
+            system32 / shell,
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(mode=0o755)
+
+        for cwd in (system32, fake):
             with (
-                patch.object(Path, "cwd", return_value=root),
+                self.subTest(cwd=cwd),
+                patch.object(Path, "cwd", return_value=cwd),
                 patch.dict(
                     os.environ,
-                    {"PATH": os.pathsep.join((".", str(root), str(trusted)))},
+                    {
+                        "SystemRoot": str(root),
+                        "PATH": os.pathsep.join((".", str(cwd), str(trusted))),
+                    },
                 ),
+                patch.object(
+                    gpus,
+                    "run_query",
+                    side_effect=[output(NVIDIA_LINE.encode()), output(b"[]")],
+                ) as run,
             ):
-                preferred = system32 / "nvidia-smi.exe"
+                gpus.nvidia("Windows")
+                gpus.windows_cards()
                 self.assertEqual(
-                    gpus.program(preferred.name, preferred), str(preferred)
+                    [call.args[0][0] for call in run.call_args_list],
+                    list(map(str, preferred)),
                 )
-                preferred.unlink()
-                self.assertEqual(
-                    gpus.program(preferred.name, preferred),
-                    str(trusted / preferred.name),
-                )
-                (trusted / preferred.name).unlink()
-                self.assertIsNone(gpus.program(preferred.name, preferred))
+        for path in preferred:
+            path.unlink()
+        with (
+            patch.object(Path, "cwd", return_value=fake),
+            patch.dict(
+                os.environ,
+                {
+                    "SystemRoot": str(root),
+                    "PATH": os.pathsep.join((".", str(fake), str(trusted))),
+                },
+            ),
+            patch.object(
+                gpus,
+                "run_query",
+                side_effect=[output(NVIDIA_LINE.encode()), output(b"[]")],
+            ) as run,
+        ):
+            gpus.nvidia("Windows")
+            gpus.windows_cards()
+            self.assertEqual(
+                [call.args[0][0] for call in run.call_args_list],
+                [str(trusted / smi), str(trusted / shell)],
+            )
+            (trusted / smi).unlink()
+            (trusted / shell).unlink()
+            run.reset_mock()
+            self.assertEqual(gpus.nvidia("Windows").reason, "driver")
+            self.assertEqual(gpus.windows_cards().reason, "failed")
+            run.assert_not_called()
 
     def test_wsl_prefers_its_nvidia_smi(self):
         with (
@@ -391,6 +435,54 @@ class SelectionTest(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             self.assertIsNone(gpus.read_choice(self.data))
 
+    def test_corrupt_choice_has_notice_without_querying_but_missing_is_silent(self):
+        with (
+            patch.object(gpus, "query_gpus") as query,
+            patch.object(gpus.logging, "warning") as warning,
+        ):
+            self.assertEqual(
+                comfy_launch.saved_gpu_visibility(self.data, (), {}, "Linux"),
+                ({}, None),
+            )
+            warning.assert_not_called()
+            self.path.write_text("broken")
+            self.assertEqual(
+                comfy_launch.saved_gpu_visibility(self.data, (), {}, "Linux"),
+                ({}, "gpu_choice_invalid"),
+            )
+            warning.assert_called_once()
+            query.assert_not_called()
+
+    def test_linux_driver_hint_fits_small_terminal(self):
+        result = gpus.GPUResult((gpus.GPU("nvidia", "GeForce", reason="driver"),))
+        for language in CATALOGS:
+            for system in ("Linux", "Windows"):
+                with (
+                    self.subTest(language=language, system=system),
+                    patch("platform.system", return_value=system),
+                ):
+
+                    def tr(key, **values):
+                        return translate(language, key, **values)
+
+                    def page(title, options, **style):
+                        screen = comfy_screen.Page(title, options, tr, **style)
+                        screen.refresh_options()
+                        self.assertEqual(
+                            tr("gpu_driver_linux") in screen.notes, system == "Linux"
+                        )
+                        lines = screen.text_frame(40, 10)
+                        self.assertLessEqual(len(lines), 10)
+                        self.assertTrue(all(width(line) <= 40 for line in lines))
+                        visible = "".join("".join(lines).split())
+                        hint = "".join(tr("gpu_driver_linux").split())
+                        self.assertEqual(hint in visible, system == "Linux")
+                        return "back"
+
+                    comfy_screen.choose_gpu(
+                        page, tr, language, self.data, lambda: result
+                    )
+
     def test_saved_choice_skips_overrides_and_handles_missing_and_failed_queries(self):
         gpus.remember_choice(self.data, self.result, NVIDIA)
         with patch.object(gpus, "query_gpus") as query:
@@ -579,6 +671,53 @@ class SelectionTest(unittest.TestCase):
             self.assertFalse(self.path.exists())
             message_screen = page.call_args_list[2].args[0]
             self.assertIn(translate("en", "gpu_reinstall"), message_screen.notes)
+
+    def test_terminal_install_warns_and_clears_previous_choice(self):
+        no_id = gpus.GPU("amd", "Radeon")
+        result = gpus.GPUResult((NVIDIA, no_id))
+        workspace = self.root / "ComfyUI"
+        gpus.remember_choice(self.data, result, NVIDIA)
+
+        def page(screen, keys, **kwargs):
+            if screen.confirmation:
+                # The prompt is shown before changing the old choice.
+                self.assertEqual(
+                    screen.confirmation.gpu_note, translate("en", "gpu_no_id")
+                )
+                self.assertEqual(gpus.read_choice(self.data).id, NVIDIA_ID)
+                return "yes"
+            return "new" if screen.title == translate("en", "host_comfy_title") else 1
+
+        with (
+            patch.object(comfy_screen.platform, "system", return_value="Linux"),
+            patch.object(comfy_screen, "run_page", side_effect=page),
+            patch.object(comfy_screen, "check_gpus", return_value=result),
+            patch.object(comfy_screen, "names_workspace", return_value=False),
+            patch.object(comfy_screen, "picker_command", return_value=None),
+            patch.object(comfy_screen, "occupied", return_value=False),
+            patch.object(comfy_screen, "running_workspaces"),
+            patch.object(comfy_screen, "page_can_draw", return_value=False),
+            patch.object(comfy_screen, "say"),
+            patch.object(comfy_screen.portable_git, "check_git"),
+        ):
+            self.assertEqual(
+                comfy_screen.choose_comfy(
+                    self.root,
+                    workspace,
+                    "8188",
+                    "en",
+                    None,
+                    None,
+                    setup=True,
+                    external=False,
+                    revisit=False,
+                    stop=None,
+                    owns_port=None,
+                    data=self.data,
+                ),
+                (None, {}),
+            )
+        self.assertFalse(self.path.exists())
 
     def test_no_choice_preserves_probe_command_and_environment(self):
         workspace = self.root / "ComfyUI"

@@ -289,6 +289,7 @@ class TelegramSetupTest(SetupCase):
         group = self.create_group(-101)
         group.initialized = True
         self.groups[-101] = group
+        group.record_panel(None, "started", (123,))
         card = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
         result = gpus.GPUResult((card, gpus.GPU("nvidia", "RTX 3060")))
         entry = "launch-gpu:-65:open"
@@ -321,6 +322,10 @@ class TelegramSetupTest(SetupCase):
             patch.object(group, "edit") as edit,
         ):
             press(entry, 8)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("group_access_general_owner"),
+            )
             scan.assert_not_called()
             self.route.job = (object(), True, Future())
             press(entry, 7)
@@ -360,6 +365,182 @@ class TelegramSetupTest(SetupCase):
             finish()
             self.assertIn(group.tr("gpu_saved"), edit.call_args.args[1])
             self.assertTrue(gpus.read_choice(self.root / "data").matches(card))
+
+    def test_initial_language_panel_is_not_replaced_by_start(self):
+        group = self.create_group(-101)
+        group.initialized = group.start_panel_pending = True
+        group.save_rooms()
+        original = json.loads(group.rooms_file.read_text(encoding="utf-8"))
+        self.calls.clear()
+        message = {
+            "chat": {"id": group.chat_id},
+            "from": {"id": 7},
+            "text": "/start",
+            "message_id": 12,
+            "message_thread_id": 29,
+        }
+
+        group.handle_message(message, "/start")
+        heading, language_keys = group.language_view()
+        self.assertEqual(
+            self.methods("sendMessage"),
+            [
+                {
+                    "chat_id": group.chat_id,
+                    "message_thread_id": 29,
+                    "reply_parameters": {
+                        "message_id": 12,
+                        "allow_sending_without_reply": True,
+                    },
+                    "text": heading,
+                    "reply_markup": {
+                        "inline_keyboard": [*language_keys, [group.launch_entry()]]
+                    },
+                }
+            ],
+        )
+        self.assertEqual(group.panel_messages, {})
+        original["start_panel_pending"] = False
+        self.assertEqual(
+            json.loads(group.rooms_file.read_text(encoding="utf-8")), original
+        )
+        initial_id = 1000 + len(self.calls)
+        initial = {**message, "message_id": initial_id}
+        with self.subTest("GPU eligibility"):
+            self.assertTrue(group.accepts_gpu_panel(initial))
+            self.assertFalse(
+                self.create_group(group.chat_id).accepts_gpu_panel(initial)
+            )
+
+        group.handle_message({**message, "message_id": 13}, "/start")
+        self.assertEqual(
+            self.methods("sendMessage")[1:],
+            [
+                {
+                    "chat_id": group.chat_id,
+                    "message_thread_id": 29,
+                    "text": group.tr("already_started"),
+                    "reply_markup": {
+                        "inline_keyboard": [[group.launch_entry("started:")]]
+                    },
+                }
+            ],
+        )
+        started = group.current_panel(29, "started")
+        self.assertEqual(group.panel_messages, {(29, "started"): (started,)})
+        original["panel_messages"] = [[29, "started", [started]]]
+        self.assertEqual(
+            json.loads(group.rooms_file.read_text(encoding="utf-8")), original
+        )
+        self.assertEqual(
+            self.methods("deleteMessages"),
+            [{"chat_id": group.chat_id, "message_ids": [13]}],
+        )
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertFalse(self.methods("editMessageReplyMarkup"))
+        self.assertFalse(group.accepts_gpu_panel(initial))
+        self.assertTrue(group.accepts_gpu_panel({**message, "message_id": started}))
+
+    def test_gpu_buttons_follow_current_panels_across_topics_and_reload(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        result = gpus.GPUResult(
+            (
+                gpus.GPU("amd", "Radeon", id="GPU-0102030405060708"),
+                gpus.GPU("nvidia", "RTX 3060"),
+            )
+        )
+        open_button = "launch-gpu:-65:open"
+
+        def press(data, message_id, topic):
+            prefix, _, action = data.rpartition(":")
+            self.confirm(
+                prefix,
+                panel=message_id,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "message_thread_id": topic,
+                    "reply_markup": {"inline_keyboard": [[{"callback_data": data}]]},
+                },
+            )
+            return self.methods("answerCallbackQuery")[-1].get("text")
+
+        def finish(message_id):
+            self.route.gpu_pending[(-101, message_id)][2].result(timeout=3)
+            self.route.tick()
+            shown = self.methods("editMessageText")[-1]
+            return self.buttons(shown)[0]["callback_data"]
+
+        def start_panel(topic):
+            self.start(thread=topic)
+            return group.current_panel(topic, "started")
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(self.route, "offer_options"),
+            patch.object(updates, "comfy_configured", return_value=True),
+            patch.object(gpus, "query_gpus", return_value=result) as scan,
+            patch.object(gpu_selection, "installed_backend", return_value="amd"),
+            patch.object(gpus, "remember_choice") as save,
+        ):
+            first = start_panel(29)
+            self.assertIsNone(press(open_button, first, 29))
+            pick = finish(first)
+            second = start_panel(29)
+            self.assertNotEqual(first, second)
+            expired = group.tr("setup_expired")
+            self.assertEqual(press(open_button, first, 29), expired)
+            self.assertEqual(press(pick, first, 29), expired)
+            self.assertEqual(press(open_button, first, 30), expired)
+            scan.assert_called_once()
+            save.assert_not_called()
+
+            self.assertIsNone(press(open_button, second, 29))
+            pick = finish(second)
+            third = start_panel(30)
+            self.assertEqual(press(open_button, second, 29), expired)
+            self.assertEqual(press(pick, second, 29), expired)
+            self.assertEqual(scan.call_count, 2)
+            save.assert_not_called()
+
+            # The live records for different kinds survive the Bot reloading its rooms.
+            group.record_panel(31, "status", (third + 1,))
+            group.record_panel(32, "settings", (third + 2,))
+            self.groups[-101] = self.create_group(-101)
+            for message_id, topic in ((third, 30), (third + 1, 31), (third + 2, 32)):
+                self.assertIsNone(press(open_button, message_id, topic))
+                pick = finish(message_id)
+                self.assertIsNone(press(pick, message_id, topic))
+                finish(message_id)
+            self.assertEqual(save.call_count, 3)
+
+    def test_install_gpu_without_id_does_not_stop_setup_when_clear_fails(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        old = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        new = gpus.GPU("nvidia", "RTX 3060")
+        result = gpus.GPUResult((old, new))
+        gpus.remember_choice(self.route.gpu_data, result, old)
+        with (
+            patch.object(gpus, "query_gpus", return_value=result),
+            patch.object(
+                self.route,
+                "run_setup",
+                return_value=(replace(self.plan, gpu=new), None),
+            ),
+            patch.object(self.route, "show") as show,
+        ):
+            self.route.confirm_install_gpu(start, result, 1)
+            self.assertIsNone(gpus.read_choice(self.route.gpu_data))
+            with patch.object(gpus, "remember_choice", side_effect=PermissionError):
+                plan, _ = self.route.confirm_install_gpu(start, result, 1)
+            self.route.show_choice(self.route.offer(start, plan), 0)
+            self.assertEqual(start.gpu_card, new)
+            self.assertIn(group.tr("gpu_no_id"), show.call_args.kwargs["text"])
+            self.assertIn(group.tr("gpu_save_failed"), show.call_args.kwargs["text"])
 
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)

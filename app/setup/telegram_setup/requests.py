@@ -22,6 +22,7 @@ class StartRequest:
     retry_options: bool = False
     gpu_card: object = None
     gpu_inventory: object = None
+    gpu_save_failed: bool = False
     note: str = ""  # What was repaired. The next messages in this place repeat it.
 
     @property

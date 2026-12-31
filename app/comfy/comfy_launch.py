@@ -528,8 +528,12 @@ def saved_gpu_visibility(data, args, env, system):
         data is None
         or any(arg.split("=", 1)[0] in gpus.OVERRIDE_FLAGS for arg in args)
         or gpus.OVERRIDE_ENV.intersection(key.upper() for key in env)
-        or (choice := gpus.read_choice(data)) is None
     ):
+        return {}, None
+    choice = gpus.read_choice(data, invalid=gpus.INVALID_CHOICE)
+    if choice is gpus.INVALID_CHOICE:
+        return {}, "gpu_choice_invalid"
+    if choice is None:
         return {}, None
     if system not in {"Windows", "Linux"} or (
         system == "Windows" and choice.vendor == "amd"

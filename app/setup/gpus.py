@@ -24,7 +24,7 @@ LABELS = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}
 REASONS = {
     "timeout": "The NVIDIA query timed out.",
     "failed": "The NVIDIA query failed.",
-    "driver": "Install the NVIDIA driver first.",
+    "driver": "Install the NVIDIA driver.",
     "amd_windows": "Use an existing ComfyUI workspace for AMD on Windows.",
     "intel": "Use an existing ComfyUI workspace for Intel.",
 }
@@ -146,7 +146,10 @@ class GPUChoice:
         )
 
 
-def read_choice(data):
+INVALID_CHOICE = object()
+
+
+def read_choice(data, *, invalid=None):
     path = data / GPU_FILE
     try:
         if is_link(path) or not stat.S_ISREG(path.lstat().st_mode):
@@ -167,15 +170,15 @@ def read_choice(data):
         return None
     except (OSError, ValueError, RecursionError):
         logging.warning("Saved GPU selection is invalid.")
-        return None
+        return invalid
 
 
 def remember_choice(data, result, card):
-    if (
-        len(result.usable) < 2
-        or card not in result.usable
-        or not valid_id(card.vendor, card.id)
-    ):
+    if len(result.usable) < 2 or card not in result.usable:
+        return
+    if not valid_id(card.vendor, card.id):
+        # An earlier choice must not win over the card that was picked now.
+        (data / GPU_FILE).unlink(missing_ok=True)
         return
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_json(data / GPU_FILE, asdict(GPUChoice(card.vendor, card.id, card.name)))
@@ -187,14 +190,20 @@ def pci_address(value):
 
 
 def program(name, preferred=None):
-    cwd = Path.cwd().resolve()
-    for candidate in (
-        *([preferred] if preferred else []),
-        *(directory / name for directory in program_directories()),
+    # The fixed system location is trusted, even when it is the current folder:
+    # an elevated Windows terminal starts in System32.
+    if (
+        preferred
+        and preferred.is_absolute()
+        and os.path.isfile(preferred)
+        and os.access(preferred, os.X_OK)
     ):
+        return str(preferred)
+    cwd = Path.cwd().resolve()
+    for directory in program_directories():
+        candidate = directory / name
         if (
-            candidate.is_absolute()
-            and candidate.parent.resolve() != cwd
+            candidate.parent.resolve() != cwd
             and candidate.resolve().parent != cwd
             and os.path.isfile(candidate)
             and os.access(candidate, os.X_OK)
@@ -214,10 +223,13 @@ def run_query(command):
     )
 
 
+def windows_system32():
+    return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+
 def nvidia(system):
     if system == "Windows":
-        system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-        executable = program("nvidia-smi.exe", system32 / "nvidia-smi.exe")
+        executable = program("nvidia-smi.exe", windows_system32() / "nvidia-smi.exe")
     else:
         preferred = (
             Path("/usr/lib/wsl/lib/nvidia-smi") if Path("/dev/dxg").exists() else None
@@ -263,7 +275,9 @@ def nvidia(system):
 
 
 def windows_cards():
-    executable = program("powershell.exe")
+    executable = program(
+        "powershell.exe", windows_system32() / "WindowsPowerShell/v1.0/powershell.exe"
+    )
     if executable is None:
         return GPUResult(reason="failed")
     result = run_query(

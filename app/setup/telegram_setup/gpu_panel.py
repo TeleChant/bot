@@ -88,13 +88,17 @@ class GPUPanels:
     def confirm_install_gpu(self, start, expected, index):
         result = gpus.query_gpus(platform.system())
         start.gpu_card = start.gpu_inventory = None
+        start.gpu_save_failed = False
         if result == expected:
             from app.setup.telegram_setup.host_run import SetupDenied
 
             if not self.allowed(start):
                 raise SetupDenied
             card = result.usable[index]
-            gpus.remember_choice(self.gpu_data, result, card)
+            try:
+                gpus.remember_choice(self.gpu_data, result, card)
+            except OSError:
+                start.gpu_save_failed = True
             start.gpu_card, start.gpu_inventory = card, result
         return self.run_setup(start, None)
 
@@ -110,11 +114,12 @@ class GPUPanels:
         answer = {"callback_query_id": query["id"]}
         next_job = None
         if not self.is_owner(owner) or user.get("is_bot"):
-            answer["text"] = tr("setup_denied")
+            answer["text"] = tr("group_access_general_owner")
         elif (
             platform.system() not in {"Windows", "Linux"}
             or state.EXTERNAL_COMFY
             or not message.get("date")
+            or not group.accepts_gpu_panel(message)
             or not group.tuning.own_message(message)
             or not any(
                 entry.get("callback_data") == data
@@ -164,41 +169,41 @@ class GPUPanels:
         self.gpu_pending[scope] = (
             group,
             owner,
-            self.executor.submit(self.scan_gpu_settings, owner, *next_job),
+            self.executor.submit(self.scan_gpu_settings, *next_job),
+            message,
         )
 
-    def scan_gpu_settings(self, owner, expected, index):
+    def scan_gpu_settings(self, expected, index):
         result = gpus.query_gpus(platform.system())
         if expected is None or result != expected:
-            return result, None
+            return result, None, None
         card = result.usable[index]
         backend = gpu_selection.installed_backend(state.COMFY_DIR, state.COMFY_ARGS)
         if backend and backend != card.vendor:
-            return result, "gpu_reinstall"
-        if not self.is_owner(owner):
-            return result, "setup_denied"
-        if card.id is None:
-            return result, "gpu_no_id"
-        try:
-            gpus.remember_choice(self.gpu_data, result, card)
-        except OSError:
-            return result, "gpu_save_failed"
-        return result, "gpu_saved"
+            return result, "gpu_reinstall", None
+        return result, None, card
 
     def tick_gpu_settings(self, now):
         self.gpu_settings = {
             token: offer for token, offer in self.gpu_settings.items() if now < offer[2]
         }
-        for scope, (group, owner, future) in list(self.gpu_pending.items()):
+        for scope, (group, owner, future, message) in list(self.gpu_pending.items()):
             if not future.done():
                 continue
             del self.gpu_pending[scope]
-            if not self.is_owner(owner):
+            if not self.is_owner(owner) or not group.accepts_gpu_panel(message):
                 continue
             if future.exception() is not None:
                 result, notice = gpus.GPUResult(reason="failed"), None
             else:
-                result, notice = future.result()
+                result, notice, card = future.result()
+                if card is not None:
+                    try:
+                        gpus.remember_choice(self.gpu_data, result, card)
+                    except OSError:
+                        notice = "gpu_save_failed"
+                    else:
+                        notice = "gpu_no_id" if card.id is None else "gpu_saved"
             token = uuid4().hex
             self.gpu_settings[token] = (scope, owner, now + OFFER_SECONDS, result)
             text, keyboard = self.gpu_view(
