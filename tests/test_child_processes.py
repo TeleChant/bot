@@ -1,6 +1,7 @@
 """Child processes get only the variables that they need."""
 
 import ast
+import json
 import os
 import runpy
 import subprocess
@@ -17,7 +18,7 @@ from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.setup import engine, first_start, releases, tagger_node
+from app.setup import engine, first_start, portable_git, releases, tagger_node
 from app.storage.files import SetupError
 
 ROOT = PROJECT
@@ -137,6 +138,114 @@ class ChildProcessTest(unittest.TestCase):
             ):
                 engine.check_workspace_start(root, ())
             child.kill.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "The probe uses executable POSIX fixtures.")
+    def test_comfy_install_child_resolves_tools_outside_active_environments(self):
+        probe = """
+import json
+import os
+import shutil
+import subprocess
+from comfy_cli._safe_exec import resolve_binary, resolve_required_binary
+
+git = resolve_required_binary("git")
+print(json.dumps({
+    "git": git,
+    "git_output": subprocess.check_output([git, "--version"], text=True).strip(),
+    "gitpython": os.environ["GIT_PYTHON_GIT_EXECUTABLE"],
+    "nvidia-smi": resolve_binary("nvidia-smi"),
+    "uv": shutil.which("uv"),
+}))
+"""
+        real_run = subprocess.run
+        package = portable_git.package_for("Darwin", "arm64")
+        for variable, portable in (
+            ("VIRTUAL_ENV", False),
+            ("CONDA_PREFIX", False),
+            ("CONDA_PREFIX", True),
+        ):
+            with (
+                self.subTest(variable=variable, portable=portable),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory).resolve()
+                active = root / "active"
+                working = root / "working"
+                system = root / "system"
+                for folder in (active / "bin", working, system):
+                    folder.mkdir(parents=True)
+                    for name in ("git", "uv", "nvidia-smi"):
+                        file = folder / name
+                        value = (
+                            engine.COMFY_COMMIT
+                            if folder == system
+                            else "unexpected tool"
+                        )
+                        file.write_text(f"#!/bin/sh\nprintf '%s\\n' '{value}'\n")
+                        file.chmod(0o755)
+                bundled = package.executable(package.destination(root))
+                if portable:
+                    bundled.parent.mkdir(parents=True)
+                    bundled.write_bytes((system / "git").read_bytes())
+                    bundled.chmod(0o755)
+                original_path = os.pathsep.join(
+                    ("", ".", str(active / "bin"), str(system))
+                )
+
+                def run_probe(command, *, env, cwd, **options):
+                    self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
+                    self.assertEqual(
+                        env["PATH"].split(os.pathsep),
+                        (
+                            [str(bundled.parent), str(system)]
+                            if portable
+                            else [str(system)]
+                        ),
+                    )
+                    result = real_run(
+                        [*command[:3], probe],
+                        cwd=cwd,
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    found = json.loads(result.stdout)
+                    expected_git = bundled if portable else system / "git"
+                    self.assertEqual(found["git"], str(expected_git))
+                    self.assertEqual(found["gitpython"], str(expected_git))
+                    self.assertEqual(found["git_output"], engine.COMFY_COMMIT)
+                    self.assertEqual(found["nvidia-smi"], str(system / "nvidia-smi"))
+                    self.assertEqual(found["uv"], str(system / "uv"))
+                    return result
+
+                workspace = working / "ComfyUI"
+                workspace.mkdir()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {variable: str(active), "PATH": original_path},
+                        clear=True,
+                    ),
+                    patch.object(engine, "version", return_value=engine.CLI_VERSION),
+                    patch.object(
+                        engine, "installer_output", return_value=nullcontext({})
+                    ),
+                    patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
+                    patch.object(
+                        engine.subprocess, "run", side_effect=run_probe
+                    ) as installer,
+                ):
+                    self.assertEqual(engine.git_executable(), str(system / "git"))
+                    engine.install_comfy(
+                        workspace,
+                        "cpu",
+                        workspace / ".venv",
+                        git=(package, root) if portable else None,
+                    )
+                    installer.assert_called_once()
+                    self.assertEqual(os.environ["PATH"], original_path)
+                    self.assertEqual(os.environ[variable], str(active))
 
     def test_new_comfy_environment_uses_only_managed_python(self):
         with tempfile.TemporaryDirectory() as directory:

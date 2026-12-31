@@ -22,7 +22,7 @@ from app.comfy.comfy_launch import (
 from app.host.run_log import installer_output
 from app.setup import portable_git
 from app.setup.assets import missing_file
-from app.setup.releases import find_program, uv_environment
+from app.setup.releases import find_program, program_directories, uv_environment
 from app.setup.space import GIB
 from app.storage.files import SetupError
 from app.translations import system_language, translate
@@ -271,7 +271,8 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
-    env = uv_environment(launch_environment(os.environ))
+    path = os.pathsep.join(map(str, program_directories()))
+    env = uv_environment(launch_environment({**os.environ, "PATH": path}))
     if git is not None:
         package, home = git
         env = package.environment(env, package.destination(home))

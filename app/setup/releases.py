@@ -650,14 +650,19 @@ def outside_active_environment(path):
     return True
 
 
-def find_program(name):
-    """Search absolute PATH entries outside active Python environments."""
+def program_directories():
+    """Yield absolute PATH entries outside active Python environments."""
     for folder in os.get_exec_path():
         directory = Path(folder)
         if directory.is_absolute() and outside_active_environment(directory):
-            candidate = directory / name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
+            yield directory
+
+
+def find_program(name):
+    for directory in program_directories():
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
 
 
 def find_uv():
