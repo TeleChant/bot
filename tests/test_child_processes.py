@@ -479,6 +479,205 @@ print(json.dumps({
                         ],
                     )
 
+    def fake_source_install(self, workspace, clone, *args):
+        install = SimpleNamespace(clone_comfyui=clone)
+
+        def cli():
+            if not workspace.exists():
+                install.clone_comfyui(url="fixture", repo_dir=str(workspace))
+
+        modules = {
+            "comfy_cli": SimpleNamespace(
+                constants=SimpleNamespace(DEFAULT_CONFIG={}),
+                resolve_python=SimpleNamespace(),
+            ),
+            "comfy_cli.command": SimpleNamespace(install=install),
+            "comfy_cli.cmdline": SimpleNamespace(app=cli),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "-c",
+                    str(workspace.parent),
+                    "3.13",
+                    str(workspace / ".venv"),
+                    "",
+                    *args,
+                ],
+            ),
+        ):
+            exec(engine.INSTALL, {})
+
+    def test_clone_uses_next_name_without_touching_unverified_download_folders(self):
+        for kind in (
+            "folder",
+            "file",
+            "link",
+            "other files",
+            "linked mark",
+            "linked repo",
+            "mount",
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                workspace = root / "ComfyUI"
+                holder = root / "ComfyUI.telechant-download"
+                called = []
+
+                def clone(url, repo_dir):
+                    called.append(Path(repo_dir))
+                    Path(repo_dir).mkdir()
+                    (Path(repo_dir) / "main.py").touch()
+
+                marker = holder / "created-by-telechant"
+                if kind == "file":
+                    protected = holder
+                elif kind == "link":
+                    target = root / "user"
+                    target.mkdir()
+                    try:
+                        holder.symlink_to(target, target_is_directory=True)
+                    except OSError as error:
+                        if os.name == "nt":
+                            self.skipTest(
+                                f"Cannot create a fixture link: {type(error).__name__}"
+                            )
+                        raise
+                    protected = target / "notes"
+                else:
+                    holder.mkdir()
+                    protected = holder / "notes"
+                    if kind in ("other files", "mount", "linked repo"):
+                        marker.touch()
+                    if kind == "mount":
+                        (holder / "repo").mkdir()
+                        protected = holder / "repo" / "notes"
+                    elif kind in ("linked mark", "linked repo"):
+                        target = root / "user"
+                        if kind == "linked repo":
+                            target.mkdir()
+                            link = holder / "repo"
+                            protected = target / "notes"
+                        else:
+                            target.touch()
+                            link = marker
+                            protected = target
+                        try:
+                            link.symlink_to(target, target_is_directory=target.is_dir())
+                        except OSError as error:
+                            if os.name == "nt":
+                                self.skipTest(
+                                    f"Cannot create a fixture link: {type(error).__name__}"
+                                )
+                            raise
+                protected.write_bytes(b"" if kind == "linked mark" else b"mine")
+                mount = os.path.ismount
+                with patch.object(
+                    os.path,
+                    "ismount",
+                    side_effect=lambda path: (
+                        kind == "mount" and Path(path) == holder / "repo"
+                    )
+                    or mount(path),
+                ):
+                    self.fake_source_install(workspace, clone)
+
+                self.assertEqual(
+                    called, [root / "ComfyUI.telechant-download-2" / "repo"]
+                )
+                self.assertTrue((workspace / "main.py").is_file())
+                self.assertEqual(
+                    protected.read_bytes(), b"" if kind == "linked mark" else b"mine"
+                )
+                if kind in ("link", "linked mark", "linked repo"):
+                    self.assertTrue(
+                        {
+                            "link": holder,
+                            "linked mark": marker,
+                            "linked repo": holder / "repo",
+                        }[kind].is_symlink()
+                    )
+
+    def test_clone_reuses_marked_download_with_read_only_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "ComfyUI"
+            holder = root / "ComfyUI.telechant-download"
+            part = holder / "repo"
+            part.mkdir(parents=True)
+            (holder / "created-by-telechant").touch()
+            old = part / "object"
+            old.write_bytes(b"old")
+            old.chmod(0o444)
+
+            def clone(url, repo_dir):
+                self.assertEqual(Path(repo_dir), part)
+                self.assertFalse(part.exists())
+                part.mkdir()
+                (part / "main.py").touch()
+
+            self.fake_source_install(workspace, clone)
+            self.assertTrue((workspace / "main.py").exists())
+            self.assertFalse(holder.exists())
+
+    def test_staged_clone_can_resume_after_interruption_at_each_phase(self):
+        for phase in ("clone", "checkout", "rename", "marker"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                workspace = root / "ComfyUI"
+                holder = root / "ComfyUI.telechant-download"
+                part = holder / "repo"
+                renames, removes = os.rename, os.remove
+                interrupted = True
+
+                def clone(url, repo_dir):
+                    self.assertEqual(Path(repo_dir), part)
+                    part.mkdir()
+                    (part / "main.py").write_text("fixture", encoding="ascii")
+                    if interrupted and phase == "clone":
+                        raise KeyboardInterrupt
+
+                def checkout(command, **options):
+                    self.assertEqual(
+                        command[1:], ["-C", str(part), "checkout", "fixture"]
+                    )
+                    if interrupted and phase == "checkout":
+                        raise KeyboardInterrupt
+
+                def rename(source, target):
+                    if interrupted and phase == "rename":
+                        raise KeyboardInterrupt
+                    renames(source, target)
+
+                def remove(path):
+                    if interrupted and phase == "marker":
+                        raise KeyboardInterrupt
+                    removes(path)
+
+                with (
+                    patch.dict(
+                        os.environ, {"GIT_PYTHON_GIT_EXECUTABLE": sys.executable}
+                    ),
+                    patch.object(subprocess, "run", side_effect=checkout),
+                    patch.object(os, "rename", side_effect=rename),
+                    patch.object(os, "remove", side_effect=remove),
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.fake_source_install(
+                            workspace, clone, "--commit", "fixture"
+                        )
+                    self.assertTrue((holder / "created-by-telechant").is_file())
+                    self.assertEqual(workspace.exists(), phase == "marker")
+                    interrupted = False
+                    self.fake_source_install(workspace, clone, "--commit", "fixture")
+                self.assertEqual(
+                    (workspace / "main.py").read_text(encoding="ascii"), "fixture"
+                )
+                self.assertFalse(part.exists())
+
     def test_stopped_source_download_can_clone_again_and_publish_the_pinned_commit(
         self,
     ):
@@ -499,7 +698,7 @@ print(json.dumps({
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             source, workspace = root / "repo", root / "ComfyUI"
-            part = root / "ComfyUI.telechant-download"
+            part = root / "ComfyUI.telechant-download" / "repo"
             source.mkdir()
             env = {**os.environ, "GIT_PYTHON_GIT_EXECUTABLE": git}
 
@@ -707,7 +906,14 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             workspace = root / "ComfyUI"
-            pack = root / "ComfyUI.telechant-download" / ".git" / "objects" / "pack"
+            pack = (
+                root
+                / "ComfyUI.telechant-download"
+                / "repo"
+                / ".git"
+                / "objects"
+                / "pack"
+            )
             uv = workspace / ".uv-python"
             events, scratch = root / "events", root / "downloads"
             pack.mkdir(parents=True)

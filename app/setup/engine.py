@@ -120,13 +120,42 @@ def chosen_environment(workspace):
         )
     return found
 resolve_python.ensure_workspace_python = chosen_environment
+MARK = "created-by-telechant"
 def protect_clone():
     from comfy_cli.command import install
     clone = install.clone_comfyui
     inspect.signature(clone).bind(url=None, repo_dir=None)
 
+    def is_link(entry):
+        return stat.S_ISLNK(entry.st_mode) or bool(
+            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+
+    def plain_directory(path):
+        entry = os.lstat(path)
+        return stat.S_ISDIR(entry.st_mode) and not is_link(entry) and not os.path.ismount(path)
+
+    def reclaim(holder, mark, part):
+        try:
+            if not plain_directory(holder):
+                return False
+            entry = os.lstat(mark)
+            if not stat.S_ISREG(entry.st_mode) or is_link(entry) or entry.st_size:
+                return False
+            if set(os.listdir(holder)) - {MARK, "repo"}:
+                return False
+            if os.path.lexists(part):
+                if not plain_directory(part):
+                    return False
+                shutil.rmtree(part, onerror=writable)
+        except OSError:
+            return False
+        return True
+
     def writable(function, path, error):
         if os.name != "nt" or not isinstance(error[1], PermissionError):
+            raise error[1]
+        if is_link(os.lstat(path)):
             raise error[1]
         os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
         function(path)
@@ -136,13 +165,21 @@ def protect_clone():
         repo_dir = os.path.abspath(repo_dir)
         if os.path.lexists(repo_dir):
             raise FileExistsError(repo_dir)
-        part = repo_dir + ".telechant-download"
-        if os.path.lexists(part):
-            entry = os.lstat(part)
-            if (not stat.S_ISDIR(entry.st_mode) or os.path.ismount(part)
-                or getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                raise FileExistsError(part)
-            shutil.rmtree(part, onerror=writable)
+        for number in range(1, 100):
+            holder = repo_dir + ".telechant-download" + (f"-{number}" if number > 1 else "")
+            mark = os.path.join(holder, MARK)
+            part = os.path.join(holder, "repo")
+            try:
+                os.mkdir(holder)
+            except FileExistsError:
+                if not reclaim(holder, mark, part):
+                    continue
+            else:
+                with open(mark, "x"):
+                    pass
+            break
+        else:
+            raise FileExistsError(holder)
         clone(url=url, repo_dir=part)
         if "--commit" in sys.argv:
             commit = sys.argv[sys.argv.index("--commit") + 1]
@@ -153,11 +190,16 @@ def protect_clone():
                 raise FileExistsError(repo_dir)
             try:
                 os.rename(part, repo_dir)
-                return
+                break
             except PermissionError:
                 if os.name != "nt" or attempt == 4:
                     raise
                 time.sleep(0.2)
+        try:
+            os.remove(mark)
+            os.rmdir(holder)
+        except OSError:
+            pass  # The checkout has already been published.
 
     install.clone_comfyui = clone_whole
 
@@ -589,6 +631,7 @@ def watch_installer(
     download_folders = (
         {
             "source": workspace.with_name(workspace.name + ".telechant-download")
+            / "repo"
             / ".git"
             / "objects"
             / "pack",
