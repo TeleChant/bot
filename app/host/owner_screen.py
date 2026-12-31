@@ -7,7 +7,7 @@ import sys
 from app.host import live, setup_layout as layout, still_screen, token_art
 from app.host.enter_key import EnterKey
 from app.host.host_screen import NEEDED, color, current_actor
-from app.host.live import Live, Timed, can_draw, say, width, wrapped
+from app.host.live import Live, Timed, can_draw, say, text_page, width, wrapped
 from app.translations import DEFAULT_LANGUAGE, translate
 
 SUCCESS_SECONDS = 5
@@ -123,17 +123,27 @@ class OwnerPage:
             quit_hint = self.tr("token_quit")
             if qr is None or columns < layout.COLUMNS or rows < layout.ROWS:
                 items = [self.tr("owner")]
-                if left and columns >= layout.SMALL_COLUMNS:
+                if columns < layout.SMALL_COLUMNS or rows < layout.SMALL_ROWS:
+                    return Timed(self.compact(items, columns, rows), math.inf)
+                if left:
                     items += [
-                        secret,
+                        self.tr("owner_open_link"),
                         *wrapped(link, columns, literal=True),
-                        self.tr("scan"),
                         self.tr("or_send"),
+                        self.bot,
+                        secret,
                     ]
-                elif not left:
-                    items.append(expired)
-                items += [self.bot, countdown]
-                items += [note, f"Ctrl+C {quit_hint}"]
+                else:
+                    items += [expired, self.bot]
+                items.append(countdown)
+                quit_keys = f"Ctrl+C {quit_hint}"
+                if (
+                    note
+                    and len(text_page([*items, note, quit_keys], columns, rows + 1))
+                    <= rows
+                ):
+                    items.append(note)
+                items.append(quit_keys)
                 return Timed(self.compact(items, columns, rows), math.inf)
 
             pixels, runs = {}, []
@@ -142,8 +152,7 @@ class OwnerPage:
                 runs += [(2, 15, self.tr("scan"), layout.ACCENT)]
                 runs += [(2, 17, self.tr("or_send"), layout.SECONDARY)]
             else:
-                for row, text in zip((15, 17), wrapped(expired, 34, words=None)):
-                    runs.append((2, row, text, layout.ERROR))
+                runs.append((2, 15, expired, layout.ERROR))
             runs += [
                 (2, 16, note, layout.SECONDARY),
                 (2, 18, self.bot, layout.FOREGROUND),
@@ -171,17 +180,24 @@ class OwnerPage:
 
     def linked(self):
         portrait = layout.Portrait(self.actor)
-        done, start = self.tr("done"), self.tr("owner_start")
+        done, advance = self.tr("done"), self.tr("owner_auto")
+        proceed = self.tr("token_continue")
 
         def frame(seconds, columns, rows):
             if columns < layout.COLUMNS or rows < layout.ROWS:
                 return Timed(
-                    self.compact([done, self.bot, f"Enter {start}"], columns, rows),
+                    self.compact(
+                        [done, advance, self.bot, f"Enter {proceed}"], columns, rows
+                    ),
                     math.inf,
                 )
-            runs = [(3, 1, done, layout.SUCCESS), (3, 22, self.bot, layout.ACCENT)]
-            layout.hints(runs, 46, 22, (("Enter", start),))
-            return portrait.draw("cheer", seconds, 0, 80, {}, runs)
+            runs = [
+                (3, 1, done, layout.SUCCESS),
+                (5 + width(done), 1, advance, layout.SECONDARY),
+                (3, 22, self.bot, layout.ACCENT),
+            ]
+            layout.hints(runs, 46, 22, (("Enter", proceed),))
+            return portrait.draw("cheer", seconds, 0, 80, {}, runs, start_loop=True)
 
         frame.enter = lambda: True
         return frame

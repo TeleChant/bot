@@ -259,6 +259,7 @@ class Portrait:
         spans=None,
         now=None,
         height=HEIGHT,
+        start_loop=False,
     ):
         art, until = None, math.inf
         if self.overlay:
@@ -272,7 +273,10 @@ class Portrait:
             now = monotonic() if now is None else now
             try:
                 frame = self.player.frame(
-                    SimpleNamespace(state=state, share=None), now, leave=self.leaving
+                    SimpleNamespace(state=state, share=None),
+                    now,
+                    leave=self.leaving,
+                    start_loop=start_loop,
                 )
                 if frame is not None:
                     art = self.picture(frame.picture, shift, end, row, height)

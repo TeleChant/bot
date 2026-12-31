@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import sys
+import time
 import traceback
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -97,8 +98,10 @@ class TokenTerminalTest(TerminalCase):
         self.resize(80, 24)
         self.read("╭─ Paste your BotFather token here")
         self.read("8123••••••••")
+        started = time.monotonic()
         self.type(f"{TOKEN[12:]} \r\nsecond line\n".encode())
         self.read("GOT")
+        self.assertGreaterEqual(time.monotonic() - started, 2.5)
         self.assertEqual(self.ended(), 0)
         self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
         self.assertNotIn("second line", self.output)
@@ -221,6 +224,12 @@ class TokenFrameTest(unittest.TestCase):
                                 self.assertTrue(heading.startswith(found + "  @a"))
                                 self.assertTrue(heading.endswith("…"))
                                 self.assertNotIn(f"{step}/5", shown)
+                                self.assertIn(
+                                    translate(language, "host_token_success"), shown
+                                )
+                                self.assertIn(
+                                    translate(language, "host_token_continue"), shown
+                                )
 
     @patch.dict(os.environ, {"COLORTERM": "truecolor"})
     def test_qr_modules_stay_fixed_while_the_portrait_and_phone_update(self):
@@ -293,6 +302,20 @@ class TokenFrameTest(unittest.TestCase):
             shown(203, "signal", 5)
             screen.handle(["\x15"], live, drop)
             shown(204, "guide", 1)
+            screen(204.1, 80, 24)
+            screen.state = "check"
+            screen(204.2, 80, 24)
+            screen.state = "ok"
+            with patch.object(
+                screen.portrait, "picture", wraps=screen.portrait.picture
+            ) as picture:
+                screen(204.3, 80, 24)
+                player = screen.portrait.player
+                self.assertEqual(player.segment, "loop")
+                self.assertEqual(
+                    picture.call_args.args[0],
+                    player.actions.states["linked"]["loop"].rows[0][0],
+                )
 
 
 class TokenFileTest(unittest.TestCase):

@@ -55,7 +55,7 @@ POSES = {
     "offline": "signal",
     "ok": "linked",
 }
-DONE_SECONDS = 1.6
+DONE_SECONDS = 2.5
 MISSING = (
     "Set TELEGRAM_BOT_TOKEN in .env, or start the bot in a terminal to enter the token."
 )
@@ -459,7 +459,16 @@ class TokenScreen:
         phone = layout.pixel_spans(pixels)
         spans = [qr + line for qr, line in zip(self.qr, phone)]
         portrait = self.portrait.draw(
-            POSES[state], seconds, 9, 26, {}, runs, row=0, spans=spans, now=seconds
+            POSES[state],
+            seconds,
+            9,
+            26,
+            {},
+            runs,
+            row=0,
+            spans=spans,
+            now=seconds,
+            start_loop=state == "ok",
         )
         return Timed(
             portrait.lines, min(portrait.until, until, (tick + 1) * PHONE_FRAME)

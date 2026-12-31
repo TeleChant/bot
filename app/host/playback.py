@@ -120,7 +120,7 @@ class Playback:
         self.state = self.segment = self.last = None
         self.until = 0
 
-    def enter(self, target, now, share, *, avoid=None):
+    def enter(self, target, now, share, *, avoid=None, segment="in"):
         if target == "idle":
             choices = self.actions.idles
             target = (
@@ -129,9 +129,9 @@ class Playback:
                 else None
             )
         self.state = target if target in self.actions.states else None
-        self.segment, self.began, self.entered, self.share = "in", now, now, share
+        self.segment, self.began, self.entered, self.share = segment, now, now, share
 
-    def frame(self, snapshot, now, *, leave=False):
+    def frame(self, snapshot, now, *, leave=False, start_loop=False):
         """Return None at the standing pose when the caller wants to swap characters."""
         target = snapshot.state
         matches = self.state == target or (
@@ -139,10 +139,16 @@ class Playback:
         )
         resume = self.interrupted(now)
         self.last = now
-        if resume or (target == "stop" and not matches) or self.state is None:
+        if (
+            resume
+            or self.state is None
+            or (not matches and (start_loop or target == "stop"))
+        ):
             if leave:
                 return None
-            self.enter(target, now, snapshot.share)
+            self.enter(
+                target, now, snapshot.share, segment="loop" if start_loop else "in"
+            )
             matches = True
         if self.state is None:
             return self.still(target)

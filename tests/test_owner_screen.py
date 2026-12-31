@@ -12,6 +12,8 @@ import psutil
 import tests  # noqa: F401  Install the test guard.
 from tests.terminal import TerminalCase, folder
 
+from app.translations import translate
+
 PROGRAM = """
 import os, signal, time
 from contextlib import nullcontext
@@ -167,7 +169,7 @@ class OwnerScreenTest(TerminalCase):
                 self.assertNotIn("\033[37G", delta)  # Left edge of the QR mount.
                 self.mark("expire")
                 self.read("Time  00:00")
-                self.assertIn("Code expired. Press Enter", self.screen[1])
+                self.assertIn(translate("en", "host_expired"), self.screen[1])
                 self.assertNotIn(old, self.screen_lines[20])
                 self.resize(40, 10)
                 self.read()

@@ -179,7 +179,21 @@ class HostScreenTest(unittest.TestCase):
                 screen.live = Mock()
                 screen.linked(name, language, ["one", "two"])
                 frame, plain = screen.live.show.call_args.args
-                success = frame(0, *size).lines
+                played = []
+                playback = owner_screen.layout.Playback.frame
+
+                def record(player, *args, **kwargs):
+                    result = playback(player, *args, **kwargs)
+                    played.append(result)
+                    return result
+
+                with patch.object(owner_screen.layout.Playback, "frame", record):
+                    success = frame(0, *size).lines
+                if chosen and size[0] >= 80 and size[1] >= 24:
+                    (first,) = played
+                    self.assertEqual(
+                        (first.state, first.segment, first.index), ("cheer", "loop", 0)
+                    )
                 self.assertEqual(screen.live.show.call_args.kwargs["seconds"], 5)
                 done = translate(language, "host_done")
                 for word in (done, "@" + name, "one", "two"):
@@ -205,7 +219,11 @@ class HostScreenTest(unittest.TestCase):
                     )
 
                 self.assertIn(done, check(success))
+                self.assertIn(translate(language, "host_owner_auto"), check(success))
                 self.assertIn("Enter", check(success))
+                self.assertIn(
+                    translate(language, "host_token_continue"), check(success)
+                )
                 for left, replaced in (
                     (600, False),
                     (0, False),
@@ -223,7 +241,24 @@ class HostScreenTest(unittest.TestCase):
                     if replaced:
                         self.assertIn(translate(language, "host_replaced"), shown)
                     if left and size == (40, 10):
-                        self.assertIn(link, shown.replace("\n", ""))
+                        lines = shown.splitlines()
+                        self.assertEqual(lines[0], translate(language, "host_owner"))
+                        self.assertEqual(
+                            lines[1], translate(language, "host_owner_open_link")
+                        )
+                        self.assertEqual("".join(lines[2:4]), link)
+                        self.assertEqual(
+                            lines[4:7],
+                            [translate(language, "host_or_send"), "@" + name, CODE],
+                        )
+                        self.assertTrue(
+                            lines[7].startswith(translate(language, "host_owner_time"))
+                        )
+                        self.assertTrue(lines[-1].startswith("Ctrl+C"))
+                    if not left and size == (80, 24):
+                        expires = translate(language, "host_expired")
+                        self.assertLessEqual(extent(expires), 34)
+                        self.assertIn(expires, shown.splitlines()[15])
 
     @patch.dict(os.environ, COLOR)
     def test_owner_qr_decodes_and_stays_fixed_until_covered(self):
