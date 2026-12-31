@@ -78,7 +78,7 @@ class PrivatePromptSettings:
         return text
 
     def show_menu(self, user_id, tr, text, reply_markup=None, **options):
-        self.access_confirmation.pop(user_id, None)
+        self.access_animation.leave(user_id)
         self.menu.show(
             user_id, self.menu_text(user_id, tr, text), reply_markup, **options
         )
@@ -344,7 +344,7 @@ class PrivatePromptSettings:
                 "sure",
             )
         else:
-            self.access_confirmation.pop(user_id, None)
+            self.access_animation.leave(user_id)
             error = None
             pose = None
             if action == "toggle":
@@ -574,7 +574,7 @@ class PrivatePromptSettings:
             if query:
                 if self.group_join and self.group_join.private_callback(user, query):
                     self.pending.pop(user_id, None)
-                    self.access_confirmation.pop(user_id, None)
+                    self.access_animation.leave(user_id)
                     return True
                 self.handle_callback(user_id, query, language, tr)
             else:

@@ -11,6 +11,7 @@ from io import BytesIO
 from time import monotonic
 from urllib.error import HTTPError
 
+from app.chat.group_join import PICK_GROUP, RECHECK_GROUP
 from app.host.host_screen import current_actor, read_selection
 from app.host.playback import HEIGHT, PICTURE, WIDTH, Actions
 from app.messaging.private_menu import clear_buttons
@@ -149,6 +150,7 @@ class AccessScene:
     restart_after_restore: bool | None = None
     retry_at: float = 0
     failures: int = 0
+    left: bool = False  # The owner answered, so no question may come back.
 
 
 class AccessAnimation:
@@ -191,6 +193,16 @@ class AccessAnimation:
         if query and (message.get("animation") or message.get("document")):
             self.menu.note_media(user_id, message["message_id"])
         message_id = self.menu.current.get(user_id)
+        if query:
+            action = query.get("data", "")
+            if action.startswith(RECHECK_GROUP) or (
+                action == PICK_GROUP and message["message_id"] == message_id
+            ):
+                self.leave(user_id)
+        elif "chat_shared" in message or (
+            message.get("text") or ""
+        ).lstrip().startswith("/"):
+            self.leave(user_id)
         scene = self.scenes.get((user_id, message_id))
         if scene is None or scene.language is None:
             yield
@@ -217,7 +229,7 @@ class AccessAnimation:
             )
         except MENU_ERRORS as error:
             scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
-            scene.view = view
+            scene.view, scene.left = view, False
             scene.language = scene.deadline = scene.return_at = None
             scene.restart_after_restore = True
             self._retry(scene, error)
@@ -225,11 +237,20 @@ class AccessAnimation:
         message_id = self.menu.current[user_id]
         self.confirmation[user_id] = message_id, next_stage
         scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
-        scene.view = view
+        scene.view, scene.left = view, False
         scene.language = scene.deadline = scene.return_at = None
         scene.restart_after_restore = None
         scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
+
+    def leave(self, user_id):
+        """Forget the questions of a confirmation that ended."""
+        self.confirmation.pop(user_id, None)
+        for key, scene in list(self.scenes.items()):
+            if key[0] == user_id and scene.language is None:
+                scene.left, scene.restart_after_restore = True, None
+                if scene.upload is None:
+                    del self.scenes[key]
 
     def result(self, user_id, message_id, action, caption, language):
         scene = self.scenes.get((user_id, message_id))
@@ -249,7 +270,7 @@ class AccessAnimation:
         scene.language = language
         scene.deadline = monotonic() + 6
         scene.return_at = None
-        scene.warned = False
+        scene.warned = scene.left = False
         scene.restart_after_restore = None
         scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
@@ -325,7 +346,7 @@ class AccessAnimation:
             or scene.failures >= TRIES
             or (scene.language is None and scene.restart_after_restore is None)
         ):
-            del self.scenes[user_id, message_id]
+            self.scenes.pop((user_id, message_id), None)
 
     def _return_to_groups(self, user_id, message_id, scene, now):
         if scene.return_at is not None:
@@ -354,6 +375,16 @@ class AccessAnimation:
         if active and success:
             self.menu.note_media(user_id, message_id)
 
+        if scene.left:
+            if success is not None and self.menu.media_edits.get(user_id) == message_id:
+                del self.menu.media_edits[user_id]
+            if active and success:
+                clear_buttons(
+                    self.api,
+                    self.menu.request,
+                    {"chat_id": user_id, "message_id": message_id},
+                )
+            return
         view = scene.view
         if active and success is None:
             # An edit with no response can still arrive at Telegram after the timeout.

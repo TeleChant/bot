@@ -862,6 +862,62 @@ class GroupAccessTest(unittest.TestCase):
             self.private.access_confirmation[OWNER], (self.menu_id(), "sure")
         )
 
+    def test_cancel_with_failed_group_list_send_ignores_late_question_upload(self):
+        original = self.animated_menu()
+        entered, release = self.block_animation(translate("en", "group_access_ask"))
+        self.press(PREFIX + "toggle")
+        self.assertTrue(entered.wait(3))
+        self.press(PREFIX + "yes")
+        self.assertEqual(self.private.access_confirmation[OWNER], (original, "sure"))
+        self.menu_send_error = lambda: OSError("disconnected")
+        with self.assertRaises(OSError):
+            self.press(PREFIX + "cancel")
+        release.set()
+        self.finish_animation()
+        self.menu_send_error = None
+        self.clock += 6
+        self.private.access_animation.tick()
+        self.assertNotIn(OWNER, self.private.access_confirmation)
+        self.assertEqual(self.labels(), [])
+        self.assertEqual(len(self.fields("editMessageMedia")), 1)
+        self.press(PREFIX + "sure", message_id=original)
+        self.assertEqual(self.changes(), [])
+        self.assertIn("Who can add the Bot: Only me", self.labels())
+
+    def test_leaving_after_failed_question_edit_cancels_repair(self):
+        self.animated_menu()
+        self.animation = Mock(
+            side_effect=HTTPError(API, 400, "media rejected", {}, None)
+        )
+        for exit_action in (PREFIX + "cancel", "owner-language:choose", "/settings"):
+            with self.subTest(exit_action=exit_action):
+                self.press(PREFIX + "toggle")
+                self.finish_animation()
+                original = self.menu_id()
+                self.text_edit_error = lambda: HTTPError(
+                    API, 403, "text rejected", {}, None
+                )
+                self.menu_send_error = lambda: OSError("disconnected")
+                self.press(PREFIX + "yes")
+                self.assertIn((OWNER, original), self.private.access_animation.scenes)
+                self.text_edit_error = self.menu_send_error = None
+                if exit_action.startswith("/"):
+                    self.message(exit_action)
+                else:
+                    self.press(exit_action)
+                current = self.menu_id()
+                menu = self.chat[current]
+                if exit_action == PREFIX + "cancel":
+                    self.assertEqual(current, original)
+                    self.assertIn("Who can add the Bot: Only me", self.labels())
+                self.clock += 6
+                self.private.access_animation.tick()
+                self.assertEqual(list(self.chat), [current])
+                self.assertEqual(self.chat[current], menu)
+                self.assertNotIn(OWNER, self.private.access_confirmation)
+                self.press(PREFIX + "sure", message_id=original)
+                self.assertEqual(self.changes(), [])
+
     def test_failed_close_caption_matches_menu_and_old_add_group_is_rejected(self):
         self.choice.write_text('{"bot": "TEST", "open": false, "asked": true}')
         self.failures = [OSError("disconnected")] * 3
