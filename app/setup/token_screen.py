@@ -20,8 +20,10 @@ from unicodedata import category
 
 from dotenv.parser import parse_stream
 
+from app.host import live as host_live
 from app.host import setup_layout as layout
 from app.host import token_art
+from app.host.enter_key import WindowsKeys
 from app.host.host_screen import NEEDED, shared_actor
 from app.host.live import (
     Live,
@@ -129,38 +131,38 @@ def keyboard():
 
     Afterwards, the terminal is as it was before.
     """
-    if os.name == "nt":
-        import msvcrt
+    if host_live.WINDOWS:
+        restore = None
+        try:
+            restore = host_live.change_console_mode(
+                sys.stdin, disable=host_live.KEY_INPUT_OFF
+            )
+        except Exception as error:
+            host_live.windows_fallback(error)
 
-        def key():
-            typed = msvcrt.getwch()
-            if typed in ("\0", "\xe0"):
-                return {
-                    "H": "\033[A",
-                    "P": "\033[B",
-                    "K": "\033[D",
-                    "M": "\033[C",
-                }.get(msvcrt.getwch(), "")
-            return typed
+        keys = WindowsKeys(sys.stdin)
 
         def read(timeout=None):
-            if timeout is not None and not msvcrt.kbhit():
-                time.sleep(timeout)
-                if not msvcrt.kbhit():
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                batch = keys.read()
+                if "\x03" in batch:
+                    raise KeyboardInterrupt
+                if batch:
+                    return batch
+                remaining = 0.025 if deadline is None else deadline - time.monotonic()
+                if remaining <= 0:
                     return []
-            keys = [key()]
-            while msvcrt.kbhit():
-                keys.append(key())
-            return keys
-
-        def drop():
-            while msvcrt.kbhit():
-                msvcrt.getwch()
+                time.sleep(min(0.025, remaining))
 
         try:
-            yield read, drop
+            yield read, keys.drop
         finally:
-            drop()
+            with suppress(Exception):
+                keys.drop()
+            if restore is not None:
+                with suppress(Exception):
+                    restore()
         return
     import termios
 
@@ -254,12 +256,16 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
             update()
         plain = screen.plain
         live = Live(sys.stdout, screen if callable(screen) else screen.frame, plain)
+        live.page_handles_fallback = host_live.WINDOWS
         try:
             drawn = page_can_draw()
             if drawn:
-                live.start()
+                result = live.start()
+                if host_live.WINDOWS:
+                    drawn = result is not None
         except (OSError, RuntimeError, ValueError):
             drawn = False
+        started = drawn
         status = getattr(screen, "plain_status", None) if not drawn else None
         previous = ""
         leaving = False
@@ -267,6 +273,11 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
             if not drawn:
                 say(plain)
             while True:
+                if drawn and host_live.WINDOWS and (live.text_only or live.ended):
+                    drawn = False
+                    plain = screen.plain
+                    say(plain)
+                    status = getattr(screen, "plain_status", None)
                 # Show changes before reading the keys that act on them.
                 if update:
                     update()
@@ -296,9 +307,22 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                             say("\n" + line)
                         previous = line
                 if key_timeout is not None:
-                    keys = read(key_timeout(live))
+                    wait = key_timeout(live)
+                    if wait is None and host_live.WINDOWS:
+                        wait = 0.1  # The drawing can fail while nobody types.
+                    keys = read(wait)
                 else:
-                    keys = read(0.1) if refresh and (update or not drawn) else read()
+                    keys = (
+                        read(0.1)
+                        if (refresh and (update or not drawn))
+                        or (host_live.WINDOWS and drawn)
+                        else read()
+                    )
+                if drawn and host_live.WINDOWS and (live.text_only or live.ended):
+                    drawn = False
+                    plain = screen.plain
+                    say(plain)
+                    status = getattr(screen, "plain_status", None)
                 if not keys and key_timeout is None:
                     continue
                 if "\x03" in keys:
@@ -316,7 +340,7 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                             portrait.leave(live)
                     return result
         finally:
-            if drawn:
+            if drawn or (host_live.WINDOWS and started):
                 live.close()
                 if leaving:
                     drop()  # Those keys were not for a page that nobody saw.

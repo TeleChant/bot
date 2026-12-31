@@ -25,6 +25,7 @@ from app.comfy.comfy_launch import (
     running_workspace,
     running_workspaces,
 )
+from app.host import live as host_live
 from app.host import setup_layout as layout
 from app.host.live import (
     ELLIPSIS,
@@ -740,8 +741,11 @@ def choose_comfy(
             return
         live = Live(sys.stdout, screen, plain)
         try:
-            live.start()
+            result = live.start()
+            started = not host_live.WINDOWS or result is not None
         except (OSError, RuntimeError, ValueError):
+            started = False
+        if not started:
             say(plain)
             yield
             return

@@ -61,7 +61,10 @@ def cli(argv=None):
         "--setup", action="store_true", help="choose the host language and ComfyUI"
     )
     mode.add_argument("--version", action="store_true", help="print the version")
-    parser.epilog = f"Use {action_hint('watch')} on its own to view a running Bot."
+    parser.epilog = (
+        f"Use {action_hint('watch')} on its own to view a running Bot. "
+        "Set TELECHANT_TEXT=1 in the environment or .env to disable terminal animation."
+    )
     options = parser.parse_args(args)
     if options.version:
         print(version_text(version(), system_language()))

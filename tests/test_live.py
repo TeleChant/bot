@@ -1,19 +1,303 @@
 """The drawing at the bottom of a real terminal, run by a real program."""
 
+import ctypes
+import io
 import os
 import re
 import signal
+import subprocess
 import sys
 import textwrap
+import threading
 import time
 import unittest
+from ctypes import wintypes
 from pathlib import PurePosixPath
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import psutil
 
 from tests.terminal import TerminalCase, folder
 from app.host import live
+
+
+class TerminalPolicyTest(unittest.TestCase):
+    def test_windows_raw_accepts_only_the_unicode_console(self):
+        class Console(io.BytesIO):
+            pass
+
+        with (
+            patch.object(io, "_WindowsConsoleIO", Console, create=True),
+            Console() as native,
+            io.BytesIO() as legacy,
+        ):
+            self.assertIs(
+                live.windows_raw(SimpleNamespace(buffer=SimpleNamespace(raw=native))),
+                native,
+            )
+            with self.assertRaisesRegex(OSError, "not Unicode"):
+                live.windows_raw(SimpleNamespace(buffer=SimpleNamespace(raw=legacy)))
+
+    def test_windows_stalled_writer_keeps_questions_until_the_handoff(self):
+        entered = threading.Event()
+        stalled = threading.Event()
+        resume = threading.Event()
+        draining = threading.Event()
+        finish = threading.Event()
+        order = []
+        restore = Mock(side_effect=lambda: order.append("restored"))
+
+        class Raw(io.RawIOBase):
+            def __init__(self):
+                super().__init__()
+                self.data = bytearray()
+
+            def writable(self):
+                return True
+
+            def isatty(self):
+                return True
+
+            def write(self, data):
+                data = bytes(data)
+                if b"second frame" in data:
+                    stalled.set()
+                    if not resume.wait(8):
+                        raise OSError("Writer stayed stopped")
+                if b"NEXT QUESTION" in data:
+                    draining.set()
+                    if not finish.wait(8):
+                        raise OSError("Writer stayed stopped during handoff")
+                self.data.extend(data)
+                if live.LEAVE.encode() in data:
+                    order.append("left")
+                if b"NEXT QUESTION" in data:
+                    order.append("question")
+                if b"QUESTION DURING HANDOFF" in data:
+                    order.append("handoff")
+                if b"first frame" in data:
+                    entered.set()
+                return len(data)
+
+        raw = Raw()
+        with io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8") as stream:
+            with (
+                patch.object(live, "WINDOWS", True),
+                patch.object(io, "_WindowsConsoleIO", Raw, create=True),
+                patch.object(live, "MAX_WAITING", 3),
+                patch.object(live, "change_console_mode", return_value=restore),
+                patch.object(live, "terminal_size", return_value=(80, 24)),
+                patch.object(sys, "stdout", stream),
+            ):
+                drawing = live.Live(stream, lambda *_: ["first frame"]).start()
+                self.assertIsNotNone(drawing)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    drawing.show(lambda *_: ["second frame"], "")
+                    self.assertTrue(stalled.wait(3))
+                    drawing.close()
+                    self.assertTrue(drawing.stuck)
+                    restore.assert_not_called()
+                    for line in (
+                        "discard me",
+                        "keep this",
+                        "keep that",
+                        "NEXT QUESTION",
+                    ):
+                        live.say(line + "\n")
+                    self.assertEqual(len(drawing.waiting), 3)
+                    resume.set()
+                    self.assertTrue(draining.wait(3))
+                    live.say("QUESTION DURING HANDOFF\n")
+                finally:
+                    resume.set()
+                    finish.set()
+                    drawing.thread.join(3)
+                self.assertFalse(drawing.thread.is_alive())
+                self.assertIs(sys.stdout, stream)
+                live.say("Later text\n")
+
+        output = raw.data.decode()
+        self.assertNotIn("discard me", output)
+        for text in ("NEXT QUESTION", "QUESTION DURING HANDOFF", "Later text"):
+            self.assertEqual(output.count(text), 1)
+            self.assertLess(output.rfind(live.LEAVE), output.index(text))
+        restore.assert_called_once()
+        self.assertEqual(order, ["left", "question", "handoff", "restored"])
+
+    def test_windows_stalled_writer_restores_mode_at_process_exit(self):
+        program = """
+import io
+import signal
+import sys
+import threading
+import tests
+from app.host import live
+
+stalled = threading.Event()
+blocked = threading.Event()
+
+class Raw(io.RawIOBase):
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return True
+
+    def write(self, data):
+        if b"stalled frame" in data:
+            stalled.set()
+            blocked.wait()
+        return len(data)
+
+stream = io.TextIOWrapper(io.BufferedWriter(Raw()), encoding="utf-8")
+sys.stdout = stream
+live.WINDOWS = True
+io._WindowsConsoleIO = Raw
+live.terminal_size = lambda *_: (80, 24)
+live.change_console_mode = lambda *args, **kwargs: lambda: print("restored", file=sys.stderr)
+drawing = live.Live(stream, lambda *_: ["stalled frame"]).start()
+assert stalled.wait(3)
+drawing.close()
+assert drawing.stuck
+# The exit callback must not wait for the writer's queue lock.
+drawing.lock.acquire()
+print("exiting", file=sys.stderr)
+
+if sys.argv[1] == "forced":
+    from app import main as bot
+
+    def interrupt_twice(*args, **kwargs):
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except KeyboardInterrupt:
+            pass
+        signal.raise_signal(signal.SIGINT)
+
+    bot.run_bot_session = interrupt_twice
+    bot.close_terminal_comfy = lambda **kwargs: None
+    bot.run_bot()
+"""
+        for action, code in (("normal", 0), ("forced", 130)):
+            with self.subTest(action=action):
+                result = subprocess.run(
+                    [sys.executable, "-c", program, action],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), ["exiting", "restored"])
+
+    def test_windows_next_page_cannot_change_output_mode_during_handoff(self):
+        restoring = threading.Event()
+        done = threading.Event()
+        output_mode = 1
+        changes = []
+
+        class Raw(io.BytesIO):
+            def isatty(self):
+                return True
+
+        def set_mode(handle, mode):
+            nonlocal output_mode
+            if mode == 1 and not restoring.is_set():
+                restoring.set()
+                if not done.wait(5):
+                    return False
+            changes.append(mode)
+            output_mode = mode
+            return True
+
+        raw = Raw()
+        with (
+            io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8") as stream,
+            patch.object(live, "WINDOWS", True),
+            patch.object(io, "_WindowsConsoleIO", Raw, create=True),
+            patch.object(live, "terminal_size", return_value=(80, 24)),
+            patch.object(live, "draws", return_value=True),
+            patch.object(
+                live,
+                "console_mode",
+                side_effect=lambda _: (
+                    SimpleNamespace(SetConsoleMode=set_mode),
+                    1,
+                    output_mode,
+                ),
+            ),
+            patch.object(sys, "stdout", stream),
+        ):
+            first = live.Live(stream, lambda *_: ["first frame"]).start()
+            self.assertIsNotNone(first)
+            first.closing = True
+            first.wake.set()
+            try:
+                self.assertTrue(restoring.wait(3))
+                self.assertIs(sys.stdout, first)
+                self.assertFalse(live.can_draw(sys.stdout))
+                with self.assertRaises(OSError):
+                    live.change_console_mode(sys.stdout, enable=live.VT_OUTPUT)
+                first.restore_console()  # Another shutdown path cannot claim it again.
+                live.say("Next page in text mode\n")
+            finally:
+                done.set()
+                first.close()
+            self.assertIs(sys.stdout, stream)
+            self.assertEqual(output_mode, 1)
+
+            second = live.Live(stream, lambda *_: ["next frame"]).start()
+            self.assertIsNotNone(second)
+            try:
+                first.restore_console()
+                self.assertEqual(output_mode, live.VT_OUTPUT)
+            finally:
+                second.close()
+            self.assertEqual(changes, [live.VT_OUTPUT, 1, live.VT_OUTPUT, 1])
+            self.assertEqual(raw.getvalue().count(b"Next page in text mode"), 1)
+
+    def test_windows_terminal_requires_wt_session_and_rejects_legacy_console(self):
+        window, name = Mock(return_value=0), Mock()
+
+        def class_name(value):
+            def read_name(handle, buffer, size):
+                self.assertEqual(handle, 1 << 40)
+                buffer.value = value
+                return len(value)
+
+            return read_name
+
+        libraries = SimpleNamespace(
+            kernel32=SimpleNamespace(GetConsoleWindow=window),
+            user32=SimpleNamespace(GetClassNameW=name),
+        )
+        with (
+            patch.object(live, "WINDOWS", True),
+            patch.object(live, "_windows_text", False),
+            patch.object(ctypes, "windll", libraries, create=True),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            self.assertFalse(live.draws())
+            window.assert_not_called()
+            os.environ["WT_SESSION"] = "test"
+            self.assertFalse(live.draws())
+            self.assertEqual(window.argtypes, ())
+            self.assertIs(window.restype, wintypes.HWND)
+            name.assert_not_called()
+
+            window.return_value = 1 << 40
+            name.side_effect = class_name("ConsoleWindowClass")
+            self.assertFalse(live.draws())
+            self.assertIs(name.argtypes[0], wintypes.HWND)
+            self.assertIs(name.restype, ctypes.c_int)
+            name.side_effect = lambda handle, buffer, size: 0
+            self.assertFalse(live.draws())
+            name.side_effect = OSError
+            self.assertFalse(live.draws())
+            name.side_effect = class_name("PseudoConsoleWindow")
+            self.assertTrue(live.draws())
+            os.environ["TELECHANT_TEXT"] = "1"
+            self.assertFalse(live.draws())
 
 
 class TextColumnsTest(unittest.TestCase):

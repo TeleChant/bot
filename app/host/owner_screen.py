@@ -225,15 +225,23 @@ class OwnerScreen:
     def start(self, frame, text, *, keyboard=None):
         try:
             if self.live is None and can_draw(sys.stdout, NEEDED):
+                if live.WINDOWS and keyboard is None and sys.stdin.isatty():
+                    keyboard = EnterKey(sys.stdin)
                 self.live = Live(
-                    sys.stdout, frame, "" if keyboard else text, keyboard=keyboard
+                    sys.stdout,
+                    frame,
+                    "" if keyboard and not live.WINDOWS else text,
+                    keyboard=keyboard,
                 )
                 try:
-                    self.live.start()
+                    result = self.live.start()
+                    if live.WINDOWS:
+                        self.live = result
                 except BaseException:
                     self.live = None
                     raise
-                return
+                if not live.WINDOWS or self.live is not None:
+                    return
         except Exception as error:
             logging.info("Could not draw on the screen (%s)", type(error).__name__)
         say(text)
@@ -251,7 +259,15 @@ class OwnerScreen:
         replaced,
         renew,
     ):
-        if not live.DRAWS:
+        if (
+            live.WINDOWS
+            and self.live is not None
+            and self.live.text_only
+            and not self.live.ended
+        ):
+            self.live.show(lambda *_: None, text)
+            return
+        if not live.draws():
             still_screen.show(text, words, link)
             return
         if self.live is None and not can_draw(sys.stdout, NEEDED):
@@ -270,8 +286,10 @@ class OwnerScreen:
             )
         except Exception as error:
             logging.info("Could not draw the QR code (%s)", type(error).__name__)
-            if self.live is None:
+            if self.live is None or (live.WINDOWS and self.live.ended):
                 say(text)
+            elif live.WINDOWS:
+                self.live.show(lambda *_: None, text)
             else:
                 self.give_up()
             return
@@ -280,7 +298,7 @@ class OwnerScreen:
         elif self.live.ended:
             say(text)
         else:
-            self.live.show(frame, "")
+            self.live.show(frame, text if live.WINDOWS else "")
 
     def linked(self, username, language, steps, *, following=None):
         self.shows_code = False

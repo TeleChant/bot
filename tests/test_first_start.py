@@ -26,6 +26,7 @@ from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
+from app.host import live
 from app.host.host_screen import Actor, halves
 from app.host.mascot import characters
 from app.host.live import CONTROL, extent, parts, redraw, width
@@ -1650,6 +1651,423 @@ server.serve_forever()
         self.assertNotIn("x" * 20, self.output)
 
 
+WINDOWS_CONSOLE = """
+import atexit, codecs, ctypes, logging, select, signal, termios, tty
+from collections import deque
+from ctypes import wintypes
+from types import SimpleNamespace
+from app.host import live
+
+live.WINDOWS = True
+original = termios.tcgetattr(0)
+restore_pty = termios.tcsetattr
+tty.setraw(0)
+stream = sys.stdout
+root = Path(sys.argv[1])
+failure = os.environ.get("CONSOLE_FAILURE")
+modes = {0: live.VT_INPUT | 7, 1: 4}
+changed = []
+duplicate = []
+handle_base = 1 << 40
+ready = select.poll()
+ready.register(0, select.POLLIN)
+decode = codecs.getincrementaldecoder("utf-8")()
+from app.host.windows_console import ARROWS, INPUT_RECORD
+
+keys = deque()
+events = deque()
+wide_scan = None
+cursor_keys = {sequence: vk for vk, sequence in ARROWS.items()}
+
+def read_pty():
+    return decode.decode(os.read(0, 8192)) if ready.poll(0) else ""
+
+def kbhit():
+    if wide_scan is not None:
+        return False
+    if not keys:
+        keys.extend(read_pty())
+    return bool(keys)
+
+def getwch():
+    global wide_scan
+    if wide_scan is not None:
+        scan, wide_scan = wide_scan, None
+        return scan
+    assert kbhit(), "getwch would block"
+    key = keys.popleft()
+    if key in ("\\0", "\\xe0"):
+        wide_scan = keys.popleft()
+    return key
+
+def key_event(char="", vk=0, down=True, repeat=1):
+    record = INPUT_RECORD()
+    record.EventType = 1
+    key = record.Event.KeyEvent
+    key.bKeyDown, key.wRepeatCount, key.wVirtualKeyCode = down, repeat, vk
+    key.uChar.UnicodeChar = ord(char) if char else 0
+    return record
+
+def count_events(handle, count):
+    assert handle == handle_base
+    if not events:
+        typed = read_pty()
+        while typed:
+            if typed[:3] in cursor_keys and not modes[0] & live.VT_INPUT:
+                events.append(key_event(vk=cursor_keys[typed[:3]]))
+                typed = typed[3:]
+                continue
+            char, typed = typed[0], typed[1:]
+            units = char.encode("utf-16-le")
+            for i in range(0, len(units), 2):
+                unit = chr(int.from_bytes(units[i:i+2], "little"))
+                if "\\u4e00" <= char <= "\\u9fff":
+                    events.extend((key_event(vk=0x12), key_event(unit, vk=0x12, down=False)))
+                else:
+                    events.append(key_event(unit))
+    count._obj.value = len(events)
+    return True
+
+def read_events(handle, records, length, count):
+    assert handle == handle_base and 0 < length <= len(events)
+    for i in range(length):
+        records[i] = events.popleft()
+    count._obj.value = length
+    return True
+
+def flush_events(handle):
+    assert handle == handle_base
+    events.clear()
+    while read_pty():
+        pass
+    return True
+
+
+def get_mode(handle, mode):
+    assert get_mode.argtypes[0] is wintypes.HANDLE
+    mode._obj.value = modes[handle - handle_base]
+    return True
+
+def set_mode(handle, mode):
+    assert set_mode.argtypes == (wintypes.HANDLE, wintypes.DWORD)
+    fd = handle - handle_base
+    if (failure, fd) in (("input", 0), ("output", 1)):
+        raise RuntimeError("fake secret in an exception")
+    if modes[fd] == mode:
+        duplicate.append((fd, mode))
+    modes[fd] = mode
+    changed.append((fd, mode))
+    return True
+
+def check_console():
+    restore_pty(0, termios.TCSANOW, original)
+    assert modes == {0: live.VT_INPUT | 7, 1: 4} and not duplicate, changed
+    if failure is None and os.environ.get("EXPECT_DRAW"):
+        assert (0, 1) in changed and (1, live.VT_OUTPUT) in changed, changed
+    assert not events and wide_scan is None and not kbhit(), "Keys left for the shell"
+    stream.write("Console modes and input restored\\n")
+    stream.flush()
+
+atexit.register(check_console)
+def window_class(handle, buffer, size):
+    buffer.value = "PseudoConsoleWindow"
+    return len(buffer.value)
+
+sys.modules["msvcrt"] = SimpleNamespace(
+    kbhit=kbhit, getwch=getwch, get_osfhandle=lambda fd: handle_base + fd,
+)
+ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(
+    GetConsoleWindow=lambda: 7, GetConsoleMode=get_mode, SetConsoleMode=set_mode,
+    GetNumberOfConsoleInputEvents=count_events, ReadConsoleInputW=read_events,
+    FlushConsoleInputBuffer=flush_events,
+), user32=SimpleNamespace(GetClassNameW=window_class))
+
+def forbidden(*_):
+    raise AssertionError("POSIX terminal API on Windows")
+
+class WindowsSignals(type(signal)):
+    def __getattribute__(self, name):
+        if name in ("SIGTSTP", "SIGQUIT", "SIGHUP"):
+            forbidden()
+        return super().__getattribute__(name)
+
+signal.__class__ = WindowsSignals
+signal.pthread_sigmask = select.select = os.ttyname = forbidden
+sys.modules["termios"] = sys.modules["curses"] = None
+original_write = os.write
+def write(fd, data):
+    assert not os.isatty(fd), "Raw bytes written to the Windows console"
+    return original_write(fd, data)
+os.write = write
+"""
+
+WINDOWS_BOT = """
+from app.host import owner_screen
+owner_screen.SUCCESS_SECONDS = 0
+if os.environ.get("EXPECT_DRAW"):
+    def poll(api, idle, workers, *, actor=None, language="en", languages=None,
+             screen=None, **kwargs):
+        registration = OwnerRegistration(
+            api, lambda *_: None, state.DATA / "owner.local.json",
+            next_steps=lambda _: [], actor=actor, language=language, languages=languages,
+        )
+        screen.identity = lambda: ("@test_bot", language)
+        screen.counts = lambda _: (False, 0)
+        registration.running_screen = lambda *_: (screen, "Status in text\\n")
+        workers.callback(registration.screen.close)
+        registration.open("test_bot")
+        while not (root / "claim").exists():
+            time.sleep(0.02)
+        assert registration.handle_update({"message": {
+            "chat": {"type": "private", "id": 42},
+            "from": {"id": 42},
+            "text": "/start " + registration.code,
+        }})
+        while True:
+            time.sleep(0.02)
+    bot.poll_bot = poll
+"""
+
+
+class WindowsTerminalTest(TerminalCase):
+    def launch_windows(self, code="", *, bot=True, **environment):
+        self.root = folder(self)
+        script = (
+            "\nimport os, sys, time\nfrom pathlib import Path\nimport tests\n"
+            + f"windows_environment = {environment!r}\n"
+            + "os.environ.update(windows_environment)\n"
+            + WINDOWS_CONSOLE
+        )
+        if bot:
+            program, launch = PROGRAM.split("\nwith allow_port(port, pid=int(pid))", 1)
+            # Load the normal bot and fixtures, then run its real CLI with the fake console.
+            script = (
+                program
+                + script
+                + WINDOWS_BOT
+                + code
+                + ("\nwith allow_port(port, pid=int(pid))" + launch)
+            )
+        else:
+            script += code
+        self.start(
+            sys.executable,
+            "-c",
+            script,
+            str(self.root),
+            columns=100,
+            lines=30,
+            environment={
+                "LC_ALL": "en_US.UTF-8",
+                "CHOOSE_COMFY": "1",
+            },
+        )
+
+    def assert_console_restored(self, code):
+        self.assertEqual(self.ended(), code)
+        self.assertIn("Console modes and input restored", self.plain)
+
+    def test_windows_keyboard_records_and_crt_fallback(self):
+        self.launch_windows(
+            """
+from app.host.enter_key import EnterKey, drop_windows_keys
+from app.setup.token_screen import keyboard
+
+assert ctypes.sizeof(INPUT_RECORD) == 20
+with keyboard() as (read, drop):
+    mouse, focus = INPUT_RECORD(), INPUT_RECORD()
+    mouse.EventType, focus.EventType = 2, 16
+    events.extend((mouse, key_event(vk=0x28), key_event("à"), focus,
+                   key_event("x", repeat=2), key_event(vk=0x12),
+                   key_event("中", vk=0x12, down=False), key_event("q", down=False),
+                   key_event(chr(0xd83d))))
+    assert read(0) == ["\\x1b[B", "à", "x", "x", "中"]
+    events.extend((focus, key_event(chr(0xde00)), key_event("\\r")))
+    assert read(0) == ["😀", "\\r"]
+    events.append(key_event("x"))
+    drop()
+    assert not read(0)
+    events.append(key_event("\\x03"))
+    try:
+        read(0)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("Ctrl+C was not delivered")
+    ctypes.windll.kernel32.ReadConsoleInputW = lambda *_: False
+    events.append(key_event("x"))
+    keys.extend(("\\xe0", "H", "z", "\\r"))
+    assert read(0) == ["\\x1b[A", "z", "\\r"]
+    events.clear()
+
+enter = EnterKey(sys.stdin)
+ctypes.windll.kernel32.ReadConsoleInputW = read_events
+events.extend((key_event(vk=0x28), key_event("\\r", down=False)))
+assert not enter.poll(lambda: True)
+events.append(key_event("\\r"))
+assert enter.poll(lambda: True)
+events.append(key_event("x"))
+drop_windows_keys()
+assert not events
+enter.restore(close=True)
+""",
+            bot=False,
+        )
+        self.assert_console_restored(0)
+        self.assertIn("Could not draw (OSError)", self.plain)
+
+    def test_windows_first_start_and_status(self):
+        self.launch_windows(WT_SESSION="test", EXPECT_DRAW="1")
+        workspace = self.root / "測試 空間 àx 😀"
+        (workspace / ".venv/bin").mkdir(parents=True)
+        (workspace / ".venv/bin/python").touch()
+        (workspace / "main.py").touch()
+        (workspace / "comfyui_version.py").write_text('__version__ = "1.2.3"\n')
+        self.read(translate("en", "host_language_title"))
+        self.assertIn(live.ENTER, self.output)
+        self.type(b"\x1b[B")
+        second = next(code for code in LANGUAGES if code != "en")
+        self.read(translate(second, "host_language_title"))
+        self.type(b"\x1b[A\r")
+        self.read("Choose your ComfyUI folder")
+        self.type(b"\x1b[B\x1b[A\r")
+        self.read("Type or drag")
+        self.type(f"{workspace}\r".encode())
+        self.read("Use this ComfyUI?")
+        self.type(b"\r")
+        self.read(translate("en", "host_token_step_1"))
+        token = "123456789:" + "aB1_2-zY" * 12
+        self.type((token + "\r").encode())
+        self.read(translate("en", "host_private_title"))
+        self.read(translate("en", "host_private_step_2"))
+        self.type(b"\r")
+        self.read(translate("en", "host_scan"))
+        (self.root / "claim").touch()
+        self.read("ComfyUI off")
+        self.assertTrue(self.screen[1])
+        self.type(b"discard me\x03leftover")
+        self.assert_console_restored(130)
+        self.assertNotIn(token, self.plain)
+        saved = dotenv_values(self.root / ".env")
+        self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], token)
+        self.assertEqual(saved["COMFYUI_DIR"], str(workspace.resolve()))
+        owner = json.loads((self.root / "data/owner.local.json").read_bytes())
+        self.assertEqual(owner, {"owner_id": 42})
+
+    def test_windows_uses_text_without_wt_session_or_with_dotenv_override(self):
+        for environment, code in (
+            ({}, ""),
+            (
+                {"WT_SESSION": "test"},
+                '\n(root / ".env").write_text("TELECHANT_TEXT=1\\n")\n'
+                'state.load_bot_env(root / ".env")\n',
+            ),
+        ):
+            with self.subTest(environment=environment):
+                self.launch_windows(code, **environment)
+                self.read(translate("en", "host_language_title"))
+                self.type(b"\x03")
+                self.assert_console_restored(130)
+                self.assertNotIn(live.ENTER, self.output)
+
+    def test_windows_retries_and_keeps_queued_console_text(self):
+        self.launch_windows(
+            """
+class Raw:
+    failures = 0
+    split = False
+
+    def write(self, data):
+        if not self.split and "警告".encode() in data:
+            offset = data.index("警告".encode()) + 1
+            self.split = True
+            return stream.buffer.raw.write(data[:offset])
+        if self.split and not (root / "recover").exists():
+            self.failures += 1
+            if self.failures == 4:
+                # Do not interleave the retry marker with a split UTF-8 character.
+                (root / "retried").touch()
+            raise OSError("private")
+        return stream.buffer.raw.write(data)
+
+class Console:
+    buffer = SimpleNamespace(raw=Raw())
+
+    def __getattr__(self, name):
+        return getattr(stream, name)
+
+sys.stdout = Console()
+logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+drawing = live.Live(sys.stdout, lambda _, columns, rows: [f"動畫 {columns}"]).start()
+assert drawing is not None
+while not drawing.drawing:
+    time.sleep(0.02)
+while not (root / "warn").exists():
+    time.sleep(0.02)
+logging.warning("警告 😀")
+logging.warning("cannot encode %s", chr(0xdc80))
+drawing.show(lambda *_: None, "登記代碼 CODE\\n")
+while not (root / "finish").exists():
+    time.sleep(0.02)
+drawing.close()
+""",
+            bot=False,
+            WT_SESSION="test",
+        )
+        self.read("動畫 100")
+        self.resize(85, 30)
+        self.read("動畫 85")
+        (self.root / "warn").touch()
+        deadline = time.monotonic() + 10
+        while not (self.root / "retried").exists():
+            self.read(seconds=0.1)
+            self.assertLess(time.monotonic(), deadline, "The write was not retried")
+        (self.root / "recover").touch()
+        self.read("登記代碼 CODE")
+        (self.root / "finish").touch()
+        self.assert_console_restored(0)
+        self.assertEqual(self.screen[0].count("警告 😀"), 1)
+        self.assertEqual(self.screen[0].count(r"cannot encode \udc80"), 1)
+        self.assertEqual(self.screen[0].count("登記代碼 CODE"), 1)
+        self.assertNotIn("\r\r\n", self.output)
+
+    def test_windows_initialization_error_continues_in_text(self):
+        for failure in ("input", "output"):
+            with self.subTest(failure=failure):
+                self.launch_windows(WT_SESSION="test", CONSOLE_FAILURE=failure)
+                self.read("Could not draw (RuntimeError)")
+                self.read(translate("en", "host_language_title"))
+                self.type(b"\r")
+                self.read("Choose your ComfyUI folder")
+                self.type(b"\x03")
+                self.assert_console_restored(130)
+                self.assertNotIn("fake secret", self.plain)
+                self.assertNotIn(live.ENTER, self.output)
+
+        self.launch_windows(
+            """
+from app.setup.first_start import LanguageScreen
+draw_language = LanguageScreen.__call__
+def draw(screen, *args):
+    if (root / "fail-frame").exists():
+        raise RuntimeError("fake secret in a frame")
+    return draw_language(screen, *args)
+LanguageScreen.__call__ = draw
+""",
+            WT_SESSION="test",
+        )
+        self.read(translate("en", "host_language_title"))
+        self.assertTrue(self.screen[1])
+        (self.root / "fail-frame").touch()
+        self.read("Could not draw (RuntimeError)")
+        self.assert_restored()
+        self.type(b"\r")
+        self.read("Choose your ComfyUI folder")
+        self.type(b"\x03")
+        self.assert_console_restored(130)
+        self.assertNotIn("fake secret", self.plain)
+
+
 class PrivateFrameTest(unittest.TestCase):
     def test_private_layouts_fit_and_preserve_the_guide_and_answer_on_resize(self):
         name = "長い採用名\u202e\x1b[31m👩‍👧か\u3099" * 25
@@ -1680,7 +2098,7 @@ class PrivateFrameTest(unittest.TestCase):
                     screen = PrivateScreen(
                         actor, language, BotIdentity("test_bot", name)
                     )
-                    live = SimpleNamespace(fd=None)
+                    live = SimpleNamespace(fd=None, thread=SimpleNamespace(ident=None))
 
                     def check(now, columns, rows, *, screen=screen):
                         clock.return_value = now

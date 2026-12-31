@@ -5,6 +5,7 @@ terminal that stops taking output, for example after Ctrl+S, never holds up the 
 """
 
 import atexit
+import io
 import logging
 import os
 import re
@@ -23,8 +24,13 @@ from unicodedata import category, east_asian_width, normalize
 
 FRAME = 0.125
 POLL = 0.2
-# Drawing is not reliable enough yet in a Windows console. WSL counts as Linux.
-DRAWS = os.name != "nt"
+WINDOWS = os.name == "nt"
+VT_OUTPUT = 0x0001 | 0x0004
+VT_INPUT = 0x0200
+# Without line input, Ctrl+S cannot stop the output of a console either.
+KEY_INPUT_OFF = VT_INPUT | 0x0004 | 0x0002
+WRITE_FAILURES = 5  # Rounds of three tries before the text version takes over.
+_windows_text = False
 MAX_WAITING = 2000  # Pieces of output that wait for a stopped terminal.
 RESET = "\033[0m"
 SYNC, UNSYNC = "\033[?2026h", "\033[?2026l"
@@ -235,6 +241,12 @@ def redraw(old, new):
 def say(text):
     """Print a text. The Bot also works if nobody can read it."""
     try:
+        if WINDOWS and not isinstance(sys.stdout, Live):
+            encoding = getattr(sys.stdout, "encoding", None)
+            if encoding:
+                # The text fallback may have a stricter codec than the raw console.
+                with suppress(LookupError):
+                    text = text.encode(encoding, "backslashreplace").decode(encoding)
         print(text, end="", flush=True)
     except (OSError, ValueError) as error:
         logging.info("Could not write to the screen (%s)", type(error).__name__)
@@ -253,25 +265,79 @@ def finish():
             pass
 
 
+def draws():
+    if os.environ.get("TELECHANT_TEXT") == "1":
+        return False
+    if not WINDOWS:
+        return True
+    if _windows_text or not os.environ.get("WT_SESSION"):
+        return False
+    try:
+        return console_window_class() == "PseudoConsoleWindow"
+    except Exception:
+        return False
+
+
+def console_window_class():
+    import ctypes
+    from ctypes import wintypes
+
+    window = ctypes.windll.kernel32.GetConsoleWindow
+    window.argtypes = ()
+    window.restype = wintypes.HWND
+    handle = window()
+    if not handle:
+        return None
+
+    name = ctypes.windll.user32.GetClassNameW
+    name.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    name.restype = ctypes.c_int
+    buffer = ctypes.create_unicode_buffer(256)
+    count = name(handle, buffer, len(buffer))
+    return buffer.value if 0 < count < len(buffer) - 1 else None
+
+
+def windows_fallback(error):
+    global _windows_text
+    _windows_text = True
+    say(f"Could not draw ({type(error).__name__})\n")
+
+
+def console_mode(stream):
+    from app.host.windows_console import console_mode
+
+    return console_mode(stream)
+
+
+def change_console_mode(stream, *, enable=0, disable=0):
+    if WINDOWS and enable & VT_OUTPUT and isinstance(stream, Live):
+        raise OSError("The previous drawing still owns the console output mode")
+    console, handle, before = console_mode(stream)
+    after = (before | enable) & ~disable
+    if before == after:
+        return None
+    if not console.SetConsoleMode(handle, after):
+        raise OSError("SetConsoleMode")
+
+    def restore():
+        for attempt in range(3):
+            with suppress(Exception):
+                if console.SetConsoleMode(handle, before):
+                    return
+            if attempt < 2:
+                time.sleep(0.03)
+        logging.warning("Could not restore the console mode")
+
+    return restore
+
+
 def understands_colors(stream):
-    """Return whether a terminal reads control sequences. Windows must turn them on."""
+    """Return whether a terminal reads control sequences."""
     if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return False
-    if os.name != "nt":
-        return bool(os.environ.get("TERM"))
-    import ctypes
-    import msvcrt
-
-    handle = msvcrt.get_osfhandle(stream.fileno())
-    mode = ctypes.c_uint32()
-    console = ctypes.windll.kernel32
-    if not console.GetConsoleMode(handle, ctypes.byref(mode)):
-        return False
-    if not mode.value & 0x0004:
-        if not console.SetConsoleMode(handle, mode.value | 0x0004):
-            return False
-        atexit.register(console.SetConsoleMode, handle, mode.value)
-    return True
+    if WINDOWS:
+        return console_mode(stream)[2] & VT_OUTPUT == VT_OUTPUT
+    return bool(os.environ.get("TERM"))
 
 
 def terminal_size(stream):
@@ -282,13 +348,15 @@ def terminal_size(stream):
 
 def in_front(stream):
     """Return whether this program has the terminal, and is not in the background."""
-    if os.name == "nt":
+    if WINDOWS:
         return True
     return os.tcgetpgrp(stream.fileno()) == os.getpgrp()
 
 
 def has_other_screen():
     """Return whether drawings can stay away from what the terminal showed before."""
+    if WINDOWS:
+        return True
     if os.environ.get("TMUX") and not os.environ.get("STY"):
         return True  # Whatever name it has for its terminal.
     # GNU Screen ignores it unless its settings turn it on.
@@ -305,6 +373,8 @@ def has_other_screen():
 
 def release_output(fd):
     """Let a terminal write again after Ctrl+S."""
+    if WINDOWS:
+        return
     import termios
 
     # In the background, this would otherwise stop the whole program.
@@ -321,12 +391,32 @@ def release_output(fd):
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
+def windows_raw(stream):
+    try:
+        raw = stream.buffer.raw
+    except Exception as error:
+        raise OSError("Console has no raw output stream") from error
+    if not callable(getattr(raw, "write", None)):
+        raise OSError("Console has no raw output stream")
+    console = getattr(io, "_WindowsConsoleIO", None)
+    if (console is None and os.name == "nt") or (
+        console is not None and not isinstance(raw, console)
+    ):
+        raise OSError("Console output is not Unicode")
+    return raw
+
+
 def can_draw(stream, text=""):
     """Return whether changing lines with this text can be shown."""
     try:
+        if WINDOWS:
+            if not draws() or not stream.isatty():
+                return False
+            windows_raw(stream)
+            return not (os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb")
         text.encode(stream.encoding or "ascii")
         return (
-            DRAWS
+            draws()
             and stream.isatty()
             and in_front(stream)
             and understands_colors(stream)
@@ -365,6 +455,10 @@ class Wake:
         return True
 
 
+class WindowsWriteError(OSError):
+    """The console may accept output again on the next poll."""
+
+
 class Live:
     """Show the lines of `frame(seconds, columns, lines)`.
 
@@ -391,6 +485,13 @@ class Live:
         self.quits = False
         self.fd = None
         self.undo = []
+        self.restore_mode = deque()
+        self.pending_bytes = b""
+        self.raw = None
+        self.write_failures = 0
+        self.cancelled_write = False
+        self.page_handles_fallback = False
+        self.text_only = False
         self.thread = threading.Thread(target=self.run, name="terminal", daemon=True)
 
     # What the rest of the program uses in place of the terminal.
@@ -410,8 +511,13 @@ class Live:
     def write(self, text):
         with self.lock:
             if not self.ended:
-                if len(self.waiting) < MAX_WAITING:
+                if WINDOWS or len(self.waiting) < MAX_WAITING:
                     self.waiting.append(text)
+                    if WINDOWS and self.stuck:
+                        # Keep the newest page and bound the queue until output resumes.
+                        while len(self.waiting) > MAX_WAITING:
+                            self.waiting.popleft()
+                            self.lost += 1
                 else:
                     self.lost += 1
                 self.wake.set()
@@ -427,23 +533,34 @@ class Live:
     def start(self):
         """Take over the terminal. After an error, everything is as it was before."""
         try:
-            self.stream.flush()
-            # Use a separate descriptor so a slow terminal never changes how the
-            # shell or other users of stdout write.
-            try:
-                self.fd = os.open(
-                    os.ttyname(self.fileno()),
-                    os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK,
-                )
-            except OSError:  # For example, the terminal belongs to another user.
-                self.fd = os.dup(self.fileno())
-            if threading.current_thread() is threading.main_thread():
-                previous = signal.getsignal(signal.SIGTSTP)
-                if previous != signal.SIG_IGN:
-                    self.stop_handler = signal.signal(signal.SIGTSTP, self.suspend)
-                if signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL:
-                    signal.signal(signal.SIGQUIT, self.quit)
-                    self.quits = True
+            if WINDOWS:
+                self.raw = windows_raw(self.stream)
+                self.stream.flush()
+                restore = change_console_mode(self.stream, enable=VT_OUTPUT)
+                if restore is not None:
+                    self.restore_mode.append(restore)
+                    atexit.register(self.restore_console)
+                terminal_size(self.stream)
+                if self.keyboard is not None:
+                    self.keyboard.prepare(self.accepts_keys)
+            else:
+                self.stream.flush()
+                # Use a separate descriptor so a slow terminal never changes how the
+                # shell or other users of stdout write.
+                try:
+                    self.fd = os.open(
+                        os.ttyname(self.fileno()),
+                        os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK,
+                    )
+                except OSError:  # For example, the terminal belongs to another user.
+                    self.fd = os.dup(self.fileno())
+                if threading.current_thread() is threading.main_thread():
+                    previous = signal.getsignal(signal.SIGTSTP)
+                    if previous != signal.SIG_IGN:
+                        self.stop_handler = signal.signal(signal.SIGTSTP, self.suspend)
+                    if signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL:
+                        signal.signal(signal.SIGQUIT, self.quit)
+                        self.quits = True
             for handler in logging.getLogger().handlers:
                 stream = getattr(handler, "stream", None)
                 if stream in (sys.stdout, sys.stderr) and self.is_terminal(stream):
@@ -453,13 +570,23 @@ class Live:
                     self.take(sys, name)
             atexit.register(self.close)
             self.thread.start()
-        except BaseException:
+        except BaseException as error:
             self.ended = True
             self.release()
             self.restore_handler()
             if self.fd is not None:
                 os.close(self.fd)
             atexit.unregister(self.close)
+            if WINDOWS:
+                self.stop_keys()
+                self.restore_console()
+                if isinstance(error, Exception):
+                    windows_fallback(
+                        error.__cause__
+                        if isinstance(error, WindowsWriteError)
+                        else error
+                    )
+                    return None
             raise
         return self
 
@@ -478,6 +605,8 @@ class Live:
 
     def resume_output(self):
         """Undo Ctrl+S. The thread can wait in a write that only this ends."""
+        if WINDOWS:
+            return
         with suppress(Exception):
             if in_front(self.stream):  # The shell has the terminal otherwise.
                 release_output(self.fileno())
@@ -490,12 +619,21 @@ class Live:
         self.wake.set()
         if self.thread.ident is not None:
             self.thread.join(2)
+            if WINDOWS and self.thread.is_alive():
+                self.cancelled_write = True
+                if os.name == "nt":
+                    with suppress(Exception):
+                        from app.host.windows_console import cancel_console_write
+
+                        cancel_console_write(self.thread.native_id)
+                    self.thread.join(0.4)
         with self.lock:
-            # Nothing may use a terminal that still takes nothing, or the program could
-            # not end. This object stays in its place then, and drops the output.
-            self.stuck = self.thread.is_alive()
-            self.ended = True
-        if not self.stuck:
+            # Keep the proxy installed while the writer still owns a stopped terminal.
+            alive = self.thread.is_alive()
+            self.stuck = alive and (not WINDOWS or not self.ended)
+            if not WINDOWS or not self.stuck:
+                self.ended = True
+        if not alive:
             self.release()
         self.restore_handler()
         atexit.unregister(self.close)
@@ -503,6 +641,16 @@ class Live:
     def stop_keys(self):
         if self.keyboard is not None:
             self.keyboard.restore(close=True)
+
+    def restore_console(self):
+        # Claim restoration once, even if shutdown interrupts the terminal writer.
+        try:
+            restore = self.restore_mode.popleft()
+        except IndexError:
+            return
+        atexit.unregister(self.restore_console)
+        with suppress(Exception):
+            restore()
 
     def restore_handler(self):
         if threading.current_thread() is not threading.main_thread():
@@ -520,7 +668,7 @@ class Live:
         os.kill(os.getpid(), number)
 
     def suspend(self, number, frame):
-        if self.suspending or not in_front(self.stream):
+        if WINDOWS or self.suspending or not in_front(self.stream):
             return
         self.suspending = True
         try:
@@ -572,9 +720,10 @@ class Live:
 
     def run(self):
         view, previous, text, plain = None, None, "", ""
+        told = False
         try:
             # With stty tostop, output from the background would stop the whole Bot.
-            if hasattr(signal, "SIGTTOU"):
+            if not WINDOWS and hasattr(signal, "SIGTTOU"):
                 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTTOU})
             while True:
                 self.wake.clear()
@@ -588,21 +737,29 @@ class Live:
                     self.reset_frame()
                 frame, plain, limit, following = view
                 closing = self.closing
-                if closing and limit is None and not self.alternate:
+                if closing and limit is None and (WINDOWS or not self.alternate):
                     break
                 seconds = time.monotonic() - began
                 over = limit is not None and (closing or seconds >= limit)
                 shown = not over and self.draw(frame, seconds)
                 if self.keyboard is not None:
                     enter = getattr(frame, "enter", None)
-                    if not shown or enter is None:
+                    if not shown or (enter is None and not WINDOWS):
                         self.keyboard.restore()
                     elif (
-                        self.keyboard.poll(self.accepts_keys)
+                        (
+                            self.poll_keys()
+                            if WINDOWS
+                            else self.keyboard.poll(self.accepts_keys)
+                        )
+                        and enter is not None
                         and self.view is request
                         and self.accepts_keys()
                         and enter()
                     ):
+                        self.keyboard.restore()
+                        shown = False
+                    if WINDOWS and self.text_only:
                         self.keyboard.restore()
                         shown = False
                 self.set_drawing(frame, shown)
@@ -610,14 +767,21 @@ class Live:
                     text = "" if told else plain
                     if following is None:
                         break
-                    self.output(text, [])
+                    if WINDOWS:
+                        self.output_plain(text)
+                    else:
+                        self.output(text, [])
                     text = ""
                     view = (*following, None, None)
                     began, told = time.monotonic(), False
                     self.reset_frame()
                     continue
                 if not shown:
-                    self.output("" if told else plain, [])
+                    if WINDOWS:
+                        text_only = self.text_only and self.page_handles_fallback
+                        self.output_plain("" if told or text_only else plain)
+                    else:
+                        self.output("" if told else plain, [])
                     told = True
                 if closing:
                     break
@@ -632,10 +796,16 @@ class Live:
                 self.resumed |= (
                     time.monotonic() - begin > late or time.time() - wall > late
                 )
-        except (OSError, ValueError):
-            pass  # The terminal is gone.
+        except (OSError, ValueError) as error:
+            if WINDOWS:
+                self.fail_drawing(error)
+                text = "" if told or self.page_handles_fallback else plain
         except Exception as error:
-            text = f"Could not draw ({type(error).__name__})\n{plain}"
+            if WINDOWS:
+                self.fail_drawing(error)
+                text = "" if told or self.page_handles_fallback else plain
+            else:
+                text = f"Could not draw ({type(error).__name__})\n{plain}"
         finally:
             self.stop_keys()
             with suppress(Exception):
@@ -643,16 +813,52 @@ class Live:
             with suppress(Exception):
                 self.set_drawing(None, False)
                 self.output(text, [])
-            with self.lock:
-                self.ended = True
-            self.release()
-            with suppress(Exception):
-                self.output("", [])
-            os.close(self.fd)
+            if WINDOWS:
+                # Check the queue and hand off under the same lock as write(), so a
+                # page arriving during the last raw write still reaches this writer.
+                while True:
+                    with suppress(Exception):
+                        self.output("", [])
+                    with self.lock:
+                        if not self.waiting:
+                            self.ended = True
+                            self.stuck = False
+                            break
+                # Keep stdout in our care until a new page can set its own mode.
+                self.restore_console()
+                self.release()
+            else:
+                with self.lock:
+                    self.ended = True
+                self.release()
+                with suppress(Exception):
+                    self.output("", [])
+                os.close(self.fd)
             self.suspended.set()
 
+    def fail_drawing(self, error):
+        self.text_only = True
+        windows_fallback(error)
+
+    def poll_keys(self):
+        try:
+            return self.keyboard.poll(self.accepts_keys)
+        except Exception as error:
+            if not WINDOWS:
+                raise
+            self.fail_drawing(error)
+            return False
+
+    def output_plain(self, text):
+        with suppress(WindowsWriteError):
+            self.output(text, [])
+        if self.text_only and not self.alternate:
+            self.restore_console()
+
     def draw(self, frame, seconds):
-        if self.failed:
+        if WINDOWS and _windows_text:
+            self.text_only = True
+        if self.failed or (WINDOWS and self.text_only):
             self.due = seconds + POLL
             return False
         try:
@@ -676,17 +882,38 @@ class Live:
                 self.size, self.watched = size, key
             if self.cached is None:
                 return False
-            if resized or self.cached is not self.lines or self.waiting:
+            if (
+                resized
+                or self.cached is not self.lines
+                or self.waiting
+                or (WINDOWS and self.pending_bytes)
+            ):
                 if self.keyboard is not None and hasattr(frame, "enter"):
                     self.keyboard.prepare(self.accepts_keys)
                 self.output("", self.cached, clear=resized)
-            return bool(self.cached)
-        except OSError:
-            if not self.stream.isatty():
+                self.write_failures = 0
+            return bool(self.cached) and not (WINDOWS and self.text_only)
+        except OSError as error:
+            if WINDOWS:
+                self.write_failures += 1
+                if (
+                    isinstance(error, WindowsWriteError)
+                    and self.drawing
+                    and self.write_failures < WRITE_FAILURES
+                ):
+                    self.due = seconds + POLL
+                    return bool(self.cached)
+                self.fail_drawing(
+                    error.__cause__ if isinstance(error, WindowsWriteError) else error
+                )
+            elif not self.stream.isatty():
                 raise
         except Exception as error:
-            self.write(f"Could not draw ({type(error).__name__})\n")
-            self.failed = True
+            if WINDOWS:
+                self.fail_drawing(error)
+            else:
+                self.write(f"Could not draw ({type(error).__name__})\n")
+                self.failed = True
         self.due = seconds + POLL
         return False
 
@@ -718,6 +945,12 @@ class Live:
                 self.waiting.appendleft(rest)
         finally:
             self.lock.release()
+        if WINDOWS:
+            self.pending_bytes += self.windows_bytes(printed)
+            if not lines or self.partial or self.pending_bytes:
+                self.leave()
+                self.send_windows(self.pending_bytes, retain=True)
+            printed = ""
         if self.partial:
             self.leave()
         if not lines:
@@ -740,10 +973,15 @@ class Live:
                 if old != new
             )
         except Exception:
-            with self.lock:
-                self.waiting.appendleft(printed)
+            if not WINDOWS:
+                with self.lock:
+                    self.waiting.appendleft(printed)
             raise
         if start or changed:
+            if WINDOWS and not self.alternate and _windows_text:
+                # Keyboard input may have failed while this frame was being built.
+                self.text_only = True
+                return
             self.alternate = self.partial = True
             self.send(SYNC + start + changed + UNSYNC)
             self.partial = False
@@ -751,6 +989,9 @@ class Live:
 
     def send(self, data):
         """Write past the buffer of the stream, which would keep its lock meanwhile."""
+        if WINDOWS:
+            self.send_windows(self.windows_bytes(data))
+            return
         data = data.encode(self.stream.encoding or "ascii", "replace")
         deadline = None
         while data:
@@ -765,3 +1006,31 @@ class Live:
                     elif time.monotonic() >= deadline:
                         raise
                 select.select([], [self.fd], [], FRAME)
+
+    def windows_bytes(self, text):
+        # The console raw stream expects UTF-8, regardless of the active code page.
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        return text.encode("utf-8", "backslashreplace")
+
+    def send_windows(self, data, *, retain=False):
+        """Advance only by bytes accepted by the raw stream."""
+        failures = 0
+        while data:
+            error = None
+            try:
+                written = self.raw.write(data)
+            except OSError as failure:
+                written = getattr(failure, "characters_written", 0)
+                error = failure
+            if written:
+                data = data[written:]
+                if retain:
+                    self.pending_bytes = data
+                failures = 0
+                continue
+            failures += 1
+            if self.cancelled_write or failures == 3:
+                if error is None:
+                    error = OSError("Console write made no progress")
+                raise WindowsWriteError from error
+            time.sleep(0.03)

@@ -39,6 +39,7 @@ from app.comfy.process import (
     stop_comfy,
     stop_owned_comfy,
 )
+from app.host import live
 from app.host.host_screen import NEEDED
 from app.host.live import Live, can_draw, say
 from app.host.run_log import run_log
@@ -334,7 +335,8 @@ def run_bot(screen=None):
         threading.Thread(target=log_retained_jobs, daemon=True).start()
         screen = None
         if isinstance(terminal := sys.stdout, Live):
-            terminal.stop_keys()
+            if not live.WINDOWS:
+                terminal.stop_keys()
             screen = threading.Thread(target=terminal.close, daemon=True)
             screen.start()
         try:
@@ -343,9 +345,20 @@ def run_bot(screen=None):
                 # Give the atomic write a chance within the existing exit deadline.
                 rollback.join(max(0, min(0.03, deadline - time.monotonic())))
             if screen is not None:
-                screen.join(max(0, deadline - time.monotonic()))
+                reserve = 0.15 if live.WINDOWS else 0
+                screen.join(max(0, deadline - time.monotonic() - reserve))
         finally:
-            os._exit(128 + number)
+            try:
+                if live.WINDOWS and screen is not None:
+                    # os._exit skips atexit. Make a bounded attempt even if the
+                    # terminal or ComfyUI cleanup used up its time.
+                    restore = threading.Thread(
+                        target=terminal.restore_console, daemon=True
+                    )
+                    restore.start()
+                    restore.join(0.15)
+            finally:
+                os._exit(128 + number)
 
     def terminal_signal(number, frame):
         nonlocal forcing, interrupted
@@ -369,7 +382,8 @@ def run_bot(screen=None):
         handlers.callback(forced_exits.put, None)
         signals = [signal.SIGINT]
         if (
-            hasattr(signal, "SIGHUP")
+            not live.WINDOWS
+            and hasattr(signal, "SIGHUP")
             and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN
         ):
             signals.append(signal.SIGHUP)
