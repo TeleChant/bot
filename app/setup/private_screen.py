@@ -29,6 +29,7 @@ QUESTIONS = {
     "butler": (45, 6, 10, 9, 19),
 }
 HANDOFF = 1.0
+ENTER_GAP = 1.0  # A held or repeated Enter must not answer the guide.
 TIMES = private_art.TIMES
 
 
@@ -63,6 +64,7 @@ class PrivateScreen(MenuSelection):
         self.started = self.guide_at = monotonic()
         self.paused_guide = 0
         self.tiny_at, self.tiny_time = None, 0
+        self.enter_at = self.started  # Enter can still be down from the last page.
 
     def tr(self, key):
         return tr(self.language, key)
@@ -302,10 +304,17 @@ class PrivateScreen(MenuSelection):
             if duration is not None:
                 if self.tiny_at is not None:
                     return 0.2
-                return max(0.01, self.started + duration - now)
+                left = max(0.01, self.started + duration - now)
+                # Without a drawing, only this loop notices a small window.
+                return left if live.drawing else min(0.2, left)
             return 0.2 if not live.drawing else None
 
     def handle(self, keys, live, drop):
+        repeated = False
+        if any(key in ENTERS for key in keys):
+            pressed = monotonic()
+            repeated = pressed - self.enter_at < ENTER_GAP
+            self.enter_at = pressed
         if not layout.can_choose(live) or (
             live.fd is not None and live.size is None and not live.ended
         ):
@@ -328,7 +337,7 @@ class PrivateScreen(MenuSelection):
                         step = (step + ARROWS[key]) % 5
                         self.guide_at = now - TIMES[step]
                         self.started = now
-                    elif key == "\t" or key in ENTERS:
+                    elif key == "\t" or (key in ENTERS and not repeated):
                         self.paused_guide = now - self.guide_at
                         self.enter("ask1" if key == "\t" else "handoff", now)
                         drop()

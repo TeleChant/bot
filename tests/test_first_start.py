@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import stat
 import subprocess
@@ -69,9 +70,15 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
 if os.environ.get("PRIVATE_CLOCK"):
-    private_screen.monotonic = lambda: time.monotonic() + (
-        140 if (root / "advance-private").exists() else 0
-    )
+    clock_file = root / "private-clock"
+    private_screen.monotonic = lambda: float(clock_file.read_text())
+    handle_private = private_screen.PrivateScreen.handle
+    def acknowledge_small_window(screen, keys, live, drop):
+        result = handle_private(screen, keys, live, drop)
+        if "\\t" in keys and os.get_terminal_size(0).columns < 40:
+            (root / "small-keys-read").touch()
+        return result
+    private_screen.PrivateScreen.handle = acknowledge_small_window
 picker_bin = root / "bin"
 if os.environ.get("FAKE_PICKER"):
     folder_picker.platform = SimpleNamespace(system=lambda: "Darwin")
@@ -188,6 +195,7 @@ class FirstStartTerminalTest(TerminalCase):
 
     def finish_private(self, language="en"):
         self.read(translate(language, "host_private_title"))
+        time.sleep(1.1)  # An earlier Enter does not count.
         self.type(b"\r")
 
     @unittest.skipIf(os.name == "nt", "POSIX file modes")
@@ -312,56 +320,113 @@ class FirstStartTerminalTest(TerminalCase):
                 self.assertNotIn(TOKEN_ENTRY.strip(), contents)
 
     def test_private_guide_keeps_playing_and_only_skips_after_two_confirmations(self):
+        def read_fresh(start, *texts):
+            deadline = time.monotonic() + 10
+            while not any(text in self.output[start:] for text in texts):
+                self.assertLess(time.monotonic(), deadline, texts)
+                if select.select([self.main], [], [], 0.1)[0]:
+                    self.output += self.decoder.decode(os.read(self.main, 65536))
+
+        def press_and_read(keys, *texts):
+            start = len(self.output)
+            self.type(keys)
+            read_fresh(start, *texts)
+
+        def set_clock(seconds):
+            pending = self.root / "private-clock.next"
+            pending.write_text(str(seconds))
+            pending.replace(self.root / "private-clock")
+
+        def reaction(suffix):
+            return tuple(
+                translate("en", f"host_private_{kind}_{suffix}")
+                for kind in ("girl", "cat", "butler")
+            )
+
+        def hold_enter(seconds, *, through):
+            output_start = len(self.output)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.type(b"\r")
+                if select.select([self.main], [], [], 0.03)[0]:
+                    self.output += self.decoder.decode(os.read(self.main, 65536))
+                if through and through in self.output[output_start:]:
+                    through = None
+                    deadline = time.monotonic() + seconds
+                time.sleep(0.03)
+            self.assertIsNone(through, "Holding Enter did not reach the private guide")
+            self.assertNotIn("POLL", self.plain)
+
         self.root = folder(self)
+        set_clock(0)
         self.launch(environment={"PRIVATE_CLOCK": "1"}, columns=40, lines=10)
         self.read_language("en")
         self.type(b"\r")
         self.read("BotFather")
         self.type(TOKEN_ENTRY + b"\r\t")
         self.read("Tab Skip")
-        (self.root / "advance-private").touch()
-        self.read()
-        self.assertNotIn("POLL", self.plain)
         self.assertIn("1/5", "\n".join(self.screen_lines))
 
-        self.type(b"\x1b[D")
-        self.read("5/5")
+        set_clock(144)
+        press_and_read(b" ", "2/5")
+        self.assertNotIn("POLL", self.plain)
+        press_and_read(b"\x1b[D\x1b[D", "5/5")
         self.resize(80, 24)
         self.read("You  ›")
-        self.type(b"\t\r\r")
-        self.read("Let strangers use your bot too?")
-        self.type(b"\r\r\r")
-        self.read()
+        ask1 = "Let strangers use your bot too?"
+        step5 = translate("en", "host_private_step_5")
+        press_and_read(b"\t\r\r", ask1)
+        press_and_read(b"\r\r\r", *reaction("no"))
         self.assertNotIn("Strangers can use your GPU too.", self.output)
         self.assertNotIn("POLL", self.plain)
-        self.read("Tab Skip", seconds=4)
-        # Let the first reaction finish, then use step 5 again to check resuming.
-        time.sleep(1.7)
-        self.type(b"\t")
-        self.read()
-        self.type(b"3\r\r")
-        self.read("Strangers can use your GPU too.")
+        set_clock(146)
+        press_and_read(b" ", step5)
+        self.assertIn("5/5", "\n".join(self.screen_lines))
+        press_and_read(b"\t", ask1)
+        ask2 = "Strangers can use your GPU too."
+        press_and_read(b"3\r\r", ask2)
         self.resize(39, 9)
         self.read("The window is too small.")
         self.type(b"1\r\t")
+        deadline = time.monotonic() + 10
+        while not (self.root / "small-keys-read").exists():
+            self.assertLess(time.monotonic(), deadline, "Keys not read while small")
+            if select.select([self.main], [], [], 0.03)[0]:
+                self.output += self.decoder.decode(os.read(self.main, 65536))
         self.resize(40, 10)
         self.read("> 2. No")
         self.type(b"\x1b[A")
         self.read("> 1. Absolutely sure")
+        start = len(self.output)
         self.resize(80, 24)
-        self.read()
+        read_fresh(start, "Absolutely sure")
         self.assertIn("Absolutely sure", "\n".join(self.screen_lines))
-        self.type(b"\x1b[B\r")
-        time.sleep(2)
-        self.read()
+        press_and_read(b"\x1b[B\r", *reaction("no"))
+        set_clock(148)
+        press_and_read(b" ", step5)
         self.assertIn("5/5", "\n".join(self.screen_lines))
         self.assertNotIn("POLL", self.plain)
 
+        press_and_read(b"\t", ask1)
+        press_and_read(b"3\r", ask2)
+        press_and_read(b"1\r\r", *reaction("yes"))
+        set_clock(150)
+        press_and_read(b" ", "POLL en")
+        self.assertEqual(self.ended(), 0)
+
+        self.root = folder(self)
+        self.launch(environment={"TERM": "dumb"})
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY.strip())
+        hold_enter(1.1, through="Tab Skip")
         self.type(b"\t")
-        self.read()
-        self.type(b"3\r")
-        self.read()
-        self.type(b"1\r\r")
+        self.read("> 1. No")
+        hold_enter(0.3, through="Tab Skip")
+        self.assertTrue(self.plain.rstrip().endswith("Tab Skip"))
+        time.sleep(1.05)
+        self.type(b"\r")
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
 

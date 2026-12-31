@@ -152,7 +152,7 @@ class PhoneDrawing:
         for index, (label, icon) in enumerate(
             zip(
                 ("Edit Info", "Commands", "Mini Apps", "Bot Settings"),
-                ("(i)", ">_", "◆", "◎"),
+                ("(i)", ">_", "[]", "(*)"),
             )
         ):
             row = last - (3 - index) * 2
@@ -165,7 +165,7 @@ class PhoneDrawing:
         for row in (last - 1, last + 1):
             self.text(x, row, "─" * 29, GOLD)
         if age >= 3.25:
-            self.text(69, last, ("·", "●", "◎")[bisect_right((3.42, 3.59), age)], GOLD)
+            self.text(69, last, ("·", "•", "·")[bisect_right((3.42, 3.59), age)], GOLD)
 
     def settings(self, step, age):
         self.text(47, 2, "←", SUB)
