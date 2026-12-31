@@ -2,8 +2,10 @@
 
 import ast
 import os
+import runpy
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -15,13 +17,37 @@ from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.setup import engine, first_start, tagger_node
+from app.setup import engine, first_start, releases, tagger_node
 from app.storage.files import SetupError
 
 ROOT = PROJECT
 
 
 class ChildProcessTest(unittest.TestCase):
+    def test_comfy_cli_finds_scripts_in_current_conda_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "Scripts"
+            scripts.mkdir()
+            python = root / "python.exe"
+            python.touch()
+            comfy = scripts / state._COMFY_NAME
+            comfy.touch()
+            comfy.chmod(0o755)
+            with (
+                patch.dict(
+                    os.environ,
+                    {"CONDA_PREFIX": str(root), "PATH": str(scripts)},
+                    clear=True,
+                ),
+                patch.object(sys, "executable", str(python)),
+                patch.object(sysconfig, "get_path", return_value=str(scripts)),
+                patch("app.paths.HOME", root),
+                patch("app.storage.data_files.DATA", root / "data"),
+            ):
+                self.assertIsNone(releases.find_program(comfy.name))
+                self.assertEqual(runpy.run_path(state.__file__)["COMFY_CLI"], comfy)
+
     def test_app_child_commands_do_not_search_for_bare_names(self):
         # These commands come from workspace interpreters, bundled paths or
         # explicit PATH lookups. The two generic runners take those commands.

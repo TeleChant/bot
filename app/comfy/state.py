@@ -2,6 +2,7 @@
 
 import os
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 
@@ -45,6 +46,9 @@ ROOMS_FILE = DATA / "rooms.json"
 CHECKPOINTS = COMFY_DIR / "models" / "checkpoints"
 _COMFY_NAME = "comfy.exe" if os.name == "nt" else "comfy"
 COMFY_CLI = Path(sys.executable).with_name(_COMFY_NAME)
+if not COMFY_CLI.is_file():
+    # Conda on Windows keeps python.exe outside the scripts folder.
+    COMFY_CLI = Path(sysconfig.get_path("scripts")) / _COMFY_NAME
 if not COMFY_CLI.is_file():
     COMFY_CLI = find_program(_COMFY_NAME)
 COMFY_HOST = "127.0.0.1"

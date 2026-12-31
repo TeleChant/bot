@@ -435,7 +435,7 @@ def check_workspace_start(workspace, args):
                 or re.match(r"(?:ModuleNotFoundError|ImportError):", detail)
                 or re.search(
                     r"DLL load failed|cannot open shared object file|Library not loaded:|dlopen\(|"
-                    r"undefined symbol:|Error loading .* or one of its dependencies",
+                    r"undefined symbol:|file too short|invalid ELF header|Error loading .* or one of its dependencies",
                     detail,
                     re.IGNORECASE,
                 )

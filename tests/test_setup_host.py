@@ -395,6 +395,8 @@ class HostSetupTest(unittest.TestCase):
             b"ModuleNotFoundError: No module named 'aiohttp'",
             b"ImportError: DLL load failed while importing _C",
             b"OSError: libtorch.so: cannot open shared object file",
+            b"OSError: libtorch.so: file too short",
+            b"OSError: libtorch.so: invalid ELF header",
             b"WARNING IMPORT FAILED: comfy_extras.nodes_canny",
             None,
             b"ImportError: still broken",
