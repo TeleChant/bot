@@ -231,7 +231,16 @@ print(json.dumps({
                 )
 
                 def run_probe(
-                    command, cwd, env, output, events, scratch, progress, warn
+                    command,
+                    cwd,
+                    env,
+                    output,
+                    events,
+                    scratch,
+                    progress,
+                    warn,
+                    *,
+                    workspace,
                 ):
                     self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
                     self.assertEqual(
@@ -638,6 +647,92 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 ],
             )
 
+    def test_source_and_python_downloads_refresh_activity_without_counting_bytes(self):
+        from app.setup import install_progress
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "ComfyUI"
+            pack = root / "ComfyUI.telechant-download" / ".git" / "objects" / "pack"
+            uv = workspace / ".uv-python"
+            events, scratch = root / "events", root / "downloads"
+            pack.mkdir(parents=True)
+            scratch.mkdir()
+            events.write_text("source\n", encoding="ascii")
+            tracker = install_progress.Installation(root / "install.log")
+            process = MagicMock(returncode=None)
+            clock = 10
+            observed = []
+
+            def wait(timeout):
+                nonlocal clock
+                report = tracker.current
+                observed.append((report.step, report.downloaded, report.activity))
+                sample = len(observed)
+                if sample == 1:
+                    (pack / "tmp_pack_fixture").write_bytes(b"source")
+                elif sample == 2:
+                    events.write_text("source\npython\n", encoding="ascii")
+                elif sample == 3:
+                    uv.mkdir(parents=True)
+                    (uv / "archive").write_bytes(b"python")
+                elif sample == 4:
+                    events.write_text("source\npython\npackages\n", encoding="ascii")
+                elif sample == 5:
+                    (uv / "archive").write_bytes(b"more bytes")
+                else:
+                    process.returncode = 0
+                    return 0
+                clock += 2
+                raise subprocess.TimeoutExpired([], timeout)
+
+            process.wait.side_effect = wait
+            with (
+                patch.object(engine, "status", SimpleNamespace(installation=tracker)),
+                patch.object(engine, "installer_children", return_value=()),
+                patch.object(engine.InstallerCPU, "observe"),
+                patch.object(engine, "monotonic", lambda: clock),
+                patch.object(install_progress, "monotonic", lambda: clock),
+                patch.object(
+                    engine, "temporary_size", wraps=engine.temporary_size
+                ) as measure,
+            ):
+                engine.watch_installer(
+                    process,
+                    events,
+                    scratch,
+                    tracker.update,
+                    tracker.warn,
+                    set(),
+                    workspace=workspace,
+                )
+            self.assertEqual(
+                observed,
+                [
+                    ("source", 0, 10),
+                    ("source", 0, 12),
+                    ("python", 0, 14),
+                    ("python", 0, 16),
+                    ("packages", 0, 18),
+                    ("packages", 0, 18),
+                ],
+            )
+            self.assertEqual(
+                [entry.args for entry in measure.call_args_list],
+                [
+                    (scratch, 10.2),
+                    (pack, 10.2),
+                    (scratch, 12.2),
+                    (pack, 12.2),
+                    (scratch, 14.2),
+                    (uv, 14.2),
+                    (scratch, 16.2),
+                    (uv, 16.2),
+                    (scratch, 18.2),
+                    (scratch, 20.2),
+                ],
+            )
+
     def test_installer_stall_uses_its_cpu_activity_without_disk_pressure(self):
         from app.setup import install_progress
 
@@ -855,7 +950,9 @@ main.run_bot()
             }
             observed = []
 
-            def comfy_cli(command, cwd, env, output, events, scratch, progress, warn):
+            def comfy_cli(
+                command, cwd, env, output, events, scratch, progress, warn, *, workspace
+            ):
                 self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
                 self.assertEqual(
                     env["GIT_PYTHON_GIT_EXECUTABLE"], str(root / "system/git")

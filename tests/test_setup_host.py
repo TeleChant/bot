@@ -326,7 +326,20 @@ class HostSetupTest(unittest.TestCase):
             ) as assets,
             patch("builtins.print") as console,
         ):
+            plan = self.apply(preview=True)
+            self.assertEqual(
+                plan.engine,
+                (setup_engine.COMFY_VERSION, "cpu", setup_engine.ENGINE_SPACE["cpu"]),
+            )
+            engine = f"ComfyUI v{setup_engine.COMFY_VERSION} (cpu; about 4.0 GiB of disk space)"
+            self.assertEqual(plan.base[0], engine)
             self.apply(progress=progress)
+        self.assertTrue(
+            any(
+                f"Install official {engine}" in call.args[0]
+                for call in console.call_args_list
+            )
+        )
         check.assert_called_once_with(self.workspace, ["--cpu"])
         self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
         self.assertTrue(

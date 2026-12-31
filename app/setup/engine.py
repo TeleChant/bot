@@ -496,9 +496,13 @@ def installer_process(command, **options):
             del _install_processes[process]
 
 
-def wait_for_install(command, cwd, env, output, events, scratch, progress, warn):
+def wait_for_install(
+    command, cwd, env, output, events, scratch, progress, warn, *, workspace=None
+):
     with installer_process(command, cwd=cwd, env=env, **output) as (process, children):
-        watch_installer(process, events, scratch, progress, warn, children)
+        watch_installer(
+            process, events, scratch, progress, warn, children, workspace=workspace
+        )
         check_install_stop()
         if process.returncode:
             raise InstallerCommandError(process.returncode, process.args)
@@ -534,9 +538,24 @@ def run_install_command(
                 return result
 
 
-def watch_installer(process, events, scratch, progress, warn, children):
-    cpu = InstallerCPU(status.installation)
+def watch_installer(
+    process, events, scratch, progress, warn, children, *, workspace=None
+):
+    tracker = status.installation
+    cpu = InstallerCPU(tracker)
+    download_folders = (
+        {
+            "source": workspace.with_name(workspace.name + ".telechant-download")
+            / ".git"
+            / "objects"
+            / "pack",
+            "python": workspace / ".uv-python",
+        }
+        if tracker is not None and workspace is not None
+        else {}
+    )
     stage = baseline = None
+    work_size = 0
     seen = 0
     measured = -float("inf")
     interval = 2
@@ -546,7 +565,7 @@ def watch_installer(process, events, scratch, progress, warn, children):
                 lines = events.read_text(encoding="ascii").splitlines()
                 for latest in lines[seen:]:
                     if latest in ENGINE_STAGES and latest != stage:
-                        stage, baseline = latest, None
+                        stage, baseline, work_size = latest, None, 0
                         progress(stage, None)
                 seen = len(lines)
             except Exception:
@@ -554,8 +573,9 @@ def watch_installer(process, events, scratch, progress, warn, children):
             now = monotonic()
             if stage is not None and now - measured >= interval:
                 measured = now
+                deadline = now + 0.2
                 try:
-                    size = temporary_size(scratch, now + 0.2)
+                    size = temporary_size(scratch, deadline)
                 except FileNotFoundError:
                     size = None
                 except Exception:
@@ -573,6 +593,18 @@ def watch_installer(process, events, scratch, progress, warn, children):
                     progress(stage, amount)
                 except Exception:
                     warn()
+                folder = download_folders.get(stage)
+                if folder is not None and monotonic() < deadline:
+                    with suppress(OSError):
+                        size = temporary_size(folder, deadline)
+                        sampled = monotonic()
+                        if (
+                            size is not None
+                            and size != work_size
+                            and sampled <= deadline
+                        ):
+                            work_size = size
+                            tracker.engine_activity(sampled)
         if process.returncode is not None:
             break
         check_install_stop()
@@ -652,6 +684,7 @@ def install_comfy(
             scratch,
             progress,
             warn,
+            workspace=workspace,
         )
     if git_value(workspace, "rev-parse", "HEAD", git=git or ()) != COMFY_COMMIT:
         raise SetupError(

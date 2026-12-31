@@ -173,6 +173,8 @@ class SetupPlan:
     size: int = 0
     options: dict = field(default_factory=dict, compare=False)
     space: dict = field(default_factory=dict, compare=False)
+    # Version, backend and disk bytes for the Telegram description of the first item.
+    engine: tuple[str, str, int] | None = field(default=None, compare=False)
 
 
 def failure_text(error):
@@ -380,6 +382,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                     total_size(downloads[None]),
                     option_plans,
                     missing_space(base_sizes, sizes),
+                    engine=(COMFY_VERSION, backend, engine_space),
                 )
             confirm(
                 [

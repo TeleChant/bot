@@ -25,7 +25,7 @@ from app.setup.engine import EnvironmentsError
 from app.setup.install_progress import Installation, InstallProgress
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import OptionPlan, SetupPlan
-from app.setup.space import SpaceError
+from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup import TelegramSetup, host_run
 from app.setup.telegram_setup import jobs as setup_jobs
 from app.setup.telegram_setup.progress import installation_failure, installation_text
@@ -451,6 +451,59 @@ class TelegramSetupTest(SetupCase):
                         self.assertLessEqual(
                             max(width(entry["text"]) for entry in row), 18
                         )
+
+    def test_engine_download_estimate_is_localized_for_every_backend(self):
+        token = self.offer().split(":")[1]
+        offer = self.route.offers[token]
+        group = offer.start.group
+        (model,) = offer.plan.base
+        localized = {
+            "en": (
+                "ComfyUI v0.50.0 ({build}): needs about {disk} GiB of disk space. Download: {download}. This may take a while.",
+                "about 1 GB",
+                "several GB",
+            ),
+            "ja": (
+                "ComfyUI v0.50.0（{build} 版）：空き容量は約 {disk} GiB 必要です。ダウンロードは{download}で、時間がかかることがあります。",
+                "約 1 GB",
+                "数 GB",
+            ),
+            "zh-Hant": (
+                "ComfyUI v0.50.0（{build} 版）：需要約 {disk} GiB 磁碟空間，下載{download}，可能需要一段時間",
+                "約 1 GB",
+                "好幾 GB",
+            ),
+            "zh-Hans": (
+                "ComfyUI v0.50.0（{build} 版）：需要约 {disk} GiB 磁盘空间，下载{download}，可能要等一会儿",
+                "约 1 GB",
+                "好几 GB",
+            ),
+        }
+        for language, (template, small, large) in localized.items():
+            group.language = language
+            for backend, build, disk, download in (
+                ("mac", "Mac", 4, small),
+                ("cpu", "CPU", 4, small),
+                ("nvidia", "NVIDIA", 12, large),
+                ("amd", "AMD", 24, large),
+            ):
+                with self.subTest(language=language, backend=backend):
+                    original = f"ComfyUI v0.50.0 ({backend}; about {disk:.1f} GiB of disk space)"
+                    offer.plan = replace(
+                        offer.plan,
+                        base=(original, model),
+                        engine=("0.50.0", backend, disk * GIB),
+                    )
+                    self.route.show_choice(token, 0)
+                    lines = self.methods("editMessageText")[-1]["text"].splitlines()
+                    estimate = template.format(
+                        build=build, disk=f"{disk:.1f}", download=download
+                    )
+                    self.assertIn(f"• {estimate}", lines)
+                    self.assertIn(f"• {model}", lines)
+                    self.assertEqual(offer.plan.base, (original, model))
+                    if language != "en":
+                        self.assertNotIn(f"• {original}", lines)
 
     def test_group_activation_accepts_administrator_roles(self):
         self.ready = True

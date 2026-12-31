@@ -6,7 +6,7 @@ from uuid import uuid4
 from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
 from app.setup.setup_host import TaggerWorkflowError
-from app.setup.space import SpaceError
+from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup.host_run import failure_reason
 from app.setup.telegram_setup.progress import installation_failure
 from app.setup.telegram_setup.requests import InstallOffer, Restart
@@ -45,7 +45,24 @@ class Offers:
         lines = [tr("setup_select")]
         if plan.base:
             lines += ["", tr("setup_select_base")]
-            lines += [f"• {clip(item)}" for item in plan.base]
+            base = plan.base
+            if plan.engine is not None:
+                version, backend, disk = plan.engine
+                build = "Mac" if backend == "mac" else backend.upper()
+                download = tr(
+                    "setup_engine_download_small"
+                    if backend in ("mac", "cpu")
+                    else "setup_engine_download_large"
+                )
+                engine = tr(
+                    "setup_engine_estimate",
+                    version=version,
+                    build=build,
+                    disk=f"{disk / GIB:.1f} GiB",
+                    download=download,
+                )
+                base = (engine, *base[1:])
+            lines += [f"• {clip(item)}" for item in base]
         size, keyboard = plan.size, []
         for bit, name, key in OPTIONS:
             option = plan.options.get(name)
