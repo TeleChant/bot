@@ -159,23 +159,75 @@ class ChildProcessTest(unittest.TestCase):
             ):
                 engine.check_workspace_start(root, ())
 
-    def test_cancelled_startup_check_kills_its_child(self):
+    def test_both_install_waits_stop_when_sleep_receives_ctrl_c(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            venv = root / ".venv"
-            child = MagicMock(returncode=None)
-            child.__enter__.return_value = child
-            child.communicate.side_effect = KeyboardInterrupt
-            with (
-                patch.object(
-                    engine, "environments", return_value=[(venv, sys.executable)]
+            command = [sys.executable, "-I", "-c", ""]
+            runners = {
+                "startup check": lambda: engine.run_install_command(
+                    command, timeout=5, capture_output=True
                 ),
-                patch.object(subprocess, "Popen", return_value=child),
-                patch.object(engine, "installer_children", return_value=()),
-                self.assertRaises(KeyboardInterrupt),
-            ):
-                engine.check_workspace_start(root, ())
-            child.kill.assert_called_once()
+                "installation": lambda: engine.wait_for_install(
+                    command,
+                    root,
+                    os.environ,
+                    {},
+                    None,
+                    None,
+                    None,
+                    lambda: None,
+                ),
+            }
+            for name, run in runners.items():
+                with self.subTest(name=name):
+                    child = MagicMock(returncode=None, stdin=None)
+                    child.poll.return_value = None
+                    child.wait.side_effect = AssertionError("The installer used wait")
+                    child.communicate.side_effect = AssertionError(
+                        "The installer used communicate"
+                    )
+                    with (
+                        patch.object(subprocess, "Popen", return_value=child),
+                        patch.object(engine, "installer_children", return_value=()),
+                        patch.object(engine, "sleep", side_effect=KeyboardInterrupt),
+                        self.assertRaises(KeyboardInterrupt),
+                    ):
+                        run()
+                    child.kill.assert_called_once()
+                    child.wait.assert_not_called()
+                    child.communicate.assert_not_called()
+
+    def test_installer_captures_large_output_and_checks_exit(self):
+        command = [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'x' * 1048576); "
+            "sys.stderr.buffer.write(b'y' * 1048576); sys.exit(7)",
+        ]
+        result = engine.run_install_command(command, capture_output=True, timeout=15)
+        self.assertEqual(
+            (result.returncode, result.stdout, result.stderr),
+            (7, b"x" * 1048576, b"y" * 1048576),
+        )
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            engine.run_install_command(
+                command, capture_output=True, timeout=15, check=True
+            )
+        self.assertEqual(failed.exception.returncode, 7)
+
+        command[-1] = r"import sys; sys.stdout.buffer.write(b'\xe9\r\n')"
+        result = engine.run_install_command(
+            command, capture_output=True, encoding="cp1252", timeout=15, check=True
+        )
+        self.assertEqual((result.stdout, result.stderr), ("é\n", ""))
+
+    def test_installer_timeout_stops_the_child(self):
+        command = [sys.executable, "-I", "-c", "import time; time.sleep(60)"]
+        with self.assertRaises(subprocess.TimeoutExpired) as expired:
+            engine.run_install_command(command, capture_output=True, timeout=0.2)
+        self.assertEqual(expired.exception.cmd, command)
+        self.assertEqual(expired.exception.timeout, 0.2)
 
     @unittest.skipIf(os.name == "nt", "The probe uses executable POSIX fixtures.")
     def test_comfy_install_child_resolves_tools_outside_active_environments(self):
@@ -553,24 +605,26 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             (scratch / "wheel").write_bytes(b"old")
             process = MagicMock(returncode=None)
             clock = 10
+            ticks = 0
 
-            def wait(timeout):
-                nonlocal clock
+            def poll_tick(child, deadline):
+                nonlocal clock, ticks
                 clock += 2
-                if process.wait.call_count == 1:
+                ticks += 1
+                if ticks == 1:
                     (scratch / "wheel").write_bytes(b"old+new")
-                elif process.wait.call_count == 2:
+                elif ticks == 2:
                     events.write_text("torch\npackages\n", encoding="ascii")
                 else:
                     raise KeyboardInterrupt
-                raise subprocess.TimeoutExpired([], timeout)
+                return False
 
-            process.wait.side_effect = wait
             progress = MagicMock()
             with (
                 patch.object(engine.subprocess, "Popen", return_value=process),
                 patch.object(engine, "kill_installer") as stop,
                 patch.object(engine, "installer_children", return_value=()),
+                patch.object(engine, "poll_installer", side_effect=poll_tick),
                 patch.object(engine, "monotonic", lambda: clock),
                 self.assertRaises(KeyboardInterrupt),
             ):
@@ -607,22 +661,22 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 20,
             ]
 
-            def wait(timeout):
+            def poll_tick(child, deadline):
                 nonlocal clock
                 report = tracker.current
                 observed.append((report.step, report.downloaded, report.activity))
                 if len(observed) == len(sizes):
                     process.returncode = 0
-                    return 0
+                    return True
                 clock += 2
                 if len(observed) == 9:
                     events.write_text("torch\npackages\n", encoding="ascii")
-                raise subprocess.TimeoutExpired([], timeout)
+                return False
 
-            process.wait.side_effect = wait
             with (
                 patch.object(engine, "temporary_size", side_effect=sizes),
                 patch.object(engine, "installer_children", return_value=()),
+                patch.object(engine, "poll_installer", side_effect=poll_tick),
                 patch.object(engine, "monotonic", lambda: clock),
                 patch.object(install_progress, "monotonic", lambda: clock),
             ):
@@ -664,7 +718,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             clock = 10
             observed = []
 
-            def wait(timeout):
+            def poll_tick(child, deadline):
                 nonlocal clock
                 report = tracker.current
                 observed.append((report.step, report.downloaded, report.activity))
@@ -682,15 +736,15 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     (uv / "archive").write_bytes(b"more bytes")
                 else:
                     process.returncode = 0
-                    return 0
+                    return True
                 clock += 2
-                raise subprocess.TimeoutExpired([], timeout)
+                return False
 
-            process.wait.side_effect = wait
             with (
                 patch.object(engine, "status", SimpleNamespace(installation=tracker)),
                 patch.object(engine, "installer_children", return_value=()),
                 patch.object(engine.InstallerCPU, "observe"),
+                patch.object(engine, "poll_installer", side_effect=poll_tick),
                 patch.object(engine, "monotonic", lambda: clock),
                 patch.object(install_progress, "monotonic", lambda: clock),
                 patch.object(

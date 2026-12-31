@@ -7,12 +7,12 @@ import re
 import subprocess
 import sys
 from collections import deque
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 
 import psutil
 
@@ -485,15 +485,17 @@ def installer_process(command, **options):
         process = subprocess.Popen(command, **options)
         children = _install_processes[process] = set()
     try:
-        with process:
-            try:
-                yield process, children
-            except BaseException:
-                kill_installer(process, children | set(installer_children(process)))
-                raise
+        yield process, children
+    except BaseException:
+        kill_installer(process, children | set(installer_children(process)))
+        raise
     finally:
-        with _install_lock:
-            del _install_processes[process]
+        try:
+            with process:
+                pass
+        finally:
+            with _install_lock:
+                del _install_processes[process]
 
 
 def wait_for_install(
@@ -508,34 +510,75 @@ def wait_for_install(
             raise InstallerCommandError(process.returncode, process.args)
 
 
+def poll_installer(process, deadline):
+    # Avoid wait(timeout), which can hang after Ctrl+C on Windows Python 3.10.
+    while True:
+        check_install_stop()
+        if process.poll() is not None:
+            return True
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(remaining, 0.025))
+
+
 def run_install_command(
     command, *, timeout=None, capture_output=False, check=False, **options
 ):
     if capture_output:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    with installer_process(command, **options) as (process, children):
-        cpu = InstallerCPU(status.installation)
-        deadline = monotonic() + timeout if timeout is not None else float("inf")
-        while True:
-            check_install_stop()
-            descendants = installer_children(process)
-            children.update(descendants)
-            cpu.observe(process, descendants)
-            try:
-                stdout, stderr = process.communicate(
-                    timeout=min(0.5, max(0, deadline - monotonic()))
+    with ExitStack() as stack:
+        captures = {}
+        for stream in ("stdout", "stderr"):
+            if options.get(stream) == subprocess.PIPE:
+                captures[stream] = options[stream] = stack.enter_context(
+                    TemporaryFile()
                 )
-            except subprocess.TimeoutExpired:
-                if monotonic() >= deadline:
-                    raise
-            else:
+
+        def read(stream, encoding=None, errors=None):
+            file = captures.get(stream)
+            if file is None:
+                return None
+            file.seek(0)
+            output = file.read()
+            if encoding is None:
+                return output
+            return (
+                output.decode(encoding, errors or "strict")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+
+        try:
+            with installer_process(command, **options) as (process, children):
+                if process.stdin is not None:
+                    process.stdin.close()
+                cpu = InstallerCPU(status.installation)
+                deadline = (
+                    monotonic() + timeout if timeout is not None else float("inf")
+                )
+                while True:
+                    descendants = installer_children(process)
+                    children.update(descendants)
+                    cpu.observe(process, descendants)
+                    if poll_installer(process, min(deadline, monotonic() + 0.5)):
+                        break
+                    if monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout)
                 check_install_stop()
                 result = subprocess.CompletedProcess(
-                    command, process.returncode, stdout, stderr
+                    command,
+                    process.returncode,
+                    read("stdout", process.encoding, process.errors),
+                    read("stderr", process.encoding, process.errors),
                 )
                 if check and result.returncode:
                     raise InstallerCommandError(result.returncode, command)
-                return result
+        except subprocess.TimeoutExpired as error:
+            error.output = read("stdout")
+            error.stderr = read("stderr")
+            raise
+        return result
 
 
 def watch_installer(
@@ -611,10 +654,7 @@ def watch_installer(
         descendants = installer_children(process)
         children.update(descendants)
         cpu.observe(process, descendants)
-        try:
-            process.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            continue
+        poll_installer(process, monotonic() + 0.5)
 
 
 def install_comfy(
