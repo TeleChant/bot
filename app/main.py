@@ -442,14 +442,7 @@ def poll_bot(api, idle, workers, *, stopping=None, **options):
     previous_term = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, stopping.signal)
     workers.callback(signal.signal, signal.SIGTERM, previous_term)
-    context = network_interrupt.set(stopping.interruptible)
-    try:
-        return _poll_bot(api, idle, workers, stopping=stopping, **options)
-    except StopPolling:
-        # A network wait may also be inside a maintenance action or an update.
-        pass
-    finally:
-        network_interrupt.reset(context)
+    return _poll_bot(api, idle, workers, stopping=stopping, **options)
 
 
 def _poll_bot(
@@ -665,12 +658,27 @@ def _poll_bot(
     delivery.stop_requested = stopping.is_set
     interruptible = stopping.interruptible
 
+    def interrupt_waits(call, *args, **kwargs):
+        """Let a stop end the network waits of this call.
+
+        Handling an update is not such a call. Half of what somebody asked for
+        could be missing after the next start.
+        """
+        context = network_interrupt.set(interruptible)
+        try:
+            return call(*args, **kwargs)
+        finally:
+            network_interrupt.reset(context)
+
     def poll_request(*args, **kwargs):
         if telegram_request is telegram_api.request:
-            return telegram_request(*args, **kwargs)
+            return interrupt_waits(telegram_request, *args, **kwargs)
         return interruptible(telegram_request, *args, **kwargs)
 
     def stop_commands():
+        nonlocal graceful
+        # A stop can also interrupt an update. Those before it are done.
+        graceful = graceful or stopping.is_set()
         stopping.set()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
         renderer.shutdown(wait=False, cancel_futures=True)
@@ -906,7 +914,7 @@ def _poll_bot(
             # Final progress edits use the polling thread so replies can keep sending.
             if edit := delivery.poll_done(outage, poll_started):
                 try:
-                    edit()
+                    interrupt_waits(edit)
                 except StopPolling:
                     break
 

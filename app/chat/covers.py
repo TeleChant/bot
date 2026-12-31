@@ -152,7 +152,8 @@ class CoverUpdates:
         """Take over a photo from before a restart, and finish a change to it."""
         with self.changed:
             self.add_photo(group, message, job, sent)
-            if covered is not None and covered != sent:
+            # It may have changed more than once, so what it shows is not certain.
+            if covered is not None:
                 self.order += 1
                 self.want(self.photos[group.chat_id, message["message_id"]], covered)
 

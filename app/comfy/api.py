@@ -6,14 +6,13 @@ from http.client import HTTPException
 from urllib.request import Request, urlopen
 
 from app.comfy import state
-from app.network_wait import wait_for_network
 
 
 def request_json(url, fields=None, timeout=30):
     data = json.dumps(fields).encode() if fields is not None else None
     request = Request(url, data, {"Content-Type": "application/json"})
-    with wait_for_network(urlopen, request, timeout=timeout) as response:
-        return json.loads(wait_for_network(response.read))
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
 
 
 class ComfyError(RuntimeError):
@@ -31,7 +30,7 @@ def post_comfy(path, fields):
         {"Content-Type": "application/json"},
     )
     try:
-        wait_for_network(urlopen, request, timeout=10).close()
+        urlopen(request, timeout=10).close()
     except OSError as error:
         logging.warning("ComfyUI /%s request failed (%s)", path, type(error).__name__)
 

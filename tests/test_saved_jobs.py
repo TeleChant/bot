@@ -21,7 +21,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import tests
-from PIL import Image
+from PIL import Image, PngImagePlugin
+from tests.test_tuning import graph as tune_graph
 
 from app import main
 from app.chat import saved_jobs
@@ -30,6 +31,7 @@ from app.chat.bot import Bot
 from app.chat.covers import CoverUpdates
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.delivery import Delivery
+from app.chat.panels import STATUS
 from app.comfy import api as comfy_api, jobs as comfy_jobs, state
 from app.comfy.idle import IdleTimer
 from app.host.run_log import PrivateFile, run_log
@@ -40,9 +42,11 @@ from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_ptb import PtbTransport, TransportError
 from app.status import Status
 from app.translations import translate
+from app.workflow.canvas import TUNE_PROMPT
 
 GROUP, OTHER = -101, -102
 SECRET = "fixture lavender private prompt"
+TUNE_GROUP = -1000000000101
 
 
 def workflow(seed):
@@ -475,6 +479,183 @@ def stop_worker(root, where):
         session.poll(real_signals=True)
 
 
+def callback(update_id, action, message_id, *, chat_id=GROUP, thread=None, **message):
+    if thread is not None:
+        message["message_thread_id"] = thread
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": str(update_id),
+            "data": action,
+            "from": {"id": 7},
+            "message": {
+                "message_id": message_id,
+                "chat": {"id": chat_id, "type": "supergroup", "is_forum": True},
+                **message,
+            },
+        },
+    }
+
+
+def update_worker(root, mode):
+    session = Session(root)
+    session.settings(TUNE_GROUP if mode == "tuning" else GROUP)
+    panel = None
+    applied_covers = []
+    if mode == "tuning":
+        info = PngImagePlugin.PngInfo()
+        source = tune_graph()
+        for node in source.values():
+            if node["class_type"] == "CLIPTextEncode":
+                node["_meta"] = {TUNE_PROMPT: node["inputs"]["text"]}
+        info.add_text("prompt", json.dumps(source))
+        Image.new("RGB", (8, 8)).save(session.output / "source.png", pnginfo=info)
+    if mode == "refresh":
+        config = root / f"rooms.{GROUP}.json"
+        data = json.loads(config.read_text())
+        data["rooms"] = {STATUS: {"thread": 12, "panel": 990}}
+        config.write_text(json.dumps(data))
+
+    def cover_update(offset):
+        index = offset // 100
+        action = ("cover:on:7", "cover:off:7", "cover:on:7")[index]
+        update = callback(index * 100 + 1, action, 162)
+        return [
+            update,
+            *({"update_id": i} for i in range(index * 100 + 2, (index + 1) * 100 + 1)),
+        ]
+
+    class Telegram(PtbTransport):
+        async def request_result(self, api, method, fields, *_):
+            nonlocal panel
+            if method == "getUpdates":
+                offset = fields["offset"]
+                if fields.get("limit") == 1:
+                    session.mark("ack", offset)
+                    return {"result": []}
+                if mode == "covers":
+                    if offset < 301:
+                        while len(applied_covers) < min(offset // 100, 2):
+                            await asyncio.sleep(0.01)
+                        return {"result": cover_update(offset)}
+                elif not offset:
+                    if mode == "cancel":
+                        return {"result": [callback(81, "cancel:", 161)]}
+                    if mode == "refresh":
+                        return {"result": [{"update_id": 80}]}
+                    return {
+                        "result": [
+                            callback(
+                                80,
+                                "tune:12:0:1",
+                                37,
+                                chat_id=TUNE_GROUP,
+                                thread=11,
+                                **{
+                                    "from": {"id": 42},
+                                    "photo": [{"file_id": "preview"}],
+                                    "reply_markup": {
+                                        "inline_keyboard": [
+                                            [
+                                                {
+                                                    "text": "Original",
+                                                    "callback_data": "original:source.png",
+                                                },
+                                                {
+                                                    "text": "Tune",
+                                                    "callback_data": "tune:12:0:1",
+                                                },
+                                            ]
+                                        ]
+                                    },
+                                },
+                            )
+                        ]
+                    }
+                elif mode == "tuning" and offset == 81:
+                    message_id, markup = panel
+                    data = next(
+                        button["callback_data"]
+                        for row in markup["inline_keyboard"]
+                        for button in row
+                        if button.get("callback_data", "").endswith(":submit")
+                    )
+                    return {
+                        "result": [
+                            callback(
+                                81,
+                                data,
+                                message_id,
+                                chat_id=TUNE_GROUP,
+                                thread=301,
+                                **{"from": {"id": 42}, "reply_markup": markup},
+                            )
+                        ]
+                    }
+                if mode == "covers":
+                    (root / "waiting").touch()
+                await asyncio.sleep(20)
+                return {"result": []}
+            if method == "getChatMember" and mode == "tuning":
+                return {
+                    "result": {
+                        "status": "administrator",
+                        "can_manage_topics": True,
+                        "can_delete_messages": True,
+                    }
+                }
+            if method == "createForumTopic":
+                return {"result": {"message_thread_id": 301}}
+            if method == "editMessageMedia" and mode == "covers":
+                if len(applied_covers) == 2:
+                    raise error(429, "fixture leaves the final edit pending")
+                applied_covers.append(fields["media"]["has_spoiler"])
+                session.mark("cover-applied", applied_covers[-1])
+            response = session.request(api, method, fields)
+            if method == "sendMessage" and fields.get("message_thread_id") == 301:
+                panel = response["result"]["message_id"], fields["reply_markup"]
+            if (
+                mode == "cancel"
+                and method == "answerCallbackQuery"
+                or mode == "refresh"
+                and method == "editMessageText"
+                and fields["message_id"] == 990
+                or mode == "tuning"
+                and method == "editMessageText"
+                and fields["text"] == translate("en", "tune_submitted")
+            ):
+                session.mark("applied", method)
+                (root / "waiting").touch()
+                while not (root / "release").exists():
+                    await asyncio.sleep(0.01)
+            return response
+
+        def upload(self, *args, **kwargs):
+            return session.upload(*args, **kwargs)
+
+    def dispatch(update, *args):
+        if mode == "refresh":
+            session.mark("processed", update["update_id"])
+        elif "callback_query" in update:
+            return handle(update, *args)
+
+    handle = main.handle_update
+    forget = Bot.forget_jobs
+
+    def refresh(group):
+        forget(group)
+        if mode == "refresh" and (root / "processed.jsonl").exists():
+            group.refresh_status()
+
+    with (
+        patch.object(Bot, "forget_jobs", refresh),
+        patch.object(Bot, "status_view", lambda _: ("fixture status", [])),
+        patch("app.chat.covers.STOP_SECONDS", 0.2),
+        Telegram() as transport,
+    ):
+        session.poll(dispatch, real_signals=True, transport=transport)
+
+
 class SavedJobsTest(unittest.TestCase):
     def setUp(self):
         leaving = patch.object(saved_jobs.SavedJob, "leaving", False, create=True)
@@ -488,6 +669,84 @@ class SavedJobsTest(unittest.TestCase):
         session.settings(GROUP)
         session.on_poll = session.finish
         return session
+
+    def stop_update_worker(self, session, mode):
+        root = session.root
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "tests.test_saved_jobs",
+                str(root),
+                f"update:{mode}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                wait_for(lambda: (root / "waiting").exists())
+                child.send_signal(signal.SIGINT)
+                status = root / "status.local"
+                wait_for(
+                    lambda: status.exists()
+                    and json.loads(status.read_text())["state"] == "stop"
+                )
+                (root / "release").touch()
+                _, errors = child.communicate(timeout=8)
+                self.assertEqual(child.returncode, 130, errors.decode())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+    def test_first_ctrl_c_during_cancel_answer_still_cancels(self):
+        session = self.session()
+        job = session.rendered(61)
+        self.stop_update_worker(session, "cancel")
+        self.assertFalse(job.path.exists(), "the cancelled job survived shutdown")
+        self.assertFalse((session.root / "receipt.jsonl").exists())
+        session.poll()
+        self.assertEqual(session.receipts, [])
+
+    def test_first_ctrl_c_during_tuning_confirmation_saves_the_job(self):
+        session = self.session()
+        self.stop_update_worker(session, "tuning")
+        self.assertEqual(
+            (session.root / "applied.jsonl").read_text().splitlines(),
+            ['"editMessageText"'],
+        )
+        records = list(session.store.read())
+        self.assertEqual(
+            len(records), 1, "Telegram displayed submission without a saved job"
+        )
+        self.assertEqual(records[0].data["reply"]["reply_parameters"]["message_id"], 37)
+        self.assertEqual(records[0].data["argument"]["6"]["inputs"]["seed"], 21)
+        self.assertTrue(records[0].data["options"]["detail"])
+        render = session.render
+        session.render = lambda graph, progress: render(
+            workflow(graph["6"]["inputs"]["seed"]), progress
+        )
+        session.poll()
+        self.assertEqual(session.receipts, [(37, 0, TUNE_GROUP, 11, False)])
+        self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_first_ctrl_c_during_status_refresh_acknowledges_processed_update(self):
+        session = self.session()
+        self.stop_update_worker(session, "refresh")
+        root = session.root
+        self.assertEqual(json.loads((root / "processed.jsonl").read_text()), 80)
+        ack = root / "ack.jsonl"
+        acknowledged = json.loads(ack.read_text()) if ack.exists() else None
+        replayed = []
+        pending = [] if acknowledged == 81 else [{"update_id": 80}]
+
+        def poll(fields):
+            if pending:
+                return [pending.pop()]
+            return session.finish(fields)
+
+        session.on_poll = poll
+        session.poll(lambda update, *_: replayed.append(update["update_id"]))
+        self.assertEqual((acknowledged, replayed), (81, []))
 
     def test_first_ctrl_c_does_not_interrupt_a_locked_future(self):
         root = self.session().root
@@ -780,6 +1039,43 @@ class SavedJobsTest(unittest.TestCase):
                     ],
                     [(902, True)],
                 )
+
+        session = self.session()
+        job = session.rendered(62)
+        result = job.result()
+        result.images.insert(
+            0,
+            PreparedImage(
+                None,
+                ("3", 0, 2),
+                message_id=902,
+                telegram_photo={
+                    "photo": [{"file_id": "fixture-photo"}],
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [{"text": "Cover", "callback_data": "cover:off:7"}]
+                        ]
+                    },
+                    "has_media_spoiler": True,
+                },
+            ),
+        )
+        result.total = 2
+        job.rendered(result)
+        self.stop_update_worker(session, "covers")
+        applied = (session.root / "cover-applied.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in applied], [True, False])
+        (pending,) = session.store.read()
+        self.assertTrue(pending.data["covers"]["902"])
+        session.poll()
+        self.assertEqual(
+            [
+                (fields["message_id"], fields["media"]["has_spoiler"])
+                for method, fields in session.requests
+                if method == "editMessageMedia"
+            ],
+            [(902, True)],
+        )
 
     def test_recovered_output_review_counts_crashes_and_resets_after_success(self):
         session = self.session()
@@ -1084,5 +1380,7 @@ if __name__ == "__main__":
     mode = sys.argv[2] if len(sys.argv) > 2 else ""
     if mode.startswith("stop:"):
         stop_worker(Path(sys.argv[1]), mode.partition(":")[2])
+    elif mode.startswith("update:"):
+        update_worker(Path(sys.argv[1]), mode.partition(":")[2])
     else:
         modes.get(mode, worker)(Path(sys.argv[1]))
