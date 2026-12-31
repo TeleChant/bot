@@ -330,44 +330,69 @@ class FirstStartTerminalTest(TerminalCase):
             columns=40,
             lines=10,
         )
+
+        def shown():
+            return "\n".join(self.screen_lines)
+
+        def shrink_and_press_enter(page, language="en", *, restore=(80, 24)):
+            self.resize(30, 8)
+            self.read()
+            with self.subTest(page=page, check="only the enlargement prompt"):
+                self.assertEqual(
+                    "".join(shown().split()),
+                    "".join(translate(language, "host_comfy_enlarge").split()),
+                )
+            self.type(b"\r")
+            self.read()
+            with self.subTest(page=page, check="no settings saved"):
+                self.assertFalse((self.root / ".env").exists())
+            self.resize(*restore)
+            self.read()
+
         self.read_language("en")
         self.assertNotIn("▀", self.output)
-        self.type(b"1")
-        self.resize(80, 24)
-        self.read("▀")
-        self.read()
+        self.type(b"\x1b[B")
+        self.read_language("ja")
+        shrink_and_press_enter("language", "ja")
         self.assertIn("TeleChant", self.screen_lines[3])
         self.assertRegex("".join(line[:35] for line in self.screen_lines), "[▀▄]")
+        self.assertIn(translate("ja", "host_language_title"), shown())
+        self.type(b"1")
         self.resize(40, 10)
         self.read()
         self.type(b"\r")
         self.read("Choose your ComfyUI folder")
         self.type(b"14")
         self.read("> 14. Type another path…")
-        self.resize(80, 24)
-        self.read("\033[38;5;")
-        self.read()
+        shrink_and_press_enter("menu")
+        self.assertIn("Choose your ComfyUI folder", shown())
         self.assertTrue(any("14." in line for line in self.screen_lines))
         self.resize(40, 10)
         self.read()
+        self.assertIn("> 14. Type another path…", shown())
         self.type(b"\r")
         self.read("Type or drag")
         self.type(str(workspace).encode() + "👨‍👩‍👧‍👦".encode() + b"\x7f\x1b[A")
         self.read("Tiny-ComfyUI")
-        self.resize(80, 24)
-        self.read("╭─ Path")
-        self.read()
-        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", self.plain)
-        self.resize(40, 10)
-        self.read()
-        self.type(b"\r")
-        self.read("Checking ComfyUI")
+        shrink_and_press_enter("path entry")
+        with self.subTest(page="path entry", check="the same input is still open"):
+            self.assertIn("╭─ Path", shown())
+            self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", shown())
+        # Continue the flow even if an unexpected Enter already submitted the path.
+        if "╭─ Path" in shown():
+            self.type(b"\r")
         self.read("Use this ComfyUI?")
         self.read("Use folder")
-        shown = "".join(line.strip() for line in self.screen_lines)
-        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", shown)
-        self.assertIn("(8188)", shown)
+        self.resize(40, 10)
+        self.read()
+        confirmation = "".join(line.strip() for line in self.screen_lines)
+        self.assertIn(r"👧\u200d👦/Tiny-ComfyUI", confirmation)
+        self.assertIn("(8188)", confirmation)
         self.assertTrue(all(width(line) <= 40 for line in self.screen_lines))
+        shrink_and_press_enter("confirmation", restore=(40, 10))
+        self.assertEqual(
+            "".join(line.strip() for line in self.screen_lines), confirmation
+        )
         self.type(b"\r")
         self.assertEqual(self.ended(), 0)
         self.assertEqual(
@@ -510,14 +535,14 @@ class FirstStartTerminalTest(TerminalCase):
                     self.assertIn("~/My workspace", shown)
                     for note in notes:
                         self.assertIn("".join(note.split()), "".join(shown.split()))
-            self.assertIn(
-                "Esc",
-                rendered(
-                    comfy_screen.Page("host_comfy_paste", tuple, tr, entry=True),
-                    20,
-                    24,
-                    art=False,
-                ),
+            too_small = rendered(
+                comfy_screen.Page("host_comfy_paste", tuple, tr, entry=True),
+                20,
+                24,
+                art=False,
+            )
+            self.assertEqual(
+                "".join(too_small.split()), "".join(tr("host_comfy_enlarge").split())
             )
             for kind, number in actors.items():
                 with self.subTest(language=language, actor=kind):
@@ -753,7 +778,7 @@ server.serve_forever()
                     )
                     self.output = ""
                     self.resize(80, 3)
-                    self.read("Use this ComfyUI?")
+                    self.read("The window is too small.")
                     self.type(b"\r")
                     self.read()
                     self.assertFalse(env.exists())
@@ -804,7 +829,7 @@ server.serve_forever()
         self.read("Use this ComfyUI?")
         self.read("Use folder")
         self.resize(40, 3)
-        self.read("Use this ComfyUI?")
+        self.read("The window is too small.")
         self.type(b"\r")
         self.read()
         self.assertEqual(env.read_text(), original)

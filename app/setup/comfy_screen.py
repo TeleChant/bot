@@ -238,6 +238,7 @@ class Page(MenuSelection):
             self.entry.text = initial
         self.portrait = layout.Portrait(actor)
         self.presented = self.plain_presented = None
+        self.plain_too_small = False
 
     @property
     def index(self):
@@ -321,6 +322,19 @@ class Page(MenuSelection):
         return [*place, *facts, *output, *(end if len(end) <= room else ())]
 
     def text_frame(self, columns, rows, *, plain=False):
+        # Plain output leaves the last row and column free.
+        too_small = not self.checking and (
+            columns + plain < layout.SMALL_COLUMNS or rows + plain < layout.SMALL_ROWS
+        )
+        if plain:
+            self.plain_too_small = too_small
+        if too_small:
+            if plain:
+                self.plain_presented = False
+            else:
+                self.presented = False
+            return layout.compact_page((self.tr("host_comfy_enlarge"),), columns, rows)
+
         shown, selected = self.selection
         count = len(shown)
         pairs = self.key_pairs(count)
@@ -330,13 +344,7 @@ class Page(MenuSelection):
         room = max(0, rows - len(title) - len(footer))
         marked = None
         enlarge = list(wrapped(self.tr("host_comfy_enlarge"), columns))
-        # The plain text leaves the last row and column free.
-        small = (
-            columns + plain < layout.SMALL_COLUMNS or rows + plain < layout.SMALL_ROWS
-        )
-        if small and self.entry is None and not self.checking:
-            body, marked = enlarge, False
-        elif self.confirmation:
+        if self.confirmation:
             body = self.small_confirmation(columns, room)
             if body is None:
                 body, marked = enlarge, False
@@ -405,6 +413,8 @@ class Page(MenuSelection):
         return readable(words, words)
 
     def plain_status(self, columns):
+        if self.plain_too_small:
+            return ""
         if self.entry is not None:
             shown = "> " + self.typed(columns - 2)
         elif self.confirmation is not None or self.checking:
@@ -520,7 +530,10 @@ class Page(MenuSelection):
         return self.portrait.draw(state, seconds, 6, end, pixels, runs)
 
     def handle(self, keys, live, drop):
+        can_choose = layout.can_choose(live)
         if self.entry is not None:
+            if not can_choose:
+                keys = (key for key in keys if key not in ("\r", "\n"))
             action = self.entry.feed(keys, back=True, visible=True)
             if action:
                 return "" if action == ESC else self.entry.text
@@ -528,7 +541,7 @@ class Page(MenuSelection):
         options = [choice for choice, _ in self.selection[0]]
         drawn = live.drawing
         marked = self.presented if drawn else self.plain_presented
-        if not layout.can_choose(live):
+        if not can_choose:
             marked = False
         for key in keys:
             if key in ("\r", "\n") and (
