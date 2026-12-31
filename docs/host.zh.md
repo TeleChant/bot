@@ -68,6 +68,7 @@ uv run --locked --no-dev bot.py
 | `telechant watch` | `uv run --locked --no-dev bot.py --watch` |
 | `telechant setup` | `uv run --locked --no-dev bot.py --setup` |
 | `telechant install` | `uv run --locked --no-dev bot.py --install` |
+| `telechant report` | `uv run --locked --no-dev bot.py --report` |
 | `telechant update` | `git pull` |
 
 ## 支援的環境
@@ -112,12 +113,18 @@ uv run --locked --no-dev bot.py
 telechant install
 ```
 
-無法自動識別顯示卡時，用 `--backend` 指定 `mac`、`nvidia`、`amd` 或 `cpu`。CPU 生圖速度較慢。
+- 只有一張顯示卡能用時會直接使用。兩張以上能用時，主人可以在終端機或 Telegram 選一張。
+- 只有兩張以上能用時才需要更換選擇。先停止 Bot 再執行 `telechant setup`，或在 Telegram 的 **ComfyUI 啟動方案** 按 **顯示卡**。只有主人能操作，下次啟動 ComfyUI 時生效。
+- Windows 自動安裝只支援 NVIDIA 顯示卡。AMD 與 Intel 要用自己的 ComfyUI。
+- 選擇只在由 Bot 啟動 ComfyUI 時套用。如果已在 `COMFY_LAUNCH_ARGS` 指定裝置，就以該設定為準。NVIDIA 與 AMD 互換時要重新安裝 ComfyUI。
+- 仍可用 `--backend` 指定種類（`mac`、`nvidia`、`amd` 或 `cpu`），或用 `--gpu` 指定顯示卡編號。CPU 生圖速度較慢。
 
 **工作流或模型損壞**
 - 預設工作流 `data/workflow.local.json` 不見、讀不出來，或缺少需要的節點時，主人傳 `/start` 就能重建。
 - 工作流的模型不見或損壞時，可以在同一則訊息改選已安裝的模型，或下載預設模型。
 - 原本的檔案會依編號保留，例如 `data/workflow.old-1.local.json`。群組與話題的設定不變，正常的工作流不會被改動。
+
+安裝遇到問題要回報時，執行 `telechant report`，把印出的摘要貼上即可。摘要會列出顯示卡、每一步花了多久，以及量測到的下載量，不含路徑、使用者名稱與 token。
 
 ## 設定 ComfyUI 的位置
 

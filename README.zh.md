@@ -105,6 +105,7 @@ telechant
 | `telechant` | 啟動。按 Ctrl+C 停止 |
 | `telechant watch` | Bot 在背景執行時，另開終端機查看狀態。按 q 離開，Bot 會繼續執行 |
 | `telechant setup` | 更改語言或 ComfyUI。先停止 Bot |
+| `telechant report` | 印出可以貼上回報的安裝摘要 |
 | `telechant update` | 更新到最新版本，重新啟動 Bot 後生效。圖片與模型不變，測試版期間設定可能要重做 |
 
 重新啟動後，會接續排隊的工作並補傳已完成的圖片。排隊超過 24 小時的工作會取消。

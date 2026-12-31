@@ -68,6 +68,7 @@ uv run --locked --no-dev bot.py
 | `telechant watch` | `uv run --locked --no-dev bot.py --watch` |
 | `telechant setup` | `uv run --locked --no-dev bot.py --setup` |
 | `telechant install` | `uv run --locked --no-dev bot.py --install` |
+| `telechant report` | `uv run --locked --no-dev bot.py --report` |
 | `telechant update` | `git pull` |
 
 ## 対応環境
@@ -112,12 +113,18 @@ Telegram からインストールできるのは、そのグループの管理�
 telechant install
 ```
 
-GPU を自動で検出できない場合は、`--backend` で `mac`、`nvidia`、`amd`、`cpu` のいずれかを指定します。CPU での画像生成は時間がかかります。
+- 使えるグラフィックカードが 1 枚なら、そのカードを自動で使います。2 枚以上なら、Bot のオーナーがターミナルまたは Telegram で選べます。
+- 選択を変える必要があるのは、使えるカードが 2 枚以上あるときです。Bot を停止してから `telechant setup` を実行するか、Telegram の **ComfyUI 起動プロファイル** で **グラフィックカード** を押します。操作できるのはオーナーだけです。次回の ComfyUI 起動時に反映されます。
+- Windows の自動インストールが対応するグラフィックカードは NVIDIA のみです。AMD や Intel では、ご自身の ComfyUI を使ってください。
+- 選択は Bot が ComfyUI を起動するときに適用されます。`COMFY_LAUNCH_ARGS` でデバイスを指定している場合は、その設定が優先されます。NVIDIA と AMD を切り替える場合は、ComfyUI を再インストールしてください。
+- `--backend` で種類（`mac`、`nvidia`、`amd`、`cpu`）、`--gpu` でカードの ID を指定することもできます。CPU での画像生成は時間がかかります。
 
 **ワークフローやモデルが壊れた場合**
 - 既定のワークフロー `data/workflow.local.json` がない、読み込めない、または必要なノードが足りない場合は、オーナーが `/start` を送ると作り直せます。
 - ワークフローのモデルが見つからないか壊れている場合は、同じメッセージからインストール済みのモデルを選ぶか、既定のモデルをダウンロードできます。
 - 元のファイルは `data/workflow.old-1.local.json` のように番号付きで残ります。グループやトピックの設定、正常なワークフローはそのままです。
+
+インストールの問題を報告するときは、`telechant report` を実行し、表示された要約を貼り付けてください。グラフィックカード、各手順にかかった時間、計測できたダウンロード量が表示されます。パス、ユーザー名、トークンは含まれません。
 
 ## ComfyUI の場所を指定する
 
