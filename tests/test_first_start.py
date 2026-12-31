@@ -2220,6 +2220,8 @@ class FirstStartTest(unittest.TestCase):
                     return ""
 
                 with (
+                    io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as console,
+                    patch.object(sys, "stdout", console),
                     patch.object(
                         comfy_screen.platform, "system", return_value="Windows"
                     ),
