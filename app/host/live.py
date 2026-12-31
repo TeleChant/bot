@@ -212,22 +212,6 @@ def parts(line):
     return [(1, line)] if isinstance(line, str) else line
 
 
-def beside(*blocks, gap=3):
-    """Return lines that show blocks of (lines, columns) next to each other.
-
-    A line is a text, or a list of (column, text). Only the parts that change are drawn
-    again, so a QR code is never touched while the words beside it change.
-    """
-    count = max(len(lines) for lines, _ in blocks)
-    result = [[] for _ in range(count)]
-    start = 0
-    for lines, columns in blocks:
-        for number, line in enumerate(lines, (count - len(lines)) // 2):
-            result[number] += [(start + c, text) for c, text in parts(line) if text]
-        start += columns + gap
-    return result
-
-
 def extent(line):
     """Return the last column that a line uses."""
     return max((column - 1 + width(text) for column, text in parts(line)), default=0)
@@ -389,8 +373,9 @@ class Live:
     it shows is always the latest. The rest of the program never waits for it.
     """
 
-    def __init__(self, stream, frame, plain=""):
+    def __init__(self, stream, frame, plain="", *, keyboard=None):
         self.stream = stream
+        self.keyboard = keyboard
         self.lock = threading.Lock()  # Guards the next three.
         self.waiting, self.lost = deque(), 0
         self.ended = self.stuck = False
@@ -500,6 +485,7 @@ class Live:
     def close(self):
         """Remove the drawing, and give the terminal back."""
         self.closing = True
+        self.stop_keys()
         self.resume_output()
         self.wake.set()
         if self.thread.ident is not None:
@@ -513,6 +499,10 @@ class Live:
             self.release()
         self.restore_handler()
         atexit.unregister(self.close)
+
+    def stop_keys(self):
+        if self.keyboard is not None:
+            self.keyboard.restore(close=True)
 
     def restore_handler(self):
         if threading.current_thread() is not threading.main_thread():
@@ -534,6 +524,8 @@ class Live:
             return
         self.suspending = True
         try:
+            if self.keyboard is not None:
+                self.keyboard.restore()
             if not self.ended:
                 self.resume_output()
                 self.suspended.wait(1.5)
@@ -561,11 +553,16 @@ class Live:
             if callback is not None:
                 callback(True)
 
+    def accepts_keys(self):
+        return not self.closing and not self.suspending
+
     def reset_frame(self):
         self.cached, self.watched = None, None
         self.due, self.failed = 0, False
 
     def pause(self):
+        if self.keyboard is not None:
+            self.keyboard.restore()
         self.leave()
         self.suspended.set()
         while self.suspending and not self.closing:
@@ -596,6 +593,18 @@ class Live:
                 seconds = time.monotonic() - began
                 over = limit is not None and (closing or seconds >= limit)
                 shown = not over and self.draw(frame, seconds)
+                if self.keyboard is not None:
+                    enter = getattr(frame, "enter", None)
+                    if not shown or enter is None:
+                        self.keyboard.restore()
+                    elif (
+                        self.keyboard.poll(self.accepts_keys)
+                        and self.view is request
+                        and self.accepts_keys()
+                        and enter()
+                    ):
+                        self.keyboard.restore()
+                        shown = False
                 self.set_drawing(frame, shown)
                 if not shown and limit is not None:
                     text = "" if told else plain
@@ -628,6 +637,7 @@ class Live:
         except Exception as error:
             text = f"Could not draw ({type(error).__name__})\n{plain}"
         finally:
+            self.stop_keys()
             with suppress(Exception):
                 self.leave()
             with suppress(Exception):
@@ -667,6 +677,8 @@ class Live:
             if self.cached is None:
                 return False
             if resized or self.cached is not self.lines or self.waiting:
+                if self.keyboard is not None and hasattr(frame, "enter"):
+                    self.keyboard.prepare(self.accepts_keys)
                 self.output("", self.cached, clear=resized)
             return bool(self.cached)
         except OSError:

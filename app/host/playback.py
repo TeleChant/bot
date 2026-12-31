@@ -120,7 +120,7 @@ class Playback:
         self.state = self.segment = self.last = None
         self.until = 0
 
-    def enter(self, target, now, share, *, avoid=None):
+    def enter(self, target, now, share, *, avoid=None, segment="in", variant=None):
         if target == "idle":
             choices = self.actions.idles
             target = (
@@ -129,26 +129,41 @@ class Playback:
                 else None
             )
         self.state = target if target in self.actions.states else None
-        self.segment, self.began, self.entered, self.share = "in", now, now, share
+        self.segment, self.began, self.entered, self.share = segment, now, now, share
+        self.variant = variant
 
-    def frame(self, snapshot, now, *, leave=False):
-        """Return None at the standing pose when the caller wants to swap characters."""
+    def frame(self, snapshot, now, *, leave=False, start_loop=False, variant=None):
+        """Select a frame. Setup can specify a zero-based row instead of a share.
+
+        Return None at the standing pose when the caller wants to swap characters.
+        """
         target = snapshot.state
         matches = self.state == target or (
             target == "idle" and self.state in self.actions.idles
         )
         resume = self.interrupted(now)
         self.last = now
-        if resume or (target == "stop" and not matches) or self.state is None:
+        if (
+            resume
+            or self.state is None
+            or (not matches and (start_loop or target == "stop"))
+        ):
             if leave:
                 return None
-            self.enter(target, now, snapshot.share)
+            self.enter(
+                target,
+                now,
+                snapshot.share,
+                segment="loop" if start_loop else "in",
+                variant=variant,
+            )
             matches = True
         if self.state is None:
             return self.still(target)
 
         if matches:
             self.share = snapshot.share
+            self.variant = variant
         changing = leave or not matches
         parts = self.actions.states[self.state]
         segment = parts[self.segment]
@@ -167,16 +182,19 @@ class Playback:
             if leave:
                 return None
             avoid = self.state if target == "idle" else None
-            self.enter(target, now, snapshot.share, avoid=avoid)
+            self.enter(target, now, snapshot.share, avoid=avoid, variant=variant)
             if self.state is None:
                 return self.still(target)
             parts = self.actions.states[self.state]
 
         segment = parts[self.segment]
         rows = segment.rows
-        row = rows[
-            round((self.share or 0) * (self.actions.steps - 1)) if len(rows) > 1 else 0
-        ]
+        if len(rows) == 1:
+            row = rows[0]
+        elif self.variant is not None:
+            row = rows[self.variant]
+        else:
+            row = rows[round((self.share or 0) * (self.actions.steps - 1))]
         step = max(0, math.floor((now - self.began) / segment.interval + 1e-9))
         index = step % len(row) if self.segment == "loop" else min(step, len(row) - 1)
         if self.segment == "loop":

@@ -101,17 +101,17 @@ class TerminalCharacterTest(unittest.TestCase):
         menu_id = self.open_picker()
         (photo_id,) = self.settings.menu.temporary[ALICE]
         self.assertLess(photo_id, menu_id)
-        original = actor.grid("smile", 0)
+        original = actor.character.preview_picture()
         with patch("app.host.host_screen.write_json", side_effect=PermissionError):
             self.tap("girl-3")
-        self.assertEqual(actor.grid("smile", 0), original)
+        self.assertEqual(actor.character.preview_picture(), original)
         self.assertFalse(self.path.exists())
         self.assertIn(
             translate("en", "terminal_character_unsaved"), self.menu()["text"]
         )
 
         self.tap("girl-3")
-        self.assertNotEqual(actor.grid("smile", 0), original)
+        self.assertNotEqual(actor.character.preview_picture(), original)
         self.assertEqual(json.loads(self.path.read_text()), {"character": "girl-3"})
         subprocess.run(
             [

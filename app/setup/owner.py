@@ -2,12 +2,13 @@
 
 import json
 import logging
+import math
 import secrets
 import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 
-from app.host.host_screen import OwnerScreen
+from app.host.owner_screen import OwnerScreen
 from app.host.live import say
 from app.messaging.private_menu import discard_messages
 from app.messaging.telegram_api import button
@@ -134,12 +135,25 @@ class OwnerRegistration:
             text = "The previous code and link no longer work.\n" + text
             words += ["The previous code no longer works"]
         self.screen.waiting(
-            self.username, self.code, self.seconds_left, seconds, text, link, words
+            self.username,
+            self.code,
+            lambda deadlines=self.deadlines: self.seconds_left(deadlines),
+            seconds,
+            text,
+            link,
+            words,
+            replaced=replaced,
+            renew=self.renew_from_host,
         )
 
-    def seconds_left(self):
-        wall, monotonic = self.deadlines
-        return int(min(wall - time.time(), monotonic - time.monotonic()))
+    def seconds_left(self, deadlines=None):
+        wall, monotonic = self.deadlines if deadlines is None else deadlines
+        return max(0, math.ceil(min(wall - time.time(), monotonic - time.monotonic())))
+
+    def renew_from_host(self):
+        if self.expired():
+            self.renew()
+        return False  # Stay on the registration page.
 
     def expired(self):
         wall, monotonic = self.deadlines

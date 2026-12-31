@@ -14,7 +14,6 @@ from functools import cache
 from app.paths import ASSETS
 
 WIDTH, HEIGHT = 52, 56
-STATE_OFFSETS = {"scan": 0, "ok": 3, "smile": 4}
 STEPS = 4  # Pictures of every state.
 FILE = ASSETS / "host" / "characters.json"
 CLEAR = "......"
@@ -31,12 +30,12 @@ class Character:
             for code in (colors[i : i + 6] for i in range(0, len(colors), 6))
         ]
 
-    def picture(self, state, step):
+    def preview_picture(self):
         """Return rows of colors. None is transparent."""
         size = WIDTH * HEIGHT
-        start = (STATE_OFFSETS[state] * STEPS + step % STEPS) * size
-        if state == "smile" and start >= len(self.pixels):
-            start -= STEPS * size  # Characters without a separate smile use OK.
+        start = 4 * STEPS * size
+        if start >= len(self.pixels):
+            start -= STEPS * size  # Some characters use their earlier pose.
         cells = [self.colors[index] for index in self.pixels[start : start + size]]
         return [cells[i : i + WIDTH] for i in range(0, size, WIDTH)]
 
@@ -101,7 +100,7 @@ def preview():
         sprite.putdata(
             [
                 cell or background
-                for line in character.picture("smile", 0)
+                for line in character.preview_picture()
                 for cell in line
             ]
         )

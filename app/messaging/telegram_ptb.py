@@ -304,7 +304,7 @@ class PtbTransport:
             if polling:
                 raise PollInterrupted from None
             raise
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             future.cancel()
             raise
 

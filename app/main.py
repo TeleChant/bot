@@ -289,8 +289,9 @@ def run_bot(screen=None):
             rollback.start()
         threading.Thread(target=log_retained_jobs, daemon=True).start()
         screen = None
-        if isinstance(sys.stdout, Live):
-            screen = threading.Thread(target=sys.stdout.close, daemon=True)
+        if isinstance(terminal := sys.stdout, Live):
+            terminal.stop_keys()
+            screen = threading.Thread(target=terminal.close, daemon=True)
             screen.start()
         try:
             close_terminal_comfy(force=True)
@@ -595,12 +596,11 @@ def _poll_bot(
         actor=actor,
         language=language,
         languages=languages,
-        running_screen=(
-            running_screen
-            if interactive_terminal() and can_draw(sys.stdout, NEEDED)
-            else None
-        ),
     )
+    if can_draw(sys.stdout, NEEDED) and (
+        registration.available or interactive_terminal()
+    ):
+        registration.running_screen = running_screen
     host_setup = TelegramSetup(
         api,
         telegram_request,
@@ -680,6 +680,8 @@ def _poll_bot(
         # A stop can also interrupt an update. Those before it are done.
         graceful = graceful or stopping.is_set()
         stopping.set()
+        if registration.screen.live is not None:
+            registration.screen.live.stop_keys()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])

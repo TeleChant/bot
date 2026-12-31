@@ -6,6 +6,7 @@ import os
 import re
 import stat
 import sys
+import time
 import traceback
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -97,8 +98,10 @@ class TokenTerminalTest(TerminalCase):
         self.resize(80, 24)
         self.read("╭─ Paste your BotFather token here")
         self.read("8123••••••••")
+        started = time.monotonic()
         self.type(f"{TOKEN[12:]} \r\nsecond line\n".encode())
         self.read("GOT")
+        self.assertGreaterEqual(time.monotonic() - started, 2.5)
         self.assertEqual(self.ended(), 0)
         self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
         self.assertNotIn("second line", self.output)
@@ -221,6 +224,12 @@ class TokenFrameTest(unittest.TestCase):
                                 self.assertTrue(heading.startswith(found + "  @a"))
                                 self.assertTrue(heading.endswith("…"))
                                 self.assertNotIn(f"{step}/5", shown)
+                                self.assertIn(
+                                    translate(language, "host_token_success"), shown
+                                )
+                                self.assertIn(
+                                    translate(language, "host_token_continue"), shown
+                                )
 
     @patch.dict(os.environ, {"COLORTERM": "truecolor"})
     def test_qr_modules_stay_fixed_while_the_portrait_and_phone_update(self):
@@ -262,6 +271,11 @@ class TokenFrameTest(unittest.TestCase):
             )
             self.assertFalse(any("\033[28G" in line for line in delta[4:19]))
             self.assertEqual(qr_pixels(current), expected)
+            if screen.shown_step == 3:
+                self.assertEqual(
+                    CONTROL.sub("", dict(parts(current[13]))[60]),
+                    "│+Create a New Bot│",
+                )
             previous = current
         self.assertTrue(both_updated)
 
@@ -293,6 +307,54 @@ class TokenFrameTest(unittest.TestCase):
             shown(203, "signal", 5)
             screen.handle(["\x15"], live, drop)
             shown(204, "guide", 1)
+            screen(204.1, 80, 24)
+            screen.state = "check"
+            screen(204.2, 80, 24)
+            screen.state = "ok"
+            with patch.object(
+                screen.portrait, "picture", wraps=screen.portrait.picture
+            ) as picture:
+                screen(204.3, 80, 24)
+                player = screen.portrait.player
+                self.assertEqual(player.segment, "loop")
+                self.assertEqual(
+                    picture.call_args.args[0],
+                    player.actions.states["linked"]["loop"].rows[0][0],
+                )
+
+        for kind, actor in (("cat", 6), ("girl", 0), ("butler", 12)):
+            with self.subTest(kind=kind):
+                screen = TokenScreen(None, None, Actor(actor))
+                with patch.object(
+                    screen.portrait, "picture", wraps=screen.portrait.picture
+                ) as picture:
+                    screen(0, 80, 24)
+                    player = screen.portrait.player
+
+                    def check_step(seconds, step):
+                        screen(seconds, 80, 24)
+                        self.assertEqual(screen.shown_step, step)
+                        segment = player.actions.states["guide"][player.segment]
+                        row = segment.rows[step - 1 if kind == "cat" else 0]
+                        index = int((seconds - player.began) / segment.interval + 1e-9)
+                        self.assertEqual(
+                            picture.call_args.args[0], row[index % len(row)]
+                        )
+
+                    for step in range(1, 6):
+                        start = (step - 1) * 2.4
+                        check_step(start, step)
+                        if step < 5:
+                            for offset in (0.5, 1, 1.5, 2):
+                                screen(start + offset, 80, 24)
+                    began = player.began
+                    self.assertEqual(player.segment, "loop")
+                    screen.handle(["\033[D"], live, drop)
+                    check_step(9.6, 4)
+                    self.assertEqual((player.segment, player.began), ("loop", began))
+                    screen.handle(["\033[C"], live, drop)
+                    check_step(9.6, 5)
+                    self.assertEqual((player.segment, player.began), ("loop", began))
 
 
 class TokenFileTest(unittest.TestCase):

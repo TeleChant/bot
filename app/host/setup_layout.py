@@ -17,7 +17,7 @@ from app.host.live import (
     text_page,
     width,
 )
-from app.host.playback import Actions, PICTURE, Playback, WIDTH
+from app.host.playback import Actions, PICTURE, Playback, HEIGHT, WIDTH
 from app.paths import ASSETS
 
 COLUMNS, ROWS = 80, 24
@@ -213,29 +213,58 @@ def people(path):
 class Portrait:
     """Use the status screen's playback clock for setup poses."""
 
-    def __init__(self, actor):
+    def __init__(self, actor, *, overlay=None):
+        self.overlay = overlay or {}
         self.path = PEOPLE / f"{actor.character.id}.xz" if actor else None
         self.player = None
         self.finished = Event()
         self.leaving = False
 
     @lru_cache(maxsize=3)
-    def picture(self, number, shift, end, row=2):
-        actions = self.player.actions
-        pixels = actions.pixels[number * PICTURE : (number + 1) * PICTURE]
-        if len(pixels) != PICTURE:
-            raise ValueError("Incomplete character picture")
-        palette = actions.colors
-        grid = [
-            [palette[value] for value in pixels[row + shift : row + shift + end]]
-            for row in range(0, PICTURE, WIDTH)
+    def picture(self, number, shift, end, row, height):
+        grid = [[None] * end for _ in range(2 * ROWS)]
+        if number is not None:
+            actions = self.player.actions
+            start = number * PICTURE
+            pixels = actions.pixels[start : start + PICTURE]
+            if len(pixels) != PICTURE:
+                raise ValueError("Incomplete character picture")
+            for y in range(height):
+                offset = y * WIDTH + shift
+                grid[2 * row + y] = [
+                    actions.colors[value] for value in pixels[offset : offset + end]
+                ]
+        for (x, y), shade in self.overlay.items():
+            grid[y][x] = shade
+        pairs = zip(grid[::2], grid[1::2])
+        return [
+            (
+                pair
+                if row <= number < row + height // 2 or any(pair[0]) or any(pair[1])
+                else None
+            )
+            for number, pair in enumerate(pairs)
         ]
-        return [None] * row + list(zip(grid[::2], grid[1::2])) + [None] * (4 - row)
 
     def draw(
-        self, state, seconds, shift, end, pixels, runs, *, row=2, spans=None, now=None
+        self,
+        state,
+        seconds,
+        shift,
+        end,
+        pixels,
+        runs,
+        *,
+        row=2,
+        spans=None,
+        now=None,
+        height=HEIGHT,
+        start_loop=False,
+        variant=0,
     ):
         art, until = None, math.inf
+        if self.overlay:
+            art = self.picture(None, shift, end, row, height)
         if self.path is not None and self.player is None:
             actions = people(self.path)
             self.path = None
@@ -245,10 +274,14 @@ class Portrait:
             now = monotonic() if now is None else now
             try:
                 frame = self.player.frame(
-                    SimpleNamespace(state=state, share=None), now, leave=self.leaving
+                    SimpleNamespace(state=state, share=None),
+                    now,
+                    leave=self.leaving,
+                    start_loop=start_loop,
+                    variant=variant,
                 )
                 if frame is not None:
-                    art = self.picture(frame.picture, shift, end, row)
+                    art = self.picture(frame.picture, shift, end, row, height)
                     until = seconds + (frame.until - now)
                 else:
                     self.finished.set()
