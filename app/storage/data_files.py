@@ -10,7 +10,7 @@ from app.storage.files import UNSUPPORTED, file_modes_unsupported
 from app.translations import system_language, translate
 
 DATA = HOME / "data"
-DATA_FORMAT = 1
+DATA_FORMAT = 1  # Older updaters read this assignment here; keep it a literal.
 
 
 class DataFolderError(RuntimeError):

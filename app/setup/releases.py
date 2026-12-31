@@ -1,5 +1,6 @@
 """Standalone TeleChant release installer, also served as install.py."""
 
+import ast
 import gzip
 import hashlib
 import json
@@ -18,6 +19,7 @@ import tarfile
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path, PureWindowsPath
 from urllib.error import HTTPError, URLError
@@ -165,6 +167,12 @@ MESSAGES = {
         "安裝位置已被占用：{path}",
         "安装位置已被占用：{path}",
         "インストール先は既に使われています：{path}",
+    ),
+    "home_occupied": (
+        "The install location is already occupied: {path}. Move it or set TELECHANT_HOME to another location.",
+        "安裝位置已被占用：{path}。請移走它，或設定 TELECHANT_HOME 改用其他位置。",
+        "安装位置已被占用：{path}。请移走它，或设置 TELECHANT_HOME 改用其他位置。",
+        "インストール先は既に使われています：{path}。移動するか、TELECHANT_HOME に別の場所を設定してください。",
     ),
     "busy": (
         "Another TeleChant installation is running.",
@@ -554,26 +562,47 @@ def install_home():
     if not home.is_absolute():
         raise InstallError(message("absolute_path", name="TELECHANT_HOME"))
     if is_link(home):
-        raise InstallError(message("occupied", path=home))
+        raise InstallError(message("home_occupied", path=home))
+    marker = home / HOME_MARKER
     try:
-        home.mkdir(parents=True)
+        home.mkdir(parents=True, exist_ok=True)
     except FileExistsError:
-        marker = home / HOME_MARKER
-        if (
-            not home.is_dir()
-            or not marker.is_file()
-            or is_link(marker)
-            or marker.read_bytes() != MARKER.encode("ascii")
-        ):
-            raise InstallError(message("occupied", path=home)) from None
-    else:
+        raise InstallError(message("home_occupied", path=home)) from None
+    if is_link(home):
+        raise InstallError(message("home_occupied", path=home))
+    if not any(home.iterdir()):
         try:
-            (home / HOME_MARKER).write_bytes(MARKER.encode("ascii"))
+            file = marker.open("xb")
+        except FileExistsError:
+            raise InstallError(message("busy")) from None
+        try:
+            with file:
+                file.write(MARKER.encode("ascii"))
         except BaseException:
-            (home / HOME_MARKER).unlink(missing_ok=True)
-            home.rmdir()
+            marker.unlink(missing_ok=True)
             raise
+    elif not owned_home(marker):
+        raise InstallError(message("home_occupied", path=home))
     return home.resolve()
+
+
+def owned_home(marker):
+    return (
+        not is_link(marker)
+        and marker.is_file()
+        and marker.read_bytes() == MARKER.encode("ascii")
+    )
+
+
+def clean_install_temps(home):
+    for path in home.iterdir():
+        # TemporaryDirectory appends eight lowercase letters, digits or underscores.
+        if (
+            re.fullmatch(r"\.telechant-[a-z0-9_]{8}", path.name)
+            and not is_link(path)
+            and path.is_dir()
+        ):
+            shutil.rmtree(path)
 
 
 @contextmanager
@@ -641,7 +670,7 @@ def run(arguments, *, live=False, timeout=None, **options):
     return (stdout or "").rstrip("\r\n")
 
 
-def build_environment(uv, directory, release, home):
+def release_environment():
     env = {
         key: value
         for key, value in os.environ.items()
@@ -649,14 +678,39 @@ def build_environment(uv, directory, release, home):
         and key not in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH")
     }
     env.update(UV_NO_CONFIG="1", PYTHONIOENCODING="utf-8", LC_ALL="en")
-    print(message("packages"), flush=True)
-    run(
-        [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
-        cwd=directory,
-        env=env,
-        live=True,
-    )
-    print(message("checking"), flush=True)
+    return env
+
+
+START_ERRORS = (InstallError, OSError, subprocess.TimeoutExpired)
+
+
+def build_environment(uv, directory, release, home):
+    env = release_environment()
+    venv = directory / ".venv"
+    if is_link(venv):
+        raise InstallError(message("occupied", path=venv))
+    for attempt in range(2):
+        print(message("packages"), flush=True)
+        run(
+            [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
+            cwd=directory,
+            env=env,
+            live=True,
+        )
+        print(message("checking"), flush=True)
+        try:
+            check_start(directory, release, home, env)
+        except START_ERRORS:
+            if attempt or is_link(venv) or (venv.exists() and not venv.is_dir()):
+                raise
+            if venv.is_dir():
+                shutil.rmtree(venv)
+        else:
+            return
+
+
+def check_start(directory, release, home, env):
+    env = dict(env)
     env.pop("TELECHANT_VERSION", None)
     env.update(TELECHANT_HOME=str(home), TELECHANT_COMMAND="telechant")
     expected = display_version(release.version)
@@ -844,6 +898,131 @@ def switch(home, release, launcher, manifest=None):
         raise
 
 
+def data_format(path, *, program=False):
+    try:
+        if is_link(path):
+            raise ValueError
+        source = path.read_text(encoding="utf-8")
+        if program:
+            value = next(
+                ast.literal_eval(item.value)
+                for item in ast.parse(source).body
+                if isinstance(item, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == "DATA_FORMAT"
+                    for target in item.targets
+                )
+            )
+        else:
+            value = int(source.strip())
+        if type(value) is int and value > 0:
+            return value
+    except FileNotFoundError:
+        if not program:
+            return 1
+    except (OSError, ValueError, SyntaxError, StopIteration):
+        pass
+    raise InstallError(message("format_invalid", path=path))
+
+
+def copy_private(source, destination):
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or is_link(source):
+        raise OSError("Not a regular file")
+    fd = os.open(
+        source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
+    with os.fdopen(fd, "rb") as incoming:
+        if not os.path.samestat(info, os.fstat(incoming.fileno())):
+            raise OSError("Source changed before copying")
+        fd = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as outgoing:
+            shutil.copyfileobj(incoming, outgoing)
+
+
+def copy_data(source, destination):
+    if is_link(source):
+        raise OSError("Not a regular data directory")
+    destination.mkdir(mode=0o700)
+    for path in source.iterdir():
+        if is_link(path) or path.name == "bot.lock":
+            continue
+        if path.is_dir():
+            copy_data(path, destination / path.name)
+        elif path.is_file():
+            copy_private(path, destination / path.name)
+
+
+def backup(home):
+    backups = home / "backups"
+    destination = backups / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%fZ")
+    created = False
+    try:
+        if is_link(backups):
+            raise OSError("Not a regular backup directory")
+        backups.mkdir(mode=0o700, exist_ok=True)
+        destination.mkdir(mode=0o700)
+        created = True
+        data, env = home / "data", home / ".env"
+        if not is_link(data) and data.is_dir():
+            copy_data(data, destination / "data")
+        if not is_link(env) and env.is_file():
+            copy_private(env, destination / ".env")
+    except BaseException as error:
+        if created:
+            shutil.rmtree(destination, ignore_errors=True)
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise InstallError(message("backup_failed", path=destination)) from None
+    print(message("backup_saved", path=destination))
+
+
+def version_folder(versions, name):
+    if (
+        not name
+        or any(separator in name for separator in "/\\:")
+        or name in (".", "..")
+    ):
+        raise InstallError(message("occupied", path=versions / name))
+    folder = versions / name
+    if is_link(versions) or is_link(folder) or not folder.is_dir():
+        raise InstallError(message("occupied", path=folder))
+    return folder
+
+
+def unmodified(folder):
+    complete = folder / ".complete"
+    try:
+        if is_link(complete) or not complete.is_file():
+            return False
+        saved = json.loads(complete.read_text(encoding="utf-8"))
+        return saved["version"] == folder.name and saved["files"] == file_hashes(folder)
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def switch_release(home, release, launcher, manifest, current):
+    previous = None
+    modified = False
+    if current and current != release.version:
+        versions = home / "versions"
+        previous = version_folder(versions, current)
+        directory = version_folder(versions, release.version)
+        modified = not unmodified(previous)
+        new_format = data_format(directory / "app/storage/data_files.py", program=True)
+        if new_format > data_format(home / "data/format.local"):
+            backup(home)
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    switch(home, release, launcher, manifest)
+    if modified:
+        print(message("kept_modified", path=previous))
+    return previous
+
+
 def on_path(directory):
     return any(Path(item).resolve() == directory for item in os.get_exec_path() if item)
 
@@ -907,6 +1086,10 @@ def install_release(home, uv, release, archive, launcher):
             or saved.get("tag") != release.tag
         ):
             raise InstallError(f"Invalid installation marker: {complete}")
+        try:
+            check_start(directory, release, home, release_environment())
+        except START_ERRORS:
+            build_environment(uv, directory, release, home)
         return None
 
     label = display_version(release.version)
@@ -975,8 +1158,7 @@ def install(home, uv):
     if manifest is None and current == release.version and launcher.is_file():
         print(message("latest", version=display_version(release.version)))
         return
-    launcher_dir.mkdir(parents=True, exist_ok=True)
-    switch(home, release, launcher, manifest)
+    switch_release(home, release, launcher, manifest, current)
     path_updated = update_path(uv, launcher_dir)
     print(message("ready"))
     active = shutil.which("telechant")
@@ -1022,17 +1204,14 @@ def run_installer(action, home=None):
         if home is None:
             home = install_home()
         elif not home.is_absolute() or is_link(home):
-            raise InstallError(message("occupied", path=home))
+            raise InstallError(message("home_occupied", path=home))
         else:
             home = home.resolve()
         marker = home / HOME_MARKER
-        if (
-            is_link(marker)
-            or not marker.is_file()
-            or marker.read_bytes() != MARKER.encode("ascii")
-        ):
-            raise InstallError(message("occupied", path=home))
+        if not owned_home(marker):
+            raise InstallError(message("home_occupied", path=home))
         with install_lock(home):
+            clean_install_temps(home)
             action(home, find_uv())
     except KeyboardInterrupt as error:
         report_failure(message("interrupted"))

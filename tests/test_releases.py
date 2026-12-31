@@ -50,8 +50,11 @@ elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
     if os.environ.get('TEST_SYNC_FAIL'):
         sys.exit('simulated sync error')
     python = pathlib.Path('.venv/bin/python')
-    python.parent.mkdir(parents=True)
-    python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
+    python.parent.mkdir(parents=True, exist_ok=True)
+    if pathlib.Path('.venv/stale.dist-info').exists() or os.environ.get('TEST_VERIFY_FAIL'):
+        python.write_text('#!/bin/sh\\necho missing-package >&2\\nexit 1\\n')
+    else:
+        python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
     python.chmod(0o755)
 elif args[:5] == ['run', '--no-project', '--no-config', '--python', '3.13']:
     os.execv(sys.executable, [sys.executable, args[5]])
@@ -142,6 +145,19 @@ class ReleaseTest(unittest.TestCase):
         for language in ("en", "ja", "zh-Hant", "zh-Hans"):
             self.assertEqual(cli.version_text("0.2.0b1", language), "0.2.0 beta 1")
             self.assertEqual(cli.version_text("0.2.0", language), "0.2.0")
+
+    def test_occupied_home_guidance(self):
+        for language, wording in (
+            ("en", "Move it"),
+            ("zh-TW", "移走它"),
+            ("zh-CN", "移走它"),
+            ("ja", "移動する"),
+        ):
+            with patch.dict(os.environ, {"LC_ALL": language}):
+                text = releases.message("home_occupied", path="/fixture")
+                self.assertIn(wording, text)
+                self.assertIn("/fixture", text)
+                self.assertIn("TELECHANT_HOME", text)
 
     def test_windows_launcher(self):
         default = releases.WINDOWS_LAUNCHER.format(home=r"%USERPROFILE%\TeleChant")
@@ -308,6 +324,39 @@ class InstallTest(unittest.TestCase):
             failed = self.execute([self.launcher, "--version"])
             self.assertEqual(failed.returncode, 1)
             self.assertIn("Reinstall TeleChant", failed.stderr)
+
+    @needs_installer
+    def test_repair_missing_python_and_rebuild_stale_environment(self):
+        directory = self.assert_installed(self.run_install())
+        settings = self.home / ".env"
+        settings.write_text("keep")
+        fixture = directory / "fixture.txt"
+        fixture.write_text("modified")
+        venv = directory / ".venv"
+        python = venv / "bin/python"
+        python.unlink()
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(python.is_file())
+        self.assertEqual(self.log.read_text().count("sync --locked"), 2)
+
+        stale = venv / "stale.dist-info"
+        stale.mkdir()
+        python.write_text("#!/bin/sh\nexit 1\n")
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.log.read_text().count("sync --locked"), 4)
+        self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
+
+        python.unlink()
+        failed = self.run_install(TEST_VERIFY_FAIL="1")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("missing-package", failed.stderr)
+        self.assertEqual(self.log.read_text().count("sync --locked"), 6)
+        self.assertEqual((self.home / "current").read_text().strip(), directory.name)
+        self.assertEqual(fixture.read_text(), "modified")
+        self.assertEqual(settings.read_text(), "keep")
 
     @needs_installer
     def test_path_update_is_best_effort(self):
@@ -494,6 +543,7 @@ sys.exit(releases.main())
         self.assertIn(str(self.home), updated.stdout)
         occupied = self.root / "已使用"
         occupied.mkdir()
+        (occupied / "other").touch()
         failure = self.run_install(TELECHANT_HOME=str(occupied))
         self.assertEqual(failure.returncode, 1, failure.stderr)
         self.assertIn(str(occupied), failure.stderr)
@@ -637,6 +687,32 @@ sys.exit(releases.main())
             self.assertEqual(path.stat().st_mode & 0o077, 0)
 
     @needs_installer
+    def test_reinstall_upgrade_uses_shared_backup_without_cleaning_old_versions(self):
+        first = self.assert_installed(self.run_install())
+        second = self.assert_installed(
+            self.run_install(TELECHANT_SOURCE=str(self.archive("second")))
+        )
+        (second / "fixture.txt").write_text("local change")
+        data = self.home / "data"
+        data.mkdir()
+        (data / "settings").write_text("keep")
+        source = str(self.archive("raised-format", data_format=2))
+        backups = self.home / "backups"
+        backups.symlink_to(self.root)
+        failed = self.run_install(TELECHANT_SOURCE=source)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("Could not back up", failed.stderr)
+        self.assertEqual((self.home / "current").read_text().strip(), second.name)
+        backups.unlink()
+        success = self.run_install(TELECHANT_SOURCE=source)
+        self.assert_installed(success)
+        self.assertIn(f"Kept the modified version at {second}", success.stdout)
+        (saved,) = backups.iterdir()
+        self.assertEqual((saved / "data/settings").read_text(), "keep")
+        self.assertTrue(first.exists())
+        self.assertEqual((second / "fixture.txt").read_text(), "local change")
+
+    @needs_installer
     def test_no_release_or_commit_archive(self):
         commit = "0123456789abcdef" * 2 + "01234567"
         with (
@@ -753,11 +829,34 @@ sys.exit(releases.main())
     def test_second_install_stops_at_lock(self):
         with patch.dict(os.environ, self.env):
             home = releases.install_home()
+            stale = home / ".telechant-1234abcd"
+            stale.mkdir()
             with releases.install_lock(home):
                 result = self.run_install()
         self.assertEqual(result.returncode, 1)
         self.assertIn("Another TeleChant installation is running", result.stderr)
         self.assertFalse(self.log.exists())
+        self.assertTrue(stale.is_dir())
+
+    def test_empty_home_and_cleanup_of_owned_temp_directories(self):
+        self.home.mkdir()
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(releases.install_home(), self.home)
+            stale = self.home / ".telechant-ab_23456"
+            unrelated = self.home / ".telechant-personal-notes"
+            stale.mkdir()
+            unrelated.mkdir()
+            nested = unrelated / ".telechant-12345678"
+            nested.mkdir()
+            same_name_file = self.home / ".telechant-file1234"
+            same_name_file.touch()
+            alias = self.home / ".telechant-link1234"
+            alias.symlink_to(unrelated, target_is_directory=True)
+            self.assertEqual(releases.run_installer(lambda home, uv: None), 0)
+        self.assertFalse(stale.exists())
+        self.assertTrue(nested.is_dir())
+        self.assertTrue(same_name_file.is_file())
+        self.assertTrue(alias.is_symlink())
 
     @needs_installer
     def test_bootstrap_dash(self):
