@@ -3,7 +3,7 @@
 import time
 from uuid import uuid4
 
-from app.messaging.telegram_api import button
+from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
 from app.setup.setup_host import TaggerWorkflowError
 from app.setup.space import SpaceError
@@ -92,7 +92,8 @@ class Offers:
         elif plan.base or choice:
             last.append(button(tr("setup_confirm"), f"host-setup:{token}:i{choice}"))
         last.append(button(tr("setup_cancel"), f"host-setup:{token}:x"))
-        self.show(offer.start, text="\n".join(lines), keyboard=[*keyboard, last])
+        keyboard.extend(fit_button_rows([last]))
+        self.show(offer.start, text="\n".join(lines), keyboard=keyboard)
 
     @staticmethod
     def available(plan, choice):

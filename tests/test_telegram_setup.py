@@ -15,6 +15,7 @@ from app.chat import updates
 from app.chat.bot import Bot
 from app.chat.bot.rooms import Rooms, group_rooms_file
 from app.comfy import state
+from app.host.live import width
 from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.setup.assets import AssetVerificationError
@@ -218,6 +219,23 @@ class SetupCase(unittest.TestCase):
 
 
 class TelegramSetupTest(SetupCase):
+    def test_install_confirmation_fits_button_rows_in_every_language(self):
+        token = self.offer().split(":")[1]
+        group = self.route.offers[token].start.group
+        for language in translations.LANGUAGES:
+            with self.subTest(language=language):
+                group.language = language
+                self.route.show_choice(token, 0)
+                shown = self.methods("editMessageText")[-1]
+                keyboard = shown["reply_markup"]["inline_keyboard"]
+                expected = [1, 1, 1, 1] if language == "ja" else [1, 1, 2]
+                self.assertEqual(list(map(len, keyboard)), expected)
+                for row in keyboard:
+                    if len(row) > 1:
+                        self.assertLessEqual(
+                            max(width(entry["text"]) for entry in row), 18
+                        )
+
     def test_group_activation_accepts_administrator_roles(self):
         self.ready = True
         self.creators.add((-103, 10))

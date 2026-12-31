@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
+from app.host.live import width as display_width
 from app.messaging.errors import RequestNotSent
 
 UPLOAD_RETRY_DELAYS = (5, 15, 30, 60)
@@ -152,6 +153,17 @@ def button(text, data, selected=False):
 
 def rows(buttons, width):
     return [buttons[i : i + width] for i in range(0, len(buttons), width)]
+
+
+def fit_button_rows(keyboard):
+    """Give each button its own row when a shared row has a wide label."""
+    fitted = []
+    for row in keyboard:
+        if len(row) > 1 and any(display_width(button["text"]) > 18 for button in row):
+            fitted.extend([button] for button in row)
+        else:
+            fitted.append(row)
+    return fitted
 
 
 def photo_jpeg(path):

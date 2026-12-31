@@ -12,7 +12,9 @@ from app.chat import panels, updates
 from app.chat.bot import Bot
 from app.chat.bot import topic_input, topic_panel
 from app.comfy import state
+from app.host.live import width
 from app.messaging import telegram_api
+from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import settings as workflow_settings
 from app.workflow import workflow_defaults
@@ -147,6 +149,21 @@ class TopicSettingsTest(unittest.TestCase):
         )
         self.update(chat, thread, user=user, callback=callback, keyboard=keyboard)
         return self.requests.call_args.args[1]
+
+    def test_negative_card_fits_action_rows_in_every_language(self):
+        group = self.groups[self.first_chat]
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                group.language = language
+                fields = group.topic_settings_view(self.topic, "negative")
+                keyboard = fields["reply_markup"]["inline_keyboard"]
+                expected = [1, 1, 1, 1] if language in ("en", "ja") else [1, 2, 1]
+                self.assertEqual(list(map(len, keyboard)), expected)
+                for row in keyboard:
+                    if len(row) > 1:
+                        self.assertLessEqual(
+                            max(width(entry["text"]) for entry in row), 18
+                        )
 
     def test_negative_card_edits_the_original_panel_and_keeps_admin_controls_versioned(
         self,

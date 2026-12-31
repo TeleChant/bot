@@ -19,7 +19,14 @@ from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import output_file
 from app.comfy.models import checkpoints, use_current_upscalers
-from app.messaging.telegram_api import button, force_reply, rows, target, telegram_error
+from app.messaging.telegram_api import (
+    button,
+    fit_button_rows,
+    force_reply,
+    rows,
+    target,
+    telegram_error,
+)
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import TopicSession, forum_message_link
 from app.translations import LANGUAGES, translate
@@ -494,7 +501,10 @@ class TunePanels:
                     action(self.tr("tune_cancel"), "cancel"),
                 ]
             )
-            return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+            return {
+                "text": text,
+                "reply_markup": {"inline_keyboard": fit_button_rows(keyboard)},
+            }
         back = "menu:source" if draft.page in TUNE_SOURCE_PROMPTS else "menu:main"
         keyboard.append([action(self.tr("back"), back)])
         return {"text": text, "reply_markup": {"inline_keyboard": keyboard}}

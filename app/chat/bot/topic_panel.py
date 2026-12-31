@@ -7,7 +7,13 @@ from http.client import HTTPException
 from app.chat.panels import TOPIC_CONTROLS, TOPIC_FIELDS, TOPIC_PANEL_DELETE_WINDOW
 from app.chat.settings_views import settings_view
 from app.messaging.limits import COPY_TEXT_LIMIT, TELEGRAM_TEXT_LIMIT
-from app.messaging.telegram_api import button, copy_button, reply_target, upload
+from app.messaging.telegram_api import (
+    button,
+    copy_button,
+    fit_button_rows,
+    reply_target,
+    upload,
+)
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
 from app.workflow.settings import NUMBERS
@@ -105,12 +111,11 @@ class TopicPanel:
             keyboard.append([copy_button(self.tr("topic_negative_copy"), negative)])
         elif negative:
             keyboard.append([button(self.tr("topic_negative_full"), "negative:show")])
-        keyboard.append(
-            [
-                button(self.tr("topic_negative_change"), "ask:negative"),
-                button(self.tr("topic_negative_clear"), "clear:negative"),
-            ]
-        )
+        edit_buttons = [
+            button(self.tr("topic_negative_change"), "ask:negative"),
+            button(self.tr("topic_negative_clear"), "clear:negative"),
+        ]
+        keyboard.extend(fit_button_rows([edit_buttons]))
         if custom:
             keyboard.append([button(self.tr("topic_inherit"), "inherit:negative")])
         keyboard.append([button(self.tr("back"), "menu:main")])
