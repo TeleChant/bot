@@ -84,6 +84,8 @@ uv run --locked --no-dev bot.py
 - 沿用自己的 ComfyUI 時，官方建議使用 Python 3.12 到 3.14。
 - 上次安裝沒有完成、資料夾裡已有環境時，支援 Python 3.10 到 3.14。版本不合時會停下，並說明要移除哪個資料夾。
 - Windows 請用 [Windows Terminal](https://aka.ms/terminal) 開啟，才會顯示角色動畫。舊的主控台視窗使用文字版畫面，請依提示輸入編號並貼上 token。
+- 在 Windows 使用 [WSL](https://learn.microsoft.com/windows/wsl/install) 時，開啟 WSL 的終端機，執行 macOS、Linux、WSL 的安裝指令。目前只在 Linux 測試過安裝，還沒有在 WSL 裡測試，也沒有確認 WSL 能使用顯示卡。
+- TeleChant 與 ComfyUI 要裝在同一邊。裝在 WSL 的 TeleChant 不能沿用裝在 Windows 的 ComfyUI，請在 WSL 裡另外安裝。
 - 不想看動畫時，在 `.env` 加上 `TELECHANT_TEXT=1` 改用文字版畫面。
 - 只有 macOS 可以用「選擇資料夾」開啟視窗。其他系統或透過 SSH 時，請貼上或拖放資料夾路徑。
 

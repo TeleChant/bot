@@ -84,6 +84,8 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
 - If you use your own ComfyUI, the ComfyUI project recommends Python 3.12 through 3.14.
 - If a previous installation did not finish and the folder already contains a Python environment, Python 3.10 through 3.14 is supported. If the version is outside that range, setup stops and shows which folder to remove.
 - On Windows, open the Bot in [Windows Terminal](https://aka.ms/terminal) to see the character animations. The older console shows a text-only screen. Follow the prompts to enter a number and paste the token.
+- To use [WSL](https://learn.microsoft.com/windows/wsl/install) on Windows, open a WSL terminal and run the install command for macOS, Linux, and WSL. So far, installation has been tested on Linux but not inside WSL, and graphics card support in WSL has not been checked.
+- Install TeleChant and ComfyUI on the same side. TeleChant in WSL cannot use a ComfyUI installed on Windows, so install a separate one in WSL.
 - To use the text-only screen, add `TELECHANT_TEXT=1` to `.env`.
 - **Choose a folder** opens a folder picker on macOS only. On other systems or over SSH, paste or drag in the folder path.
 

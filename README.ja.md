@@ -28,7 +28,7 @@ curl -LsSf https://telechant.com/install.sh | sh
 irm https://telechant.com/install.ps1 | iex
 ```
 
-従来のコンソールでも使えます。その場合はテキスト画面のみで、チャント姫は表示されません。Windows ではまだ十分な動作確認ができていません。
+従来のコンソールでも使えます。その場合はテキスト画面のみで、チャント姫は表示されません。Windows ではまだ十分な動作確認ができていないため、[WSL](https://learn.microsoft.com/windows/wsl/install) の利用をおすすめします。
 
 インストールが終わったら、ターミナルを開き直して次のコマンドを実行します。
 

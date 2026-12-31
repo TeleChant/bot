@@ -84,6 +84,8 @@ uv run --locked --no-dev bot.py
 - 既存の ComfyUI を使う場合、ComfyUI 公式は Python 3.12 から 3.14 を推奨しています。
 - 前回のインストールが完了せず、フォルダー内に環境が残っている場合は、Python 3.10 から 3.14 に対応します。対応外のバージョンでは処理を中止し、削除が必要なフォルダーを表示します。
 - Windows でキャラクターのアニメーションを見るには、[Windows Terminal](https://aka.ms/terminal) で開いてください。従来のコンソールではテキスト画面が表示されるので、案内に従って番号を入力し、トークンを貼り付けます。
+- Windows で [WSL](https://learn.microsoft.com/windows/wsl/install) を使う場合は、WSL のターミナルを開き、macOS、Linux、WSL 用のインストールコマンドを実行します。インストールは Linux で確認済みですが、WSL 上ではまだ確認していません。WSL で GPU を使えるかどうかも未確認です。
+- TeleChant と ComfyUI は同じ側にインストールしてください。WSL の TeleChant から、Windows にインストールした ComfyUI は使えません。WSL 内に別途インストールしてください。
 - テキスト画面を使いたい場合は、`.env` に `TELECHANT_TEXT=1` を追加します。
 - 「フォルダーを選ぶ」で選択画面を開けるのは macOS のみです。他の環境や SSH では、フォルダーのパスを貼り付けるかドラッグ＆ドロップしてください。
 

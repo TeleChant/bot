@@ -28,7 +28,7 @@ curl -LsSf https://telechant.com/install.sh | sh
 irm https://telechant.com/install.ps1 | iex
 ```
 
-The older Windows console works too and shows a text-only screen without Chantress. Windows testing is still incomplete.
+The older Windows console works too and shows a text-only screen without Chantress. Windows testing is still incomplete, so we recommend [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 After installation, reopen your terminal and run the following command.
 

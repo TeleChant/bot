@@ -28,7 +28,7 @@ curl -LsSf https://telechant.com/install.sh | sh
 irm https://telechant.com/install.ps1 | iex
 ```
 
-舊的主控台視窗也能用，但只會顯示文字版，看不到詠動姬。Windows 還沒有完整驗證過。
+舊的主控台視窗也能用，但只會顯示文字版，看不到詠動姬。Windows 還沒有完整驗證過，建議使用 [WSL](https://learn.microsoft.com/windows/wsl/install)。
 
 裝好後，重開終端機，輸入：
 
