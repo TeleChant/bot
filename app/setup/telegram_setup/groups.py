@@ -83,22 +83,27 @@ class Groups:
             activated = self.activate(
                 start.group,
                 start.message,
-                retry=retry,
+                retry=retry and start.group.initialized,
                 progress_id=self.panels.get(chat_id),
             )
         except HTTPError as error:
-            if not start.group.initialized:
-                self.show(start, "setup_failed")
-                return
-            if error.code == 429:
-                _, delay = telegram_error(error)
+            initialized = start.group.initialized
+            if error.code == 429 and (
+                initialized or getattr(error, "activation_panel", False)
+            ):
+                with error:
+                    _, delay = telegram_error(error)
                 due = time.monotonic() + max(1, delay)
                 self.cooldown[chat_id] = max(self.cooldown.get(chat_id, 0), due)
                 if attempts < 3:
                     self.activations[chat_id] = (start, due, attempts + 1)
-                    self.show(start, "setup_activation_wait")
+                    if initialized:
+                        self.show(start, "setup_activation_wait")
                     return
-            self.show(start, "setup_activation_reply_failed")
+            self.show(
+                start,
+                "setup_activation_reply_failed" if initialized else "setup_failed",
+            )
         except (OSError, HTTPException, KeyError, ValueError) as error:
             logging.warning(
                 "Could not finish group activation (%s)", type(error).__name__

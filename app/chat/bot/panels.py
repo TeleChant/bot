@@ -1,6 +1,7 @@
 """Manage group settings, status, and host controls."""
 
 import html
+from http.client import HTTPException
 import logging
 import platform
 import time
@@ -43,21 +44,31 @@ class Panels:
             keyboard.append([button(self.tr("back"), "menu:main")])
         return self.tr("choose_language"), keyboard
 
-    def show_settings(self, note=""):
+    def show_settings(
+        self, note="", *, message=None, authorized=False, activating=False
+    ):
+        room = (
+            SETTINGS if message is None or self.room_of(message) == SETTINGS else None
+        )
+        place = self.room_target(room) if room else target(message)
         text, keyboard = self.settings_view()
-        self.send_room(
-            SETTINGS,
+        return self.replace_panel(
+            "settings",
+            place,
             {
                 "text": f"{note}\n\n{text}".strip(),
                 "reply_markup": {"inline_keyboard": keyboard},
             },
+            room=room,
+            trigger=message if authorized else None,
+            activating=activating,
         )
 
-    def ask(self, name, user_id, problem=""):
+    def ask(self, name, user_id, origin, problem="", *, reply_id=None):
         _, _, _, low, high, hint = NUMBERS[name]
         label = self.tr("batch_size") if name == "batch_size" else name
-        self.asking = name, user_id
-        self.send_room(
+        place = self.room_target(SETTINGS)
+        sent = self.send_room(
             SETTINGS,
             {
                 "text": "\n".join(
@@ -73,29 +84,62 @@ class Panels:
                 ),
                 "reply_markup": force_reply(placeholder=f"{low}–{high}"),
             },
+            timeout=5,
         )
+        previous = self.asking.get(user_id)
+        destination = self.rooms[SETTINGS]["thread"]
+        prompt = self.sent_panel_id(sent, destination)
+        self.asking[user_id] = name, origin, prompt, destination
+        self.remember(prompt)
+        old = ()
+        if previous and previous[3] == place.get("message_thread_id") == destination:
+            old = (previous[2],)
+            self.forget_settings_messages(*old, reply_id)
+        self.discard((reply_id,), bot_ids=old)
 
-    def handle_settings(self, text, user_id):
-        if self.asking is None:
-            self.show_settings()
+    def cancel_number_input(self, user_id):
+        pending = self.asking.pop(user_id, None)
+        if pending and pending[3] == self.rooms[SETTINGS]["thread"]:
+            self.forget_settings_messages(pending[2])
+            self.discard(bot_ids=(pending[2],))
+
+    def handle_settings(self, text, user_id, message):
+        pending = self.asking.get(user_id)
+        if pending is None:
+            if not self.asking:
+                self.show_settings()
             return
-        name, requester = self.asking
-        if requester != user_id:
+        name, origin, prompt, destination = pending
+        if destination != message.get("message_thread_id"):
             return
-        self.asking = None
         _, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
         except ValueError:
             value = None
+        reply_id = self.setting_message_id(message, destination)
         if value is None or not low <= value <= high:
-            self.ask(name, user_id, self.tr("bad_number"))
+            self.ask(name, user_id, origin, self.tr("bad_number"), reply_id=reply_id)
             return
         if not self.save_generation_settings(**{widget: value}):
-            self.show_settings(self.tr("settings_save_failed"))
-            return
-        label = self.tr("batch_size") if name == "batch_size" else name
-        self.show_settings(self.tr("number_saved", name=label, value=value))
+            note = self.tr("settings_save_failed")
+        else:
+            label = self.tr("batch_size") if name == "batch_size" else name
+            note = self.tr("number_saved", name=label, value=value)
+        try:
+            sent = self.show_settings(note)
+        finally:
+            del self.asking[user_id]
+        if sent:
+            self.forget_settings_messages(prompt)
+            self.discard(bot_ids=(prompt,))
+        if origin != destination:
+            panel = self.current_panel(origin, "settings")
+            if panel is not None:
+                try:
+                    self.edit(panel, *self.settings_view())
+                except (OSError, HTTPException, ValueError):
+                    pass
 
     # negative 房間
 
@@ -109,7 +153,9 @@ class Panels:
             workflow = load_workflow()
         return get_widget(prompt_node(workflow, "negative"), "text")
 
-    def show_negative(self, title="negative", *, menu=None):
+    def show_negative(
+        self, title="negative", *, menu=None, trigger=None, activating=False
+    ):
         text = self.get_default_negative()
         fields = {
             "parse_mode": "HTML",
@@ -120,16 +166,28 @@ class Panels:
             },
         }
         if menu is None:
-            self.send_room(NEGATIVE, fields)
+            self.replace_panel(
+                "negative",
+                self.room_target(NEGATIVE),
+                fields,
+                room=NEGATIVE,
+                trigger=trigger,
+                activating=activating,
+            )
         else:
-            update_menu(
+            replacement = update_menu(
                 self.api,
                 telegram_request,
                 {**target(menu), **fields},
                 menu["message_id"],
             )
+            thread = menu.get("message_thread_id")
+            if replacement != menu["message_id"]:
+                previous = self.panel_ids(thread, "negative")
+                self.record_panel(thread, "negative", (replacement,))
+                self.discard(menus=previous)
 
-    def handle_negative(self, text):
+    def handle_negative(self, text, message):
         negative = "" if text == "-" else tidy_prompt(text)
         try:
             self.save_rooms(default_negative=negative)
@@ -139,10 +197,10 @@ class Panels:
                 self.chat_id,
                 type(error).__name__,
             )
-            self.show_negative("negative_save_failed")
+            self.show_negative("negative_save_failed", trigger=message)
         else:
             self.default_negative = negative
-            self.show_negative("negative_saved")
+            self.show_negative("negative_saved", trigger=message)
 
     # wd tagger 房間
 
@@ -163,22 +221,29 @@ class Panels:
         ]
         return text, rows(buttons, 3)
 
-    def show_threshold(self, *note):
+    def show_threshold(self, *note, trigger=None, activating=False):
         text, keyboard = self.threshold_view(*note)
-        self.send_room(
-            TAGGER, {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+        self.replace_panel(
+            "threshold",
+            self.room_target(TAGGER),
+            {"text": text, "reply_markup": {"inline_keyboard": keyboard}},
+            room=TAGGER,
+            trigger=trigger,
+            activating=activating,
         )
 
-    def handle_threshold(self, text):
+    def handle_threshold(self, text, message):
         try:
             value = float(text)
         except ValueError:
             value = None
         if value is None or not 0.05 <= value <= 1:
-            self.show_threshold("threshold_range")
+            self.show_threshold("threshold_range", trigger=message)
             return
         saved = self.save_generation_settings(tag_threshold=value)
-        self.show_threshold("threshold_saved" if saved else "settings_save_failed")
+        self.show_threshold(
+            "threshold_saved" if saved else "settings_save_failed", trigger=message
+        )
 
     # bot status 房間
 
@@ -203,15 +268,19 @@ class Panels:
             [button(self.tr("refresh"), "power:refresh")],
         ]
 
-    def show_status(self):
+    def show_status(self, *, activating=False):
         with self.status_lock:
             text, keyboard = self.status_view()
-            sent = self.send_room(
-                STATUS, {"text": text, "reply_markup": {"inline_keyboard": keyboard}}
+            sent = self.replace_panel(
+                "status",
+                self.room_target(STATUS),
+                {"text": text, "reply_markup": {"inline_keyboard": keyboard}},
+                room=STATUS,
+                legacy=self.rooms[STATUS].get("panel"),
+                activating=activating,
             )
-            self.rooms[STATUS]["panel"] = sent["message_id"]
-            self.save_rooms()
-            self.status_text = text
+            if sent:
+                self.status_text = text
 
     def refresh_status(self):
         """狀態有變才改寫看板，不另外發訊息。"""
@@ -222,10 +291,10 @@ class Panels:
                 self.edit(panel, text, keyboard)
                 self.status_text = text
 
-    def launch_entry(self):
-        return button(self.tr("launch_title"), f"launch:{self.chat_id:x}:menu")
+    def launch_entry(self, prefix=""):
+        return button(self.tr("launch_title"), f"{prefix}launch:{self.chat_id:x}:menu")
 
-    def launch_view(self, error=None):
+    def launch_view(self, error=None, *, prefix=""):
         try:
             selected = load_profile(state.COMFY_PROFILE)
         except LaunchError as problem:
@@ -241,17 +310,17 @@ class Panels:
             [
                 button(
                     self.tr(PROFILE_LABELS[value]),
-                    f"launch:{self.chat_id:x}:{value}",
+                    f"{prefix}launch:{self.chat_id:x}:{value}",
                     value == selected,
                 )
                 for value in choices
             ],
             2,
         )
-        keyboard.append([button(self.tr("power_on"), "power:on")])
+        keyboard.append([button(self.tr("power_on"), prefix + "power:on")])
         return title, keyboard
 
-    def handle_launch_profile(self, query, data):
+    def handle_launch_profile(self, query, data, *, prefix=""):
         scope, _, value = data.partition(":")
         if scope != f"{self.chat_id:x}" or not self.tuning.own_message(
             query["message"]
@@ -267,7 +336,9 @@ class Panels:
                 error = "launch_save_failed"
         elif value != "menu":
             return
-        self.edit(query["message"]["message_id"], *self.launch_view(error))
+        self.edit(
+            query["message"]["message_id"], *self.launch_view(error, prefix=prefix)
+        )
 
     def boot(self):
         try:

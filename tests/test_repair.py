@@ -524,13 +524,15 @@ class RepairTest(RepairCase):
         group.save_generation_settings(ckpt_name="own.ckpt", steps=33)
         group.save_topic_settings(42, {"cfg": 3.5})
         rooms = group_rooms_file(-101)
-        before = rooms.read_bytes()
+        before = json.loads(rooms.read_bytes())
         (self.models / "checkpoints/mine.ckpt").unlink()
         self.model("good.ckpt")
         self.begin()
         self.tap("m0")
         self.tap("w")
-        self.assertEqual(rooms.read_bytes(), before)
+        (started,) = group.panel_ids(29, "started")
+        before["panel_messages"] = [[29, "started", [started]]]
+        self.assertEqual(json.loads(rooms.read_bytes()), before)
         filled = group.generation_workflow()
         self.assertEqual(
             get_widget(find_node(filled, "CheckpointLoaderSimple"), "ckpt_name"),

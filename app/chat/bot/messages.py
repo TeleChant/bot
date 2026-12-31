@@ -9,7 +9,7 @@ from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, selected_upscaler
 from app.comfy.tagger import tag_workflow_configured
-from app.messaging.telegram_api import reply_target
+from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.paths import command as host_command
 from app.translations import LANGUAGES
@@ -54,7 +54,12 @@ class Messages:
         if not (text or image):
             return
         reply = start_reply(message) if command == "/start" else reply_target(message)
-        if text and self.handle_filter_input(message, text, reply):
+        setting_command = command in ("/settings", "/start", "/topic_settings")
+        if (
+            text
+            and not setting_command
+            and self.handle_filter_input(message, text, reply)
+        ):
             return
         if command == "/tune":
             self.tuning.open(
@@ -64,34 +69,31 @@ class Messages:
                 ("message", message["message_id"]),
             )
             return
-        if text and self.tuning.handle_input(message, text, reply):
+        if (
+            text
+            and not setting_command
+            and self.tuning.handle_input(message, text, reply)
+        ):
             return
         if command == "/start" and self.initialized:
             if self.start_panel_pending:
                 self.send_start_panel(message)
                 return
+            if self.room_of(message) == SETTINGS:
+                self.remember(message["message_id"])
+            admin = self.is_message_admin(message)
             fields = {"text": self.tr("already_started")}
-            if not message.get("sender_chat") and self.is_admin(user_id):
-                fields["reply_markup"] = {"inline_keyboard": [[self.launch_entry()]]}
-            telegram_request(
-                self.api,
-                "sendMessage",
-                {**reply, **fields},
+            if admin and not message.get("sender_chat"):
+                fields["reply_markup"] = {
+                    "inline_keyboard": [[self.launch_entry("started:")]]
+                }
+            self.replace_panel(
+                "started", target(message), fields, trigger=message if admin else None
             )
             return
         room = self.room_of(message)
         if room == SETTINGS and image:
-            try:
-                telegram_request(
-                    self.api,
-                    "deleteMessage",
-                    {"chat_id": self.chat_id, "message_id": message["message_id"]},
-                    timeout=5,
-                )
-            except OSError as error:
-                logging.warning(
-                    "Could not delete image in settings (%s)", type(error).__name__
-                )
+            self.discard((self.setting_message_id(message, thread_id),))
             return
         writing_settings = (
             not image
@@ -99,11 +101,7 @@ class Messages:
             and (
                 room == NEGATIVE
                 or (room == TAGGER and tag_workflow_configured())
-                or (
-                    room == SETTINGS
-                    and self.asking is not None
-                    and self.asking[1] == user_id
-                )
+                or (room == SETTINGS and user_id in self.asking)
             )
         )
         if writing_settings and not self.is_message_admin(message):
@@ -114,7 +112,7 @@ class Messages:
             if command == "/topic_settings":
                 self.show_topic_settings(message, reply)
                 return
-            if self.handle_topic_input(message, text, reply):
+            if not setting_command and self.handle_topic_input(message, text, reply):
                 return
             if image:
                 if not tag_workflow_configured():
@@ -173,27 +171,23 @@ class Messages:
                     self.send_start_panel(message)
                     return
                 elif command == "/settings":
-                    if self.asking is not None and self.asking[1] == user_id:
-                        self.asking = None
-                    if room == SETTINGS and self.asking is None:
-                        self.show_settings()
-                        return
-                    heading, keyboard = self.settings_view()
-                    fields = {
-                        "text": heading,
-                        "reply_markup": {"inline_keyboard": keyboard},
-                    }
+                    self.cancel_number_input(user_id)
+                    self.show_settings(
+                        message=message,
+                        authorized=room == SETTINGS or self.is_message_admin(message),
+                    )
+                    return
                 sent = telegram_request(self.api, "sendMessage", {**reply, **fields})[
                     "result"
                 ]
                 if room == SETTINGS:
                     self.remember(sent["message_id"])
             elif room == SETTINGS:
-                self.handle_settings(text, user_id)
+                self.handle_settings(text, user_id, message)
             elif room == NEGATIVE:
-                self.handle_negative(text)
+                self.handle_negative(text, message)
             elif room == TAGGER and tag_workflow_configured():
-                self.handle_threshold(text)
+                self.handle_threshold(text, message)
             elif room == STATUS:
                 self.show_status()
             else:
@@ -273,6 +267,57 @@ class Messages:
         if action == "t":
             self.handle_topic_callback(query, value)
             return
+        if action == "started":
+            if not self.accepts_panel(message, "started"):
+                return
+            control, _, setting = value.partition(":")
+            if control == "launch":
+                self.handle_launch_profile(query, setting, prefix="started:")
+            elif (
+                control == "power"
+                and setting == "on"
+                and self.is_admin(query["from"].get("id"))
+            ):
+                self.handle_power(setting)
+            return
+        if action == "power":
+            legacy_launch = any(
+                entry.get("callback_data", "").startswith("launch:")
+                for row in keyboard
+                for entry in row
+            )
+            with self.status_lock:
+                if not legacy_launch and not self.accepts_panel(
+                    message,
+                    "status",
+                    fallback=(
+                        self.rooms.get(STATUS, {}).get("panel")
+                        if self.room_of(message) == STATUS
+                        else None
+                    ),
+                ):
+                    return
+                if value not in ("on", "off") or self.is_admin(query["from"].get("id")):
+                    self.handle_power(value)
+            return
+        kind = {
+            "filter": "settings",
+            "menu": "settings",
+            "ask": "settings",
+            "model": "settings",
+            "sampler": "settings",
+            "size": "settings",
+            "scale": "settings",
+            "direct": "settings",
+            "spoiler": "settings",
+            "um": "settings",
+            "negative": "negative",
+            "threshold": "threshold",
+        }.get(action)
+        if action == "lang" and value.startswith("settings:"):
+            kind = "settings"
+        if kind and not self.accepts_panel(message, kind):
+            return
         if action == "launch":
             self.handle_launch_profile(query, value)
             return
@@ -296,11 +341,19 @@ class Messages:
             "spoiler",
             "um",
             "threshold",
-        ) or (action == "power" and value in ("on", "off"))
+        )
         if changes_settings and not self.is_admin(query["from"].get("id")):
             return
-        if self.room_of(message) == SETTINGS:
-            self.remember(message["message_id"])  # 改版前送出的選單也一併納入清除
+        if (
+            kind == "settings"
+            and self.room_of(message) == SETTINGS
+            and not self.panel_ids(message.get("message_thread_id"), "settings")
+        ):
+            self.remember(message["message_id"])
+        if (changes_settings and action != "ask") or (
+            action == "lang" and value.startswith("settings:")
+        ):
+            self.cancel_number_input(query["from"].get("id"))
         if action in ("original", "again", "again4", "hires"):
             try:
                 path = self.image_file(message, value, strict=True)
@@ -315,7 +368,7 @@ class Messages:
         elif action == "cancel":
             self.cancel(message["message_id"])
         elif action == "ask" and value in NUMBERS:
-            self.ask(value, query["from"]["id"])
+            self.ask(value, query["from"]["id"], message.get("message_thread_id"))
         elif action == "negative":
             self.show_negative(menu=message)
         elif (
@@ -326,8 +379,6 @@ class Messages:
                 message["message_id"],
                 *self.threshold_view("threshold" if saved else "settings_save_failed"),
             )
-        elif action == "power":
-            self.handle_power(value)
         elif action == "lang":
             settings = value.startswith("settings:")
             language = value.removeprefix("settings:")
@@ -382,7 +433,6 @@ class Messages:
             "spoiler",
         ):
             if action != "menu":
-                self.asking = None
                 if action == "model":
                     name = checkpoints().get(value)
                     if name is None:  # 選單開著時檔案被刪掉

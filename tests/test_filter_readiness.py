@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from tests.fake_telegram import FakeTransport
+from tests.fake_telegram import FakeTransport, ForumMessages
 from tests.patches import patch_comfy_requests
-from app.chat import panels
+from app.chat import panels, updates
 from app.chat.bot import Bot
 from app.chat.bot import jobs as bot_jobs
 from app.comfy import api as comfy_api
@@ -66,7 +66,10 @@ class FilterReadinessTest(unittest.TestCase):
         for group in (self.group, self.other):
             group.initialized = True
             group.bot_id = 9
-            group.rooms = {panels.SETTINGS: {"thread": 17}}
+            group.rooms = {
+                panels.SETTINGS: {"thread": 17},
+                panels.TAGGER: {"thread": 27},
+            }
             group.save_generation_settings(content_filter_terms=["cat"])
 
     def load(self, chat=-101):
@@ -80,6 +83,184 @@ class FilterReadinessTest(unittest.TestCase):
             authorized = (fields["chat_id"], fields["user_id"]) in self.admins
             return {"result": {"status": "administrator" if authorized else "member"}}
         return {"result": {"message_id": self.panel}}
+
+    def forum_update(
+        self, forum, group, *, action=None, text="", reply_to=None, user=None
+    ):
+        thread = 17
+        user = user or self.admin
+        if action is None:
+            message = forum.add(group.chat_id, thread, sender=user, text=text)
+            if reply_to:
+                message["reply_to_message"] = reply_to
+            update = {"message": message}
+        else:
+            panel = group.current_panel(thread, "settings")
+            message = forum.messages[group.chat_id, panel]
+            data = f"filter:{group.chat_id:x}:{action}"
+            self.assertIn(
+                data,
+                [
+                    button.get("callback_data")
+                    for row in message["reply_markup"]["inline_keyboard"]
+                    for button in row
+                ],
+            )
+            update = {
+                "callback_query": {
+                    "id": "filter",
+                    "from": {"id": user},
+                    "message": message,
+                    "data": data,
+                }
+            }
+        updates.handle_update(
+            update, {group.chat_id: group}, self.load, self.api, "TestBot", 9
+        )
+        return message
+
+    def test_filter_cards_replace_the_whole_group_and_probe_updates_current_panel(self):
+        forum = ForumMessages(self.request)
+        self.requests.side_effect = forum
+        group = self.group
+        self.admins.add((self.chat, 11))
+        group.save_generation_settings(
+            content_filter_terms=[f"term {number:04}" for number in range(1200)]
+        )
+        self.forum_update(forum, group, text="/settings")
+        self.forum_update(forum, group, action="menu")
+        panel = group.current_panel(17, "settings")
+        previous = set()
+        for _ in range(3):
+            self.forum_update(forum, group, action="show")
+            cards = set(group.panel_ids(17, "filter_terms"))
+            self.assertGreater(len(cards), 1)
+            self.assertTrue(previous.isdisjoint(cards))
+            self.assertEqual(forum.ids(self.chat, 17), {panel, *cards})
+            previous = cards
+
+        old_add = forum.add
+
+        def fail_second_card(*args, **kwargs):
+            if forum.next_id > max(cards):
+                raise TimeoutError()
+            return old_add(*args, **kwargs)
+
+        with patch.object(forum, "add", side_effect=fail_second_card):
+            with self.assertLogs(level="WARNING"):
+                self.forum_update(forum, group, action="show")
+        self.assertEqual(forum.ids(self.chat, 17), {panel, *cards})
+
+        self.write_tagger_workflow()
+        self.catalog.update(("WDTagger", "PreviewAny"))
+        future = Future()
+        self.executor.submit.return_value = future
+        self.forum_update(forum, group, action="back")
+        self.forum_update(forum, group, action="menu")
+        self.forum_update(forum, group, action="image-on")
+        self.forum_update(forum, group, text="/settings", user=11)
+        current = group.current_panel(17, "settings")
+        self.assertNotEqual(panel, current)
+        future.set_result(None)
+        group.tick_filter_probe()
+        self.assertTrue(group.filter_output_enabled())
+        self.assertIn(
+            group.tr("filter_probe_ready"), forum.messages[self.chat, current]["text"]
+        )
+        self.assertEqual(forum.ids(self.chat, 17), {current, *cards})
+
+    def test_filter_errors_clear_on_next_input_success_restart_and_back(self):
+        forum = ForumMessages(self.request)
+        self.requests.side_effect = forum
+        group = self.group
+        self.admins.add((self.chat, 11))
+        self.forum_update(forum, group, text="/settings")
+        self.forum_update(forum, group, action="menu")
+        self.forum_update(forum, group, action="edit")
+        (prompt_id,) = group.panel_ids(17, "filter_prompts")
+        prompt = forum.messages[self.chat, prompt_id]
+        panel = group.current_panel(17, "settings")
+        previous = set()
+        for value in (",", "x" * 4100):
+            reply = self.forum_update(forum, group, text=value, reply_to=prompt)
+            error, reply_id = group.panel_ids(17, "filter_error")
+            self.assertEqual(reply_id, reply["message_id"])
+            self.assertTrue(previous.isdisjoint(forum.ids(self.chat, 17)))
+            self.assertEqual(
+                forum.ids(self.chat, 17), {panel, prompt_id, error, reply_id}
+            )
+            self.assertNotIn(
+                value if len(value) > 1 else '"text"', group.rooms_file.read_text()
+            )
+            previous = {error, reply_id}
+
+        self.forum_update(forum, group, text="/settings", user=11)
+        current = group.current_panel(17, "settings")
+        self.assertNotEqual(panel, current)
+        self.forum_update(forum, group, text="dog", reply_to=prompt)
+        self.assertEqual(group.generation_settings["content_filter_terms"], ["dog"])
+        self.assertEqual(forum.ids(self.chat, 17), {current})
+        self.assertIn(
+            group.tr("filter_saved"), forum.messages[self.chat, current]["text"]
+        )
+
+        self.forum_update(forum, group, action="edit")
+        (prompt_id,) = group.panel_ids(17, "filter_prompts")
+        self.forum_update(
+            forum, group, text=",", reply_to=forum.messages[self.chat, prompt_id]
+        )
+        restarted = self.load()
+        self.forum_update(forum, restarted, action="back")
+        self.assertEqual(forum.ids(self.chat, 17), {current})
+
+        self.forum_update(forum, restarted, action="menu")
+        self.forum_update(forum, restarted, action="edit")
+        (prompt_id,) = restarted.panel_ids(17, "filter_prompts")
+        prompt = forum.messages[self.chat, prompt_id]
+        restarted.save_generation_settings(content_filter_revision=20)
+        reply = self.forum_update(
+            forum, restarted, text="a stale list", reply_to=prompt
+        )
+        error, reply_id = restarted.panel_ids(17, "filter_error")
+        self.assertEqual(reply_id, reply["message_id"])
+        self.assertIn(
+            restarted.tr("filter_input_stale"), forum.messages[self.chat, error]["text"]
+        )
+        self.assertIn((self.chat, reply_id), forum.messages)
+        forum.fail_send = True
+        with self.assertLogs(level="WARNING"):
+            undelivered = self.forum_update(
+                forum, restarted, text="keep this list", reply_to=prompt
+            )
+        forum.fail_send = False
+        self.assertEqual(
+            restarted.panel_ids(17, "filter_error"), (None, undelivered["message_id"])
+        )
+        self.assertTrue({(self.chat, error), (self.chat, reply_id)} <= forum.deleted)
+
+        restarted = self.load()
+        self.assertIn((self.chat, undelivered["message_id"]), forum.messages)
+        stale = self.forum_update(
+            forum, restarted, text="after reboot", reply_to=prompt
+        )
+        self.assertEqual(
+            restarted.panel_ids(17, "filter_error")[1], stale["message_id"]
+        )
+        self.assertIn((self.chat, undelivered["message_id"]), forum.deleted)
+        self.forum_update(forum, restarted, text="/settings")
+        current = restarted.current_panel(17, "settings")
+        self.forum_update(forum, restarted, action="menu")
+        self.assertEqual(forum.ids(self.chat, 17), {current})
+        self.assertEqual(restarted.panel_ids(17, "filter_error"), ())
+        self.assertEqual(restarted.panel_ids(17, "filter_prompts"), ())
+
+        untracked = forum.add(self.chat, 17, text=restarted.tr("filter_input_title"))
+        ordinary = self.forum_update(
+            forum, restarted, text="keep me", reply_to=untracked
+        )
+        self.assertEqual(len(restarted.panel_ids(17, "filter_error")), 1)
+        self.forum_update(forum, restarted, action="back")
+        self.assertIn((self.chat, ordinary["message_id"]), forum.messages)
 
     def write_tagger_workflow(self):
         self.tagger.write_bytes((ASSETS / "examples/image-to-text.json").read_bytes())

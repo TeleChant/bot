@@ -133,11 +133,16 @@ def handle_update(
             ):
                 group.handle_topic_input(message, text, reply)
             return False
+        already_started = group.initialized and not group.start_panel_pending
         group.handle_message(message, command)
         if group.rooms:
             groups[chat_id] = group
         if command == "/start" and host_setup is not None:
-            host_setup.offer_options(group, message, reply_target(message))
+            host_setup.offer_options(
+                group,
+                message,
+                (target(message) if already_started else reply_target(message)),
+            )
         return True
     elif "callback_query" in update:
         query = update["callback_query"]

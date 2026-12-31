@@ -84,11 +84,17 @@ class ChoiceCase(SetupCase):
         """Return the visible messages about the host by their ID."""
         messages = {}
         number = 1000
+        group = self.groups.get(chat)
+        already_started = group.tr("already_started") if group else None
         for method, fields in self.calls:
             number += 1
             if (fields or {}).get("chat_id") != chat:
                 continue
-            if method == "sendMessage" and "reply_parameters" not in fields:
+            if (
+                method == "sendMessage"
+                and "reply_parameters" not in fields
+                and fields.get("text") != already_started
+            ):
                 messages[number] = fields
             elif method == "editMessageText":
                 messages[fields["message_id"]] = fields
