@@ -90,6 +90,42 @@ class ExistingComfyTest(unittest.TestCase):
         cli_config.start()
         self.addCleanup(cli_config.stop)
 
+    @unittest.skipIf(
+        os.name == "nt", "The isolated CLI fixture uses a POSIX executable."
+    )
+    def test_comfy_cli_launches_existing_workspace_without_git(self):
+        (self.workspace / "main.py").write_text("print('fixture started')\n")
+        (self.workspace / "nodes.py").touch()
+        for folder in ("comfy", "comfy_extras", "comfy_api"):
+            (self.workspace / folder).mkdir()
+        python = self.workspace / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        cli = self.root / "bin/comfy"
+        cli.parent.mkdir()
+        cli.write_text(
+            f"#!{sys.executable} -I\nfrom comfy_cli.cmdline import app\napp()\n"
+        )
+        cli.chmod(0o755)
+        knowledge = self.root / "knowledge.json"
+        knowledge.write_text("{}")
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.root),
+                    "PATH": str(cli.parent),
+                    "DO_NOT_TRACK": "1",
+                    "COMFY_KNOWLEDGE_FILE": str(knowledge),
+                },
+                clear=True,
+            ),
+            patch.object(state, "COMFY_CLI", cli),
+        ):
+            result = comfy_process.comfy("--json", "launch", timeout=15)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["returncode"], 0)
+
     @contextmanager
     def server(self, workspace):
         (workspace / "main.py").write_text(SERVER, encoding="utf-8")

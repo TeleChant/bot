@@ -11,6 +11,7 @@ import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.request import build_opener
+from uuid import uuid4
 
 from app.comfy.comfy_launch import child_environment
 from app.paths import HOME
@@ -49,9 +50,11 @@ class Package:
         paths = [str(self.executable(folder).parent)]
         if self.prefix:
             paths.extend((str(base / "bin"), str(folder / "usr/bin")))
+        if inherited := env.get("PATH", os.defpath):
+            paths.append(inherited)
         prepared = {
             **env,
-            "PATH": os.pathsep.join((*paths, env.get("PATH", os.defpath))),
+            "PATH": os.pathsep.join(paths),
             "GIT_EXEC_PATH": str(base / "libexec/git-core"),
             "GIT_TEMPLATE_DIR": str(base / "share/git-core/templates"),
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -127,27 +130,56 @@ def git_works(executable, env=None):
         return False
 
 
+def apple_git_available(git, env):
+    if platform.system() != "Darwin" or Path(git).resolve() != Path("/usr/bin/git"):
+        return True
+    try:
+        result = subprocess.run(
+            ["/usr/bin/xcode-select", "-p"],
+            env=child_environment(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=True,
+            encoding="utf-8",
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+    developer = Path(result.stdout.strip())
+    return developer.is_absolute() and (developer / "usr/bin/git").is_file()
+
+
 def system_git():
     git = find_program("git.exe" if os.name == "nt" else "git")
-    if git is None:
+    if git is None or not apple_git_available(git, os.environ):
         return None
-    if platform.system() == "Darwin" and Path(git).resolve() == Path("/usr/bin/git"):
-        try:
-            result = subprocess.run(
-                ["/usr/bin/xcode-select", "-p"],
-                env=child_environment(os.environ),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=5,
-                check=True,
-                encoding="utf-8",
-            )
-        except (OSError, UnicodeError, subprocess.SubprocessError):
-            return None
-        developer = Path(result.stdout.strip())
-        if not developer.is_absolute() or not (developer / "usr/bin/git").is_file():
-            return None
     return git if git_works(git) else None
+
+
+def comfy_cli_environment(env, data):
+    """Let comfy-cli recognize a workspace by its files when Git is unavailable."""
+    if "GIT_PYTHON_GIT_EXECUTABLE" in env:
+        return env
+    name = "git.exe" if os.name == "nt" else "git"
+    for folder in os.get_exec_path(env):
+        directory = Path(folder)
+        candidate = directory / name
+        if (
+            directory.is_absolute()
+            and candidate.is_file()
+            and os.access(candidate, os.X_OK)
+        ):
+            if apple_git_available(candidate, env):
+                return env
+            break
+    missing = data.absolute() / "no-git"
+    while os.path.lexists(missing):
+        missing = missing.with_name(f"no-git-{uuid4().hex}")
+    return {
+        **env,
+        "GIT_PYTHON_REFRESH": "quiet",
+        "GIT_PYTHON_GIT_EXECUTABLE": str(missing),
+    }
 
 
 def check_git(home):
@@ -166,7 +198,7 @@ def check_git(home):
 
 
 def workspace_environment(env, workspace, home=HOME):
-    # Launches and existing installs never probe system Git.
+    # Only look for a bundled Git in workspaces installed with one.
     if not (workspace / WORKSPACE_MARKER).is_file() or not (package := package_for()):
         return env
 

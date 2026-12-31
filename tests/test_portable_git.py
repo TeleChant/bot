@@ -71,6 +71,89 @@ class GitTest(unittest.TestCase):
             self.assertEqual(git.system_git(), str(trusted))
         check.assert_called_once_with(str(trusted))
 
+    def test_comfy_cli_checks_child_path_without_probing_git(self):
+        folder = self.home / "bin"
+        folder.mkdir()
+        env = {
+            "PATH": os.pathsep.join((".", "", str(folder))),
+            "VIRTUAL_ENV": str(self.home),
+        }
+        with (
+            patch.object(git.platform, "system", return_value="Linux"),
+            patch.object(
+                git.subprocess, "run", side_effect=AssertionError("Git must not run")
+            ),
+        ):
+            prepared = git.comfy_cli_environment(env, self.home)
+            missing = Path(prepared["GIT_PYTHON_GIT_EXECUTABLE"])
+            self.assertEqual(prepared["GIT_PYTHON_REFRESH"], "quiet")
+            self.assertTrue(missing.is_absolute())
+            self.assertFalse(missing.exists())
+            self.assertEqual({key: prepared[key] for key in env}, env)
+            self.assertNotIn("GIT_PYTHON_REFRESH", env)
+            executable = folder / ("git.exe" if os.name == "nt" else "git")
+            executable.touch(mode=0o755)
+            self.assertIs(git.comfy_cli_environment(env, self.home), env)
+            system_env = {"PATH": str(folder)}
+            self.assertIs(git.comfy_cli_environment(system_env, self.home), system_env)
+            package = git.package_for("Darwin", "arm64")
+            portable = package.environment({"PATH": ""}, package.destination(self.home))
+            self.assertIs(git.comfy_cli_environment(portable, self.home), portable)
+            configured = {"PATH": "", "GIT_PYTHON_GIT_EXECUTABLE": "/configured/git"}
+            self.assertIs(git.comfy_cli_environment(configured, self.home), configured)
+
+    @unittest.skipIf(
+        os.name == "nt", "The Apple Git stub uses a POSIX executable path."
+    )
+    def test_comfy_cli_disables_gitpython_for_the_macos_stub(self):
+        env = {"PATH": str(self.home)}
+        with (
+            patch.object(git.platform, "system", return_value="Darwin"),
+            patch.object(os, "get_exec_path", return_value=["/usr/bin"]),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(os, "access", return_value=True),
+            patch.object(
+                git.subprocess,
+                "run",
+                side_effect=subprocess.CalledProcessError(1, "xcode-select"),
+            ) as run,
+        ):
+            self.assertEqual(
+                git.comfy_cli_environment(env, self.home)["GIT_PYTHON_REFRESH"], "quiet"
+            )
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["/usr/bin/xcode-select", "-p"])
+
+    def test_install_still_requires_git(self):
+        with (
+            patch.object(git, "system_git", return_value=None),
+            patch.object(git, "package_for", return_value=None),
+            self.assertRaises(git.GitRequired),
+        ):
+            git.check_git(self.home)
+
+    def test_portable_git_path_omits_an_empty_inherited_path(self):
+        for system, paths in (
+            ("Darwin", ("bin",)),
+            ("Windows", ("cmd", "ucrt64/bin", "usr/bin")),
+        ):
+            with self.subTest(system=system):
+                package = git.package_for(system, "x64")
+                folder = package.destination(self.home)
+                expected = os.pathsep.join(str(folder / path) for path in paths)
+                self.assertEqual(
+                    package.environment({"PATH": ""}, folder)["PATH"], expected
+                )
+                inherited = os.pathsep.join(("first", "", "last", ""))
+                self.assertEqual(
+                    package.environment({"PATH": inherited}, folder)["PATH"],
+                    expected + os.pathsep + inherited,
+                )
+                self.assertEqual(
+                    package.environment({}, folder)["PATH"],
+                    expected + os.pathsep + os.defpath,
+                )
+
     def test_packages_and_environment(self):
         for system, machine, size, prefix in (
             ("Darwin", "aarch64", 63505301, ""),
@@ -154,6 +237,7 @@ class GitTest(unittest.TestCase):
         self.assertEqual(
             install.call_args.kwargs["env"]["GIT_PYTHON_GIT_EXECUTABLE"], executable
         )
+        self.assertNotIn("GIT_PYTHON_REFRESH", install.call_args.kwargs["env"])
         self.assertEqual(git_command.call_args.args[0][0], executable)
         binary = Path(executable)
         binary.parent.mkdir(parents=True)
