@@ -1,4 +1,4 @@
-# TeleChant 詠動姬
+# TeleChant 詠動機
 
 [English](README.md) · **繁體中文** · [日本語](README.ja.md)
 
