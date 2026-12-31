@@ -53,7 +53,10 @@ telechant_install() (
             https://astral.sh/uv/0.14.0/install.sh -o "$tmp/uv.sh" 2>/dev/null ||
             fail "Could not download uv from astral.sh. Check your connection, then run the same command again."
         uv_error="Could not install uv. Install uv from astral.sh, then run the same command again."
-        UV_NO_MODIFY_PATH=1 sh "$tmp/uv.sh" </dev/null >/dev/null 2>&1 || fail "$uv_error"
+        (
+            unset UV_UNMANAGED_INSTALL
+            UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$tmp/uv.sh"
+        ) </dev/null >/dev/null 2>&1 || fail "$uv_error"
         uv_bin=$(find_uv) || fail "$uv_error"
     fi
 

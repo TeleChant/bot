@@ -6,7 +6,6 @@ function Install-TeleChant {
     $ProgressPreference = 'SilentlyContinue'
     $temp = $null
     $statusFile = $null
-    $modifyPath = $env:UV_NO_MODIFY_PATH
     $oldStatus = $env:TELECHANT_INSTALL_STATUS
     $oldUvScript = $env:TELECHANT_UV_SCRIPT
     $exitCode = 1
@@ -52,12 +51,17 @@ function Install-TeleChant {
             $failure = 'Could not download uv from astral.sh. Check your connection, then run the same command again.'
             Invoke-WebRequest -UseBasicParsing 'https://astral.sh/uv/0.14.0/install.ps1' -OutFile $uvScript -TimeoutSec 60
             $failure = 'Could not install uv. Install uv from astral.sh, then run the same command again.'
-            $env:UV_NO_MODIFY_PATH = '1'
             $env:TELECHANT_UV_SCRIPT = $uvScript
             $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            & $powershell -NoProfile -NonInteractive -Command 'try { & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TELECHANT_UV_SCRIPT))) } catch { exit 1 }' *> $null
+            & $powershell -NoProfile -NonInteractive -Command '
+                try {
+                    $env:UV_INSTALL_DIR = Join-Path $env:USERPROFILE ''.local\bin''
+                    $env:UV_UNMANAGED_INSTALL = $null
+                    $env:UV_NO_MODIFY_PATH = ''1''
+                    & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TELECHANT_UV_SCRIPT)))
+                } catch { exit 1 }
+            ' *> $null
             if ($LASTEXITCODE -ne 0) { throw $failure }
-            $env:UV_NO_MODIFY_PATH = $modifyPath
             $uv = Find-Uv
             if (!$uv) { throw $failure }
         }
@@ -130,7 +134,6 @@ function Install-TeleChant {
             [Console]::Error.WriteLine($failure)
         }
     } finally {
-        $env:UV_NO_MODIFY_PATH = $modifyPath
         $env:TELECHANT_INSTALL_STATUS = $oldStatus
         $env:TELECHANT_UV_SCRIPT = $oldUvScript
         $ProgressPreference = $oldProgress

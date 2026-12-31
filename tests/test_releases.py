@@ -1057,7 +1057,10 @@ case "$url" in
     https://astral.sh/*)
         [ "$FAIL_STEP" != uv_download ] || exit 1
         printf '%s\n' '[ "$FAIL_STEP" != uv_install ] || exit 1' \\
-            'mkdir -p "$HOME/.local/bin"' 'cp "$FAKE_UV" "$HOME/.local/bin/uv"' > "$2"
+            '[ "$UV_INSTALL_DIR" = "$HOME/.local/bin" ] || exit 1' \\
+            '[ "${UV_UNMANAGED_INSTALL+x}" != x ] || exit 1' \\
+            '[ "$UV_NO_MODIFY_PATH" = 1 ] || exit 1' \\
+            'mkdir -p "$UV_INSTALL_DIR"' 'cp "$FAKE_UV" "$UV_INSTALL_DIR/uv"' > "$2"
         ;;
     https://telechant.com/*)
         [ "$FAIL_STEP" != installer_download ] || exit 1
@@ -1079,6 +1082,7 @@ if [ "$FAIL_STEP" = explained ]; then
     printf 'Shared installer explained the failure.\n' >&2
     : > "$TELECHANT_INSTALL_STATUS"
 fi
+[ "$FAIL_STEP" != success ] || exit 0
 exit 17
 """)
         fake_python.chmod(0o755)
@@ -1099,6 +1103,7 @@ exit 17
                 "Could not run the TeleChant installer with Python 3.13.",
             ),
             ("explained", "Shared installer explained the failure."),
+            ("success", ""),
         ):
             with self.subTest(step=step):
                 result = self.execute(
@@ -1107,7 +1112,14 @@ exit 17
                     FAKE_UV=str(self.uv),
                     FAKE_PYTHON=str(fake_python),
                     FAIL_STEP=step,
+                    UV_INSTALL_DIR=str(self.root / "uv-install"),
+                    UV_UNMANAGED_INSTALL=str(self.root / "uv-unmanaged"),
                 )
+                if step == "success":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    self.assertTrue((self.bin / "uv").is_file())
+                    continue
                 self.assertEqual(
                     result.returncode,
                     17 if step in ("installer_run", "explained") else 1,
