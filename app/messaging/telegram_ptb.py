@@ -137,6 +137,7 @@ class PtbTransport:
         self.poll_options = poll_options or {}
         self.api_options = api_options or {}
         self.pending = set()
+        self.background = set()
         self.poll_future = None
         self.poll_interrupted = False
         self.lock = RLock()  # Canceling a request calls forget() at once.
@@ -252,7 +253,9 @@ class PtbTransport:
     def __exit__(self, *_):
         with self.lock:
             self.accepting = False
-            pending = tuple(self.pending)
+            pending = tuple(self.pending - self.background)
+            for future in tuple(self.background):
+                future.cancel()
         wait(pending)
         try:
             asyncio.run_coroutine_threadsafe(self.close_clients(), self.loop).result()
@@ -265,7 +268,7 @@ class PtbTransport:
                 # The poll may be between selecting its timeout and submitting.
                 self.poll_interrupted = True
 
-    def submit(self, function, *args, polling=False):
+    def submit(self, function, *args, polling=False, background=False):
         with self.lock:
             if not self.accepting:
                 raise OSError("Telegram transport is closed")
@@ -274,6 +277,8 @@ class PtbTransport:
                 raise PollInterrupted
             future = asyncio.run_coroutine_threadsafe(function(*args), self.loop)
             self.pending.add(future)
+            if background:
+                self.background.add(future)
             if polling:
                 self.poll_future = future
         future.add_done_callback(self.forget)
@@ -282,11 +287,12 @@ class PtbTransport:
     def forget(self, future):
         with self.lock:
             self.pending.discard(future)
+            self.background.discard(future)
             if self.poll_future is future:
                 self.poll_future = None
 
-    def run(self, function, *args, polling=False):
-        future = self.submit(function, *args, polling=polling)
+    def run(self, function, *args, polling=False, background=False):
+        future = self.submit(function, *args, polling=polling, background=background)
         try:
             if wait_for_network := interrupt.get():
                 completed = SimpleQueue()
@@ -358,7 +364,9 @@ class PtbTransport:
         finally:
             await self.close_client(client)
 
-    def request(self, api, method, fields, timeout, *, connect_limit=None):
+    def request(
+        self, api, method, fields, timeout, *, connect_limit=None, background=False
+    ):
         return self.run(
             self.request_result,
             api,
@@ -367,6 +375,7 @@ class PtbTransport:
             timeout,
             connect_limit,
             polling=method == "getUpdates" and (fields or {}).get("limit") != 1,
+            background=background,
         )
 
     def submit_request(self, api, method, fields, timeout):
@@ -414,13 +423,21 @@ class PtbTransport:
         *,
         limit=None,
         connect_limit=None,
+        background=False,
     ):
         files = {kind: (filename, data, "application/octet-stream")}
         data = BotAPIData(fields, files)
         url = f"{api}/{method}"
         if limit is None:
             return self.read_result(
-                self.run(self.exchange_upload, url, data, 300, connect_limit)
+                self.run(
+                    self.exchange_upload,
+                    url,
+                    data,
+                    300,
+                    connect_limit,
+                    background=background,
+                )
             )
 
         async def limited_upload():
@@ -431,7 +448,7 @@ class PtbTransport:
             except asyncio.TimeoutError:
                 raise TransportError("Telegram upload took too long") from None
 
-        return self.read_result(self.run(limited_upload))
+        return self.read_result(self.run(limited_upload, background=background))
 
     def download(self, url):
         return self.run(self.exchange_shared, "api", url, "GET", None, 60)

@@ -6,6 +6,7 @@ from http.client import HTTPException
 from itertools import groupby
 from urllib.error import HTTPError
 
+from app.chat.access_animation import AccessAnimation
 from app.chat.group_access import CALLBACK as GROUP_ACCESS_CALLBACK
 from app.host import mascot
 from app.host.host_screen import change_character, read_selection
@@ -15,6 +16,7 @@ from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
 from app.setup.owner_language import CALLBACK as OWNER_LANGUAGE_CALLBACK
 from app.setup.owner_language import language_row, picker
+from app.storage.data_files import DATA
 from app.translations import translate, user_language
 from app.workflow.canvas import PROMPT_COMMENT
 from app.workflow.prompts import tidy_prompt
@@ -34,6 +36,13 @@ class PrivatePromptSettings:
         self.menu = PrivateMenu(api, telegram_request)
         self.group_join = None
         self.access_confirmation = {}
+        self.access_animation = AccessAnimation(
+            api,
+            self.menu,
+            registration.path.parent if registration is not None else DATA,
+            self.access_confirmation,
+            self.show_groups,
+        )
 
     def send(self, user_id, text, reply_markup=None):
         return self.menu.send(user_id, text, reply_markup)
@@ -63,11 +72,16 @@ class PrivatePromptSettings:
             and self.is_owner(user_id)
         )
 
-    def show_menu(self, user_id, tr, text, reply_markup=None, **options):
-        self.access_confirmation.pop(user_id, None)
+    def menu_text(self, user_id, tr, text):
         if self.languages and self.languages.unsaved_for(user_id):
-            text = f"{tr('owner_language_unsaved')}\n\n{text}"
-        self.menu.show(user_id, text, reply_markup, **options)
+            return f"{tr('owner_language_unsaved')}\n\n{text}"
+        return text
+
+    def show_menu(self, user_id, tr, text, reply_markup=None, **options):
+        self.access_animation.leave(user_id)
+        self.menu.show(
+            user_id, self.menu_text(user_id, tr, text), reply_markup, **options
+        )
 
     def show_picker(
         self, user_id, language, *, first=False, message_id=None, onboarding=False
@@ -300,15 +314,22 @@ class PrivatePromptSettings:
         access = self.group_join.access
         if access is None:
             return []
+        return [
+            [button(self.access_status(access, tr), GROUP_ACCESS_CALLBACK + "toggle")]
+        ]
+
+    @staticmethod
+    def access_status(access, tr):
         status = {True: "open", False: "closed", None: "unknown"}[access.preferred]
         if access.closing_pending:
             status = "closing_pending"
-        return [
-            [button(tr(f"group_access_{status}"), GROUP_ACCESS_CALLBACK + "toggle")]
-        ]
+        return tr(f"group_access_{status}")
 
     def handle_access_callback(self, user_id, message_id, action, language, tr):
         if not self.menu.accepts_callback(user_id, message_id):
+            if action == "cancel":
+                # A question can be replaced while the owner answers it. No always counts.
+                self.access_animation.leave(user_id)
             return
         if not self.is_owner(user_id):
             self.show_groups(user_id, language, message_id=message_id)
@@ -316,7 +337,7 @@ class PrivatePromptSettings:
         access = self.group_join.access if self.group_join else None
         if access is None:
             return
-        stage = self.access_confirmation.pop(user_id, None)
+        stage = self.access_confirmation.get(user_id)
         if action == "toggle" and access.preferred is not True:
             key, options, next_stage = "ask", ("No", "Hell no", "Yes"), "yes"
         elif action == "yes" and stage == (message_id, "yes"):
@@ -326,39 +347,54 @@ class PrivatePromptSettings:
                 "sure",
             )
         else:
+            self.access_animation.leave(user_id)
             error = None
+            pose = None
             if action == "toggle":
                 error = access.choose(False)
+                pose = "ask_no"
             elif action == "sure" and stage == (message_id, "sure"):
                 error = access.choose(True)
+                pose = "ask_yes"
+            elif action == "cancel" and stage is not None and stage[0] == message_id:
+                pose = "ask_no"
             notice = tr(f"group_access_{error[0]}", **error[1]) if error else None
-            self.show_groups(user_id, language, message_id=message_id, notice=notice)
+            if pose and not error:
+                if self.access_animation.result(
+                    user_id, message_id, pose, self.access_status(access, tr), language
+                ):
+                    return
+            self.access_animation.return_to_groups(
+                user_id, message_id, language, notice
+            )
             return
         self.cancel_input(user_id)
-        self.show_menu(
-            user_id,
-            tr,
-            tr(f"group_access_{key}"),
-            {
-                "inline_keyboard": [
-                    [
-                        button(
-                            label,
-                            GROUP_ACCESS_CALLBACK
-                            + (
-                                next_stage
-                                if label in ("Yes", "Absolutely sure")
-                                else "cancel"
-                            ),
-                        )
-                    ]
-                    for label in options
+        markup = {
+            "inline_keyboard": [
+                [
+                    button(
+                        label,
+                        GROUP_ACCESS_CALLBACK
+                        + (
+                            next_stage
+                            if label in ("Yes", "Absolutely sure")
+                            else "cancel"
+                        ),
+                    )
                 ]
-            },
-            message_id=message_id,
-            replace_old=True,
+                for label in options
+            ]
+        }
+        text = self.menu_text(user_id, tr, tr(f"group_access_{key}"))
+        self.access_animation.question(
+            user_id,
+            message_id,
+            "ask1" if key == "ask" else "ask2",
+            text,
+            markup,
+            next_stage,
+            language,
         )
-        self.access_confirmation[user_id] = self.menu.current[user_id], next_stage
 
     def handle_callback(self, user_id, query, language, tr):
         data = query.get("data", "")
@@ -544,7 +580,7 @@ class PrivatePromptSettings:
             if query:
                 if self.group_join and self.group_join.private_callback(user, query):
                     self.pending.pop(user_id, None)
-                    self.access_confirmation.pop(user_id, None)
+                    self.access_animation.leave(user_id)
                     return True
                 self.handle_callback(user_id, query, language, tr)
             else:

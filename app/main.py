@@ -802,6 +802,7 @@ def _poll_bot(
         try:
             if online:
                 access.tick()
+                private_prompts.access_animation.tick()
                 for group in groups.values():
                     group.forget_jobs()
                     group.retry_discards()
@@ -932,6 +933,7 @@ def _poll_bot(
                         ),
                         poll_timeout,
                         access.poll_timeout(),
+                        private_prompts.access_animation.poll_timeout(),
                         2 if outage is not None or delivery.final_edits else 25,
                     ),
                     "allowed_updates": ["message", "callback_query"],
@@ -987,23 +989,24 @@ def _poll_bot(
                 continue
             saved_jobs.update_id = update_id
             try:
-                if (
-                    not group_join.handle_update(update)
-                    and not registration.handle_update(
-                        update, on_registered=on_registered
-                    )
-                    and not private_prompts.handle_update(update)
-                    and handle_update(
-                        update,
-                        groups,
-                        create_group,
-                        api,
-                        profile["username"],
-                        profile["id"],
-                        host_setup,
-                    )
-                ):
-                    idle.extend()
+                with private_prompts.access_animation.observe(update):
+                    if (
+                        not group_join.handle_update(update)
+                        and not registration.handle_update(
+                            update, on_registered=on_registered
+                        )
+                        and not private_prompts.handle_update(update)
+                        and handle_update(
+                            update,
+                            groups,
+                            create_group,
+                            api,
+                            profile["username"],
+                            profile["id"],
+                            host_setup,
+                        )
+                    ):
+                        idle.extend()
             except HTTPError as error:
                 logging.error("Could not reply on Telegram (HTTP %s)", error.code)
             except (
