@@ -785,8 +785,9 @@ class GroupAccessTest(unittest.TestCase):
                     len(self.fields("sendMessage")), before + access_animation.TRIES
                 )
                 self.assertEqual(animations.poll_timeout(), 25)
+                self.assertEqual(self.labels(), [translate("en", "back")])
                 self.menu_send_error = None
-                self.message("/settings")
+                self.press("force:groups")
             else:
                 self.menu_send_error = None
                 self.clock += 1
@@ -863,26 +864,56 @@ class GroupAccessTest(unittest.TestCase):
         )
 
     def test_cancel_with_failed_group_list_send_ignores_late_question_upload(self):
-        original = self.animated_menu()
-        entered, release = self.block_animation(translate("en", "group_access_ask"))
-        self.press(PREFIX + "toggle")
-        self.assertTrue(entered.wait(3))
-        self.press(PREFIX + "yes")
-        self.assertEqual(self.private.access_confirmation[OWNER], (original, "sure"))
-        self.menu_send_error = lambda: OSError("disconnected")
-        with self.assertRaises(OSError):
-            self.press(PREFIX + "cancel")
-        release.set()
-        self.finish_animation()
-        self.menu_send_error = None
-        self.clock += 6
-        self.private.access_animation.tick()
-        self.assertNotIn(OWNER, self.private.access_confirmation)
-        self.assertEqual(self.labels(), [])
-        self.assertEqual(len(self.fields("editMessageMedia")), 1)
-        self.press(PREFIX + "sure", message_id=original)
-        self.assertEqual(self.changes(), [])
-        self.assertIn("Who can add the Bot: Only me", self.labels())
+        for index, actions in enumerate(
+            (("cancel",), ("yes", "cancel"), ("yes", "sure"), ("/help",))
+        ):
+            with self.subTest(actions=actions):
+                if index:
+                    self.doCleanups()
+                    self.setUp()
+                original = self.animated_menu()
+                entered, release = self.block_animation(
+                    translate("en", "group_access_ask")
+                )
+                self.press(PREFIX + "toggle")
+                self.assertTrue(entered.wait(3))
+                for action in actions[:-1]:
+                    self.press(PREFIX + action)
+                self.menu_send_error = Mock(
+                    side_effect=lambda: HTTPError(
+                        API,
+                        429,
+                        "send rejected",
+                        {},
+                        io.BytesIO(b'{"parameters":{"retry_after":3}}'),
+                    )
+                )
+                if actions[-1] == "/help":
+                    self.message("/help")
+                else:
+                    self.press(PREFIX + actions[-1])
+                released_error = self.menu_send_error
+                self.menu_send_error = None
+                release.set()
+                self.finish_animation(original)
+                self.assertEqual(released_error.call_count, 1)
+                self.assertEqual(self.menu_id(), original)
+                self.clock += 3
+                self.private.access_animation.tick()
+                self.assertNotIn(OWNER, self.private.access_confirmation)
+                self.assertNotIn(original, self.chat)
+                self.assertEqual(len(self.fields("editMessageMedia")), 1)
+                opened = actions[-1] == "sure"
+                self.assertIn(
+                    translate(
+                        "en", "group_access_open" if opened else "group_access_closed"
+                    ),
+                    self.labels(),
+                )
+                choices = self.changes()
+                self.press(PREFIX + "sure", message_id=original)
+                self.assertEqual(self.changes(), choices)
+                self.assertIs(self.open, opened)
 
     def test_leaving_after_failed_question_edit_cancels_repair(self):
         self.animated_menu()
@@ -910,8 +941,19 @@ class GroupAccessTest(unittest.TestCase):
                 if exit_action == PREFIX + "cancel":
                     self.assertEqual(current, original)
                     self.assertIn("Who can add the Bot: Only me", self.labels())
+                elif exit_action == "owner-language:choose":
+                    self.assertEqual(current, original)
+                    self.assertIn("owner-language:en", str(menu["reply_markup"]))
+                requests = len(self.fields("editMessageText")) + len(
+                    self.fields("sendMessage")
+                )
                 self.clock += 6
                 self.private.access_animation.tick()
+                self.assertEqual(
+                    len(self.fields("editMessageText"))
+                    + len(self.fields("sendMessage")),
+                    requests,
+                )
                 self.assertEqual(list(self.chat), [current])
                 self.assertEqual(self.chat[current], menu)
                 self.assertNotIn(OWNER, self.private.access_confirmation)

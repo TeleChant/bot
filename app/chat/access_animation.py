@@ -16,6 +16,7 @@ from app.host.host_screen import current_actor, read_selection
 from app.host.playback import HEIGHT, PICTURE, WIDTH, Actions
 from app.messaging.private_menu import clear_buttons
 from app.messaging.telegram_api import (
+    button,
     delivery_uncertain,
     request,
     telegram_error,
@@ -23,6 +24,7 @@ from app.messaging.telegram_api import (
 )
 from app.messaging.topic_sessions import positive_id
 from app.paths import ASSETS
+from app.translations import translate
 
 PEOPLE = ASSETS / "host" / "people"
 LIMIT = 10
@@ -141,7 +143,7 @@ class AccessUpload:
 
 @dataclass
 class AccessScene:
-    view: AccessView
+    view: AccessView | None = None
     upload: AccessUpload | None = None
     language: str | None = None
     deadline: float | None = None
@@ -150,7 +152,8 @@ class AccessScene:
     restart_after_restore: bool | None = None
     retry_at: float = 0
     failures: int = 0
-    left: bool = False  # The owner answered, so no question may come back.
+    notice: str | None = None
+    revision: int = 0
 
 
 class AccessAnimation:
@@ -162,15 +165,26 @@ class AccessAnimation:
         self.show_groups = show_groups
         self.scenes = {}
         self.files = {}
+        self.homes = {}
 
     def poll_timeout(self):
         return (
             1
             if any(
-                self.menu.current.get(user_id) == message_id
-                for user_id, message_id in self.scenes
+                self._active(user_id, message_id, scene)
+                and (scene.upload is not None or scene.failures < TRIES)
+                for (user_id, message_id), scene in self.scenes.items()
             )
             else 25
+        )
+
+    def _revision(self, user_id):
+        return self.menu.revisions.get(user_id, 0)
+
+    def _active(self, user_id, message_id, scene):
+        return (
+            self.menu.current.get(user_id) == message_id
+            and self._revision(user_id) == scene.revision
         )
 
     @contextmanager
@@ -203,20 +217,27 @@ class AccessAnimation:
             message.get("text") or ""
         ).lstrip().startswith("/"):
             self.leave(user_id)
-        scene = self.scenes.get((user_id, message_id))
-        if scene is None or scene.language is None:
-            yield
-            return
-        view = scene.view
+        previous = self.scenes.get((user_id, message_id))
+        view = previous.view if previous else None
         try:
             # The menu stays current meanwhile, so that no older one is accepted.
             yield
         finally:
-            if self.menu.current.get(user_id) == message_id and scene.view is view:
-                scene.return_at = 0
-                self._tick(user_id, message_id, scene)
+            if self.menu.current.get(user_id) == message_id:
+                scene = self.scenes.get((user_id, message_id))
+                if (
+                    scene
+                    and self._active(user_id, message_id, scene)
+                    and scene.language is not None
+                    and (
+                        scene.return_at == 0
+                        or (scene is previous and scene.view is view)
+                    )
+                ):
+                    scene.return_at = 0
+                    self._tick(user_id, message_id, scene)
 
-    def question(self, user_id, message_id, action, text, markup, next_stage):
+    def question(self, user_id, message_id, action, text, markup, next_stage, language):
         view = AccessView(action, text, markup, next_stage)
         try:
             self.menu.show(
@@ -229,7 +250,9 @@ class AccessAnimation:
             )
         except MENU_ERRORS as error:
             scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
-            scene.view, scene.left = view, False
+            self.homes[user_id] = message_id, language
+            scene.view = view
+            scene.revision = self._revision(user_id)
             scene.language = scene.deadline = scene.return_at = None
             scene.restart_after_restore = True
             self._retry(scene, error)
@@ -237,20 +260,37 @@ class AccessAnimation:
         message_id = self.menu.current[user_id]
         self.confirmation[user_id] = message_id, next_stage
         scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
-        scene.view, scene.left = view, False
+        self.homes[user_id] = message_id, language
+        scene.view = view
+        scene.revision = self._revision(user_id)
         scene.language = scene.deadline = scene.return_at = None
         scene.restart_after_restore = None
         scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
 
     def leave(self, user_id):
-        """Forget the questions of a confirmation that ended."""
         self.confirmation.pop(user_id, None)
-        for key, scene in list(self.scenes.items()):
-            if key[0] == user_id and scene.language is None:
-                scene.left, scene.restart_after_restore = True, None
-                if scene.upload is None:
-                    del self.scenes[key]
+        home = self.homes.pop(user_id, None)
+        if home is None:
+            return
+        message_id, language = home
+        if self.menu.current.get(user_id) == message_id:
+            self._schedule_return(user_id, message_id, language)
+
+    def _schedule_return(self, user_id, message_id, language, notice=None):
+        scene = self.scenes.setdefault((user_id, message_id), AccessScene())
+        if scene.return_at != 0:
+            scene.language, scene.return_at = language, 0
+            scene.revision = self._revision(user_id)
+            scene.restart_after_restore = None
+            scene.retry_at = scene.failures = 0
+        if notice is not None:
+            scene.notice = notice
+        return scene
+
+    def return_to_groups(self, user_id, message_id, language, notice):
+        scene = self._schedule_return(user_id, message_id, language, notice)
+        self._tick(user_id, message_id, scene)
 
     def result(self, user_id, message_id, action, caption, language):
         scene = self.scenes.get((user_id, message_id))
@@ -267,10 +307,11 @@ class AccessAnimation:
         if scene is None:
             scene = self.scenes[user_id, message_id] = AccessScene(view)
         scene.view = view
+        scene.revision = self._revision(user_id)
         scene.language = language
         scene.deadline = monotonic() + 6
         scene.return_at = None
-        scene.warned = scene.left = False
+        scene.warned = False
         scene.restart_after_restore = None
         scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
@@ -329,21 +370,25 @@ class AccessAnimation:
         )
 
     def _tick(self, user_id, message_id, scene):
-        active = self.menu.current.get(user_id) == message_id
+        active = self._active(user_id, message_id, scene)
         if scene.upload is not None and scene.upload.future.done():
             self._finish(user_id, message_id, scene, active)
         now = monotonic()
-        if active and scene.failures < TRIES and now >= scene.retry_at:
+        if active and now >= scene.retry_at:
             try:
-                if scene.restart_after_restore is not None and scene.upload is None:
+                if scene.failures >= TRIES:
+                    if scene.language is not None and scene.upload is None:
+                        self._leave_back_button(user_id, message_id, scene.language)
+                        scene.language = None
+                elif scene.restart_after_restore is not None and scene.upload is None:
                     self._restore(user_id, message_id, scene)
                 elif scene.language is not None:
                     self._return_to_groups(user_id, message_id, scene, now)
             except MENU_ERRORS as error:
                 self._retry(scene, error)
         if scene.upload is None and (
-            self.menu.current.get(user_id) != message_id
-            or scene.failures >= TRIES
+            not self._active(user_id, message_id, scene)
+            or (scene.failures >= TRIES and scene.language is None)
             or (scene.language is None and scene.restart_after_restore is None)
         ):
             self.scenes.pop((user_id, message_id), None)
@@ -358,7 +403,32 @@ class AccessAnimation:
                 scene.warned = True
         elif scene.upload is not None:
             return
-        self.show_groups(user_id, scene.language, message_id=message_id)
+        self.show_groups(
+            user_id, scene.language, message_id=message_id, notice=scene.notice
+        )
+
+    def _leave_back_button(self, user_id, message_id, language):
+        try:
+            self.menu.request(
+                self.api,
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": user_id,
+                    "message_id": message_id,
+                    "reply_markup": {
+                        "inline_keyboard": [
+                            [button(translate(language, "back"), "force:groups")]
+                        ]
+                    },
+                },
+            )
+        except HTTPError as error:
+            if error.code != 400:
+                raise
+            with error:
+                description, _ = telegram_error(error)
+            if "message is not modified" not in description:
+                raise
 
     def _finish(self, user_id, message_id, scene, active):
         upload = scene.upload
@@ -375,15 +445,9 @@ class AccessAnimation:
         if active and success:
             self.menu.note_media(user_id, message_id)
 
-        if scene.left:
+        if not active or scene.return_at == 0 or scene.failures >= TRIES:
             if success is not None and self.menu.media_edits.get(user_id) == message_id:
                 del self.menu.media_edits[user_id]
-            if active and success:
-                clear_buttons(
-                    self.api,
-                    self.menu.request,
-                    {"chat_id": user_id, "message_id": message_id},
-                )
             return
         view = scene.view
         if active and success is None:
@@ -395,8 +459,6 @@ class AccessAnimation:
             return
         if self.menu.media_edits.get(user_id) == message_id:
             del self.menu.media_edits[user_id]
-        if not active or scene.return_at == 0 or scene.failures >= TRIES:
-            return
         if sent is not view:
             if scene.deadline is not None and monotonic() >= scene.deadline:
                 return
@@ -440,5 +502,8 @@ class AccessAnimation:
         scene.restart_after_restore = None
         if restart:
             if current != message_id:
+                _, language = self.homes[user_id]
+                self.homes[user_id] = current, language
                 scene = self.scenes[user_id, current] = AccessScene(view)
+            scene.revision = self._revision(user_id)
             self._start(user_id, current, scene)

@@ -73,6 +73,7 @@ class PrivateMenu:
         self.api = api
         self.request = request
         self.current = {}
+        self.revisions = {}
         self.temporary = {}
         self.temporary_view = {}
         self.keyboards = {}
@@ -161,6 +162,7 @@ class PrivateMenu:
         if (replace_old or media) and message_id is not None and current != message_id:
             self.remove(user_id, message_id)
         self.current[user_id] = current
+        self.revisions[user_id] = self.revisions.get(user_id, 0) + 1
         if temporary_view:
             self.temporary_view[user_id] = current
         if previous is not None and previous not in (current, message_id):

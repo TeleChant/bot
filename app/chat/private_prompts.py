@@ -361,7 +361,9 @@ class PrivatePromptSettings:
                     user_id, message_id, pose, self.access_status(access, tr), language
                 ):
                     return
-            self.show_groups(user_id, language, message_id=message_id, notice=notice)
+            self.access_animation.return_to_groups(
+                user_id, message_id, language, notice
+            )
             return
         self.cancel_input(user_id)
         markup = {
@@ -388,6 +390,7 @@ class PrivatePromptSettings:
             text,
             markup,
             next_stage,
+            language,
         )
 
     def handle_callback(self, user_id, query, language, tr):
