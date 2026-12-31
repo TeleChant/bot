@@ -61,8 +61,13 @@ from app.host.windows_console import ConsoleInput, KEY_EVENT, VK_MENU
 
 recent = deque(maxlen=12)
 read_events = ConsoleInput.events
+read_failed = False
 
 def traced_events(console):
+    global read_failed
+    if failure == "read" and not read_failed:
+        read_failed = True
+        raise OSError("private failure detail")
     records = read_events(console)
     if not records:
         return records
@@ -172,13 +177,14 @@ elif failure == "write":
             return self.stream.write(text)
 
     sys.stdout = Stream(sys.stdout)
-elif failure == "input":
+elif failure in ("input", "output"):
     change = live.change_console_mode
-    def fail_input(stream, **kwargs):
-        if stream is sys.stdin:
+    failed_stream = sys.stdin if failure == "input" else sys.stdout
+    def fail_mode(stream, **kwargs):
+        if stream is failed_stream:
             raise OSError("private failure detail")
         return change(stream, **kwargs)
-    live.change_console_mode = fail_input
+    live.change_console_mode = fail_mode
 
 try:
     bot.cli([])
@@ -226,7 +232,9 @@ if winpty is not None:
 @unittest.skipIf(winpty is None, "Requires Windows, pywinpty and pyte")
 class WindowsTerminalTest(unittest.TestCase):
     @contextmanager
-    def session(self, *, page=65001, language="en", wt=True, text=False, failure=""):
+    def session(
+        self, *, page=65001, language="en", wt=True, text=False, failure="", timeout=90
+    ):
         with tempfile.TemporaryDirectory() as directory:
             self.root = Path(directory)
             if text:
@@ -247,7 +255,7 @@ class WindowsTerminalTest(unittest.TestCase):
             self.screen.write_process_input = self.type
             self.stream = pyte.Stream(self.screen)
             self.output = ""
-            self.deadline = time.monotonic() + 90
+            self.deadline = time.monotonic() + timeout
             spawned = False
             try:
                 args = [str(script), str(self.root), str(page), failure, TOKEN]
@@ -422,15 +430,24 @@ class WindowsTerminalTest(unittest.TestCase):
                 self.assertEqual(self.screen.enters, 0)
 
     def test_failures_finish_setup_in_text_mode(self):
-        for failure in ("frame", "write", "input"):
-            with self.subTest(failure=failure), self.session(failure=failure):
+        for failure in ("frame", "write", "input", "read", "output"):
+            with (
+                self.subTest(failure=failure),
+                self.session(failure=failure, timeout=40),
+            ):
                 (self.root / "ComfyUI").mkdir()
                 (self.root / "ComfyUI/main.py").touch()
-                self.see("host_language_title")
+                error = "RuntimeError" if failure == "frame" else "OSError"
                 self.wait_for(
-                    lambda: "Could not draw (" in self.output,
-                    "sanitized fallback diagnostic",
+                    lambda: f"Could not draw ({error})" in self.output
+                    and not self.screen.alternate,
+                    "sanitized fallback diagnostic on the primary screen",
                 )
+                self.see("host_language_title")
+                # The first read can fail after the drawing thread enters.
+                enters = self.screen.enters
+                if failure != "read":
+                    self.assertEqual(enters, 0)
                 self.type("\r")
                 self.see("host_token_step_1")
                 self.type(TOKEN + "\r")
@@ -455,5 +472,5 @@ class WindowsTerminalTest(unittest.TestCase):
                     lambda: "Bot status in text" in self.output, "text status"
                 )
                 self.stop_and_reuse()
-                self.assertEqual(self.screen.enters, 0)
+                self.assertEqual(self.screen.enters, enters)
                 self.assertFalse("private failure detail" in self.output)

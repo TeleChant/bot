@@ -2080,7 +2080,7 @@ class PrivateFrameTest(unittest.TestCase):
                     screen = PrivateScreen(
                         actor, language, BotIdentity("test_bot", name)
                     )
-                    live = SimpleNamespace(fd=None)
+                    live = SimpleNamespace(fd=None, thread=SimpleNamespace(ident=None))
 
                     def check(now, columns, rows, *, screen=screen):
                         clock.return_value = now
