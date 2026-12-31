@@ -456,6 +456,7 @@ class GroupAccessTest(unittest.TestCase):
     def test_general_second_question_restarts_after_restart(self):
         self.general_setup()
         self.run_general(self.start_group, lambda: self.general_press("yes", 2))
+        self.assertNotIn("result", json.loads(self.choice.read_text()))
         self.run_general(lambda: self.general_press("sure", 3))
         self.assertEqual(self.changes(), [])
         self.assertEqual(self.forum_labels(), ["No", "Hell no", "Yes"])
@@ -519,6 +520,11 @@ class GroupAccessTest(unittest.TestCase):
         def private_no():
             self.finish_general_clip("ask2")
             private_second_question()
+            other = OWNER + 5
+            self.private.menu.current[other] = 900
+            answers = self.access.answers
+            self.press(PREFIX + "cancel", user=other, message_id=899)
+            self.assertEqual(self.access.answers, answers)
             self.press(PREFIX + "cancel")
             return self.general_press("sure", 3)
 
@@ -529,12 +535,16 @@ class GroupAccessTest(unittest.TestCase):
             private_second_question()
             return self.general_press("no", 4)
 
-        def private_open():
+        def check_closed():
             self.finish_general_clip("ask_no")
             self.assert_general_result(False)
-            general_result_clips.append(len(self.fields("editMessageMedia")))
             self.press(PREFIX + "sure")
             self.assertEqual(self.changes(), [])
+            return []
+
+        def private_open():
+            self.assert_general_result(False)
+            general_result_clips.append(len(self.fields("editMessageMedia")))
             private_second_question()
             self.press(PREFIX + "sure")
             return []
@@ -550,12 +560,77 @@ class GroupAccessTest(unittest.TestCase):
                 lambda: self.general_press("yes", 2),
                 private_no,
                 general_no,
-                private_open,
-                private_close,
+                check_closed,
             )
+        [message_id] = self.forum
+        self.assertEqual(
+            json.loads(self.choice.read_text())["result"], [GROUP, message_id]
+        )
+        self.menus()
+        self.message("/settings")
+        with patch.object(main, "group_access", return_value=self.access):
+            self.run_general(private_open, private_close)
         self.assertEqual(self.changes(), [True, False])
         self.assert_general_result(False)
+        self.assertEqual(
+            json.loads(self.choice.read_text())["result"], [GROUP, message_id]
+        )
         self.assertEqual(len(self.fields("editMessageMedia")), general_result_clips[0])
+
+    def test_general_result_shows_rejected_temporary_close_until_retry_succeeds(self):
+        self.general_setup()
+        access = group_access.GroupAccess(API, telegram_api.request, self.choice)
+
+        def reject_close():
+            self.finish_general_clip("ask_no")
+            self.assertIsNone(access.open_for_group())
+            self.failures.append(
+                HTTPError(API, 403, "close rejected", {}, io.BytesIO(b"{}"))
+            )
+            access.close_window("group joined")
+            self.assertTrue(access.closing_pending)
+            return []
+
+        def before_retry():
+            self.assertTrue(self.open)
+            self.assertEqual(
+                self.general_view()["caption"],
+                translate("en", "group_access_closing_pending"),
+            )
+            self.assertEqual(self.forum_labels(), [])
+            self.clock += group_access.RETRY
+            return []
+
+        with patch.object(main, "group_access", return_value=access):
+            self.run_general(
+                self.start_group,
+                lambda: self.general_press("no", 2),
+                reject_close,
+                before_retry,
+            )
+        self.assertEqual(self.changes(), [True, False, False])
+        self.assert_general_result(False)
+
+    def test_missing_or_malformed_general_result_preserves_owner_choice(self):
+        for extra in (
+            {},
+            {"result": None},
+            {"result": {"chat": GROUP, "message": 17}},
+            {"result": [GROUP]},
+            {"result": [str(GROUP), 17]},
+            {"result": [GROUP, True]},
+            {"result": [GROUP, 0]},
+        ):
+            with self.subTest(extra=extra):
+                self.general_setup()
+                self.open = True
+                choice = {"bot": "TEST", "open": True, "asked": False, **extra}
+                self.choice.write_text(json.dumps(choice))
+                self.run_general()
+                self.assertEqual(self.general.prompts, {})
+                self.assertIs(self.general.access.preferred, True)
+                self.assertIs(self.general.access.choice["asked"], False)
+                self.assertEqual(json.loads(self.choice.read_text()), choice)
 
     def test_general_animation_failure_keeps_text(self):
         self.general_setup()

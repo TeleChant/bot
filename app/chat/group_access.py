@@ -87,6 +87,8 @@ class GroupAccess:
         )
 
     def save(self, choice):
+        if self.choice and "result" in self.choice:
+            choice = {"result": self.choice["result"], **choice}
         try:
             write_json(self.path, {"bot": self.bot, **choice})
         except OSError:

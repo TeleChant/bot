@@ -331,7 +331,11 @@ class PrivatePromptSettings:
             if action == "cancel":
                 # A question can be replaced while the owner answers it. No always counts.
                 self.access_animation.leave(user_id)
-                if self.group_join and self.group_join.access:
+                if (
+                    self.is_owner(user_id)
+                    and self.group_join
+                    and self.group_join.access
+                ):
                     self.group_join.access.answers += 1
             return
         if not self.is_owner(user_id):

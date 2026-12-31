@@ -50,6 +50,15 @@ class GeneralAccess:
             api, None, registration.path.parent, None, None
         )
         self.prompts = {}
+        # The answered message stays current after a restart.
+        saved = (access.choice or {}).get("result") if access else None
+        if (
+            isinstance(saved, list)
+            and len(saved) == 2
+            and type(saved[0]) is int
+            and positive_id(saved[1])
+        ):
+            self.prompts[saved[0]] = Prompt(saved[1], answered=True)
 
     @staticmethod
     def question(group, *, second=False, notice=None):
@@ -77,6 +86,8 @@ class GeneralAccess:
     def result(self, group):
         opened = self.access.preferred is True
         key = "group_access_general_open" if opened else "group_access_general_closed"
+        if self.access.closing_pending:
+            key = "group_access_closing_pending"
         return AccessView(
             "ask_yes" if opened else "ask_no", group.tr(key), EMPTY_MARKUP
         )
@@ -188,6 +199,9 @@ class GeneralAccess:
                 )
             else:
                 prompt.answered = True
+                self.access.save(
+                    {**self.access.choice, "result": [chat_id, message_id]}
+                )
                 self.show(group, prompt, self.result(group))
         elif action == "yes" and (current or prompt.view is None and listed):
             prompt.answers = self.access.answers
@@ -293,7 +307,9 @@ class GeneralAccess:
 
     def tick(self):
         for chat_id, prompt in self.prompts.items():
-            group = self.groups[chat_id]
+            group = self.groups.get(chat_id)
+            if group is None or not group.initialized:
+                continue
             if prompt.answered and prompt.view != (result := self.result(group)):
                 # The owner can change it in the private chat later.
                 self.show(group, prompt, result, animate=False)
