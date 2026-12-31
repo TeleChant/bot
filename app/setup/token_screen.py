@@ -142,11 +142,11 @@ def keyboard():
         except Exception as error:
             host_live.windows_fallback(error)
 
-        extended, high = False, ""
+        high = ""
         arrows = {"H": "\033[A", "P": "\033[B", "K": "\033[D", "M": "\033[C"}
 
         def read(timeout=None):
-            nonlocal extended, high
+            nonlocal high
             deadline = None if timeout is None else time.monotonic() + timeout
             keys = []
             while True:
@@ -154,12 +154,11 @@ def keyboard():
                     typed = msvcrt.getwch()
                     if typed == "\x03":
                         raise KeyboardInterrupt
-                    if extended:
-                        extended = False
-                        if typed in arrows:
-                            keys.append(arrows[typed])
-                    elif typed in ("\0", "\xe0"):
-                        extended = True
+                    if typed in ("\0", "\xe0"):
+                        # kbhit() cannot see the scan code in getwch()'s buffer.
+                        scan = msvcrt.getwch()
+                        if scan in arrows:
+                            keys.append(arrows[scan])
                     elif "\ud800" <= typed <= "\udbff":
                         high = typed
                     else:
@@ -181,8 +180,8 @@ def keyboard():
                 time.sleep(min(0.025, remaining))
 
         def drop():
-            nonlocal extended, high
-            extended, high = False, ""
+            nonlocal high
+            high = ""
             drop_windows_keys()
 
         try:

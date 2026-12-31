@@ -1673,8 +1673,11 @@ ready = select.poll()
 ready.register(0, select.POLLIN)
 decode = codecs.getincrementaldecoder("utf-8")()
 keys = deque()
+wide_scan = None
 
 def kbhit():
+    if wide_scan is not None:
+        return False
     if not keys and ready.poll(0):
         text = decode.decode(os.read(0, 8192))
         if not modes[0] & live.VT_INPUT:
@@ -1684,8 +1687,15 @@ def kbhit():
     return bool(keys)
 
 def getwch():
+    global wide_scan
+    if wide_scan is not None:
+        scan, wide_scan = wide_scan, None
+        return scan
     assert kbhit(), "getwch would block"
-    return keys.popleft()
+    key = keys.popleft()
+    if key in ("\\0", "\\xe0"):
+        wide_scan = keys.popleft()
+    return key
 
 def get_mode(handle, mode):
     assert get_mode.argtypes[0] is wintypes.HANDLE
@@ -1708,7 +1718,7 @@ def check_console():
     assert modes == {0: live.VT_INPUT | 7, 1: 4} and not duplicate, changed
     if failure is None and os.environ.get("EXPECT_DRAW"):
         assert (0, 7) in changed and (1, live.VT_OUTPUT) in changed, changed
-    assert not kbhit(), "Keys left for the shell"
+    assert wide_scan is None and not kbhit(), "Keys left for the shell"
     stream.write("Console modes and input restored\\n")
     stream.flush()
 
@@ -1805,6 +1815,27 @@ class WindowsTerminalTest(TerminalCase):
         self.assertEqual(self.ended(), code)
         self.assertIn("Console modes and input restored", self.plain)
 
+    def test_windows_enter_and_drop_consume_buffered_scan_codes(self):
+        self.launch_windows(
+            """
+from app.host.enter_key import EnterKey, drop_windows_keys
+
+enter = EnterKey(sys.stdin)
+for prefix in ("\\0", "\\xe0"):
+    keys.extend((prefix, "\\r"))
+    assert not enter.poll(lambda: True)
+    assert wide_scan is None
+    keys.extend((prefix, "P", "\\r"))
+    assert enter.poll(lambda: True)
+    keys.extend((prefix, "H"))
+    drop_windows_keys()
+    assert wide_scan is None
+enter.restore(close=True)
+""",
+            bot=False,
+        )
+        self.assert_console_restored(0)
+
     def test_windows_first_start_and_status(self):
         self.launch_windows(WT_SESSION="test", EXPECT_DRAW="1")
         workspace = self.root / "測試 空間 😀"
@@ -1814,7 +1845,10 @@ class WindowsTerminalTest(TerminalCase):
         (workspace / "comfyui_version.py").write_text('__version__ = "1.2.3"\n')
         self.read(translate("en", "host_language_title"))
         self.assertIn(live.ENTER, self.output)
-        self.type(b"\x1b[B\x1b[A\r")
+        self.type(b"\x1b[B")
+        second = next(code for code in LANGUAGES if code != "en")
+        self.read(translate(second, "host_language_title"))
+        self.type(b"\x1b[A\r")
         self.read("Choose your ComfyUI folder")
         self.type(b"\x1b[B\x1b[A\r")
         self.read("Type or drag")

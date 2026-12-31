@@ -16,7 +16,8 @@ def drop_windows_keys():
     import msvcrt
 
     while msvcrt.kbhit():
-        msvcrt.getwch()
+        if msvcrt.getwch() in ("\0", "\xe0"):
+            msvcrt.getwch()
 
 
 class EnterKey:
@@ -24,7 +25,7 @@ class EnterKey:
         self.stream = stream
         self.lock = RLock()
         self.settings = None
-        self.closed = self.extended = False
+        self.closed = False
 
     def prepare(self, active):
         """Disable echo before the page becomes visible."""
@@ -102,10 +103,8 @@ class EnterKey:
             if key == "\x03":
                 _thread.interrupt_main()
                 break
-            if self.extended:
-                self.extended = False
-            elif key in ("\0", "\xe0"):
-                self.extended = True
+            if key in ("\0", "\xe0"):
+                msvcrt.getwch()
             else:
                 entered |= key in ("\r", "\n")
         return entered
@@ -116,7 +115,6 @@ class EnterKey:
             self._restore()
 
     def _restore(self):
-        self.extended = False
         if self.settings is None:
             return
         if live.WINDOWS:

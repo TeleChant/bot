@@ -250,9 +250,13 @@ class WindowsTerminalTest(unittest.TestCase):
                 self.output += chunk
                 self.stream.feed(chunk)
                 recent = self.output[-(len(chunk) + 4096) :]
-                self.assertNotIn(TOKEN, "".join(CONTROL.sub("", recent).split()))
-                self.assertNotIn(
-                    TOKEN, "".join(line.rstrip() for line in self.screen.display)
+                self.assertFalse(
+                    TOKEN in "".join(CONTROL.sub("", recent).split()),
+                    "The full token appeared in terminal output",
+                )
+                self.assertFalse(
+                    TOKEN in "".join(self.visible.split()),
+                    "The full token appeared on screen",
                 )
             if condition():
                 return
@@ -260,7 +264,14 @@ class WindowsTerminalTest(unittest.TestCase):
                 break
             if not chunk:
                 time.sleep(0.025)
-        self.fail(f"Did not see {description}. Screen:\n{self.visible}")
+        rows = [
+            re.sub(r"[─-▓⠀-⣿]", " ", line)
+            for line in self.screen.display
+            if any(char.isalnum() for char in line)
+        ]
+        text = "\n".join(" ".join(line.split()) for line in rows)
+        redacted = re.sub(r"\s*".join(map(re.escape, TOKEN)), "[token redacted]", text)
+        self.fail(f"Did not see {description}. Screen text:\n{redacted}")
 
     def see(self, key, language="en"):
         value = translate(language, key)
@@ -295,7 +306,9 @@ class WindowsTerminalTest(unittest.TestCase):
                     and any(c in self.visible for c in "▀▄"),
                     "alternate screen with character art",
                 )
-                self.assertNotIn("\ufffd", self.output)
+                self.assertFalse(
+                    "\ufffd" in self.output, "Unexpected replacement character"
+                )
                 self.stop_and_reuse(animated=True)
 
     def test_first_run_keys_paste_resize_and_shutdown(self):
@@ -312,7 +325,9 @@ class WindowsTerminalTest(unittest.TestCase):
             self.see(
                 "host_language_title", next(code for code in LANGUAGES if code != "en")
             )
-            self.type("\x1b[A\r")
+            self.type("\x1b[A")
+            self.see("host_language_title")
+            self.type("\r")
             self.see("host_comfy_title")
             self.type("1\r")
             self.see("host_comfy_paste")
@@ -340,14 +355,16 @@ class WindowsTerminalTest(unittest.TestCase):
             self.terminal.set_size(32, 12)
             self.wait_for(
                 lambda: len(self.output) > count
-                and "ComfyUI off" in self.visible
-                and not any(c in self.visible for c in "▀▄"),
+                and self.screen.display[0].strip()
+                == translate("en", "host_status_off"),
                 "compact status after resize",
             )
             self.stop_and_reuse(animated=True)
             saved = dotenv_values(self.root / ".env")
             self.assertEqual(saved["COMFYUI_DIR"], str(workspace.resolve()))
-            self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], TOKEN)
+            self.assertTrue(
+                saved["TELEGRAM_BOT_TOKEN"] == TOKEN, "The saved token changed"
+            )
             self.assertEqual(
                 json.loads((self.root / "data/owner.local.json").read_bytes()),
                 {"owner_id": 42},
@@ -395,4 +412,4 @@ class WindowsTerminalTest(unittest.TestCase):
                 )
                 self.stop_and_reuse()
                 self.assertEqual(self.screen.enters, 0)
-                self.assertNotIn("private failure detail", self.output)
+                self.assertFalse("private failure detail" in self.output)
