@@ -277,19 +277,18 @@ class AccessAnimation:
         if self.menu.current.get(user_id) == message_id:
             self._schedule_return(user_id, message_id, language)
 
-    def _schedule_return(self, user_id, message_id, language, notice=None):
+    def _schedule_return(self, user_id, message_id, language):
         scene = self.scenes.setdefault((user_id, message_id), AccessScene())
         if scene.return_at != 0:
             scene.language, scene.return_at = language, 0
             scene.revision = self._revision(user_id)
             scene.restart_after_restore = None
             scene.retry_at = scene.failures = 0
-        if notice is not None:
-            scene.notice = notice
         return scene
 
     def return_to_groups(self, user_id, message_id, language, notice):
-        scene = self._schedule_return(user_id, message_id, language, notice)
+        scene = self._schedule_return(user_id, message_id, language)
+        scene.notice = notice  # Also none, when a new answer worked after an error.
         self._tick(user_id, message_id, scene)
 
     def result(self, user_id, message_id, action, caption, language):
@@ -500,10 +499,10 @@ class AccessAnimation:
         self.confirmation[user_id] = current, view.stage
         restart = scene.restart_after_restore
         scene.restart_after_restore = None
+        if current != message_id and user_id in self.homes:
+            self.homes[user_id] = current, self.homes[user_id][1]
         if restart:
             if current != message_id:
-                _, language = self.homes[user_id]
-                self.homes[user_id] = current, language
                 scene = self.scenes[user_id, current] = AccessScene(view)
             scene.revision = self._revision(user_id)
             self._start(user_id, current, scene)

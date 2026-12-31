@@ -327,6 +327,9 @@ class PrivatePromptSettings:
 
     def handle_access_callback(self, user_id, message_id, action, language, tr):
         if not self.menu.accepts_callback(user_id, message_id):
+            if action == "cancel":
+                # A question can be replaced while the owner answers it. No always counts.
+                self.access_animation.leave(user_id)
             return
         if not self.is_owner(user_id):
             self.show_groups(user_id, language, message_id=message_id)

@@ -1082,6 +1082,88 @@ class GroupAccessTest(unittest.TestCase):
         self.assertEqual(len(self.fields("editMessageMedia")), count)
         self.assertEqual(list(self.chat), [self.menu_id()])
 
+    def test_cancel_from_a_replaced_or_duplicate_second_question(self):
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply):
+                if lost_reply:
+                    self.doCleanups()
+                    self.setUp()
+                original = self.animated_menu()
+                self.press(PREFIX + "toggle")
+                self.finish_animation()
+                self.animation = Mock(side_effect=TimeoutError())
+                self.press(PREFIX + "yes")
+                if lost_reply:
+                    handler = telegram_api._active_transport.handler
+                    sent = []
+
+                    def lose_first_reply(url, fields, **options):
+                        result = handler(url, fields, **options)
+                        if url.endswith("/sendMessage") and not sent:
+                            sent.append(result["result"]["message_id"])
+                            raise OSError("answer lost")
+                        return result
+
+                    with patch.object(
+                        telegram_api._active_transport, "handler", lose_first_reply
+                    ):
+                        self.finish_animation()
+                    self.assertEqual(self.menu_id(), original)
+                    self.clock += access_animation.RETRY
+                    self.private.access_animation.tick()
+                    stale = sent[0]
+                    self.assertIn("Absolutely sure", str(self.chat[stale]))
+                else:
+                    self.finish_animation()
+                    stale = original
+                    self.assertNotIn(stale, self.chat)
+                current = self.menu_id()
+                self.assertNotEqual(current, stale)
+                self.assertEqual(
+                    self.private.access_confirmation[OWNER], (current, "sure")
+                )
+                self.press(PREFIX + "cancel", message_id=stale)
+                self.assertNotIn(OWNER, self.private.access_confirmation)
+                self.assertEqual(list(self.chat), [self.menu_id()])
+                self.assertIn(translate("en", "group_access_closed"), self.labels())
+                self.press(PREFIX + "sure", message_id=current)
+                self.assertEqual(self.changes(), [])
+
+    def test_successful_close_clears_the_error_from_a_pending_list(self):
+        self.choice.write_text('{"bot": "TEST", "open": true, "asked": true}')
+        self.menus(animate=True)
+        self.stack.enter_context(
+            patch.object(access_animation, "monotonic", side_effect=lambda: self.clock)
+        )
+        self.message("/settings")
+        message_id = self.menu_id()
+
+        def limited():
+            return HTTPError(
+                API,
+                429,
+                "rate limited",
+                {},
+                io.BytesIO(b'{"parameters":{"retry_after":7}}'),
+            )
+
+        self.failures = [limited()]
+        self.text_edit_error = self.menu_send_error = limited
+        self.press(PREFIX + "toggle")
+        scene = self.private.access_animation.scenes[OWNER, message_id]
+        notice = translate("en", "group_access_http", code=429)
+        self.assertEqual(scene.notice, notice)
+        self.assertTrue(self.open)
+
+        self.text_edit_error = self.menu_send_error = None
+        self.press(PREFIX + "toggle")
+        self.assertFalse(self.open)
+        self.clock += 7
+        self.private.access_animation.tick()
+        self.assertIn(translate("en", "group_access_closed"), self.labels())
+        self.assertNotIn(notice, self.menu_text())
+        self.assertEqual(list(self.chat), [self.menu_id()])
+
     def test_rejected_cached_file_id_is_forgotten_and_result_failure_returns_to_text(
         self,
     ):
