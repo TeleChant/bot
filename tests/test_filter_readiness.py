@@ -183,7 +183,7 @@ class FilterReadinessTest(unittest.TestCase):
         previous = set()
         for value in (",", "x" * 4100):
             reply = self.forum_update(forum, group, text=value, reply_to=prompt)
-            error, reply_id = group.panel_ids(17, "filter_error")
+            error, reply_id = group.panel_ids(17, f"filter_error:{self.admin}")
             self.assertEqual(reply_id, reply["message_id"])
             self.assertTrue(previous.isdisjoint(forum.ids(self.chat, 17)))
             self.assertEqual(
@@ -221,7 +221,7 @@ class FilterReadinessTest(unittest.TestCase):
         reply = self.forum_update(
             forum, restarted, text="a stale list", reply_to=prompt
         )
-        error, reply_id = restarted.panel_ids(17, "filter_error")
+        error, reply_id = restarted.panel_ids(17, f"filter_error:{self.admin}")
         self.assertEqual(reply_id, reply["message_id"])
         self.assertIn(
             restarted.tr("filter_input_stale"), forum.messages[self.chat, error]["text"]
@@ -234,7 +234,8 @@ class FilterReadinessTest(unittest.TestCase):
             )
         forum.fail_send = False
         self.assertEqual(
-            restarted.panel_ids(17, "filter_error"), (None, undelivered["message_id"])
+            restarted.panel_ids(17, f"filter_error:{self.admin}"),
+            (None, undelivered["message_id"]),
         )
         self.assertTrue({(self.chat, error), (self.chat, reply_id)} <= forum.deleted)
 
@@ -244,23 +245,85 @@ class FilterReadinessTest(unittest.TestCase):
             forum, restarted, text="after reboot", reply_to=prompt
         )
         self.assertEqual(
-            restarted.panel_ids(17, "filter_error")[1], stale["message_id"]
+            restarted.panel_ids(17, f"filter_error:{self.admin}")[1],
+            stale["message_id"],
         )
         self.assertIn((self.chat, undelivered["message_id"]), forum.deleted)
         self.forum_update(forum, restarted, text="/settings")
         current = restarted.current_panel(17, "settings")
         self.forum_update(forum, restarted, action="menu")
         self.assertEqual(forum.ids(self.chat, 17), {current})
-        self.assertEqual(restarted.panel_ids(17, "filter_error"), ())
+        self.assertEqual(restarted.panel_ids(17, f"filter_error:{self.admin}"), ())
         self.assertEqual(restarted.panel_ids(17, "filter_prompts"), ())
 
         untracked = forum.add(self.chat, 17, text=restarted.tr("filter_input_title"))
         ordinary = self.forum_update(
             forum, restarted, text="keep me", reply_to=untracked
         )
-        self.assertEqual(len(restarted.panel_ids(17, "filter_error")), 1)
+        self.assertEqual(len(restarted.panel_ids(17, f"filter_error:{self.admin}")), 1)
         self.forum_update(forum, restarted, action="back")
         self.assertIn((self.chat, ordinary["message_id"]), forum.messages)
+
+        self.forum_update(forum, restarted, action="menu")
+        self.forum_update(forum, restarted, action="edit")
+        (prompt_id,) = restarted.panel_ids(17, "filter_prompts")
+        prompt = forum.messages[self.chat, prompt_id]
+        self.forum_update(forum, restarted, text="x" * 5000, reply_to=prompt)
+        first = restarted.panel_ids(17, f"filter_error:{self.admin}")
+        self.assertEqual(len(first), 2)
+
+        self.forum_update(forum, restarted, text="/settings", user=11)
+        self.forum_update(forum, restarted, action="menu", user=11)
+        self.forum_update(forum, restarted, action="edit", user=11)
+        other_id = next(
+            prompt
+            for prompt, pending in restarted.filter_inputs.items()
+            if pending.owner == 11
+        )
+        self.forum_update(
+            forum,
+            restarted,
+            text=",",
+            reply_to=forum.messages[self.chat, other_id],
+            user=11,
+        )
+        second = restarted.panel_ids(17, "filter_error:11")
+        self.assertEqual(len(second), 2)
+        self.assertTrue({*first, *second} <= forum.ids(self.chat, 17))
+        self.forum_update(forum, restarted, action="back", user=11)
+        self.assertTrue(set(first) <= forum.ids(self.chat, 17))
+        self.assertTrue(set(second).isdisjoint(forum.ids(self.chat, 17)))
+
+        self.forum_update(forum, restarted, action="menu", user=11)
+        self.forum_update(forum, restarted, action="edit", user=11)
+        other_id = restarted.panel_ids(17, "filter_prompts")[-1]
+        self.forum_update(
+            forum,
+            restarted,
+            text="changed by B",
+            reply_to=forum.messages[self.chat, other_id],
+            user=11,
+        )
+        self.assertTrue(set(first) <= forum.ids(self.chat, 17))
+        stale_reply = self.forum_update(
+            forum, restarted, text="A's correction", reply_to=prompt
+        )
+        stale_notice, stale_id = restarted.panel_ids(17, f"filter_error:{self.admin}")
+        self.assertEqual(stale_id, stale_reply["message_id"])
+        self.assertIn(
+            restarted.tr("filter_input_stale"),
+            forum.messages[self.chat, stale_notice]["text"],
+        )
+        self.assertTrue(set(first).isdisjoint(forum.ids(self.chat, 17)))
+
+        reloaded = self.load()
+        self.assertEqual(
+            reloaded.panel_ids(17, f"filter_error:{self.admin}"),
+            (stale_notice, stale_id),
+        )
+        self.forum_update(forum, reloaded, text="/settings", user=11)
+        self.forum_update(forum, reloaded, action="menu", user=11)
+        self.assertTrue({stale_notice, stale_id}.isdisjoint(forum.ids(self.chat, 17)))
 
     def write_tagger_workflow(self):
         self.tagger.write_bytes((ASSETS / "examples/image-to-text.json").read_bytes())

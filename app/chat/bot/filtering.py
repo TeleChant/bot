@@ -3,6 +3,7 @@
 import html
 import logging
 
+from app.chat.bot.panel_messages import is_filter_error
 from app.chat.panels import FILTER_CARD_LIMIT, FilterInput, FilterProbe
 from app.chat.text import split_text
 from app.comfy.tagger import tagger_readiness, verify_tagger
@@ -96,7 +97,9 @@ class Filtering:
             *({"text": card, "parse_mode": "HTML"} for card in cards),
         )
 
-    def clean_filter_messages(self, destination, *, owner=None, reply_id=None):
+    def clean_filter_messages(
+        self, destination, *, owner=None, reply_id=None, orphaned=False
+    ):
         prompts = self.panel_ids(destination, "filter_prompts")
         discarded = tuple(
             prompt
@@ -112,10 +115,24 @@ class Filtering:
                 self.panel_messages[destination, "filter_prompts"] = remaining
             else:
                 del self.panel_messages[destination, "filter_prompts"]
-        error = self.panel_messages.pop((destination, "filter_error"), ())
-        if discarded or error:
+        active = {
+            f"filter_error:{pending.owner}"
+            for pending in self.filter_inputs.values()
+            if pending.destination == destination
+        }
+        errors = [
+            self.panel_messages.pop((thread, kind))
+            for thread, kind in list(self.panel_messages)
+            if thread == destination
+            and is_filter_error(kind)
+            and (kind == f"filter_error:{owner}" or (orphaned and kind not in active))
+        ]
+        if discarded or errors:
             self.save_panel_messages()
-        self.discard((*error[1:], reply_id), bot_ids=(*discarded, *error[:1]))
+        self.discard(
+            (reply_id, *(reply for error in errors for reply in error[1:])),
+            bot_ids=(*discarded, *(error[0] for error in errors)),
+        )
 
     def handle_filter_callback(self, query, data):
         scope, _, action = data.partition(":")
@@ -156,7 +173,7 @@ class Filtering:
                 timeout=5,
             )["result"]
             prompt = self.sent_panel_id(result, destination)
-            self.clean_filter_messages(destination, owner=user_id)
+            self.clean_filter_messages(destination, owner=user_id, orphaned=True)
             self.filter_inputs[prompt] = FilterInput(
                 user_id,
                 destination,
@@ -226,7 +243,7 @@ class Filtering:
             self.edit(message["message_id"], *self.filter_view(note))
         finally:
             if action == "menu":
-                self.clean_filter_messages(destination, owner=user_id)
+                self.clean_filter_messages(destination, orphaned=True)
 
     def tick_filter_probe(self):
         probe = self.filter_probe
@@ -273,18 +290,19 @@ class Filtering:
 
     def show_filter_error(self, message, note, *, keep_reply=True):
         destination = message.get("message_thread_id")
+        kind = f"filter_error:{message['from']['id']}"
         reply_id = self.setting_message_id(message, destination) if keep_reply else None
         if (
             not self.replace_panel(
-                "filter_error",
+                kind,
                 target(message),
                 {"text": note},
                 retain=(reply_id,) if reply_id else (),
             )
             and reply_id
         ):
-            old = self.panel_ids(destination, "filter_error")
-            self.record_panel(destination, "filter_error", (None, reply_id))
+            old = self.panel_ids(destination, kind)
+            self.record_panel(destination, kind, (None, reply_id))
             self.discard(old[1:], bot_ids=old[:1])
 
     def handle_filter_input(self, message, text, reply):

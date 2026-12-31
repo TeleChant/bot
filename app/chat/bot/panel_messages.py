@@ -11,8 +11,21 @@ from app.messaging.telegram_api import telegram_error
 from app.messaging.topic_sessions import positive_id
 
 PANEL_KINDS = ("status", "settings", "negative", "threshold", "started")
-RECORD_KINDS = (*PANEL_KINDS, "filter_terms", "filter_prompts", "filter_error")
+NETWORK_WAIT = 30
+RECORD_KINDS = (*PANEL_KINDS, "filter_terms", "filter_prompts")
 REQUEST_ERRORS = (HTTPException, OSError, KeyError, TypeError, ValueError)
+
+
+def is_filter_error(kind):
+    if not isinstance(kind, str):
+        return False
+    label, _, owner = kind.partition(":")
+    return (
+        label == "filter_error"
+        and owner.isascii()
+        and owner.isdecimal()
+        and not owner.startswith("0")
+    )
 
 
 def load_panel_messages(saved, chat_id):
@@ -25,20 +38,20 @@ def load_panel_messages(saved, chat_id):
         if isinstance(row, list) and len(row) == 3
         for thread, kind, ids in (row,)
         if (thread is None or positive_id(thread))
-        and kind in RECORD_KINDS
+        and (kind in RECORD_KINDS or is_filter_error(kind))
         and isinstance(ids, list)
         and ids
         and (
             all(positive_id(message_id) for message_id in ids)
             or (
-                kind == "filter_error"
+                is_filter_error(kind)
                 and len(ids) == 2
                 and ids[0] is None
                 and positive_id(ids[1])
             )
         )
         and (kind not in PANEL_KINDS or len(ids) == 1)
-        and (kind != "filter_error" or len(ids) <= 2)
+        and (not is_filter_error(kind) or len(ids) <= 2)
     }
 
 
@@ -107,13 +120,19 @@ class PanelMessages:
                         return True
             return None if error.code == 429 or error.code >= 500 else False
         except (OSError, HTTPException):
+            # Each try can hold up all groups for five seconds.
+            self.discard_after = time.monotonic() + NETWORK_WAIT
             return None
         except (KeyError, TypeError, ValueError):
             return False
         return isinstance(result, dict) and bool(result.get("result"))
 
     def discard(self, ids=(), *, menus=(), bot_ids=()):
-        """Use individual deletes for keyboards so failures can remove their buttons."""
+        """Use individual deletes for keyboards so failures can remove their buttons.
+
+        Return the messages that Telegram refused to delete.
+        """
+        refused = set()
         pending = self.pending_discards
         self.pending_discards = {}
         for message_id in dict.fromkeys(menus):
@@ -144,8 +163,10 @@ class PanelMessages:
                     deleted = self.discard_request(
                         "deleteMessages", {"message_ids": owned}
                     )
+                    refused.update(set(batch) - set(owned))
                     batch = owned
                 if deleted is False:
+                    refused.update(batch)
                     for message_id in owned:
                         if pending[message_id] == "menu":
                             self.clear_panel_buttons(message_id)
@@ -155,6 +176,7 @@ class PanelMessages:
                 )
         for message_id in list(self.pending_discards)[:-100]:
             del self.pending_discards[message_id]
+        return refused
 
     def clear_panel_buttons(self, message_id):
         self.discard_request(
@@ -243,7 +265,7 @@ class PanelMessages:
         self.record_panel(thread, kind, (*sent, *retain))
         if kind in PANEL_KINDS:
             self.discard(ids, menus=old)
-        elif kind == "filter_error":
+        elif is_filter_error(kind):
             self.discard(old[1:], bot_ids=old[:1])
         else:
             self.discard(ids, bot_ids=old)

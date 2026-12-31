@@ -59,6 +59,7 @@ class Bot(
         self.status_lock = threading.RLock()
         self.discard_after = 0
         self.pending_discards = {}
+        self.own_settings_messages = set()
         self.status_text = None
         self.image_buttons_notice = False
         self.rooms_file = group_rooms_file(chat_id)
@@ -68,6 +69,11 @@ class Bot(
             else {}
         )
         self.rooms = saved.get("rooms", {})
+        if saved.get("chat_id", chat_id) != chat_id:
+            for room in self.rooms.values():  # These numbers belong to another group.
+                room.pop("panel", None)
+                room.pop("messages", None)
+                room.pop("refused", None)
         self.panel_messages = load_panel_messages(saved, chat_id)
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})

@@ -181,7 +181,7 @@ class Messages:
                     "result"
                 ]
                 if room == SETTINGS:
-                    self.remember(sent["message_id"])
+                    self.remember(sent["message_id"], own=True)
             elif room == SETTINGS:
                 self.handle_settings(text, user_id, message)
             elif room == NEGATIVE:

@@ -255,9 +255,11 @@ class Rooms:
                 getattr(error, "code", type(error).__name__),
             )
 
-    def remember(self, message_id):
+    def remember(self, message_id, *, own=False):
         """記下 settings 房間的訊息，下次傳新選單時刪掉。"""
         messages = self.rooms[SETTINGS].setdefault("messages", [])
+        if own:
+            self.own_settings_messages.add(message_id)
         if message_id not in messages:
             messages.append(message_id)
             try:
@@ -304,7 +306,22 @@ class Rooms:
             for message_id in messages
             if message_id in protected and message_id not in replaced
         ]
-        self.discard(obsolete)
+        own = self.own_settings_messages.intersection(obsolete)
+        self.own_settings_messages.intersection_update(messages)
+        refused = self.discard(
+            [message_id for message_id in obsolete if message_id not in own],
+            bot_ids=own,
+        )
+        # The permission to delete can come back later. Try these on their own, because
+        # one refused message fails the whole request.
+        room = self.rooms[SETTINGS]
+        before = room.get("refused", [])
+        again = self.discard(before) if before else set()
+        room["refused"] = [
+            message_id
+            for message_id in dict.fromkeys((*before, *obsolete))
+            if message_id in refused or message_id in again
+        ][-300:]
 
     def room_of(self, message):
         thread = message.get("message_thread_id")

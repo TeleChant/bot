@@ -90,7 +90,7 @@ class Panels:
         destination = self.rooms[SETTINGS]["thread"]
         prompt = self.sent_panel_id(sent, destination)
         self.asking[user_id] = name, origin, prompt, destination
-        self.remember(prompt)
+        self.remember(prompt, own=True)
         old = ()
         if previous and previous[3] == place.get("message_thread_id") == destination:
             old = (previous[2],)
@@ -112,6 +112,11 @@ class Panels:
         name, origin, prompt, destination = pending
         if destination != message.get("message_thread_id"):
             return
+        replied = (message.get("reply_to_message") or {}).get("message_id")
+        if replied != prompt and any(
+            replied == other for _, _, other, _ in self.asking.values()
+        ):
+            return  # Telegram also opens the reply to another member's prompt.
         _, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
@@ -197,7 +202,7 @@ class Panels:
                 self.chat_id,
                 type(error).__name__,
             )
-            self.show_negative("negative_save_failed", trigger=message)
+            self.show_negative("negative_save_failed")
         else:
             self.default_negative = negative
             self.show_negative("negative_saved", trigger=message)
@@ -242,7 +247,8 @@ class Panels:
             return
         saved = self.save_generation_settings(tag_threshold=value)
         self.show_threshold(
-            "threshold_saved" if saved else "settings_save_failed", trigger=message
+            "threshold_saved" if saved else "settings_save_failed",
+            trigger=message if saved else None,
         )
 
     # bot status 房間

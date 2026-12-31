@@ -319,20 +319,43 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertFalse(group.pending_discards)
         self.assertIn(key, forum.messages)
 
-        retry_id = group.current_panel(thread, "threshold")
+        settings = self.settings_topic
+        forum.refuse.add((chat, forum.next_id + 1))
+        help_command = self.forum_message(forum, chat, settings, "/help")
+        help_answer = forum.next_id
+        self.forum_message(forum, chat, settings, "/settings")
+        self.assertIn((chat, help_answer), forum.deleted)
+        self.assertIn((chat, help_command), forum.messages)
+        forum.refuse.remove((chat, help_command))
+        self.forum_message(forum, chat, settings, "/settings")
+        self.assertIn((chat, help_command), forum.deleted)
 
-        def disconnected(url, fields=None, **kwargs):
-            if url.endswith(("/deleteMessage", "/deleteMessages")):
-                raise TimeoutError()
-            return api_request(url, fields, **kwargs)
+        with patch.object(Bot, "status_view", return_value=("Online", [])):
+            self.forum_message(forum, chat, None, "General chat")
+            retry_id = group.current_panel(None, "status")
+            attempts = []
 
-        self.requests.side_effect = disconnected
-        delayed = self.forum_message(forum, chat, thread, "0.45")
-        self.assertEqual(set(group.pending_discards), {retry_id, delayed})
-        self.requests.side_effect = forum
-        self.forum_message(forum, chat, thread, "0.35")
-        self.assertTrue({(chat, retry_id), (chat, delayed)} <= forum.deleted)
-        self.assertFalse(group.pending_discards)
+            def disconnected(url, fields=None, **kwargs):
+                if url.endswith(
+                    ("/deleteMessage", "/deleteMessages", "/editMessageReplyMarkup")
+                ):
+                    attempts.append(url)
+                    raise TimeoutError()
+                return api_request(url, fields, **kwargs)
+
+            self.requests.side_effect = disconnected
+            with patch(
+                "app.chat.bot.panel_messages.time.monotonic", return_value=100
+            ) as clock:
+                for _ in range(5):
+                    self.forum_message(forum, chat, None, "General chat")
+                self.assertEqual(len(attempts), 1)
+                self.assertIn(retry_id, group.pending_discards)
+                self.requests.side_effect = forum
+                clock.return_value = group.discard_after
+                self.forum_message(forum, chat, None, "General chat")
+            self.assertIn((chat, retry_id), forum.deleted)
+            self.assertFalse(group.pending_discards)
 
     def test_numeric_waits_survive_replacement_by_another_admin(self):
         forum = self.use_forum()
@@ -351,7 +374,31 @@ class GroupNegativeTest(unittest.TestCase):
         latest = group.current_panel(thread, "settings")
         self.assertNotEqual(old, latest)
         self.assertIn((chat, prompt), forum.messages)
-        submitted = self.forum_message(forum, chat, self.settings_topic, "37")
+        self.forum_click(forum.messages[chat, latest], "ask:CFG", user=11)
+        other_prompt = group.asking[11][2]
+        before = group.generation_settings.copy()
+
+        def answer(prompt_id, value):
+            reply = forum.add(
+                chat,
+                self.settings_topic,
+                sender=self.admin,
+                text=value,
+                reply_to_message=forum.messages[chat, prompt_id].copy(),
+            )
+            updates.handle_update(
+                {"message": reply}, self.groups, self.open_group, self.api, "TestBot", 9
+            )
+            return reply["message_id"]
+
+        answer(other_prompt, "7")
+        self.assertEqual(group.generation_settings, before)
+        self.assertEqual(group.asking[self.admin][2], prompt)
+        submitted = answer(prompt, "37")
+        self.assertEqual(group.asking[11][2], other_prompt)
+        self.assertIn((chat, other_prompt), forum.messages)
+        self.forum_message(forum, chat, thread, "/settings", user=11)
+        latest = group.current_panel(thread, "settings")
         self.assertEqual(group.generation_settings["steps"], 37)
         settings_panel = group.current_panel(self.settings_topic, "settings")
         self.assertIn("37", forum.messages[chat, settings_panel]["text"])
@@ -414,6 +461,16 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertEqual(forum.ids(chat, thread), {current, failed_command})
         self.forum_click(forum.messages[chat, current], "spoiler:on")
         self.assertTrue(restarted.generation_settings["spoiler"])
+        with patch.object(Bot, "save_rooms", side_effect=OSError):
+            with self.assertLogs(level="WARNING"):
+                negative = self.forum_message(
+                    forum, chat, self.negative_topic, "unsaved negative"
+                )
+        self.assertIn((chat, negative), forum.messages)
+        with patch.object(Bot, "save_generation_settings", return_value=False):
+            threshold_input = self.forum_message(forum, chat, self.tagger_topic, "0.59")
+        self.assertIn((chat, threshold_input), forum.messages)
+
         save = restarted.save_rooms
 
         def fail_panel_record(*args, **kwargs):

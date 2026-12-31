@@ -113,7 +113,7 @@ class ForumMessages:
             if key not in self.messages or (
                 method == "editMessageReplyMarkup" and key in self.refuse_markup
             ):
-                raise PermissionError()
+                raise HTTPError(url, 403, "Forbidden", {}, None)
             self.messages[key].update(
                 {
                     name: fields[name]
