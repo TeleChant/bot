@@ -9,7 +9,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from subprocess import CompletedProcess, TimeoutExpired
+from subprocess import DEVNULL, CalledProcessError, CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
@@ -28,6 +28,68 @@ from app.workflow import upscale as workflow_upscale
 from app.workflow import workflow_defaults
 
 ASSETS = (model_assets.CHECKPOINT, model_assets.UPSCALER, *model_assets.TAGGER_ASSETS)
+
+
+class HostBackendTest(unittest.TestCase):
+    def test_wsl_nvidia_fallback(self):
+        command = ["/usr/lib/wsl/lib/nvidia-smi", "-L"]
+        for vendor, dxg, smi, output, expected in (
+            (None, True, True, b"GPU 0: NVIDIA GeForce\n", "nvidia"),
+            (None, True, True, b"No devices were found\n", None),
+            (None, True, True, CalledProcessError(1, command), None),
+            (None, True, True, TimeoutExpired(command, 10), None),
+            (None, True, False, None, None),
+            (None, False, True, None, None),
+            ("0x1002", True, True, None, "amd"),
+            ("0x10de", True, True, None, "nvidia"),
+        ):
+            with (
+                self.subTest(vendor=vendor, dxg=dxg, smi=smi, output=output),
+                patch.object(
+                    Path,
+                    "glob",
+                    return_value=(
+                        [Mock(**{"read_text.return_value": vendor})] if vendor else []
+                    ),
+                ),
+                patch.object(
+                    Path,
+                    "exists",
+                    autospec=True,
+                    side_effect=lambda path: path == Path("/dev/dxg") and dxg,
+                ),
+                patch.object(
+                    Path,
+                    "is_file",
+                    autospec=True,
+                    side_effect=lambda path: path == Path(command[0]) and smi,
+                ),
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture-token"}),
+                patch.object(setup_engine.subprocess, "check_output") as probe,
+            ):
+                if isinstance(output, Exception):
+                    probe.side_effect = output
+                else:
+                    probe.return_value = output
+                if expected is None:
+                    with self.assertRaisesRegex(
+                        SetupError, "Could not identify one supported GPU"
+                    ):
+                        setup_engine.host_backend("Linux", "x86_64", None)
+                else:
+                    self.assertEqual(
+                        setup_engine.host_backend("Linux", "x86_64", None), expected
+                    )
+                if output is None:
+                    probe.assert_not_called()
+                else:
+                    probe.assert_called_once()
+                    self.assertEqual(probe.call_args.args, (command,))
+                    self.assertEqual(probe.call_args.kwargs["timeout"], 10)
+                    self.assertEqual(probe.call_args.kwargs["stderr"], DEVNULL)
+                    self.assertNotIn(
+                        "TELEGRAM_BOT_TOKEN", probe.call_args.kwargs["env"]
+                    )
 
 
 class HostSetupTest(unittest.TestCase):

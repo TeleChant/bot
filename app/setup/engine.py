@@ -163,6 +163,20 @@ def host_backend(system, machine, requested):
                 continue
             if gpu:
                 found.add(gpu)
+        if not found and Path("/dev/dxg").exists():
+            smi = Path("/usr/lib/wsl/lib/nvidia-smi")
+            if smi.is_file():
+                try:
+                    devices = subprocess.check_output(
+                        [str(smi), "-L"],
+                        env=child_environment(os.environ),
+                        timeout=10,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    devices = b""
+                if any(line.startswith(b"GPU ") for line in devices.splitlines()):
+                    found.add("nvidia")
     elif system == "Windows":
         shell = shutil.which("powershell.exe")
         if shell:
