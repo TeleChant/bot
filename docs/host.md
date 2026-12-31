@@ -45,7 +45,7 @@ If a download is interrupted or fails, run the command again to resume. If `~/Te
 - You can update while the Bot is running. The new version takes effect after a restart.
 - TeleChant uses the latest stable release when one is available, or the latest beta otherwise. It never downgrades.
 - TeleChant keeps the previous version and deletes older ones. Modified versions are kept, and the screen shows where they are.
-- The data format may change during beta, so existing settings may not carry over.
+- Updates never touch your images or models. The data format may change during beta, so you may need to redo your settings. If the format changes, your settings are first backed up to `~/TeleChant/backups/`.
 
 ## Install with git clone
 

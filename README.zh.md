@@ -36,7 +36,7 @@ irm https://telechant.com/install.ps1 | iex
 telechant
 ```
 
-不需要先安裝 Python 或 Git，也不需要系統管理員權限。會裝在使用者資料夾的 `TeleChant/`。想先看內容再執行，或用 `git clone` 安裝，請看[安裝與主機](docs/host.zh.md#安裝指令做了什麼)。目前是測試版（beta），更新後可能需要重新設定。
+不需要先安裝 Python 或 Git，也不需要系統管理員權限。會裝在使用者資料夾的 `TeleChant/`。想先看內容再執行，或用 `git clone` 安裝，請看[安裝與主機](docs/host.zh.md#安裝指令做了什麼)。目前是測試版（beta），更新後設定可能要重做。
 
 中途離開後再輸入 `telechant`，會從沒完成的步驟繼續。
 
@@ -101,7 +101,7 @@ telechant
 | `telechant` | 啟動。按 Ctrl+C 停止 |
 | `telechant watch` | Bot 在背景執行時，另開終端機查看狀態。按 q 離開，Bot 會繼續執行 |
 | `telechant setup` | 更改語言或 ComfyUI。先停止 Bot |
-| `telechant update` | 更新到最新版本。設定、圖片與模型不變，重新啟動 Bot 後生效 |
+| `telechant update` | 更新到最新版本，重新啟動 Bot 後生效。圖片與模型不變，測試版期間設定可能要重做 |
 
 重新啟動後，會接續排隊的工作並補傳已完成的圖片。排隊超過 24 小時的工作會取消。
 

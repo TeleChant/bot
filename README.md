@@ -101,7 +101,7 @@ To limit access to specific people, see [Who can use the Bot](docs/groups.md#who
 | `telechant` | Starts the Bot. Press Ctrl+C to stop it |
 | `telechant watch` | Opens the status screen in another terminal while the Bot runs in the background. Press q to leave the screen and keep the Bot running |
 | `telechant setup` | Changes the language or ComfyUI. Stop the Bot first |
-| `telechant update` | Updates to the latest version and keeps your settings, images, and models. Restart the Bot to use the new version |
+| `telechant update` | Updates to the latest version. Restart the Bot to use it. Images and models are kept, but you may need to redo your settings during beta |
 
 After a restart, the Bot resumes queued jobs and sends finished images it had yet to deliver. Jobs queued for more than 24 hours are cancelled.
 
