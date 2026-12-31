@@ -264,8 +264,8 @@ def summary(value, language):
     ]
     for card in value["gpus"]:
         name = card["name"]
-        if "memory" in card:
-            gib = 1024**3
+        gib = 1024**3
+        if card.get("memory", 0) >= gib:
             name = tr("gpu_memory", name=name, gb=(card["memory"] + gib // 2) // gib)
         if card["selected"]:
             name = tr("gpu_selected", name=name)

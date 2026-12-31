@@ -54,24 +54,20 @@ $cards = @(Get-CimInstance Win32_VideoController | ForEach-Object {
                 $memory = $value
             }
         } catch {}
-        $bus = $null
-        try {
-            $props = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_BusNumber','DEVPKEY_Device_Address'
-            $number = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_BusNumber').Data
-            $address = ($props | Where-Object KeyName -eq 'DEVPKEY_Device_Address').Data
-            if ($null -ne $number -and $null -ne $address) {
-                $bus = '0000:{0:x2}:{1:x2}.{2:x}' -f $number, ($address -shr 16), ($address -band 0xffff)
-            }
-        } catch {}
-        @{Name=$_.Name; PNPDeviceID=$id; Memory=$memory; Bus=$bus}
+        @{Name=$_.Name; PNPDeviceID=$id; Memory=$memory}
     }
 })
 ConvertTo-Json -InputObject $cards -Compress
 """
 
 
+def tidy_name(name):
+    name = re.sub(r"\((?:R|TM)\)|[®™]", "", name, flags=re.IGNORECASE)
+    return " ".join(name.split())
+
+
 def clean_name(name, vendor):
-    name = "".join(c for c in name if category(c)[0] != "C").strip()
+    name = tidy_name("".join(c for c in name if category(c)[0] != "C"))
     # Host-reported names are also displayed in Telegram.
     if re.search(
         r"(?:^|\s)(?:[A-Za-z]:[\\/]|\\\\|/\S)|[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
@@ -98,29 +94,31 @@ class GPU:
     memory: int | None = None
     id: str | None = None
     reason: str | None = None
-    pci: tuple[int, ...] | None = None
 
     @property
     def display_name(self):
         vendor = LABELS[self.vendor]
-        name = self.name
+        name = tidy_name(self.name)
         if name.casefold() != vendor.casefold() and not name.casefold().startswith(
             vendor.casefold() + " "
         ):
             name = f"{vendor} {name}"
         return name
 
-    def label(self, language="en"):
-        if self.memory is None:
-            return self.display_name
-        from app.translations import translate
+    def label(self, language="en", *, columns=None):
+        name = self.display_name
+        suffix = ""
+        if self.memory is not None and self.memory >= GIB:
+            from app.translations import translate
 
-        return translate(
-            language,
-            "gpu_memory",
-            name=self.display_name,
-            gb=(self.memory + GIB // 2) // GIB,
-        )
+            suffix = translate(
+                language, "gpu_memory", name="", gb=(self.memory + GIB // 2) // GIB
+            )
+        if columns is not None:
+            from app.host.live import shorten, width
+
+            name = shorten(name, max(1, columns - width(suffix)))
+        return name + suffix
 
 
 @dataclass(frozen=True)
@@ -161,10 +159,10 @@ def read_choice(data):
             not isinstance(choice.vendor, str)
             or not valid_id(choice.vendor, choice.id)
             or not isinstance(choice.name, str)
-            or choice.name != clean_name(choice.name, choice.vendor)
+            or tidy_name(choice.name) != clean_name(choice.name, choice.vendor)
         ):
             raise ValueError
-        return choice
+        return replace(choice, name=tidy_name(choice.name))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError):
@@ -230,7 +228,7 @@ def nvidia(system):
     result = run_query(
         [
             executable,
-            "--query-gpu=uuid,name,memory.total,pci.bus_id",
+            "--query-gpu=uuid,name,memory.total",
             "--format=csv,noheader,nounits",
         ]
     )
@@ -250,10 +248,9 @@ def nvidia(system):
     for line in output.split("\n") if output else ():
         # A model name may contain commas without CSV quoting.
         identifier, name = line.split(",", 1)
-        name, memory, bus = name.rsplit(",", 2)
+        name, memory = name.rsplit(",", 1)
         identifier = identifier.strip()
-        pci = pci_address(bus.strip())
-        if not valid_id("nvidia", identifier) or pci is None:
+        if not valid_id("nvidia", identifier):
             raise ValueError
         memory = memory.strip()
         cards[identifier.casefold()] = GPU(
@@ -261,7 +258,6 @@ def nvidia(system):
             clean_name(name.strip().strip('"'), "nvidia"),
             int(memory) * 1024**2 if memory.isascii() and memory.isdecimal() else None,
             identifier,
-            pci=pci,
         )
     return GPUResult(tuple(cards.values()))
 
@@ -295,7 +291,6 @@ def windows_cards():
                 reason={"nvidia": "driver", "amd": "amd_windows", "intel": "intel"}[
                     vendor
                 ],
-                pci=pci_address(row.get("Bus")),
             )
         )
     return GPUResult(tuple(cards))
@@ -343,12 +338,11 @@ def linux_cards(sys, only=None):
         if vendor is None or (only and vendor != only):
             continue
         device = path.resolve()
-        pci = pci_address(device.name)
         memory = identifier = None
         if vendor == "amd":
             if ids is None:
                 ids = kfd_ids(sys)
-            identifier = ids.get(pci)
+            identifier = ids.get(pci_address(device.name))
             raw = read_sysfs(path / "mem_info_vram_total", optional=True)
             if raw.isascii() and raw.isdecimal():
                 memory = int(raw)
@@ -358,7 +352,6 @@ def linux_cards(sys, only=None):
             memory,
             identifier,
             {"nvidia": "driver", "intel": "intel"}.get(vendor),
-            pci,
         )
     return GPUResult(tuple(cards.values()))
 
@@ -387,33 +380,18 @@ def query_gpus(system, *, vendor=None, sys=Path("/sys")):
     args = () if system == "Windows" else (sys,)
     with ThreadPoolExecutor(max_workers=2) as pool:
         smi = pool.submit(scan, nvidia, system)
-        pci = pool.submit(scan, other, *args)
-        found, other = smi.result(), pci.result()
+        inventory = pool.submit(scan, other, *args)
+        found, other = smi.result(), inventory.result()
 
-    # Pair one PCI row with each SMI card. Fall back to the name when a
-    # Windows driver does not expose PCI location through PnP properties.
-    smi_reason = found.reason or "failed"
     cards = [
-        replace(card, reason=smi_reason) if card.vendor == "nvidia" else card
+        (
+            replace(card, reason=found.reason or "failed")
+            if card.vendor == "nvidia"
+            else card
+        )
         for card in other.cards
+        if card.vendor != "nvidia" or not found.cards
     ]
-    for card in found.cards:
-        for match in (
-            lambda row: row.pci == card.pci,
-            lambda row: row.pci is None
-            and row.display_name.casefold() == card.display_name.casefold(),
-        ):
-            index = next(
-                (
-                    i
-                    for i, row in enumerate(cards)
-                    if row.vendor == "nvidia" and match(row)
-                ),
-                None,
-            )
-            if index is not None:
-                cards.pop(index)
-                break
     errors = {found.reason, other.reason} & {"timeout", "failed"}
     if not cards and not found.cards and errors:
         return GPUResult(reason="timeout" if "timeout" in errors else "failed")

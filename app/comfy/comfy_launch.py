@@ -544,11 +544,9 @@ def saved_gpu_visibility(data, args, env, system):
 
 
 def gpu_notice(reason):
-    messages = {
-        "gpu_missing": "Saved GPU is no longer detected. Starting with the default device selection.",
-        "gpu_backend_mismatch": "Saved GPU is unavailable to this ComfyUI PyTorch. Starting with the default device selection.",
-    }
-    logging.warning(messages[reason])
+    from app.translations import translate
+
+    logging.warning("%s", translate("en", reason))
     return reason
 
 

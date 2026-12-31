@@ -259,7 +259,9 @@ class TelegramSetupTest(SetupCase):
             self.route.job[2].exception(timeout=3)
             self.route.tick()
             timed_out = "host-setup:" + next(iter(self.route.offers))
-            self.assertIn("30 seconds", self.methods("editMessageText")[-1]["text"])
+            shown = self.methods("editMessageText")[-1]
+            self.assertIn("30 seconds", shown["text"])
+            self.assertIn(translations.translate("en", "gpu_retry_hint"), shown["text"])
             self.confirm(timed_out, action="r")
             self.route.job[2].exception(timeout=3)
             self.route.tick()
@@ -310,6 +312,8 @@ class TelegramSetupTest(SetupCase):
             self.route.tick()
 
         with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
             patch.object(gpus, "query_gpus", return_value=result) as scan,
             patch.object(
                 gpu_selection, "installed_backend", return_value="nvidia"
@@ -318,9 +322,30 @@ class TelegramSetupTest(SetupCase):
         ):
             press(entry, 8)
             scan.assert_not_called()
+            self.route.job = (object(), True, Future())
+            press(entry, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("setup_installing"),
+            )
+            edit.assert_not_called()
+            scan.assert_not_called()
+            self.assertFalse(self.route.gpu_pending)
+            self.route.job = None
             press(entry, 7)
             finish()
             select = edit.call_args.args[2][0][0]["callback_data"]
+            self.route.job = (object(), False, Future())
+            edit.reset_mock()
+            press(select, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("setup_installing"),
+            )
+            edit.assert_not_called()
+            self.assertFalse(self.route.gpu_pending)
+            scan.assert_called_once()
+            self.route.job = None
             press(select, 7)
             finish()
             self.assertIn(group.tr("gpu_reinstall"), edit.call_args.args[1])

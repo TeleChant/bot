@@ -20,7 +20,7 @@ from tests.bot_files import bot_files
 NVIDIA_ID = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
 SECOND_ID = "GPU-55931b17-b7e2-204b-62af-7a76d68d2f5b"
 AMD_ID = "GPU-0102030405060708"
-NVIDIA_LINE = f"{NVIDIA_ID}, NVIDIA GeForce RTX 3060, 12288, 00000000:01:00.0\n"
+NVIDIA_LINE = f"{NVIDIA_ID}, NVIDIA GeForce RTX 3060, 12288\n"
 NVIDIA = gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", 12 * gpus.GIB, NVIDIA_ID)
 AMD = gpus.GPU("amd", "AMD Radeon", 8 * gpus.GIB, AMD_ID)
 
@@ -29,11 +29,10 @@ def output(stdout=b"", stderr=b"", code=0):
     return subprocess.CompletedProcess([], code, stdout, stderr)
 
 
-def windows_card(vendor, name, bus=None, memory=None):
+def windows_card(vendor, name, memory=None):
     return {
         "PNPDeviceID": rf"PCI\VEN_{vendor}&DEV_2487&SUBSYS_40101458",
         "Name": name,
-        "Bus": bus,
         "Memory": memory,
     }
 
@@ -42,18 +41,12 @@ class DetectionTest(unittest.TestCase):
     def test_nvidia_query_formats(self):
         args = [
             "/trusted/nvidia-smi",
-            "--query-gpu=uuid,name,memory.total,pci.bus_id",
+            "--query-gpu=uuid,name,memory.total",
             "--format=csv,noheader,nounits",
         ]
-        two = NVIDIA_LINE + NVIDIA_LINE.replace(NVIDIA_ID, SECOND_ID).replace(
-            ":01:", ":02:"
-        )
+        two = NVIDIA_LINE + NVIDIA_LINE.replace(NVIDIA_ID, SECOND_ID)
         cp950 = NVIDIA_LINE.replace("GeForce RTX 3060", "專業顯示卡").encode("cp950")
-        unusual = (
-            f'{NVIDIA_ID}, "NVIDIA RTX \x1b商用, '
-            + "a" * 150
-            + '", [N/A], 00000000:01:00.0\r\n'
-        )
+        unusual = f'{NVIDIA_ID}, "NVIDIA RTX \x1b商用, ' + "a" * 150 + '", [N/A]\r\n'
         for sample, ids, reason in (
             (output(NVIDIA_LINE.encode()), [NVIDIA_ID], None),
             (output(two.encode()), [NVIDIA_ID, SECOND_ID], None),
@@ -104,6 +97,21 @@ class DetectionTest(unittest.TestCase):
             gpus.GPU("amd", "AMD", 3 * gpus.GIB // 2).label("ja"), "AMD（2 GB）"
         )
 
+    def test_names_preserve_manufacturer_and_memory_when_shortened(self):
+        for vendor, name, expected in (
+            ("intel", "Intel(R)  UHD Graphics 770", "Intel UHD Graphics 770"),
+            ("amd", "AMD Radeon(TM)  780M", "AMD Radeon 780M"),
+            ("amd", "AMD® Radeon™ 780M", "AMD Radeon 780M"),
+        ):
+            self.assertEqual(gpus.GPU(vendor, name, gpus.GIB // 2).label(), expected)
+        long = gpus.GPU("nvidia", "NVIDIA RTX PRO 6000 Blackwell " * 3, 96 * gpus.GIB)
+        for language in CATALOGS:
+            label = long.label(language, columns=38)
+            self.assertLessEqual(width(label), 38)
+            self.assertTrue(label.startswith("NVIDIA RTX PRO 6000"))
+            self.assertIn("…", label)
+            self.assertIn("96 GB", label)
+
     def test_program_lookup_ignores_current_directory_and_prefers_system32(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -147,11 +155,12 @@ class DetectionTest(unittest.TestCase):
     def test_windows_combinations_and_timeouts(self):
         intel = windows_card("8086", "Intel 中文顯示卡")
         amd = windows_card("1002", "AMD Radeon 780M", memory=8 * gpus.GIB)
-        nvidia = windows_card("10DE", "NVIDIA GeForce RTX 3060", "0000:01:00.0")
+        nvidia = windows_card("10DE", "NVIDIA GeForce RTX 3060")
+        second_nv = windows_card("10DE", "Unmatched display adapter")
         virtual = {"Name": "Remote display", "PNPDeviceID": "ROOT\\VEN_10DE&DEV_1234"}
         cases = (
             (
-                [intel, nvidia, virtual],
+                [intel, nvidia, second_nv, virtual],
                 NVIDIA_LINE,
                 ["nvidia", "intel"],
                 "nvidia",
@@ -467,8 +476,30 @@ class SelectionTest(unittest.TestCase):
         ):
             self.assertEqual(setup_host.choose_install_gpu(result), result.usable[2])
 
+    def test_single_gpu_description_is_separated_from_back_option(self):
+        tr = lambda key, **values: translate("en", key, **values)
+        rendered = []
+
+        def page(title, options, **style):
+            screen = comfy_screen.Page(title, options, tr, **style)
+            screen.refresh_options()
+            rendered.extend(screen.text_frame(40, 10))
+            return "back"
+
+        self.assertIsNone(
+            comfy_screen.choose_gpu(
+                page, tr, "en", self.data, lambda: gpus.GPUResult((NVIDIA,))
+            )
+        )
+        first_line = tr("gpu_single").split(".")[0]
+        index = next(
+            i for i, line in enumerate(rendered) if line.startswith(first_line)
+        )
+        self.assertEqual(rendered[index - 1], "")
+        self.assertIn(tr("host_setup_back"), rendered[index - 2])
+
     def test_terminal_settings_are_lazy_and_explain_backend_mismatch(self):
-        def setup():
+        def setup(external=False):
             return comfy_screen.choose_comfy(
                 self.root,
                 self.root / "ComfyUI",
@@ -477,7 +508,7 @@ class SelectionTest(unittest.TestCase):
                 None,
                 None,
                 setup=True,
-                external=False,
+                external=external,
                 revisit=True,
                 stop=None,
                 owns_port=None,
@@ -485,6 +516,9 @@ class SelectionTest(unittest.TestCase):
             )
 
         with (
+            patch.object(
+                comfy_screen.platform, "system", return_value="Linux"
+            ) as system,
             patch.object(comfy_screen, "picker_command", return_value=None),
             patch.object(comfy_screen, "running_workspaces"),
             patch.object(comfy_screen, "check_gpus") as check,
@@ -492,11 +526,22 @@ class SelectionTest(unittest.TestCase):
         ):
             self.assertEqual(setup(), (None, None))
             check.assert_not_called()
+            self.assertIn("gpu", dict(page.call_args.args[0].options()))
+            system.return_value = "Darwin"
+            self.assertEqual(setup(), (None, None))
+            self.assertNotIn("gpu", dict(page.call_args.args[0].options()))
+            system.return_value = "Linux"
+            page.reset_mock()
+            with patch.object(comfy_screen, "say"):
+                self.assertEqual(setup(external=True), (None, None))
+            page.assert_not_called()
+            check.assert_not_called()
+            page.reset_mock()
             check.side_effect = [self.result, ("nvidia",)]
             page.side_effect = ["gpu", 1, "back", "keep"]
             self.assertEqual(setup(), (None, None))
             self.assertFalse(self.path.exists())
-            message_screen = page.call_args_list[3].args[0]
+            message_screen = page.call_args_list[2].args[0]
             self.assertIn(translate("en", "gpu_reinstall"), message_screen.notes)
 
     def test_no_choice_preserves_probe_command_and_environment(self):

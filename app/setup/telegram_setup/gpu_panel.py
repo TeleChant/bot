@@ -7,7 +7,7 @@ from uuid import uuid4
 from app.comfy import state
 from app.messaging.telegram_api import button
 from app.setup import gpu_selection, gpus
-from app.setup.telegram_setup.texts import OFFER_SECONDS, clip
+from app.setup.telegram_setup.texts import OFFER_SECONDS
 from app.storage.data_files import data_folder
 
 
@@ -30,7 +30,7 @@ class GPUPanels:
                 keyboard.append(
                     [
                         button(
-                            clip(card.label(language), 60),
+                            card.label(language, columns=60),
                             f"{prefix}g{index}",
                             selected,
                         )
@@ -40,6 +40,8 @@ class GPUPanels:
             lines = [tr("gpu_single"), usable[0].label(language)]
         else:
             lines = [tr(gpu_selection.result_text(result))]
+            if result.reason in {"timeout", "failed"}:
+                lines.append(tr("gpu_retry_hint"))
         notes = gpu_selection.result_notes(result, tr, language)
         if notes:
             lines.extend(["", *notes])
@@ -110,7 +112,9 @@ class GPUPanels:
         if not self.is_owner(owner) or user.get("is_bot"):
             answer["text"] = tr("setup_denied")
         elif (
-            not message.get("date")
+            platform.system() not in {"Windows", "Linux"}
+            or state.EXTERNAL_COMFY
+            or not message.get("date")
             or not group.tuning.own_message(message)
             or not any(
                 entry.get("callback_data") == data
@@ -145,6 +149,9 @@ class GPUPanels:
                         next_job = (result, index)
                 if next_job is None:
                     answer["text"] = tr("setup_expired")
+        if next_job is not None and self.job is not None:
+            answer["text"] = tr("setup_installing")
+            next_job = None
         self.request(self.api, "answerCallbackQuery", answer, timeout=5)
         if next_job is None or scope in self.gpu_pending:
             return
