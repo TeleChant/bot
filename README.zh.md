@@ -24,6 +24,8 @@
 curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
+Linux 需要先有 `curl`。
+
 **Windows**：開啟 [Windows Terminal](https://aka.ms/terminal) 貼上
 
 ```powershell

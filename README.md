@@ -24,6 +24,8 @@ We recommend using a Mac, or starting your own ComfyUI first. Automatic ComfyUI 
 curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
+On Linux, you need `curl` first.
+
 **Windows** — Open [Windows Terminal](https://aka.ms/terminal) and paste this command.
 
 ```powershell
