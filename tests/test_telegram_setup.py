@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
+from string import Formatter
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -28,7 +29,11 @@ from app.setup.setup_host import OptionPlan, SetupPlan
 from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup import TelegramSetup, host_run
 from app.setup.telegram_setup import jobs as setup_jobs
-from app.setup.telegram_setup.progress import installation_failure, installation_text
+from app.setup.telegram_setup.progress import (
+    installation_failure,
+    installation_text,
+    recoverable_result,
+)
 from app.setup.telegram_setup.requests import StartRequest
 from app.storage.files import SetupError
 
@@ -775,6 +780,117 @@ class TelegramSetupTest(SetupCase):
             self.assertEqual(
                 group.tr("install_stalled", minutes=6) in text, stage == "model"
             )
+
+    def test_recoverable_result_preserves_setup_text_and_redacts_paths(self):
+        paths = (
+            "/start/secret",
+            "see /Users/me/ComfyUI",
+            r"C:\Users\me",
+            "~/start/x",
+            "/settings/me/x",
+            "、/Users/me",
+            "a/start/b",
+            "/start /Users/me/x",
+            "（/home/me/x）",
+            r"\\srv\x",
+            "/startup/me/x",
+            "/start-me/x",
+            "file:///start/x",
+        )
+        samples = {"step": 3, "total": 5, "done": 2, "unit": "GB"}
+        formatter = Formatter()
+        group = self.create_group(-101)
+        for language, catalog in translations.CATALOGS.items():
+            group.language = language
+            for key, template in catalog.items():
+                if not key.startswith(("setup_", "install_", "repair_")):
+                    continue
+                with self.subTest(language=language, key=key):
+                    values = {
+                        name: samples.get(name, "X")
+                        for _, name, _, _ in formatter.parse(template)
+                        if name is not None
+                    }
+                    text = group.tr(key, **values)
+                    self.assertEqual(recoverable_result(group.tr, text, ()), text)
+            for path in paths:
+                with self.subTest(language=language, path=path):
+                    self.assertEqual(recoverable_result(group.tr, path, ()), "…")
+
+    def finish_install_before_admin_check(self, choice=0):
+        data = self.offer()
+        self.pending.set()
+        self.confirm(data, action=f"i{choice}")
+        start, _, job = self.route.job
+        job.result(timeout=5)
+        self.assertTrue(self.ready)
+        return start
+
+    def test_successful_install_is_reported_if_admin_check_times_out(self):
+        self.route.install_file.parent.mkdir()
+        start = self.finish_install_before_admin_check()
+        self.fail_progress["getChatMember"] = TimeoutError()
+        self.fail_progress["editMessageText"] = OSError("offline")
+        self.route.tick()
+        original = self.methods("editMessageText")[-1]
+        tr = start.group.tr
+        self.assertEqual(
+            original["text"], f"{tr('install_complete')}\n{tr('setup_try_again')}"
+        )
+        self.assertNotIn(-101, self.groups)
+        self.assert_replayed_result(original)
+
+    def test_successful_install_is_reported_if_owner_is_no_longer_admin(self):
+        start = self.finish_install_before_admin_check()
+        self.admins.remove((-101, 7))
+        self.route.tick()
+        tr = start.group.tr
+        self.assertEqual(
+            self.methods("editMessageText")[-1]["text"],
+            f"{tr('install_complete')}\n{tr('setup_denied')}",
+        )
+        self.assertNotIn(-101, self.groups)
+
+    def test_result_with_failed_option_and_admin_explanation_is_replayed_unchanged(
+        self,
+    ):
+        path = self.route.install_file
+        path.parent.mkdir()
+        self.options = {"Upscaler": SpaceError("/secret", 3 * GIB)}
+        start = self.finish_install_before_admin_check(choice=3)
+        self.admins.remove((-101, 7))
+        self.fail_progress["editMessageText"] = OSError("offline")
+        self.route.tick()
+        original = self.methods("editMessageText")[-1]
+        tr = start.group.tr
+        text = original["text"]
+        self.assertTrue(text.startswith(tr("setup_result")))
+        self.assertIn(tr("setup_upscaler"), text)
+        self.assertIn("The host needs at least 3.0 GiB", text)
+        self.assertIn(tr("setup_tagger_done"), text)
+        self.assertTrue(text.endswith(tr("setup_denied")))
+        self.assertEqual(original["reply_markup"]["inline_keyboard"], [])
+        self.assert_replayed_result(original)
+
+    def assert_replayed_result(self, original):
+        path = self.route.install_file
+        [record] = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(record["result"], original["text"])
+
+        restarted = TelegramSetup(
+            "api",
+            telegram_api.request,
+            self.activate,
+            lambda *_: True,
+            self.root,
+            None,
+            lambda _: True,
+        )
+        self.addCleanup(restarted.executor.shutdown)
+        self.assertEqual(restarted.restore_interrupted(self.create_group), {-101})
+        replay = self.methods("editMessageText")[-1]
+        self.assertEqual(replay, original)
+        self.assertFalse(path.exists())
 
     def test_pending_install_result_is_restored_without_paths_or_retry_buttons(self):
         group = self.create_group(-101)

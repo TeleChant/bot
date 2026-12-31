@@ -21,6 +21,14 @@ from app.setup.telegram_setup.requests import ProgressUpdate, StartRequest
 from app.storage.files import write_json
 from app.translations import LANGUAGES, translate
 
+# The commands that our own texts mention. Japanese has no space before them.
+COMMANDS = re.compile(
+    r"(?<![A-Za-z0-9_./\\~:-])/(?:start|settings)(?=$|[\s。､，、）)]|[.,](?=$|\s))"
+)
+PROGRESS_RATIO = re.compile(
+    r" *(?:\([0-9]+/[0-9]+\)|（[0-9]+/[0-9]+）|[0-9]+(?:\.[0-9]+)?/[0-9]+(?:\.[0-9]+)? (?:MB|GB))"
+)
+
 
 def model_name(progress):
     if progress.model in BUILTIN_MODELS:
@@ -179,8 +187,8 @@ def recoverable_result(tr, text, keyboard):
     return "\n".join(
         (
             "…"
-            if "/" in re.sub(r"(?<!\S)/start(?=$|[\s。.,，、])", "", line)
-            or "\\" in line
+            if "\\" in line
+            or ("/" in COMMANDS.sub("", line) and not PROGRESS_RATIO.fullmatch(line))
             else line
         )
         for line in text.splitlines()

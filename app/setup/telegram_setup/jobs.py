@@ -279,11 +279,20 @@ class SetupJobs:
         self.discard_offer(start)
         if start.optional or start.retry_options:
             self.show_result(start, plan.failures)
-        elif self.allowed(start):
-            start.after = ("result", plan.failures)
-            self.finish_activation(start)
         else:
-            self.show_failure(start, True, "setup_denied")
+            administrator = (
+                start.group.admin_status(start.owner) if self.owns(start) else False
+            )
+            if administrator:
+                start.after = ("result", plan.failures)
+                self.finish_activation(start)
+            else:
+                denied = (
+                    "setup_try_again"
+                    if administrator is None
+                    else "setup_denied" if self.has_owner() else "setup_needs_owner"
+                )
+                self.show_result(start, plan.failures, permission=denied)
 
     def finish_repair(self, start, repair, kept):
         """Say what was repaired, then look for what else is wrong or missing."""

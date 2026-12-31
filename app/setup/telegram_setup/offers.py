@@ -264,16 +264,18 @@ class Offers:
         choice = start.choice if self.available(plan, start.choice) else 0
         self.show_choice(token, choice)
 
-    def show_result(self, start, failures):
+    def show_result(self, start, failures, *, permission=None):
         """List what was installed and what was not, with a button to try again."""
-        if not self.owns(start):
+        if permission is None and not self.owns(start):
             self.show_denied(start)
             return
-        if not start.choice:
-            self.show(start, "install_complete")
-            return
         tr, failed = start.group.tr, 0
-        lines = [tr("setup_result")]
+        heading = (
+            "install_complete"
+            if not start.choice or (permission and not failures)
+            else "setup_result"
+        )
+        lines = [tr(heading)]
         for bit, name, key in OPTIONS:
             if not start.choice & bit:
                 continue
@@ -291,10 +293,18 @@ class Offers:
                     "",
                     tr(f"setup_{key}"),
                     installation_failure(
-                        start, reason, values, True, progress=progress, stopped=stopped
+                        start,
+                        reason,
+                        values,
+                        permission is None,
+                        progress=progress,
+                        stopped=stopped,
                     ),
                 ]
-        if start.restart:
+        if permission:
+            self.show(start, text="\n".join([*lines, tr(permission)]))
+            return
+        if start.choice and start.restart:
             waits = Restart(start, "\n".join(lines), failed)
             if start.restart in STEPS:
                 self.end_restart(waits, *STEPS[start.restart])
