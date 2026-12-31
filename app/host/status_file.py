@@ -8,11 +8,14 @@ import re
 import stat
 import threading
 from contextlib import contextmanager
+from dataclasses import asdict
 from operator import itemgetter
 from time import monotonic
 
 from app.host.mascot import character_by_id
 from app.host.status_screen import View
+from app.setup.assets import BUILTIN_MODELS
+from app.setup.install_progress import STAGES, InstallProgress
 from app.status import STATES, Snapshot
 from app.storage.files import write_file
 from app.translations import CATALOGS
@@ -46,6 +49,8 @@ def record(view, names):
     )
     if snapshot.state == "download" and snapshot.item in names:
         value["download"] = names[snapshot.item]
+    if snapshot.installation is not None:
+        value["installation"] = asdict(snapshot.installation)
     return value
 
 
@@ -88,6 +93,34 @@ def publish_status(path, screen):
         worker.join(1.3)
 
 
+def read_installation(data):
+    if not isinstance(data, dict):
+        return None
+    try:
+        progress = InstallProgress(**data)
+        if (
+            progress.order == STAGES.index(progress.step) + 1
+            and 0
+            <= progress.overall_started
+            <= progress.started
+            <= progress.activity
+            < math.inf
+            and all(
+                number is None or (type(number) is int and number >= 0)
+                for number in (progress.downloaded, progress.total)
+            )
+            and (
+                progress.model is None
+                if progress.step != "model"
+                else progress.model in BUILTIN_MODELS
+            )
+        ):
+            return progress
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 def read_status(path, fallback):
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -119,6 +152,7 @@ def read_status(path, fallback):
             None if share is None else float(share),
             int(data["finished"]),
             reason,
+            read_installation(data.get("installation")),
         )
         if not 0 <= snapshot.started < math.inf or not 0 <= (snapshot.share or 0) <= 1:
             raise ValueError

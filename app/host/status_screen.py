@@ -21,6 +21,7 @@ from app.host.mascot import Character
 from app.host.live import Timed, pad, shorten, split_line, text_page, width
 from app.host.playback import Actions, Changes, Frame, HEIGHT, PICTURE, Playback, WIDTH
 from app.paths import ASSETS, command
+from app.setup.install_progress import model_percent
 from app.status import Snapshot, status
 from app.translations import DEFAULT_LANGUAGE, translate
 
@@ -122,6 +123,12 @@ def status_lines(
         share = round(100 * (snapshot.share or 0))
         item = None
         if state == "download":
+            progress = snapshot.installation
+            share = (
+                model_percent(progress.downloaded, progress.total, progress.complete)
+                if progress and progress.step == "model" and progress.total
+                else model_percent(snapshot.share, 1)
+            )
             item = (
                 snapshot.item
                 if download_names is None
@@ -132,6 +139,19 @@ def status_lines(
             if item
             else tr(state, percent=share)
         )
+    elif (
+        state == "fix"
+        and snapshot.installation
+        and snapshot.installation.step != "model"
+    ):
+        progress = snapshot.installation
+        seconds = max(0, int(now - progress.started))
+        elapsed = (
+            tr("install_minutes", count=seconds // 60)
+            if seconds >= 60
+            else tr("install_seconds", count=seconds)
+        )
+        text = tr("install_" + progress.step) + " · " + elapsed
     else:
         text = tr(state)
     if jobs and state != "stop":
@@ -264,6 +284,11 @@ class StatusScreen:
         until = math.inf
         if snapshot.state == "offline":
             until = snapshot.started + int(now - snapshot.started) + 1
+        elif snapshot.state == "fix" and snapshot.installation:
+            started = snapshot.installation.started
+            elapsed = max(0, now - started)
+            unit = 60 if elapsed >= 60 else 1
+            until = started + (int(elapsed // unit) + 1) * unit
         if columns < WIDTH or rows < HEIGHT // 2 + 4:
             if self.change is not None or character is not self.character:
                 self.select(None)

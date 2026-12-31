@@ -1,5 +1,7 @@
+import os
 import platform
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -90,6 +92,62 @@ class LaunchTest(unittest.TestCase):
             comfy_process.stop_comfy()
             process.terminate.assert_called_once()
             cli.assert_not_called()
+
+    def test_direct_windows_launch_logs_unicode_paths(self):
+        workspace = self.root / "中文-日本語"
+        workspace.mkdir()
+        script = workspace / "main.py"
+        script.write_text("print(__file__)\n", encoding="utf-8")
+        popen = subprocess.Popen
+
+        def narrow_system(command, **options):
+            if requested is not None:
+                self.assertEqual(options["env"].get("PYTHONIOENCODING"), requested)
+            options["env"].setdefault("PYTHONIOENCODING", "cp1252")
+            if os.name != "nt":
+                options.pop("creationflags")
+            return popen(command, **options)
+
+        def finish(process):
+            try:
+                code = process.wait(timeout=10)
+                self.assertEqual(code, 0, log.read_bytes())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+        log = self.root / "comfyui-launch.log"
+        for portable, requested in ((True, None), (False, "utf-8:replace")):
+            log.unlink(missing_ok=True)
+            plan = comfy_launch.LaunchPlan(
+                workspace, Path(sys.executable), None, portable, ()
+            )
+            with (
+                self.subTest(portable=portable, requested=requested),
+                bot_files(self.root),
+                patch.object(comfy_launch.platform, "system", return_value="Windows"),
+                patch.dict(os.environ),
+                patch.object(state, "COMFY_DIR", workspace),
+                patch.object(state, "COMFY_PROFILE", self.profile),
+                patch.object(state, "COMFY_DIRECT_PROCESS", None),
+                patch.object(subprocess, "DETACHED_PROCESS", 8, create=True),
+                patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
+                patch.object(subprocess, "Popen", side_effect=narrow_system),
+                patch.object(comfy_process, "select_launch", return_value=plan),
+                patch.object(comfy_process, "active_process_record", return_value=None),
+                patch.object(comfy_process, "comfy_settings"),
+                patch.object(comfy_process, "comfy_queue", return_value=None),
+                patch.object(comfy_process, "remember_process"),
+                patch.object(comfy_process, "wait_for_comfy", side_effect=finish),
+            ):
+                if requested:
+                    os.environ["PYTHONIOENCODING"] = requested
+                else:
+                    os.environ.pop("PYTHONIOENCODING", None)
+                comfy_process.ensure_comfy()
+                self.assertEqual(os.environ.get("PYTHONIOENCODING"), requested)
+                self.assertIn(str(script), log.read_text(encoding="utf-8"))
 
     def test_start_and_profile_callbacks_share_up_permissions_and_scope(self):
         api = "https://telegram.test"

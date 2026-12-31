@@ -5,12 +5,18 @@ import threading
 from argparse import Namespace
 from contextlib import ExitStack
 from http.client import HTTPException
+from time import monotonic
 from urllib.error import URLError
 
 from app.comfy import state
+from app.host.run_log import installation_log
 from app.paths import command
 from app.setup.assets import AssetVerificationError
-from app.setup.engine import EnvironmentsError, WorkspaceStartTimeout
+from app.setup.engine import (
+    EnvironmentsError,
+    InstallerCommandError,
+    WorkspaceStartTimeout,
+)
 from app.setup.portable_git import GitRequired
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import (
@@ -23,6 +29,7 @@ from app.setup.setup_host import (
 from app.setup.space import SpaceError
 from app.setup.telegram_setup.texts import chosen_names
 from app.status import status
+from app.storage.data_files import data_folder
 from app.storage.files import SetupError
 
 # ComfyUI must not start while an installation changes its files.
@@ -59,6 +66,17 @@ def host_setup(
         repairs=repairs,
         files=files,
     )
+    folder = files or data_folder(root)
+
+    def install():
+        with installation_log(folder), status.installing() as tracker:
+            if track := getattr(repairs, "track", None):
+                track(tracker)
+            try:
+                return setup(args, root, progress=progress)
+            finally:
+                tracker.finished = monotonic()
+
     with ExitStack() as locks:
         locks.enter_context(HOST_BUSY)  # A restart ends soon.
         try:
@@ -66,8 +84,7 @@ def host_setup(
         except TimeoutError:
             raise HostSetupBusy from None
         if repairs is not None and repairs.chosen is not None:
-            with status.doing("fix"):
-                return setup(args, root, progress=progress)
+            return install()
         current = setup(args, root, preview=True)
         if plan is None:
             return current
@@ -79,8 +96,7 @@ def host_setup(
             raise error  # Without this, setup would leave out what does not fit.
         if not authorize():
             raise SetupDenied
-        with status.doing("fix"):
-            return setup(args, root, progress=progress)
+        return install()
 
 
 def failure_reason(error):
@@ -112,6 +128,9 @@ def failure_reason(error):
         return "setup_failed_space", {"missing": error.missing}
     if isinstance(error, AssetVerificationError):
         return "setup_failed_asset", {}
-    if isinstance(error, (URLError, HTTPException, ConnectionError, TimeoutError)):
+    if isinstance(
+        error,
+        (InstallerCommandError, URLError, HTTPException, ConnectionError, TimeoutError),
+    ):
         return "setup_failed_download", {}
     return "setup_failed", {}

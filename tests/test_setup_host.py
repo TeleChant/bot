@@ -326,7 +326,20 @@ class HostSetupTest(unittest.TestCase):
             ) as assets,
             patch("builtins.print") as console,
         ):
+            plan = self.apply(preview=True)
+            self.assertEqual(
+                plan.engine,
+                (setup_engine.COMFY_VERSION, "cpu", setup_engine.ENGINE_SPACE["cpu"]),
+            )
+            engine = f"ComfyUI v{setup_engine.COMFY_VERSION} (cpu; about 4.0 GiB of disk space)"
+            self.assertEqual(plan.base[0], engine)
             self.apply(progress=progress)
+        self.assertTrue(
+            any(
+                f"Install official {engine}" in call.args[0]
+                for call in console.call_args_list
+            )
+        )
         check.assert_called_once_with(self.workspace, ["--cpu"])
         self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
         self.assertTrue(
@@ -433,7 +446,7 @@ class HostSetupTest(unittest.TestCase):
                         setup_host, "install_comfy", side_effect=install
                     ) as reinstall,
                     patch.object(
-                        setup_engine.subprocess, "run", side_effect=checks
+                        setup_engine, "run_install_command", side_effect=checks
                     ) as run,
                 ):
                     if final is failed:
@@ -500,8 +513,8 @@ class HostSetupTest(unittest.TestCase):
                     * 2,
                 ),
                 patch.object(
-                    setup_engine.subprocess,
-                    "run",
+                    setup_engine,
+                    "run_install_command",
                     side_effect=[
                         outcome,
                         CompletedProcess([], 0, b"", b""),
@@ -535,8 +548,8 @@ class HostSetupTest(unittest.TestCase):
                     setup_engine, "environments", return_value=[(venv, venv / "python")]
                 ),
                 patch.object(
-                    setup_engine.subprocess,
-                    "run",
+                    setup_engine,
+                    "run_install_command",
                     side_effect=PermissionError("launch blocked"),
                 ),
                 self.assertRaises(SetupError) as failure,

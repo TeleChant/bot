@@ -18,6 +18,7 @@ from tests.terminal import TerminalCase, folder
 from app.host import host_screen, live, mascot, status_file, status_screen
 from app.paths import PROJECT
 from app.host.playback import Actions, Playback
+from app.setup.install_progress import InstallProgress
 from app.status import Snapshot
 from app.translations import CATALOGS
 
@@ -968,6 +969,46 @@ class WatchTerminalTest(TerminalCase):
 
 
 class WatchFileTest(unittest.TestCase):
+    def test_new_install_keeps_only_the_previous_private_log(self):
+        from app.host import run_log
+
+        root = folder(self)
+        log, old = root / "install.log", root / "install.old.log"
+        log.write_bytes(b"previous")
+        old.write_bytes(b"older")
+        with run_log.installation_log(root):
+            self.assertEqual(old.read_bytes(), b"previous")
+            log.write_bytes(b"current")
+            with run_log.installer_output():
+                pass
+            self.assertEqual(old.read_bytes(), b"previous")
+        with run_log.installation_log(root):
+            self.assertEqual(old.read_bytes(), b"current")
+        if os.name != "nt":
+            self.assertEqual(old.stat().st_mode & 0o777, 0o600)
+
+    def test_watch_reads_installation_step_and_elapsed_time(self):
+        path = folder(self) / status_file.FILE
+        view = status_screen.View(
+            "zh-Hant",
+            Snapshot(
+                "fix",
+                30,
+                installation=InstallProgress("torch", 3, 40, 30, 0, None, None, 40),
+            ),
+            mascot.characters()[0],
+        )
+        data = status_file.record(view, {})
+        path.write_text(
+            json.dumps(dict(data, updated=400, stopped=False)), encoding="utf-8"
+        )
+        with patch.object(status_file, "monotonic", return_value=400):
+            restored = status_file.read_status(path, "en")
+        self.assertEqual(restored.snapshot.installation, view.snapshot.installation)
+        screen = status_screen.StatusScreen(source=lambda: restored)
+        screen.watch()
+        self.assertEqual(screen.details(400)[0], "安裝 PyTorch · 6 分鐘")
+
     def test_unavailable_file_and_recovery(self):
         root = folder(self) / "data"
         path = root / status_file.FILE

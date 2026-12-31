@@ -262,11 +262,12 @@ class GitTest(unittest.TestCase):
         with (
             patch.object(engine, "version", return_value=engine.CLI_VERSION),
             patch.object(engine, "installer_output", return_value=nullcontext({})),
-            patch.object(engine.subprocess, "run") as install,
+            patch.object(engine.subprocess, "Popen") as install,
             patch.object(
                 engine.subprocess, "check_output", return_value=engine.COMFY_COMMIT
             ) as git_command,
         ):
+            install.return_value.returncode = 0
             engine.install_comfy(
                 workspace, "cpu", workspace / ".venv", git=(package, self.home)
             )

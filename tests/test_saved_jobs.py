@@ -463,6 +463,7 @@ def cli_worker(root):
     session.request = record_request
     with (
         launch,
+        patch.dict(os.environ, {"GIT_PYTHON_GIT_EXECUTABLE": str(root / "no-git")}),
         patch.multiple(state, COMFY_CLI=cli, COMFY_DIR=root),
         patch.multiple(
             comfy_jobs,

@@ -6,9 +6,15 @@ import platform
 import re
 import subprocess
 import sys
+from collections import deque
+from contextlib import ExitStack, contextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Lock
+from time import monotonic, sleep
+
+import psutil
 
 from app.comfy.comfy_launch import (
     child_environment,
@@ -17,13 +23,21 @@ from app.comfy.comfy_launch import (
     interpreter,
     launch_environment,
     probe_backend,
+    python_output_environment,
     running_workspace,
 )
 from app.host.run_log import installer_output
 from app.setup import portable_git
 from app.setup.assets import missing_file
+from app.setup.install_progress import (
+    ENGINE_STAGES,
+    ProgressWarning,
+    check_install_stop,
+    install_stopping,
+)
 from app.setup.releases import find_program, program_directories, uv_environment
 from app.setup.space import GIB
+from app.status import status
 from app.storage.files import SetupError
 from app.translations import system_language, translate
 
@@ -38,6 +52,9 @@ ENGINE_PYTHONS = ((3, 10), (3, 14))  # An environment that is there can have the
 GPU_FLAGS = {"mac": "--m-series", "nvidia": "--nvidia", "amd": "--amd", "cpu": "--cpu"}
 # Estimates on the safe side, because Python packages differ by platform.
 ENGINE_SPACE = {"mac": 4 * GIB, "cpu": 4 * GIB, "nvidia": 12 * GIB, "amd": 24 * GIB}
+_install_lock = Lock()
+_install_processes = {}
+
 CATALOG = """
 import itertools, json
 from pathlib import Path
@@ -75,10 +92,10 @@ print(json.dumps({
 # workspace should not change an existing CLI workspace or Manager setting.
 # comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
 # A Python that uv must download goes into the workspace, on the disk that was checked.
-INSTALL = """
-import os, subprocess, sys
+INSTALL = r"""
+import inspect, os, shutil, stat, subprocess, sys, time
 from comfy_cli import constants, resolve_python
-config, python, folder = (sys.argv.pop(1) for _ in range(3))
+config, python, folder, events = (sys.argv.pop(1) for _ in range(4))
 constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
 def chosen_environment(workspace):
     found = resolve_python._get_python_binary(folder)
@@ -103,6 +120,157 @@ def chosen_environment(workspace):
         )
     return found
 resolve_python.ensure_workspace_python = chosen_environment
+MARK = "created-by-telechant"
+def protect_clone():
+    from comfy_cli.command import install
+    clone = install.clone_comfyui
+    inspect.signature(clone).bind(url=None, repo_dir=None)
+
+    def is_link(entry):
+        return stat.S_ISLNK(entry.st_mode) or bool(
+            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+
+    def plain_directory(path):
+        entry = os.lstat(path)
+        return stat.S_ISDIR(entry.st_mode) and not is_link(entry) and not os.path.ismount(path)
+
+    def reclaim(holder, mark, part):
+        try:
+            if not plain_directory(holder):
+                return False
+            entry = os.lstat(mark)
+            if not stat.S_ISREG(entry.st_mode) or is_link(entry) or entry.st_size:
+                return False
+            if set(os.listdir(holder)) - {MARK, "repo"}:
+                return False
+            if os.path.lexists(part):
+                if not plain_directory(part):
+                    return False
+                shutil.rmtree(part, onerror=writable)
+        except OSError:
+            return False
+        return True
+
+    def writable(function, path, error):
+        if os.name != "nt" or not isinstance(error[1], PermissionError):
+            raise error[1]
+        if is_link(os.lstat(path)):
+            raise error[1]
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        function(path)
+
+    def clone_whole(url, repo_dir):
+        # Publish only a checkout that can be resumed.
+        repo_dir = os.path.abspath(repo_dir)
+        if os.path.lexists(repo_dir):
+            raise FileExistsError(repo_dir)
+        for number in range(1, 100):
+            holder = repo_dir + ".telechant-download" + (f"-{number}" if number > 1 else "")
+            mark = os.path.join(holder, MARK)
+            part = os.path.join(holder, "repo")
+            try:
+                os.mkdir(holder)
+            except FileExistsError:
+                if not reclaim(holder, mark, part):
+                    continue
+            else:
+                with open(mark, "x"):
+                    pass
+            break
+        else:
+            raise FileExistsError(holder)
+        clone(url=url, repo_dir=part)
+        if "--commit" in sys.argv:
+            commit = sys.argv[sys.argv.index("--commit") + 1]
+            executable = os.environ["GIT_PYTHON_GIT_EXECUTABLE"]
+            subprocess.run([executable, "-C", part, "checkout", commit], check=True)
+        for attempt in range(5):
+            if os.path.lexists(repo_dir):
+                raise FileExistsError(repo_dir)
+            try:
+                os.rename(part, repo_dir)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.2)
+        try:
+            os.remove(mark)
+            os.rmdir(holder)
+        except OSError:
+            pass  # The checkout has already been published.
+
+    install.clone_comfyui = clone_whole
+
+try:
+    protect_clone()
+except (ImportError, AttributeError, TypeError, ValueError):
+    pass
+
+def report_failure():
+    try:
+        print("Could not report installation steps", file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+def instrument():
+    from comfy_cli.command import install
+    clone, ensure, dependencies = (
+        install.clone_comfyui, install.ensure_workspace_python,
+        install.pip_install_comfyui_dependencies,
+    )
+    inspect.signature(clone).bind(url=None, repo_dir=None)
+    inspect.signature(ensure).bind(None)
+    signature = inspect.signature(dependencies)
+    call = signature.bind(*([None] * 6), python=None, rocm_version=None, cuda_tag=None)
+    flags = ("skip_requirement", "skip_torch_or_directml")
+    if not all(flag in call.arguments for flag in flags):
+        raise ValueError
+    with open(events, "a", encoding="ascii"):
+        pass
+    enabled = True
+
+    def step(name):
+        nonlocal enabled
+        if enabled:
+            try:
+                with open(events, "a", encoding="ascii") as file:
+                    file.write(name + "\n")
+            except OSError:
+                enabled = False
+                report_failure()
+        return enabled
+
+    def source(*args, **kwargs):
+        step("source")
+        return clone(*args, **kwargs)
+
+    def python_step(*args, **kwargs):
+        step("python")
+        return ensure(*args, **kwargs)
+
+    def packages(*args, **kwargs):
+        if not step("torch"):
+            return dependencies(*args, **kwargs)
+        call = signature.bind(*args, **kwargs)
+        skip = call.arguments["skip_requirement"]
+        call.arguments["skip_requirement"] = True
+        dependencies(*call.args, **call.kwargs)
+        step("packages")
+        call.arguments["skip_requirement"] = skip
+        call.arguments["skip_torch_or_directml"] = True
+        return dependencies(*call.args, **call.kwargs)
+
+    install.clone_comfyui = source
+    install.ensure_workspace_python = python_step
+    install.pip_install_comfyui_dependencies = packages
+
+if events:
+    try:
+        instrument()
+    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+        report_failure()
 from comfy_cli.cmdline import app
 app()
 """
@@ -266,7 +434,282 @@ def git_executable():
     return executable
 
 
-def install_comfy(workspace, backend, environment, restore=False, git=None):
+def temporary_size(folder, deadline):
+    total = 0
+    folders = [folder]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if monotonic() > deadline:
+                    return None
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.path)
+                else:
+                    total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+
+def installer_children(process):
+    if process.returncode is not None:
+        return ()
+    with suppress(psutil.Error, OSError):
+        return psutil.Process(process.pid).children(recursive=True)
+    return ()
+
+
+CPU_WINDOW_SECONDS = 10
+CPU_WORK_SECONDS = 1
+
+
+class InstallerCPU:
+    def __init__(self, tracker):
+        self.tracker = tracker
+        self.previous = {}
+        self.recent = deque()
+
+    def observe(self, process, children):
+        if self.tracker is None or self.tracker.current is None:
+            return
+        if self.tracker.current.step not in ENGINE_STAGES:
+            return
+        times = {}
+        with suppress(psutil.Error, OSError):
+            root = psutil.Process(process.pid)
+            for child in (root, *children):
+                with suppress(psutil.Error, OSError):
+                    cpu = child.cpu_times()
+                    times[child] = cpu.user + cpu.system
+        delta = sum(
+            max(0, reading - self.previous.get(child, reading))
+            for child, reading in times.items()
+        )
+        self.previous = times
+        now = monotonic()
+        if delta:
+            self.recent.append((now, delta))
+        while self.recent and now - self.recent[0][0] > CPU_WINDOW_SECONDS:
+            self.recent.popleft()
+        if sum(seconds for _, seconds in self.recent) >= CPU_WORK_SECONDS:
+            self.recent.clear()
+            self.tracker.engine_activity(now)
+
+
+class InstallerCommandError(subprocess.CalledProcessError):
+    pass
+
+
+def kill_installer(process, children):
+    with suppress(OSError):
+        if process.returncode is None:
+            process.kill()
+    for child in children:
+        with suppress(psutil.Error, OSError):
+            child.kill()
+    with suppress(psutil.Error, OSError):
+        psutil.wait_procs(children, timeout=1)
+
+
+def abort_installers():
+    install_stopping.set()
+    with _install_lock:
+        active = [
+            (process, known | set(installer_children(process)))
+            for process, known in _install_processes.items()
+        ]
+    for process, children in active:
+        kill_installer(process, children)
+
+
+@contextmanager
+def installer_process(command, **options):
+    with _install_lock:
+        check_install_stop()
+        process = subprocess.Popen(command, **options)
+        children = _install_processes[process] = set()
+    try:
+        yield process, children
+    except BaseException:
+        kill_installer(process, children | set(installer_children(process)))
+        raise
+    finally:
+        try:
+            with process:
+                pass
+        finally:
+            with _install_lock:
+                del _install_processes[process]
+
+
+def wait_for_install(
+    command, cwd, env, output, events, scratch, progress, warn, *, workspace=None
+):
+    with installer_process(command, cwd=cwd, env=env, **output) as (process, children):
+        watch_installer(
+            process, events, scratch, progress, warn, children, workspace=workspace
+        )
+        check_install_stop()
+        if process.returncode:
+            raise InstallerCommandError(process.returncode, process.args)
+
+
+def poll_installer(process, deadline):
+    # Avoid wait(timeout), which can hang after Ctrl+C on Windows Python 3.10.
+    while True:
+        check_install_stop()
+        if process.poll() is not None:
+            return True
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(remaining, 0.025))
+
+
+def run_install_command(
+    command, *, timeout=None, capture_output=False, check=False, **options
+):
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with ExitStack() as stack:
+        captures = {}
+        for stream in ("stdout", "stderr"):
+            if options.get(stream) == subprocess.PIPE:
+                captures[stream] = options[stream] = stack.enter_context(
+                    TemporaryFile()
+                )
+
+        def read(stream, encoding=None, errors=None):
+            file = captures.get(stream)
+            if file is None:
+                return None
+            file.seek(0)
+            output = file.read()
+            if encoding is None:
+                return output
+            return (
+                output.decode(encoding, errors or "strict")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+            )
+
+        try:
+            with installer_process(command, **options) as (process, children):
+                if process.stdin is not None:
+                    process.stdin.close()
+                cpu = InstallerCPU(status.installation)
+                deadline = (
+                    monotonic() + timeout if timeout is not None else float("inf")
+                )
+                while True:
+                    descendants = installer_children(process)
+                    children.update(descendants)
+                    cpu.observe(process, descendants)
+                    if poll_installer(process, min(deadline, monotonic() + 0.5)):
+                        break
+                    if monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                check_install_stop()
+                result = subprocess.CompletedProcess(
+                    command,
+                    process.returncode,
+                    read("stdout", process.encoding, process.errors),
+                    read("stderr", process.encoding, process.errors),
+                )
+                if check and result.returncode:
+                    raise InstallerCommandError(result.returncode, command)
+        except subprocess.TimeoutExpired as error:
+            error.output = read("stdout")
+            error.stderr = read("stderr")
+            raise
+        return result
+
+
+def watch_installer(
+    process, events, scratch, progress, warn, children, *, workspace=None
+):
+    tracker = status.installation
+    cpu = InstallerCPU(tracker)
+    download_folders = (
+        {
+            "source": workspace.with_name(workspace.name + ".telechant-download")
+            / "repo"
+            / ".git"
+            / "objects"
+            / "pack",
+            "python": workspace / ".uv-python",
+        }
+        if tracker is not None and workspace is not None
+        else {}
+    )
+    stage = baseline = None
+    work_peak = 0
+    seen = 0
+    measured = -float("inf")
+    interval = 2
+    while True:
+        if events is not None and progress is not None:
+            try:
+                lines = events.read_text(encoding="ascii").splitlines()
+                for latest in lines[seen:]:
+                    if latest in ENGINE_STAGES and latest != stage:
+                        stage, baseline, work_peak = latest, None, 0
+                        progress(stage, None)
+                seen = len(lines)
+            except Exception:
+                warn()
+            now = monotonic()
+            if stage is not None and now - measured >= interval:
+                measured = now
+                deadline = now + 0.2
+                try:
+                    size = temporary_size(scratch, deadline)
+                except FileNotFoundError:
+                    size = None
+                except Exception:
+                    size = None
+                    warn()
+                duration = monotonic() - now
+                if duration > 0.2:
+                    interval = 10
+                amount = None
+                if size is not None and duration <= 0.2:
+                    if baseline is None:
+                        baseline = size
+                    amount = size - baseline
+                try:
+                    progress(stage, amount)
+                except Exception:
+                    warn()
+                folder = download_folders.get(stage)
+                if folder is not None and monotonic() < deadline:
+                    with suppress(OSError):
+                        size = temporary_size(folder, deadline)
+                        sampled = monotonic()
+                        if (
+                            size is not None
+                            and size > work_peak
+                            and sampled <= deadline
+                        ):
+                            work_peak = size
+                            tracker.engine_activity(sampled)
+        if process.returncode is not None:
+            break
+        check_install_stop()
+        descendants = installer_children(process)
+        children.update(descendants)
+        cpu.observe(process, descendants)
+        poll_installer(process, monotonic() + 0.5)
+
+
+def install_comfy(
+    workspace,
+    backend,
+    environment,
+    restore=False,
+    git=None,
+    *,
+    progress=None,
+    warn=None,
+):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
@@ -278,11 +721,22 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
         env = package.environment(env, package.destination(home))
     else:
         env["GIT_PYTHON_GIT_EXECUTABLE"] = git_executable()
+    warn = warn or ProgressWarning()
     with (
         TemporaryDirectory(prefix="telechant-cli-") as config,
         installer_output() as output,
     ):
-        subprocess.run(
+        scratch = Path(config) / "downloads"
+        events = Path(config) / "steps"
+        try:
+            scratch.mkdir()
+            events.touch()
+        except OSError:
+            warn()
+            events = None
+        else:
+            env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch)))
+        wait_for_install(
             [
                 sys.executable,
                 "-I",
@@ -291,6 +745,7 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
                 config,
                 ENGINE_PYTHON,
                 str(environment),
+                str(events) if events is not None else "",
                 "--skip-prompt",
                 "--workspace",
                 str(workspace),
@@ -305,10 +760,14 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
                 GPU_FLAGS[backend],
                 *(["--restore"] if restore else []),
             ],
-            cwd=workspace.parent,
-            env=env,
-            check=True,
-            **output,
+            workspace.parent,
+            env,
+            output,
+            events,
+            scratch,
+            progress,
+            warn,
+            workspace=workspace,
         )
     if git_value(workspace, "rev-parse", "HEAD", git=git or ()) != COMFY_COMMIT:
         raise SetupError(
@@ -349,7 +808,8 @@ class WorkspaceStartTimeout(SetupError):
 
 
 def check_workspace_start(workspace, args):
-    found = environments(workspace, platform.system())
+    system = platform.system()
+    found = environments(workspace, system)
     expected = workspace / ".venv"
 
     def inconclusive(reason):
@@ -394,10 +854,11 @@ def check_workspace_start(workspace, args):
     env = launch_environment(os.environ, environment, workspace=workspace)
     try:
         with TemporaryDirectory(prefix="telechant-comfy-check-") as scratch:
-            result = subprocess.run(
+            result = run_install_command(
                 [
                     str(python),
                     "-E",
+                    *(["-X", "utf8"] if system == "Windows" else []),
                     "-s",
                     str(workspace / "main.py"),
                     *options,
@@ -465,7 +926,7 @@ def inspect_workspace(workspace, args, port=None):
     result = subprocess.run(
         [str(python), "-s", "-c", CATALOG, str(workspace), *args],
         cwd=cwd,
-        env=child_environment(env),
+        env=python_output_environment(child_environment(env)),
         check=True,
         capture_output=True,
         timeout=60,

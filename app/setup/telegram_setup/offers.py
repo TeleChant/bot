@@ -6,8 +6,9 @@ from uuid import uuid4
 from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
 from app.setup.setup_host import TaggerWorkflowError
-from app.setup.space import SpaceError
+from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup.host_run import failure_reason
+from app.setup.telegram_setup.progress import installation_failure
 from app.setup.telegram_setup.requests import InstallOffer, Restart
 from app.setup.telegram_setup.texts import (
     OFFER_SECONDS,
@@ -44,7 +45,24 @@ class Offers:
         lines = [tr("setup_select")]
         if plan.base:
             lines += ["", tr("setup_select_base")]
-            lines += [f"• {clip(item)}" for item in plan.base]
+            base = plan.base
+            if plan.engine is not None:
+                version, backend, disk = plan.engine
+                build = "Mac" if backend == "mac" else backend.upper()
+                download = tr(
+                    "setup_engine_download_small"
+                    if backend in ("mac", "cpu")
+                    else "setup_engine_download_large"
+                )
+                engine = tr(
+                    "setup_engine_estimate",
+                    version=version,
+                    build=build,
+                    disk=f"{disk / GIB:.1f} GiB",
+                    download=download,
+                )
+                base = (engine, *base[1:])
+            lines += [f"• {clip(item)}" for item in base]
         size, keyboard = plan.size, []
         for bit, name, key in OPTIONS:
             option = plan.options.get(name)
@@ -187,6 +205,7 @@ class Offers:
         ):
             return tr("setup_expired"), None  # No message has such a button.
         start.choice, start.note = choice, ""
+        self.remember_install(start)
         self.job = (
             start,
             True,
@@ -199,7 +218,9 @@ class Offers:
                 lambda key, **values: self.events.put((start, key, values)),
             ),
         )
-        return tr("setup_installing"), lambda: self.show(start, "setup_installing")
+        return tr("setup_installing"), lambda: self.show(
+            start, "setup_installing", live=True
+        )
 
     # Results
 
@@ -243,14 +264,18 @@ class Offers:
         choice = start.choice if self.available(plan, start.choice) else 0
         self.show_choice(token, choice)
 
-    def show_result(self, start, failures):
+    def show_result(self, start, failures, *, permission=None):
         """List what was installed and what was not, with a button to try again."""
-        if not start.choice or not self.owns(start):
-            if start.optional:
-                self.show(start)
+        if permission is None and not self.owns(start):
+            self.show_denied(start)
             return
         tr, failed = start.group.tr, 0
-        lines = [tr("setup_result")]
+        heading = (
+            "install_complete"
+            if not start.choice or (permission and not failures)
+            else "setup_result"
+        )
+        lines = [tr(heading)]
         for bit, name, key in OPTIONS:
             if not start.choice & bit:
                 continue
@@ -259,8 +284,27 @@ class Offers:
             else:
                 failed |= bit
                 reason, values = failure_reason(error)
-                lines += ["", f"❌ {tr(f'setup_{key}')}", tr(reason, **values)]
-        if start.restart:
+                progress, stopped = (
+                    start.installation.failures.get(name, (None, None))
+                    if start.installation
+                    else (None, None)
+                )
+                lines += [
+                    "",
+                    tr(f"setup_{key}"),
+                    installation_failure(
+                        start,
+                        reason,
+                        values,
+                        permission is None,
+                        progress=progress,
+                        stopped=stopped,
+                    ),
+                ]
+        if permission:
+            self.show(start, text="\n".join([*lines, tr(permission)]))
+            return
+        if start.choice and start.restart:
             waits = Restart(start, "\n".join(lines), failed)
             if start.restart in STEPS:
                 self.end_restart(waits, *STEPS[start.restart])
@@ -275,5 +319,6 @@ class Offers:
 
     def retry_button(self, start, choice):
         start.choice = choice
+        start.retry_options = True
         token = self.offer(start, None, RETRY_SECONDS)
         return [[button(start.group.tr("setup_retry"), f"host-setup:{token}:r")]]

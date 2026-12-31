@@ -7,6 +7,7 @@ from queue import Empty
 from urllib.error import HTTPError
 
 from app.comfy.tagger import tag_workflow_configured
+from app.setup.install_progress import install_stopping
 from app.setup.repair import RepairNeeded, WorkflowAccessError
 from app.setup.setup_host import failure_text
 from app.setup.telegram_setup.host_run import SetupDenied, failure_reason, host_setup
@@ -17,6 +18,21 @@ from app.workflow.settings import workflow_works
 
 
 class SetupJobs:
+    def poll_timeout(self):
+        if self.job is not None and self.job[1]:
+            return 5
+        return (
+            2
+            if (
+                self.job
+                or self.progress
+                or self.activations
+                or self.waiting
+                or self.restarting
+            )
+            else 25
+        )
+
     def pending(self, chat_id):
         """Return in-progress starts for this group's main setup panel."""
         now = time.monotonic()
@@ -129,6 +145,7 @@ class SetupJobs:
             chosen=chosen,
             model=model,
             authorize=authorize,
+            track=lambda tracker: setattr(start, "installation", tracker),
         )
 
     def run_repair(self, start, repair, model, progress):
@@ -155,7 +172,13 @@ class SetupJobs:
             names = set(chosen_names(choice)) - result.failures.keys()
             installed = "WDTagger" in names
             if installed:
-                progress("setup_checking")
+                try:
+                    progress("setup_checking")
+                except Exception:
+                    logging.warning(
+                        "Could not report installation progress",
+                        extra={"notice": False},
+                    )
         return result, self.look_at_engine() if installed else None
 
     def look_at_engine(self):
@@ -175,6 +198,8 @@ class SetupJobs:
                 del self.activations[chat_id]
                 self.finish_activation(start, retry=True, attempts=attempts)
         self.cooldown = {chat: due for chat, due in self.cooldown.items() if now < due}
+        if install_stopping.is_set():
+            return
         latest = None
         while True:
             try:
@@ -183,7 +208,12 @@ class SetupJobs:
                 break
         if latest is not None and self.job is not None and not self.job[2].done():
             start, key, values = latest
-            self.show(start, key, **values)
+            self.install_text = key, values
+        if self.job is not None and self.job[1] and not self.job[2].done():
+            start = self.job[0]
+            self.show_installation(
+                start, start.installation.current if start.installation else None
+            )
         for key in list(self.progress):
             self.pump_progress(key)
         for offer in self.offers.values():
@@ -204,7 +234,11 @@ class SetupJobs:
         # Reading the error does not raise it, so waiting adds no tracebacks.
         if (error := future.exception()) is not None:
             self.job = None
-            self.finish_failure(start, installed, error)
+            if (
+                not isinstance(error, KeyboardInterrupt)
+                and not install_stopping.is_set()
+            ):
+                self.finish_failure(start, installed, error)
             return
         if (result := future.result())[0] is None:
             self.finish_repair(start, *result[1])
@@ -212,7 +246,7 @@ class SetupJobs:
         plan, start.restart = result
         for name, error in plan.failures.items():
             logging.warning("%s is not installed (%s)", name, failure_text(error))
-        if not installed and not start.optional and plan.base:
+        if not installed and not (start.optional or start.retry_options) and plan.base:
             self.job = None
             if self.allowed(start):
                 self.show_choice(self.offer(start, plan), 0)
@@ -236,20 +270,29 @@ class SetupJobs:
             reason, values = failure_reason(next(iter(plan.failures.values())))
             status.failed("setup_failed" if values else reason)
         if not installed:
-            if start.optional:
+            if start.optional or start.retry_options:
                 self.show_offer(start, plan)
             else:
                 start.after = ("offer", plan)
                 self.finish_activation(start)
             return
         self.discard_offer(start)
-        if start.optional:
+        if start.optional or start.retry_options:
             self.show_result(start, plan.failures)
-        elif self.allowed(start):
-            start.after = ("result", plan.failures)
-            self.finish_activation(start)
         else:
-            self.show_denied(start)
+            administrator = (
+                start.group.admin_status(start.owner) if self.owns(start) else False
+            )
+            if administrator:
+                start.after = ("result", plan.failures)
+                self.finish_activation(start)
+            else:
+                denied = (
+                    "setup_try_again"
+                    if administrator is None
+                    else "setup_denied" if self.has_owner() else "setup_needs_owner"
+                )
+                self.show_result(start, plan.failures, permission=denied)
 
     def finish_repair(self, start, repair, kept):
         """Say what was repaired, then look for what else is wrong or missing."""
@@ -295,6 +338,6 @@ class SetupJobs:
             self.drop_panel(start)
             start.quiet = False
         keyboard = ()
-        if start.optional and reason != "setup_denied":
+        if (start.optional or start.retry_options) and reason != "setup_denied":
             keyboard = self.retry_button(start, start.choice)
         self.show_failure(start, installed, reason, keyboard=keyboard, **values)

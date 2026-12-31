@@ -57,6 +57,8 @@ from app.messaging.telegram_api import request as telegram_request
 from app.network_wait import interrupt as network_interrupt
 from app.paths import INSTALLED, action_hint, command
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
+from app.setup.engine import abort_installers
+from app.setup.install_progress import install_stopping
 from app.setup.first_start import (
     first_start,
     replace_rejected_token,
@@ -341,6 +343,7 @@ def run_bot(screen=None):
             screen = threading.Thread(target=terminal.close, daemon=True)
             screen.start()
         try:
+            abort_installers()
             close_terminal_comfy(force=True)
             if rollback is not None:
                 # Give the atomic write a chance within the existing exit deadline.
@@ -739,6 +742,7 @@ def _poll_bot(
         files=state.DATA,
         initial_language=registration.languages.for_group,
         activation_finished=activation_finished,
+        submit=submit_request if telegram_request is telegram_api.request else None,
     )
     screen.counts = screen_counts
 
@@ -764,6 +768,7 @@ def _poll_bot(
         or registration.host_language
         or (registration.registration_reply or (DEFAULT_LANGUAGE,))[0],
     )
+    workers.callback(install_stopping.clear)
     workers.enter_context(host_setup.executor)
     private_prompts = PrivatePromptSettings(
         api, groups, shared_prompts, registration.is_owner, registration=registration
@@ -807,6 +812,8 @@ def _poll_bot(
             stopping.set()
         if registration.screen.live is not None:
             registration.screen.live.stop_keys()
+        if host_setup.job is not None and host_setup.job[1]:
+            abort_installers()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
@@ -892,9 +899,13 @@ def _poll_bot(
                 private_prompts.group_join = group_join
                 queue_commands(command_updates)
                 command_updates.put(("deleteMyCommands", {}))
+                restored = host_setup.restore_interrupted(
+                    lambda chat_id: groups.get(chat_id) or create_group(chat_id)
+                )
                 for group in groups.values():
                     group.refresh_commands()
-                    host_setup.restore_completed_progress(group)
+                    if group.chat_id not in restored:
+                        host_setup.restore_completed_progress(group)
                 command_worker = threading.Thread(
                     target=run_command_updates,
                     args=(api, command_updates, stopping),
@@ -946,15 +957,7 @@ def _poll_bot(
                     # After an outage, an answer at once shows that it is over.
                     "timeout": min(
                         0 if retrying or delivery.restoring else 25,
-                        (
-                            2
-                            if host_setup.job
-                            or host_setup.progress
-                            or host_setup.activations
-                            or host_setup.waiting
-                            or host_setup.restarting
-                            else 25
-                        ),
+                        host_setup.poll_timeout(),
                         poll_timeout,
                         access.poll_timeout(),
                         general_access.poll_timeout(),
