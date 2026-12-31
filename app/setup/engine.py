@@ -22,8 +22,8 @@ from app.comfy.comfy_launch import (
 )
 from app.host.run_log import installer_output
 from app.setup import portable_git
-from app.setup.releases import uv_environment
 from app.setup.assets import missing_file
+from app.setup.releases import uv_environment
 from app.setup.space import GIB
 from app.storage.files import SetupError
 
@@ -308,6 +308,77 @@ def git_value(workspace, *args, git=None):
         text=True,
         stderr=subprocess.DEVNULL,
     ).strip()
+
+
+def check_workspace_start(workspace, args):
+    found = environments(workspace, platform.system())
+    expected = workspace / ".venv"
+    if not found or (expected.exists() and found[0][0] != expected):
+        raise SetupError("ComfyUI startup check could not find its Python environment.")
+    environment, python = found[0]
+    # The CI exit precedes serving requests, but follows frontend and node loading.
+    # Keep that initialization offline and its temporary files and database isolated.
+    options = []
+    skip_value = False
+    for arg in args:
+        name, equals, _ = arg.partition("=")
+        if name.startswith("-"):
+            skip_value = False
+        if skip_value:
+            continue
+        if name in {
+            "--whitelist-custom-nodes",
+            "--front-end-version",
+            "--front-end-root",
+            "--user-directory",
+            "--database-url",
+            "--temp-directory",
+            "--verbose",
+        }:
+            skip_value = not equals
+        elif name not in {
+            "--enable-manager",
+            "--enable-manager-legacy-ui",
+            "--list-feature-flags",
+            "-h",
+            "--help",
+        }:
+            options.append(arg)
+    env = launch_environment(os.environ, environment, workspace=workspace)
+    try:
+        with TemporaryDirectory(prefix="telechant-comfy-check-") as scratch:
+            result = subprocess.run(
+                [
+                    str(python),
+                    "-E",
+                    "-s",
+                    str(workspace / "main.py"),
+                    *options,
+                    "--quick-test-for-ci",
+                    "--disable-all-custom-nodes",
+                    "--disable-auto-launch",
+                    "--offline",
+                    "--user-directory",
+                    scratch,
+                    "--temp-directory",
+                    scratch,
+                ],
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                timeout=120,
+            )
+    except subprocess.TimeoutExpired:
+        raise SetupError("ComfyUI startup check timed out after 120 seconds.") from None
+    except OSError as error:
+        raise SetupError(f"Could not run the ComfyUI startup check: {error}") from None
+    output = (result.stderr + result.stdout).decode("utf-8", errors="replace")
+    failed = [line for line in output.splitlines() if "IMPORT FAILED:" in line]
+    if result.returncode or failed:
+        detail = (
+            failed or output.strip().splitlines() or [f"exit {result.returncode}"]
+        )[-1]
+        raise SetupError(f"ComfyUI startup check failed: {detail}")
 
 
 def inspect_workspace(workspace, args, port=None):

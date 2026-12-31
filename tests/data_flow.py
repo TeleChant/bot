@@ -299,6 +299,7 @@ with (
     patch.object(setup_host.portable_git, "system_git", return_value="/fixture/git"),
     patch_users((setup_host, tagger_node), "install_asset", install_asset),
     patch.object(setup_host, "inspect_workspace", catalog),
+    patch.object(setup_host, "check_workspace_start"),
     patch_users((assets, repair), "compatible_checkpoint", return_value=True),
     patch.object(setup_host, "host_backend", return_value="cpu"),
     patch.object(setup_host, "choose_environment", return_value=WORKSPACE / ".venv"),

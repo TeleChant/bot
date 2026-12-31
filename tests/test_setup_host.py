@@ -9,7 +9,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
@@ -163,12 +163,14 @@ class HostSetupTest(unittest.TestCase):
             ),
             patch_users((setup_host, tagger_node), "install_asset") as download,
             patch.object(setup_host, "install_comfy") as install,
+            patch.object(setup_host, "check_workspace_start") as check,
             patch("builtins.print") as console,
         ):
             self.apply()
             self.apply()
         download.assert_not_called()
         install.assert_not_called()
+        check.assert_not_called()
         # Only the example's placeholder changes, in both places that name a model.
         expected = comfy_models.load_workflow(custom)
         loader = workflow_defaults.find_node(expected, "CheckpointLoaderSimple")
@@ -203,6 +205,7 @@ class HostSetupTest(unittest.TestCase):
 
         with (
             patch.object(setup_host, "install_comfy", side_effect=install),
+            patch.object(setup_host, "check_workspace_start") as check,
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
             ) as inspect,
@@ -212,6 +215,7 @@ class HostSetupTest(unittest.TestCase):
             patch("builtins.print"),
         ):
             self.apply()
+        check.assert_called_once_with(self.workspace, ["--cpu"])
         assets.assert_called_once()
         self.assertIn("--cpu", inspect.call_args.args[1])
         config = dotenv_values(self.config)
@@ -233,6 +237,170 @@ class HostSetupTest(unittest.TestCase):
         self.assertEqual(
             next(link for link in workflow["links"] if link[0] == image_link)[1], 8
         )
+
+    def unfinished_workspace(self):
+        self.existing_workspace()
+        marker = setup_engine.install_marker(self.workspace)
+        marker.write_text(
+            json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+        )
+        return marker
+
+    def test_unfinished_workspace_rebuilds_after_failed_start(self):
+        marker = self.unfinished_workspace()
+        venv = self.workspace / ".venv"
+        binary = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        keep = [
+            self.workspace / name / "keep"
+            for name in (
+                "venv",
+                ".uv-python",
+                "models",
+                "input",
+                "output",
+                "custom_nodes",
+            )
+        ]
+        for file in keep:
+            file.parent.mkdir()
+            file.touch()
+
+        def install(workspace, backend, environment, *, restore):
+            self.assertEqual(
+                (workspace, backend, environment, restore),
+                (self.workspace, "cpu", venv, True),
+            )
+            self.assertFalse(venv.exists())
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+
+        for error in (
+            b"ModuleNotFoundError: No module named 'torch'",
+            b"ModuleNotFoundError: No module named 'torch._strobelight'",
+            b"WARNING IMPORT FAILED: comfy_extras.nodes_canny",
+            b"timeout",
+            b"still broken",
+        ):
+            with self.subTest(error=error):
+                marker.write_text(
+                    json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+                )
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                dist_info = venv / "torch-1.dist-info"
+                dist_info.mkdir()
+                failed = CompletedProcess(
+                    [], 0 if error.startswith(b"WARNING") else 1, b"", error
+                )
+                good = CompletedProcess([], 0, b"", b"")
+                first = TimeoutExpired([], 120) if error == b"timeout" else failed
+                final = failed if error == b"still broken" else good
+                with (
+                    self.inspected(),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=install
+                    ) as reinstall,
+                    patch.object(
+                        setup_engine.subprocess, "run", side_effect=[first, final]
+                    ) as run,
+                ):
+                    if final is failed:
+                        with self.assertRaisesRegex(
+                            SetupError, "startup check failed.*still broken"
+                        ):
+                            self.apply()
+                    else:
+                        self.apply()
+                self.assertEqual(marker.exists(), final is failed)
+                self.assertFalse(dist_info.exists())
+                self.assertTrue(all(file.is_file() for file in keep))
+                reinstall.assert_called_once()
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0][0], str(binary))
+                    for flag in (
+                        "--cpu",
+                        "--quick-test-for-ci",
+                        "--disable-all-custom-nodes",
+                        "--disable-auto-launch",
+                        "--offline",
+                    ):
+                        self.assertIn(flag, call.args[0])
+                    self.assertEqual(call.kwargs["timeout"], 120)
+
+    def test_unfinished_workspace_never_removes_linked_environment(self):
+        marker = self.unfinished_workspace()
+        target = self.root / "someone-elses-venv"
+        target.mkdir()
+        (target / "keep").touch()
+        link = self.workspace / ".venv"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("Directory symlinks are unavailable.")
+        with (
+            patch.object(
+                setup_host,
+                "git_value",
+                side_effect=[
+                    setup_engine.COMFY_SOURCE,
+                    setup_engine.COMFY_COMMIT,
+                ],
+            ),
+            patch.object(setup_host, "check_workspace_start") as check,
+            self.assertRaisesRegex(SetupError, r"\.venv.*link.*Move it aside"),
+        ):
+            self.apply()
+        check.assert_not_called()
+        self.assertTrue(
+            marker.is_file() and link.is_symlink() and (target / "keep").is_file()
+        )
+
+    def test_restart_after_interrupted_checkout_or_after_successful_engine_install(
+        self,
+    ):
+        marker = self.unfinished_workspace()
+        for has_main in (False, True):
+            with self.subTest(has_main=has_main):
+                marker.write_text(
+                    json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
+                )
+                main = self.workspace / "main.py"
+                if not has_main:
+                    main.unlink()
+                with (
+                    self.inspected(),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(setup_host, "check_workspace_start") as check,
+                    patch.object(
+                        setup_host,
+                        "install_comfy",
+                        side_effect=lambda *a, **k: main.touch(),
+                    ) as install,
+                ):
+                    self.apply()
+                check.assert_called_once()
+                self.assertEqual(check.call_args.args[0], self.workspace)
+                self.assertIn("--cpu", check.call_args.args[1])
+                self.assertEqual(install.call_count, int(not has_main))
+                if not has_main:
+                    self.assertTrue(install.call_args.kwargs["restore"])
+                self.assertFalse(marker.exists())
 
     def test_edit_to_env_during_installation_is_preserved(self):
         self.existing_workspace()

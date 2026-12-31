@@ -3,12 +3,13 @@
 import ast
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from app.comfy.comfy_launch import child_environment, workspace_path
 from app.host.run_log import installer_output
 from app.setup.assets import AssetVerificationError, install_asset, missing_file
-from app.setup.releases import find_uv, uv_environment
+from app.setup.releases import uv_environment
 from app.storage.files import SetupError, atomic_new
 
 NODE_NAME = "telechant_wd_tagger"
@@ -139,7 +140,10 @@ def install_tagger(asset_root, assets, entry, python, cwd, env, flags):
         with installer_output() as output:
             subprocess.run(
                 [
-                    find_uv(),
+                    sys.executable,
+                    "-I",
+                    "-m",
+                    "uv",
                     "pip",
                     "install",
                     "--no-config",

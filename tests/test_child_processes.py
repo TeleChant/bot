@@ -101,9 +101,7 @@ class ChildProcessTest(unittest.TestCase):
             entry = root / "__init__.py"
             entry.touch()
             python = root / ".venv/bin/python"
-            uv = root / "uv"
             with (
-                patch.object(tagger_node, "find_uv", return_value=uv),
                 patch.object(tagger_node, "has_tagger_packages", return_value=False),
                 patch.object(
                     tagger_node, "installer_output", return_value=nullcontext({})
@@ -121,7 +119,7 @@ class ChildProcessTest(unittest.TestCase):
                     (),
                 )
             args = run.call_args.args[0]
-            self.assertEqual(args[0], uv)
+            self.assertEqual(args[:4], [sys.executable, "-I", "-m", "uv"])
             self.assertEqual(args[args.index("--python") + 1], str(python))
             self.assertIn("--no-python-downloads", args)
             self.assertNotIn("UV_PYTHON", run.call_args.kwargs["env"])
