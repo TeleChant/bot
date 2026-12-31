@@ -232,7 +232,7 @@ class TelegramSetupTest(SetupCase):
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
-        tracker = start.installation = Installation(self.root / "install.log")
+        tracker = start.installation = Installation()
         tracker.started = 0
         tracker.backend = "nvidia"
         tracker.engine_events = True
@@ -403,7 +403,7 @@ class TelegramSetupTest(SetupCase):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
         self.route.panels[start.panel] = 123
-        tracker = start.installation = Installation(self.root / "install.log")
+        tracker = start.installation = Installation()
         tracker.backend = "cpu"
         tracker.engine_events = True
         check = InstallProgress("check", 5, 80, 40, None, None, None, 90)
@@ -763,7 +763,7 @@ class TelegramSetupTest(SetupCase):
     ):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
-        tracker = start.installation = Installation(self.root / "install.log")
+        tracker = start.installation = Installation()
         tracker.backend = "cpu"
         tracker.engine_events = True
         for stage in ("check", "model"):

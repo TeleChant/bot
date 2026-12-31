@@ -641,7 +641,7 @@ def watch_installer(
         else {}
     )
     stage = baseline = None
-    work_size = 0
+    work_peak = 0
     seen = 0
     measured = -float("inf")
     interval = 2
@@ -651,7 +651,7 @@ def watch_installer(
                 lines = events.read_text(encoding="ascii").splitlines()
                 for latest in lines[seen:]:
                     if latest in ENGINE_STAGES and latest != stage:
-                        stage, baseline, work_size = latest, None, 0
+                        stage, baseline, work_peak = latest, None, 0
                         progress(stage, None)
                 seen = len(lines)
             except Exception:
@@ -686,10 +686,10 @@ def watch_installer(
                         sampled = monotonic()
                         if (
                             size is not None
-                            and size != work_size
+                            and size > work_peak
                             and sampled <= deadline
                         ):
-                            work_size = size
+                            work_peak = size
                             tracker.engine_activity(sampled)
         if process.returncode is not None:
             break

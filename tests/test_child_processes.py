@@ -835,14 +835,14 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             self.assertEqual(updates[-1], ("packages", 0))
             stop.assert_called_once_with(process, set())
 
-    def test_install_download_peak_is_independent_of_activity(self):
+    def test_install_download_activity_requires_a_new_peak(self):
         from app.setup import install_progress
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             events = root / "events"
             events.write_text("torch\n", encoding="ascii")
-            tracker = install_progress.Installation(root / "install.log")
+            tracker = install_progress.Installation()
             process = MagicMock(returncode=None)
             clock = 10
             observed = []
@@ -856,6 +856,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 1_000_000_100,
                 10,
                 5,
+                1_100_000_100,
                 None,
                 20,
             ]
@@ -868,7 +869,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     process.returncode = 0
                     return True
                 clock += 2
-                if len(observed) == 9:
+                if len(observed) == 10:
                     events.write_text("torch\npackages\n", encoding="ascii")
                 return False
 
@@ -887,15 +888,11 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 observed,
                 [
                     ("torch", None, 10),
-                    ("torch", 0, 12),
+                    ("torch", 0, 10),
                     ("torch", 1_000_000_000, 14),
-                    ("torch", 1_000_000_000, 16),
-                    ("torch", 1_000_000_000, 16),
-                    ("torch", 1_000_000_000, 16),
-                    ("torch", 1_000_000_000, 22),
-                    ("torch", 1_000_000_000, 24),
-                    ("torch", 1_000_000_000, 26),
-                    ("packages", None, 28),
+                    *[("torch", 1_000_000_000, 14)] * 6,
+                    ("torch", 1_100_000_000, 28),
+                    ("packages", None, 30),
                     ("packages", 0, 30),
                 ],
             )
@@ -919,7 +916,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             pack.mkdir(parents=True)
             scratch.mkdir()
             events.write_text("source\n", encoding="ascii")
-            tracker = install_progress.Installation(root / "install.log")
+            tracker = install_progress.Installation()
             process = MagicMock(returncode=None)
             clock = 10
             observed = []
@@ -993,7 +990,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 ],
             )
 
-    def test_installer_stall_uses_its_cpu_activity_without_disk_pressure(self):
+    def test_installer_stall_uses_cpu_but_ignores_retry_logs_and_disk_pressure(self):
         from app.setup import install_progress
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1001,9 +998,15 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             events = root / "events"
             scratch = root / "downloads"
             scratch.mkdir()
-            events.write_text("source\n", encoding="ascii")
+            events.write_text("torch\n", encoding="ascii")
             workloads = {
-                "sleeping": "import time; time.sleep(2.5)",
+                "retrying": (
+                    "import time\n"
+                    "for _ in range(10):\n"
+                    "    with open('install.log', 'a', encoding='ascii') as log:\n"
+                    "        log.write('Retrying download\\n')\n"
+                    "    time.sleep(0.25)\n"
+                ),
                 "computing": (
                     "import subprocess, sys\n"
                     "subprocess.run([sys.executable, '-I', '-c', "
@@ -1026,7 +1029,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                             SimpleNamespace(free=0),
                         ],
                     ) as disk_usage,
-                    engine.status.installing(root / "install.log") as tracker,
+                    engine.status.installing() as tracker,
                 ):
                     engine.wait_for_install(
                         [sys.executable, "-I", "-c", workload],
@@ -1039,9 +1042,13 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                         tracker.warn,
                     )
                     self.assertEqual(
-                        tracker.current.stalled(time.monotonic()), name == "sleeping"
+                        tracker.current.stalled(time.monotonic()), name == "retrying"
                     )
                     disk_usage.assert_not_called()
+            self.assertEqual(
+                (root / "install.log").read_text(encoding="ascii").splitlines(),
+                ["Retrying download"] * 10,
+            )
 
     def check_installer_interrupt(self, mode):
         from tests.test_status_screen import BOT

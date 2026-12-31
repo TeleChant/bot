@@ -9,7 +9,7 @@ from time import monotonic
 from urllib.error import URLError
 
 from app.comfy import state
-from app.host.run_log import INSTALL_LOG, installation_log
+from app.host.run_log import installation_log
 from app.paths import command
 from app.setup.assets import AssetVerificationError
 from app.setup.engine import (
@@ -69,10 +69,7 @@ def host_setup(
     folder = files or data_folder(root)
 
     def install():
-        with (
-            installation_log(folder),
-            status.installing(folder / INSTALL_LOG) as tracker,
-        ):
+        with installation_log(folder), status.installing() as tracker:
             if track := getattr(repairs, "track", None):
                 track(tracker)
             try:

@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass, replace
-from threading import Event, Lock, Thread
+from threading import Event, Lock
 from time import monotonic
 
 install_stopping = Event()
@@ -54,7 +54,7 @@ class ProgressWarning:
 
 
 class Installation:
-    def __init__(self, log):
+    def __init__(self):
         self.started = monotonic()
         self.backend = None
         self.engine_events = False
@@ -62,10 +62,7 @@ class Installation:
         self.finished = None
         self.failures = {}
         self.current = None
-        self.last_measurement = None
-        self.log = log
         self.lock = Lock()
-        self.ending = Event()
         self.warn = ProgressWarning()
 
     def update(self, step, downloaded=None, total=None, model=None):
@@ -74,7 +71,6 @@ class Installation:
             with self.lock:
                 old = self.current
                 if old is None or (step, model) != (old.step, old.model):
-                    self.last_measurement = downloaded
                     self.current = InstallProgress(
                         step,
                         STAGES.index(step) + 1,
@@ -85,13 +81,14 @@ class Installation:
                         model,
                         now,
                     )
-                elif downloaded is not None and downloaded != self.last_measurement:
-                    self.last_measurement = downloaded
+                elif downloaded is not None and downloaded > (old.downloaded or 0):
                     self.current = replace(
                         old,
-                        downloaded=max(old.downloaded or 0, downloaded),
+                        downloaded=downloaded,
                         activity=now,
                     )
+                elif old.downloaded is None and downloaded == 0:
+                    self.current = replace(old, downloaded=0)
         except Exception:
             self.warn()
 
@@ -105,27 +102,3 @@ class Installation:
                 self.current = replace(
                     self.current, activity=max(now, self.current.activity)
                 )
-
-    def monitor(self):
-        old_log = None
-        while not self.ending.is_set():
-            try:
-                try:
-                    size = self.log.stat().st_size
-                except FileNotFoundError:
-                    size = 0
-                if old_log is not None and size != old_log:
-                    self.engine_activity(monotonic())
-                old_log = size
-            except OSError:
-                self.warn()
-            self.ending.wait(2)
-
-    def start(self):
-        worker = Thread(target=self.monitor, name="install-progress", daemon=True)
-        try:
-            worker.start()
-        except RuntimeError:
-            self.warn()
-            return None
-        return worker

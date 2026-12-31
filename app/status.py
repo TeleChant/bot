@@ -64,18 +64,14 @@ class Status:
         return self._installations.get(get_ident())
 
     @contextmanager
-    def installing(self, log):
+    def installing(self):
         thread = get_ident()
-        tracker = Installation(log)
+        tracker = Installation()
         self._installations[thread] = tracker
-        worker = tracker.start()
         try:
             with self.doing("fix"):
                 yield tracker
         finally:
-            tracker.ending.set()
-            if worker is not None:
-                worker.join(timeout=0.2)
             del self._installations[thread]
 
     def detail(self):
