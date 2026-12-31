@@ -1,4 +1,6 @@
+import io
 import json
+import lzma
 import os
 import stat
 import subprocess
@@ -11,8 +13,11 @@ from unittest.mock import Mock, patch
 
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
-from app.setup import comfy_screen, engine, gpu_selection, gpus, setup_host
+from app.host import card_portrait, live as host_live
+from app.host.host_screen import Actor, halves
 from app.host.live import CONTROL, parts, width
+from app.host.mascot import character_by_id
+from app.setup import comfy_screen, engine, gpu_selection, gpus, setup_host, token_screen
 from app.translations import CATALOGS, translate
 from types import SimpleNamespace
 from app.storage.files import SetupError
@@ -389,6 +394,247 @@ class DetectionTest(unittest.TestCase):
             self.assertEqual(result.reason, "timeout")
         finally:
             release.set()
+
+
+class CardPortraitTest(unittest.TestCase):
+    cards = (
+        NVIDIA,
+        AMD,
+        gpus.GPU("intel", "Arc"),
+        gpus.GPU("amd", "Fourth"),
+        gpus.GPU("nvidia", "Fifth", id=SECOND_ID),
+    )
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data = Path(folder.name)
+        self.size = (80, 24)
+        self.clock = 0.0
+        self.stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        self.addCleanup(self.stream.close)
+        with lzma.open(card_portrait.CARDS) as sheet:
+            self.header = json.loads(sheet.readline())
+            self.pixels = sheet.read()
+
+    def play(self, script, *, actor="girl-2", count=3, path=None, text=False):
+        result = gpus.GPUResult(self.cards[:count], incomplete=count > 4)
+        portrait = Actor(character_by_id(actor))
+        steps = iter(script)
+        terminal = SimpleNamespace(
+            drawing=False,
+            text_only=False,
+            ended=False,
+            stream=self.stream,
+            size=self.size,
+            wake=Mock(),
+            close=Mock(),
+        )
+
+        def start():
+            terminal.drawing = True
+            return terminal
+
+        terminal.start = start
+
+        def page(title, options, **style):
+            self.screen = comfy_screen.Page(title, options, tr, actor=portrait, **style)
+            return token_screen.run_page(
+                self.screen,
+                (read, lambda: None),
+                refresh=True,
+                finish=self.screen.finish_gpu,
+            )
+
+        def read(timeout=None):
+            return next(steps)(timeout)
+
+        tr = lambda key, **values: token_screen.readable(
+            translate("en", key, **values), translate("en", key, **values)
+        )
+        with (
+            patch.object(card_portrait, "CARDS", path or card_portrait.CARDS),
+            patch.object(card_portrait, "monotonic", side_effect=lambda: self.clock),
+            patch.object(
+                comfy_screen.layout, "monotonic", side_effect=lambda: self.clock
+            ),
+            patch.object(
+                host_live, "console_window_class", return_value="PseudoConsoleWindow"
+            ),
+            patch.object(host_live, "_windows_text", False),
+            patch.dict(
+                os.environ,
+                COLORTERM="truecolor",
+                WT_SESSION="test",
+                TELECHANT_TEXT=str(int(text)),
+            ),
+            patch.object(token_screen.sys, "stdout", self.stream),
+            patch.object(token_screen, "page_can_draw", side_effect=host_live.draws),
+            patch.object(token_screen, "Live", return_value=terminal),
+            patch.object(token_screen, "say") as say,
+        ):
+            picked = comfy_screen.choose_gpu(page, tr, "en", self.data, lambda: result)
+        if text:
+            self.assertFalse(terminal.drawing)
+            self.assertIn("1.", say.call_args_list[0].args[0])
+        return picked
+
+    def draw(self):
+        return self.screen(self.clock, *self.size)
+
+    def art(self, clip, index=0, *, group="girl", look="girl-2", vendors=None):
+        header = self.header
+        if vendors is None:
+            vendors = [card.vendor for card in self.cards[:4]]
+        number = header["clips"][group][clip][index]
+        grid = []
+        for row in range(40):
+            offset = number * 3200 + row * 80 + 6
+            strip = []
+            for value in self.pixels[offset : offset + 36]:
+                if value == 0:
+                    strip.append(None)
+                    continue
+                ink = header["inks"][value - 1]
+                if not isinstance(ink, str):
+                    ink = (
+                        header["looks"][look][ink[1]]
+                        if ink[0] == "look"
+                        else header["makers"][vendors[ink[1]]][ink[2]]
+                    )
+                strip.append(tuple(bytes.fromhex(ink)))
+            grid.append(strip)
+        self.assertEqual(
+            [row[0] for row in self.draw().lines[2:22]],
+            [(1, line) for line in halves(grid)],
+        )
+
+    def test_enter_swap_search_hold_and_hug_frame_by_frame(self):
+        for group, look in (
+            ("girl", "girl-2"),
+            ("cat-4", "cat-4"),
+            ("butler", "butler-2"),
+        ):
+            with self.subTest(actor=look):
+                self.clock = 0.0
+
+                def clip(name, keys, *, limit=None):
+                    def step(timeout):
+                        if limit:
+                            self.assertEqual(timeout, limit)
+                        interval = self.header["ms"][name.split(".")[0]] / 1000
+                        frames = len(self.header["clips"][group][name])
+                        if name.startswith("hold."):
+                            frames += 1
+                        if limit:
+                            frames = min(frames, round(limit / interval))
+                        began = self.clock
+                        for index in range(frames):
+                            self.clock = began + index * interval
+                            self.art(
+                                name,
+                                index % len(self.header["clips"][group][name]),
+                                group=group,
+                                look=look,
+                            )
+                        self.clock = began + frames * interval
+                        return keys
+
+                    return step
+
+                result, card = self.play(
+                    [
+                        clip("enter.3", []),
+                        clip("hold.3.0", ["\x1b[B"]),
+                        clip("swap.3.0.1", []),
+                        clip("hold.3.1", ["3"]),
+                        clip("search.3.1.2", []),
+                        clip("hold.3.2", ["\r"]),
+                        clip("hug.3.2", [], limit=0.8),
+                    ],
+                    actor=look,
+                )
+                self.assertIs(card, result.cards[2])
+
+    def test_rapid_input_uses_latest_card_and_enter_on_first_card_can_skip_hug(self):
+        def step(choice, keys):
+            def read(_):
+                self.art(choice)
+                self.clock += 0.01
+                return keys
+
+            return read
+
+        result, card = self.play(
+            [
+                step("enter.3", ["2"]),
+                step("hold.3.1", ["3"]),
+                step("hold.3.2", ["1"]),
+                step("hold.3.0", ["2"]),
+                step("hold.3.1", ["1"]),
+                step("hold.3.0", ["\r"]),
+                step("hug.3.0", [" "]),
+            ]
+        )
+        self.assertIs(card, result.cards[0])
+
+    def test_small_text_corrupt_and_resized_pages_keep_selection_working(self):
+        corrupt = self.data / "corrupt.xz"
+        corrupt.write_bytes(b"corrupt")
+
+        def keys(_, *, fallback=None):
+            if fallback == "small":
+                self.assertIsInstance(self.draw().lines[0], str)
+                self.assertIsNone(self.screen.cards.sheet)
+            elif fallback == "corrupt":
+                self.draw()
+                self.assertIs(self.screen.cards.sheet, False)
+                self.assertIsNotNone(self.screen.portrait.player)
+            else:
+                self.assertIsNone(self.screen.cards.sheet)
+            return ["2", "\r"]
+
+        for fallback in ("small", "text", "corrupt"):
+            with self.subTest(fallback=fallback):
+                self.size = (40, 10) if fallback == "small" else (80, 24)
+                _, card = self.play(
+                    [lambda timeout: keys(timeout, fallback=fallback)],
+                    path=corrupt if fallback == "corrupt" else None,
+                    text=fallback == "text",
+                )
+                self.assertIs(card, AMD)
+
+        def resize(_):
+            self.art("enter.3")
+            self.size = (40, 10)
+            self.assertIsInstance(self.draw().lines[0], str)
+            self.clock = 0.05
+            self.size = (80, 24)
+            self.art("hold.3.0")
+            return ["2", "\r", " "]
+
+        _, card = self.play([resize])
+        self.assertIs(card, AMD)
+
+    def test_retry_keeps_the_card_and_fifth_card_has_its_own_vendor(self):
+        gpus.remember_choice(self.data, gpus.GPUResult(self.cards[:2]), AMD)
+
+        def first(_):
+            self.art("hold.4.1")
+            return ["5"]
+
+        def fifth(_):
+            vendors = ["nvidia", "amd", "intel", "nvidia"]
+            self.art("search.4.1.3", vendors=vendors)
+            self.clock = 1.0
+            return ["\x1b[B"]
+
+        def retry(_):
+            self.art("hold.4.3", vendors=["nvidia", "amd", "intel", "nvidia"])
+            return ["\x1b[A", "\r", " "]
+
+        result, card = self.play([first, fifth, retry], count=5)
+        self.assertIs(card, result.cards[4])
 
 
 class SelectionTest(unittest.TestCase):

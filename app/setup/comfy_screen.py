@@ -29,6 +29,7 @@ from app.comfy.comfy_launch import (
 )
 from app.host import live as host_live
 from app.host import setup_layout as layout
+from app.host.card_portrait import CardPortrait
 from app.host.live import (
     ELLIPSIS,
     Live,
@@ -235,6 +236,8 @@ class Page(MenuSelection):
         checked_path=None,
         prompt=None,
         gpu_page=False,
+        cards=(),
+        selected_gpu=0,
         space_before_notes=False,
         pending=None,
     ):
@@ -250,6 +253,13 @@ class Page(MenuSelection):
         if self.entry is not None:
             self.entry.text = initial
         self.portrait = layout.Portrait(actor)
+        self.cards = (
+            CardPortrait(actor.character, cards, selected_gpu)
+            if actor is not None and len(cards) >= 2
+            else None
+        )
+        self.selected_gpu = selected_gpu if cards else None
+        self.hug = False
         self.presented = self.plain_presented = None
         self.plain_too_small = False
 
@@ -266,14 +276,19 @@ class Page(MenuSelection):
         shown, index = self.selection
         if options != shown:
             # Keep the chosen row when discovery inserts running workspaces.
-            previous = shown[index][0] if shown else None
+            previous = shown[index][0] if shown else self.selected_gpu
             index = next(
                 (i for i, (key, _) in enumerate(options) if key == previous), 0
             )
             self.selection = options, index
 
     def watch(self):
-        return self.selection, self.entry and self.entry.text, self.portrait.leaving
+        return (
+            self.selection,
+            self.entry and self.entry.text,
+            self.portrait.leaving,
+            self.cards and self.cards.selection,
+        )
 
     def typed(self, columns):
         text = self.entry.text if self.entry is not None else self.checked_path
@@ -541,6 +556,8 @@ class Page(MenuSelection):
         details = self.confirmation_rows() if self.confirmation else ()
         if columns < layout.COLUMNS or rows < layout.ROWS or details is None:
             self.portrait.small()
+            if self.cards:
+                self.cards.hidden = True
             return Timed(self.text_frame(columns, rows), math.inf)
         pixels, runs = {}, []
         layout.header(pixels, runs, 36, 2, 2, "ComfyUI")
@@ -629,7 +646,26 @@ class Page(MenuSelection):
             state, end = (
                 "found" if self.prompt else "lost" if self.notes else "find"
             ), 35
+        if self.cards and (frame := self.cards.draw(seconds, pixels, runs)):
+            return frame
         return self.portrait.draw(state, seconds, 6, end, pixels, runs)
+
+    def finish_gpu(self, read, live):
+        if not self.cards.sheet:
+            self.portrait.leave(live)
+        elif (
+            self.hug
+            and live.drawing
+            and not self.cards.hidden
+            and layout.can_choose(live)
+        ):
+            self.cards.select(self.index, hug=True)
+            live.wake.set()
+            keys = read(0.8)
+            if "\x03" in keys:
+                raise KeyboardInterrupt
+            if "\x04" in keys:
+                raise SystemExit("The terminal was closed.")
 
     def handle(self, keys, live, drop):
         if self.pending is not None:
@@ -647,16 +683,26 @@ class Page(MenuSelection):
         options = [choice for choice, _ in self.selection[0]]
         drawn = live.drawing
         marked = self.presented if drawn else self.plain_presented
+        animated = drawn and self.cards and self.cards.sheet and not self.cards.hidden
         if not can_choose:
             marked = False
-        for key in keys:
+        for position, key in enumerate(keys):
             if key in ("\r", "\n") and (
                 marked is False
-                or (marked is not None and options[self.index] != marked)
+                or (
+                    marked is not None
+                    and options[self.index] != marked
+                    and not (animated and isinstance(options[self.index], int))
+                )
             ):
                 continue
+            previous = self.index
             if (result := self.choose([key], options)) is not None:
+                self.hug = isinstance(result, int) and position == len(keys) - 1
                 return result
+            if self.cards and self.index != previous:
+                choice = options[self.index]
+                self.cards.select(choice if isinstance(choice, int) else None)
 
 
 def path_spellings(text):
@@ -843,6 +889,7 @@ def choose_gpu(
     while (result := query()) != "":
         usable = result.usable
         overridden = len(usable) >= 2 and override[0]
+        style = {}
         if installing and len(usable) == 1:
             return result, usable[0]
         if installing and overridden and gpus.installation_vendor(usable, override[1]):
@@ -869,10 +916,14 @@ def choose_gpu(
                 notes.insert(0, tr("gpu_overridden"))
             saved = None if overridden else gpus.read_choice(data)
             options = []
+            selected = 0
             for index, card in enumerate(usable):
                 key = "gpu_selected" if saved and saved.matches(card) else None
+                if key:
+                    selected = index
                 options.append((index, gpu_line(card, tr, language, key)))
             options.append(("retry", tr("gpu_retry")))
+            style = dict(cards=usable, selected_gpu=selected)
         options.append(("back", tr("host_setup_back")))
         choice = page(
             title,
@@ -880,6 +931,7 @@ def choose_gpu(
             notes=notes,
             gpu_page=True,
             space_before_notes=len(usable) == 1,
+            **style,
         )
         if isinstance(choice, int):
             return result, usable[choice]
@@ -935,9 +987,9 @@ def choose_comfy(
             problem = str(error) if configured else None
 
     def page(title, options, **style):
-        return run_page(
-            Page(title, options, tr, actor=actor, **style), keys, refresh=True
-        )
+        screen = Page(title, options, tr, actor=actor, **style)
+        finish = screen.finish_gpu if screen.cards else None
+        return run_page(screen, keys, refresh=True, finish=finish)
 
     @contextmanager
     def notice(key, path=None):
