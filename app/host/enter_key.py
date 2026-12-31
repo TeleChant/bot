@@ -51,6 +51,8 @@ class WindowsKeys:
     def read(self):
         keys = []
         for unit in self.units():
+            if unit in ("\x11", "\x13"):
+                continue
             if len(unit) == 1 and "\ud800" <= unit <= "\udbff":
                 self.high = unit
                 continue
@@ -98,7 +100,7 @@ class EnterKey:
             if live.WINDOWS:
                 if self.settings is None:
                     restore = live.change_console_mode(
-                        self.stream, disable=live.VT_INPUT
+                        self.stream, disable=live.KEY_INPUT_OFF
                     )
                     self.settings = (restore,)
                     self.keys = self.keys or WindowsKeys(self.stream)

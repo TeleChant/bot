@@ -30,18 +30,27 @@ TOKEN = "123456789:" + "aB1_2-zY" * 12
 
 BOT = r"""
 import ctypes
+import errno
+import logging
 import os
 import subprocess
 import sys
 import time
 from contextlib import nullcontext, suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotenv import dotenv_values
 from app.host import live
 
 root, page, failure, token = sys.argv[1:]
 root = Path(root)
+try:
+    console_class = live.console_window_class()
+except Exception as error:
+    console_class = f"unavailable ({type(error).__name__})"
+(root / "console-class").write_text(str(console_class), encoding="utf-8")
+assert console_class == "PseudoConsoleWindow", f"Unexpected console window class: {console_class!r}"
 subprocess.run(
     [os.environ["COMSPEC"], "/d", "/c", "chcp", page], check=True, timeout=10
 )
@@ -135,6 +144,16 @@ def poll(api, idle, workers, *, actor, language, languages, screen, **kwargs):
     registration.running_screen = lambda *_: (screen, "Bot status in text\n")
     workers.callback(registration.screen.close)
     registration.open("test_bot")
+    if failure == "recover":
+        while not (root / "renew").exists():
+            time.sleep(0.025)
+        logging.warning("Console recovery warning")
+        registration.deadlines = (0.1, 0.1)
+        def fail_registration(*args):
+            raise RuntimeError("private failure detail")
+        owner_screen.OwnerPage.waiting = fail_registration
+        registration.renew()
+        (root / "renewed-code").write_text(registration.code, encoding="ascii")
     while not (root / "claim").exists():
         time.sleep(0.025)
     assert registration.handle_update({"message": {
@@ -160,21 +179,43 @@ if failure == "frame":
     def draw(*_):
         raise RuntimeError("private failure detail")
     LanguageScreen.__call__ = draw
-elif failure == "write":
-    class Stream:
+elif failure in ("write", "recover", "persistent"):
+    class Raw:
         remaining = 3
+        painted = False
+        recovered = False
 
+        def __init__(self, raw):
+            self.raw = raw
+
+        def write(self, data):
+            if failure == "write" and live.ENTER.encode() in data and self.remaining:
+                self.remaining -= 1
+                raise OSError("private failure detail")
+            if failure == "persistent" and live.CLEAR.encode() in data:
+                if self.painted:
+                    raise OSError("private failure detail")
+                self.painted = True
+            if (
+                failure == "persistent" and self.painted
+                and data.startswith(live.SYNC.encode()) and live.LEAVE.encode() not in data
+                and live.CLEAR.encode() not in data
+            ):
+                raise OSError("private failure detail")
+            if failure == "recover" and not self.recovered and b"Console recovery warning" in data:
+                self.recovered = True
+                end = data.index(b"Console recovery warning") + len(b"Console rec")
+                written = self.raw.write(data[:end])
+                raise BlockingIOError(errno.EAGAIN, "private failure detail", written)
+            return self.raw.write(data)
+
+    class Stream:
         def __init__(self, stream):
             self.stream = stream
+            self.buffer = SimpleNamespace(raw=Raw(stream.buffer.raw))
 
         def __getattr__(self, name):
             return getattr(self.stream, name)
-
-        def write(self, text):
-            if live.ENTER in text and self.remaining:
-                self.remaining -= 1
-                raise OSError("private failure detail")
-            return self.stream.write(text)
 
     sys.stdout = Stream(sys.stdout)
 elif failure in ("input", "output"):
@@ -197,6 +238,8 @@ finally:
     print(f"MODES AFTER {after[0]} {after[1]}", flush=True)
 
 assert after == before
+if failure == "recover":
+    assert sys.stdout.buffer.raw.recovered, "The raw write fault was not injected"
 subprocess.run(
     [sys.executable, "-c", 'print("REUSE READY", flush=True); print("READ", input(), flush=True)'],
     check=True, timeout=12,
@@ -277,6 +320,13 @@ class WindowsTerminalTest(unittest.TestCase):
                 print(f"Recent console input batches:\n{events}", file=sys.stderr)
                 raise
             finally:
+                try:
+                    console_class = (self.root / "console-class").read_text(
+                        encoding="utf-8"
+                    )
+                except OSError:
+                    console_class = "(unavailable)"
+                print(f"GetConsoleWindow class: {console_class}", file=sys.stderr)
                 terminal, self.terminal = self.terminal, None
                 if spawned and terminal.isalive():
                     try:
@@ -422,6 +472,68 @@ class WindowsTerminalTest(unittest.TestCase):
                 {"owner_id": 42},
             )
 
+    def test_ctrl_s_keeps_the_animation_running(self):
+        with self.session():
+            self.see("host_language_title")
+            self.assertTrue(self.screen.alternate)
+            self.type("\x13")
+            for _ in range(2):
+                before = self.visible
+                self.wait_for(lambda: self.visible != before, "updated animation")
+            self.stop_and_reuse(animated=True)
+
+    def test_recovers_from_partial_raw_write_without_repeating_text(self):
+        with self.session(failure="recover"):
+            self.prepare_default_workspace()
+            self.complete_private_setup(animated=True)
+            self.see("host_scan")
+            (self.root / "renew").touch()
+            code_path = self.root / "renewed-code"
+            self.wait_for(code_path.exists, "replacement registration code issued")
+            code = code_path.read_text(encoding="ascii")
+            self.wait_for(
+                lambda: f"start={code}" in self.output and not self.screen.alternate,
+                "replacement registration link",
+            )
+            self.stop_and_reuse()
+            primary = []
+            alternate = False
+            for piece in re.split(r"(\x1b\[\?1049[hl])", self.output):
+                if piece == "\x1b[?1049h":
+                    alternate = True
+                elif piece == "\x1b[?1049l":
+                    alternate = False
+                elif not alternate:
+                    primary.append(piece)
+            history = CONTROL.sub("", "".join(primary))
+            self.assertEqual(history.count("Console recovery warning"), 1)
+            self.assertEqual(history.count(f" {code} "), 1)
+            self.assertEqual(history.count(f"start={code}"), 1)
+
+    def prepare_default_workspace(self):
+        (self.root / "ComfyUI").mkdir()
+        (self.root / "ComfyUI/main.py").touch()
+
+    def complete_private_setup(self, *, animated=False):
+        self.see("host_language_title")
+        self.type("\r")
+        self.see("host_token_step_1")
+        self.type(TOKEN + "\r")
+        self.see("host_private_title")
+        self.type("\t")
+        self.see("host_private_ask1")
+        self.type("1\r")
+        if animated:
+            self.see("host_private_limit")
+            self.see("host_private_step_2")
+        else:
+            # In text mode the guide prints all steps after the No reaction.
+            self.wait_for(
+                lambda: self.output.count(translate("en", "host_private_title")) >= 2,
+                "private guide after No",
+            )
+        self.type("\r")
+
     def test_text_mode(self):
         for options in ({"wt": False}, {"text": True}):
             with self.subTest(options=options), self.session(**options):
@@ -430,38 +542,25 @@ class WindowsTerminalTest(unittest.TestCase):
                 self.assertEqual(self.screen.enters, 0)
 
     def test_failures_finish_setup_in_text_mode(self):
-        for failure in ("frame", "write", "input", "read", "output"):
+        for failure in ("frame", "write", "input", "read", "output", "persistent"):
             with (
                 self.subTest(failure=failure),
                 self.session(failure=failure, timeout=40),
             ):
-                (self.root / "ComfyUI").mkdir()
-                (self.root / "ComfyUI/main.py").touch()
+                self.prepare_default_workspace()
                 error = "RuntimeError" if failure == "frame" else "OSError"
                 self.wait_for(
                     lambda: f"Could not draw ({error})" in self.output
                     and not self.screen.alternate,
                     "sanitized fallback diagnostic on the primary screen",
                 )
-                self.see("host_language_title")
-                # The first read can fail after the drawing thread enters.
                 enters = self.screen.enters
-                if failure != "read":
+                if failure == "persistent":
+                    self.assertGreater(enters, 0)
+                    self.assertGreater(self.screen.leaves, 0)
+                elif failure != "read":
                     self.assertEqual(enters, 0)
-                self.type("\r")
-                self.see("host_token_step_1")
-                self.type(TOKEN + "\r")
-                self.see("host_private_title")
-                self.type("\t")
-                self.see("host_private_ask1")
-                self.type("1\r")
-                # In text mode the guide prints all steps after the No reaction.
-                self.wait_for(
-                    lambda: self.output.count(translate("en", "host_private_title"))
-                    >= 2,
-                    "private guide after No",
-                )
-                self.type("\r")
+                self.complete_private_setup()
                 self.wait_for(
                     lambda: "Bot owner code" in self.output
                     or "Become the owner" in self.visible,

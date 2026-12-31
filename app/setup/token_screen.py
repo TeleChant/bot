@@ -135,7 +135,7 @@ def keyboard():
         restore = None
         try:
             restore = host_live.change_console_mode(
-                sys.stdin, disable=host_live.VT_INPUT
+                sys.stdin, disable=host_live.KEY_INPUT_OFF
             )
         except Exception as error:
             host_live.windows_fallback(error)
@@ -256,6 +256,7 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
             update()
         plain = screen.plain
         live = Live(sys.stdout, screen if callable(screen) else screen.frame, plain)
+        live.page_handles_fallback = host_live.WINDOWS
         try:
             drawn = page_can_draw()
             if drawn:
@@ -274,6 +275,8 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
             while True:
                 if drawn and host_live.WINDOWS and (live.text_only or live.ended):
                     drawn = False
+                    plain = screen.plain
+                    say(plain)
                     status = getattr(screen, "plain_status", None)
                 # Show changes before reading the keys that act on them.
                 if update:
@@ -304,7 +307,10 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                             say("\n" + line)
                         previous = line
                 if key_timeout is not None:
-                    keys = read(key_timeout(live))
+                    wait = key_timeout(live)
+                    if wait is None and host_live.WINDOWS:
+                        wait = 0.1  # The drawing can fail while nobody types.
+                    keys = read(wait)
                 else:
                     keys = (
                         read(0.1)
@@ -312,6 +318,11 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                         or (host_live.WINDOWS and drawn)
                         else read()
                     )
+                if drawn and host_live.WINDOWS and (live.text_only or live.ended):
+                    drawn = False
+                    plain = screen.plain
+                    say(plain)
+                    status = getattr(screen, "plain_status", None)
                 if not keys and key_timeout is None:
                     continue
                 if "\x03" in keys:

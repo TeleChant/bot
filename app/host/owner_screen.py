@@ -286,8 +286,10 @@ class OwnerScreen:
             )
         except Exception as error:
             logging.info("Could not draw the QR code (%s)", type(error).__name__)
-            if self.live is None:
+            if self.live is None or (live.WINDOWS and self.live.ended):
                 say(text)
+            elif live.WINDOWS:
+                self.live.show(lambda *_: None, text)
             else:
                 self.give_up()
             return

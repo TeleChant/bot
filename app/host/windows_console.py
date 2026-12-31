@@ -138,3 +138,20 @@ class ConsoleInput:
     def drop(self):
         if not self.console.FlushConsoleInputBuffer(self.handle):
             raise OSError("FlushConsoleInputBuffer")
+
+
+def cancel_console_write(thread_id):
+    """Interrupt synchronous I/O on the terminal's own writer thread."""
+    console = ctypes.windll.kernel32
+    console.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    console.OpenThread.restype = wintypes.HANDLE
+    console.CancelSynchronousIo.argtypes = (wintypes.HANDLE,)
+    console.CancelSynchronousIo.restype = wintypes.BOOL
+    console.CloseHandle.argtypes = (wintypes.HANDLE,)
+    console.CloseHandle.restype = wintypes.BOOL
+    handle = console.OpenThread(0x0001, False, thread_id)  # THREAD_TERMINATE
+    if handle:
+        try:
+            console.CancelSynchronousIo(handle)
+        finally:
+            console.CloseHandle(handle)

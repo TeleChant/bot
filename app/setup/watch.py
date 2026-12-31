@@ -46,7 +46,9 @@ def main():
                     stack.callback(signal.signal, number, signal.signal(number, close))
             read = stack.enter_context(keyboard())[0] if sys.stdin.isatty() else sleep
             live = None
-            if can_draw(sys.stdout, NEEDED):
+            if can_draw(sys.stdout, NEEDED) and (
+                not terminal.WINDOWS or sys.stdin.isatty()
+            ):
                 live = Live(sys.stdout, screen).start()
                 if live is not None:
                     stack.callback(live.close)

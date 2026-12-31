@@ -1763,20 +1763,24 @@ def check_console():
     restore_pty(0, termios.TCSANOW, original)
     assert modes == {0: live.VT_INPUT | 7, 1: 4} and not duplicate, changed
     if failure is None and os.environ.get("EXPECT_DRAW"):
-        assert (0, 7) in changed and (1, live.VT_OUTPUT) in changed, changed
+        assert (0, 1) in changed and (1, live.VT_OUTPUT) in changed, changed
     assert not events and wide_scan is None and not kbhit(), "Keys left for the shell"
     stream.write("Console modes and input restored\\n")
     stream.flush()
 
 atexit.register(check_console)
+def window_class(handle, buffer, size):
+    buffer.value = "PseudoConsoleWindow"
+    return len(buffer.value)
+
 sys.modules["msvcrt"] = SimpleNamespace(
     kbhit=kbhit, getwch=getwch, get_osfhandle=lambda fd: handle_base + fd,
 )
 ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(
-    GetConsoleWindow=lambda: 0, GetConsoleMode=get_mode, SetConsoleMode=set_mode,
+    GetConsoleWindow=lambda: 7, GetConsoleMode=get_mode, SetConsoleMode=set_mode,
     GetNumberOfConsoleInputEvents=count_events, ReadConsoleInputW=read_events,
     FlushConsoleInputBuffer=flush_events,
-))
+), user32=SimpleNamespace(GetClassNameW=window_class))
 
 def forbidden(*_):
     raise AssertionError("POSIX terminal API on Windows")
@@ -1969,20 +1973,28 @@ enter.restore(close=True)
     def test_windows_retries_and_keeps_queued_console_text(self):
         self.launch_windows(
             """
-class Console:
+class Raw:
     failures = 0
+    split = False
+
+    def write(self, data):
+        if not self.split and "警告".encode() in data:
+            offset = data.index("警告".encode()) + 1
+            self.split = True
+            return stream.buffer.raw.write(data[:offset])
+        if self.split and not (root / "recover").exists():
+            self.failures += 1
+            if self.failures == 4:
+                # Do not interleave the retry marker with a split UTF-8 character.
+                (root / "retried").touch()
+            raise OSError("private")
+        return stream.buffer.raw.write(data)
+
+class Console:
+    buffer = SimpleNamespace(raw=Raw())
 
     def __getattr__(self, name):
         return getattr(stream, name)
-
-    def write(self, text):
-        if "警告" in text and not (root / "recover").exists():
-            self.failures += 1
-            if self.failures == 4:
-                stream.write("Console write retried\\n")
-                stream.flush()
-            raise OSError("private")
-        return stream.write(text)
 
 sys.stdout = Console()
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
@@ -1992,7 +2004,8 @@ while not drawing.drawing:
     time.sleep(0.02)
 while not (root / "warn").exists():
     time.sleep(0.02)
-logging.warning("警告")
+logging.warning("警告 😀")
+logging.warning("cannot encode %s", chr(0xdc80))
 drawing.show(lambda *_: None, "登記代碼 CODE\\n")
 while not (root / "finish").exists():
     time.sleep(0.02)
@@ -2005,13 +2018,18 @@ drawing.close()
         self.resize(85, 30)
         self.read("動畫 85")
         (self.root / "warn").touch()
-        self.read("Console write retried")
+        deadline = time.monotonic() + 10
+        while not (self.root / "retried").exists():
+            self.read(seconds=0.1)
+            self.assertLess(time.monotonic(), deadline, "The write was not retried")
         (self.root / "recover").touch()
         self.read("登記代碼 CODE")
         (self.root / "finish").touch()
         self.assert_console_restored(0)
-        self.assertEqual(self.screen[0].count("警告"), 1)
+        self.assertEqual(self.screen[0].count("警告 😀"), 1)
+        self.assertEqual(self.screen[0].count(r"cannot encode \udc80"), 1)
         self.assertEqual(self.screen[0].count("登記代碼 CODE"), 1)
+        self.assertNotIn("\r\r\n", self.output)
 
     def test_windows_initialization_error_continues_in_text(self):
         for failure in ("input", "output"):

@@ -44,7 +44,7 @@ class TerminalPolicyTest(unittest.TestCase):
             self.assertFalse(live.draws())
             window.assert_not_called()
             os.environ["WT_SESSION"] = "test"
-            self.assertTrue(live.draws())
+            self.assertFalse(live.draws())
             self.assertEqual(window.argtypes, ())
             self.assertIs(window.restype, wintypes.HWND)
             name.assert_not_called()
