@@ -3,8 +3,13 @@ from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parent
 PROJECT = ASSETS.parent
-HOME = Path(os.environ.get("TELECHANT_HOME") or PROJECT)
-COMMAND = "telechant" if os.environ.get("TELECHANT_COMMAND") == "telechant" else None
+INSTALLED = PROJECT.parent.name == "versions" and (PROJECT / ".complete").is_file()
+HOME = Path(
+    os.environ.get("TELECHANT_HOME")
+    or (PROJECT.parent.parent if INSTALLED else PROJECT)
+)
+COMMAND = os.environ.get("TELECHANT_COMMAND", "telechant" if INSTALLED else None)
+COMMAND = "telechant" if COMMAND == "telechant" else None
 
 
 def command(action=""):

@@ -5,11 +5,13 @@ import os
 import re
 import sys
 
-from app.paths import COMMAND, PROJECT, action_hint, require_home
+from app.paths import COMMAND, INSTALLED, PROJECT, action_hint, require_home
 from app.storage.data_files import DATA, check_data_format
 from app.translations import system_language, translate
 
 _VERSION = os.environ.get("TELECHANT_VERSION")
+if _VERSION is None and INSTALLED and PROJECT.name.startswith("test-"):
+    _VERSION = PROJECT.name
 TEST_VERSION = _VERSION if (_VERSION or "").startswith("test-") else None
 
 
@@ -25,6 +27,9 @@ def version():
 def version_text(number, language):
     if number.startswith("test-"):
         return translate(language, "host_test_version", version=number)
+    beta = re.fullmatch(r"(\d+\.\d+\.\d+)b(\d+)", number)
+    if beta:
+        return f"{beta[1]} beta {beta[2]}"
     return number
 
 

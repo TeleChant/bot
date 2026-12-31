@@ -1,0 +1,102 @@
+function Install-TeleChant {
+    [CmdletBinding()]
+    param()
+    $ErrorActionPreference = 'Stop'
+    $oldProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    $temp = $null
+    $statusFile = $null
+    $modifyPath = $env:UV_NO_MODIFY_PATH
+    $oldStatus = $env:TELECHANT_INSTALL_STATUS
+    $oldUvScript = $env:TELECHANT_UV_SCRIPT
+    $exitCode = 1
+    $failure = 'Could not prepare the installer. Check your temporary folder permissions, then try again.'
+    try {
+        $arch = $env:PROCESSOR_ARCHITEW6432
+        if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+        if ($env:OS -ne 'Windows_NT' -or $arch -notin 'AMD64', 'ARM64') {
+            $failure = 'TeleChant requires Windows on x86-64 or ARM64. Run this command on a supported system.'
+            throw $failure
+        }
+
+        $installer = $env:TELECHANT_INSTALLER
+        if (Test-Path Env:TELECHANT_INSTALLER) {
+            if ($installer -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)' -or
+                !(Test-Path -LiteralPath $installer -PathType Leaf)) {
+                $failure = 'TELECHANT_INSTALLER must be an existing absolute file path. Correct it, then try again.'
+                throw $failure
+            }
+        }
+
+        $destination = $env:TELECHANT_HOME
+        if (!$destination) { $destination = Join-Path $env:USERPROFILE 'TeleChant' }
+        Write-Host "TeleChant will install uv if needed, Python 3.13, and TeleChant in $destination."
+        $temp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $temp | Out-Null
+
+        function Find-Uv {
+            $command = Get-Command uv.exe -CommandType Application -ErrorAction SilentlyContinue
+            if ($command) { return $command.Source }
+            foreach ($subdir in '.local\bin', '.cargo\bin') {
+                $path = Join-Path $env:USERPROFILE "$subdir\uv.exe"
+                if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+            }
+        }
+
+        $uv = Find-Uv
+        if (!$uv) {
+            $uvScript = Join-Path $temp 'uv.ps1'
+            $failure = 'Could not download uv from astral.sh. Check your connection, then run the same command again.'
+            Invoke-WebRequest -UseBasicParsing 'https://astral.sh/uv/0.14.0/install.ps1' -OutFile $uvScript -TimeoutSec 60
+            $failure = 'Could not install uv. Install uv from astral.sh, then run the same command again.'
+            $env:UV_NO_MODIFY_PATH = '1'
+            $env:TELECHANT_UV_SCRIPT = $uvScript
+            $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            & $powershell -NoProfile -NonInteractive -Command 'try { & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TELECHANT_UV_SCRIPT))) } catch { exit 1 }' *> $null
+            if ($LASTEXITCODE -ne 0) { throw $failure }
+            $env:UV_NO_MODIFY_PATH = $modifyPath
+            $uv = Find-Uv
+            if (!$uv) { throw $failure }
+        }
+
+        if (!$installer) {
+            $installer = Join-Path $temp 'install.py'
+            $failure = 'Could not download the TeleChant installer from telechant.com. Check your connection, then run the same command again.'
+            Invoke-WebRequest -UseBasicParsing 'https://telechant.com/install.py' -OutFile $installer -TimeoutSec 60
+        }
+        $failure = 'Could not run the TeleChant installer. Check that uv can run Python 3.13, then run the same command again.'
+        $statusFile = Join-Path $temp 'explained'
+        $env:TELECHANT_INSTALL_STATUS = $statusFile
+        $process = New-Object System.Diagnostics.Process
+        try {
+            $process.StartInfo.FileName = $uv
+            $process.StartInfo.Arguments = 'run --no-project --no-config --python 3.13 "' + $installer + '"'
+            $process.StartInfo.UseShellExecute = $false
+            $process.StartInfo.RedirectStandardInput = $true
+            [void]$process.Start()
+            $process.StandardInput.Close()
+            $process.WaitForExit()
+            $exitCode = $process.ExitCode
+        } finally {
+            $process.Dispose()
+        }
+        if ($exitCode -ne 0) { throw $failure }
+    } catch {
+        if (!$statusFile -or !(Test-Path -LiteralPath $statusFile)) {
+            [Console]::Error.WriteLine($failure)
+        }
+    } finally {
+        $env:UV_NO_MODIFY_PATH = $modifyPath
+        $env:TELECHANT_INSTALL_STATUS = $oldStatus
+        $env:TELECHANT_UV_SCRIPT = $oldUvScript
+        $ProgressPreference = $oldProgress
+        if ($temp) {
+            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $global:LASTEXITCODE = $exitCode
+    }
+    if ($exitCode -ne 0) {
+        Write-Error $failure -ErrorAction SilentlyContinue
+    }
+}
+Install-TeleChant

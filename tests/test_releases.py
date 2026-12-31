@@ -1,0 +1,560 @@
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+
+from app import cli
+from app.paths import PROJECT
+from app.setup import releases
+
+FAKE_UV = """
+import os, pathlib, shlex, sys
+
+args = sys.argv[1:]
+with open(os.environ['TEST_UV_LOG'], 'a', encoding='utf-8') as log:
+    log.write(' '.join(args) + '\\n')
+if args == ['tool', 'dir', '--bin']:
+    print(os.environ['TEST_UV_BIN'])
+elif args == ['tool', 'update-shell']:
+    pass
+elif args == ['sync', '--locked', '--no-dev', '--python', '3.13']:
+    assert 'VIRTUAL_ENV' not in os.environ
+    assert 'UV_PROJECT_ENVIRONMENT' not in os.environ
+    assert 'UV_PYTHON' not in os.environ
+    assert pathlib.Path.cwd().parent.name == 'versions'
+    print('simulated uv progress', file=sys.stderr, flush=True)
+    if os.environ.get('TEST_SYNC_FAIL'):
+        sys.exit('simulated sync error')
+    python = pathlib.Path('.venv/bin/python')
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
+    python.chmod(0o755)
+elif args[:5] == ['run', '--no-project', '--no-config', '--python', '3.13']:
+    os.execv(sys.executable, [sys.executable, args[5]])
+else:
+    sys.exit('unexpected uv arguments')
+"""
+
+ARGV_FIXTURE = b"""
+import json
+import sys
+if sys.argv[1:2] == ["--fixture"]:
+    print(json.dumps(sys.argv[2:]))
+    sys.exit(37)
+"""
+
+
+def entry(tag, **values):
+    return {"tag_name": tag, **values}
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_select_release(self):
+        betas = [
+            entry("v9.0.0-beta.2"),
+            entry("v9.0.0-beta.10"),
+            entry("v1.0.0-beta.99"),
+        ]
+        self.assertEqual(releases.select_release(betas).version, "9.0.0b10")
+        candidates = betas + [
+            entry("v0.10.0"),
+            entry("v0.9.1"),
+            entry("v2.1.0", draft=True),
+            entry("v2.0.0", prerelease=True),
+            entry("v99.0.0-rc.1"),
+            entry("release-3"),
+        ]
+        self.assertEqual(releases.select_release(candidates).tag, "v0.10.0")
+        self.assertIsNone(releases.select_release([entry("v1.0.0", draft=True)]))
+        self.assertIsNone(releases.select_release([]))
+
+    def test_pages_and_network_errors(self):
+        requested = []
+
+        @contextmanager
+        def github(url):
+            requested.append(url)
+            data = (
+                [entry("v0.1.0-beta.2")]
+                if len(requested) == 1
+                else [entry("v0.1.0-beta.10")]
+            )
+            response = io.BytesIO(json.dumps(data).encode())
+            response.headers = (
+                {"Link": '<https://example.invalid/ignored>; rel="next"'}
+                if len(requested) == 1
+                else {}
+            )
+            yield response
+
+        with patch.object(releases, "github", github):
+            self.assertEqual(
+                releases.select_release(releases.github_releases()).version, "0.1.0b10"
+            )
+        self.assertEqual(
+            requested,
+            [f"{releases.RELEASES}?per_page=100&page={page}" for page in (1, 2)],
+        )
+
+        for failure, detail in (
+            (HTTPError(releases.RELEASES, 429, "", {}, None), "rate limit"),
+            (URLError("offline"), "Could not reach GitHub"),
+        ):
+            with (
+                patch.dict(os.environ, {"LC_ALL": "en"}),
+                patch("urllib.request.OpenerDirector.open", side_effect=failure),
+                self.assertRaisesRegex(releases.InstallError, detail),
+                releases.github(releases.RELEASES),
+            ):
+                pass
+
+    def test_version_text(self):
+        for language in ("en", "ja", "zh-Hant", "zh-Hans"):
+            self.assertEqual(cli.version_text("0.2.0b1", language), "0.2.0 beta 1")
+            self.assertEqual(cli.version_text("0.2.0", language), "0.2.0")
+
+    def test_windows_launcher(self):
+        default = releases.WINDOWS_LAUNCHER.format(home=r"%USERPROFILE%\TeleChant")
+        custom = releases.WINDOWS_LAUNCHER.format(home=r"%~dp0.telechant-home-fixture")
+        for text in (default, custom):
+            self.assertTrue(text.isascii())
+            self.assertIn("DisableDelayedExpansion", text)
+            self.assertIn("python.exe", text)
+            self.assertIn("goto #_undefined_# 2>NUL", text)
+            self.assertIn('bot.py" %*', text)
+            self.assertIn("Reinstall TeleChant.", text)
+
+
+@unittest.skipIf(os.name == "nt", "The integration fixture uses a POSIX fake uv.")
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.home = self.root / "安裝 it's here"
+        self.bin = self.root / "我的 bin"
+        self.launcher = self.bin / "telechant"
+        self.log = self.root / "uv.log"
+        self.uv = self.root / "uv"
+        self.uv.write_text(f"#!{sys.executable}\n" + FAKE_UV)
+        self.uv.chmod(0o755)
+        self.source = self.archive("initial")
+        self.env = {
+            **os.environ,
+            "LC_ALL": "en",
+            "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root / "config"),
+            "TELECHANT_HOME": str(self.home),
+            "TELECHANT_SOURCE": str(self.source),
+            "TELECHANT_INSTALLER": str(Path(releases.__file__).resolve()),
+            "UV": str(self.uv),
+            "UV_PYTHON": "2.7",
+            "UV_PROJECT_ENVIRONMENT": str(self.root / "wrong"),
+            "VIRTUAL_ENV": str(self.root / "wrong"),
+            "TEST_UV_BIN": str(self.bin),
+            "TEST_UV_LOG": str(self.log),
+            "PATH": str(self.root) + os.pathsep + os.defpath,
+        }
+
+    def archive(self, name, extra=None, version=None):
+        path = self.root / f"{name}.tar.gz"
+        files = [
+            "bot.py",
+            "pyproject.toml",
+            "app/cli.py",
+            "app/paths.py",
+            "app/translations.py",
+            "app/storage/files.py",
+            "app/storage/data_files.py",
+            *(
+                file.relative_to(PROJECT).as_posix()
+                for file in (PROJECT / "app/locales").glob("*.json")
+            ),
+        ]
+        with tarfile.open(path, "w:gz") as tar:
+            for file in files:
+                contents = (PROJECT / file).read_bytes()
+                if file == "bot.py":
+                    contents = ARGV_FIXTURE + contents
+                if file == "pyproject.toml" and version:
+                    contents = f'[project]\nversion = "{version}"\n'.encode()
+                self.add_file(tar, f"project/{file}", contents)
+            self.add_file(tar, "project/fixture.txt", name.encode())
+            self.add_file(tar, "project/__pycache__/ignored.pyc", b"ignore")
+            if extra is not None:
+                tar.addfile(extra, io.BytesIO(b""))
+        return path
+
+    @staticmethod
+    def add_file(tar, name, contents):
+        info = tarfile.TarInfo(name)
+        info.size = len(contents)
+        tar.addfile(info, io.BytesIO(contents))
+
+    def execute(self, command, **overrides):
+        return subprocess.run(
+            command,
+            env={**self.env, **overrides},
+            cwd=self.root,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+
+    def run_install(self, **overrides):
+        result = self.execute([sys.executable, releases.__file__], **overrides)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def assert_installed(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Enter telechant to get started.", result.stdout)
+        current = (self.home / "current").read_text().strip()
+        return self.home / "versions" / current
+
+    def test_first_install_rerun_and_launcher(self):
+        first = self.run_install()
+        directory = self.assert_installed(first)
+        self.assertIn("simulated uv progress", first.stderr)
+        self.assertIn("Installing required packages", first.stdout)
+        self.assertIn("Checking that TeleChant can start", first.stdout)
+        self.assertIn("Reopen your terminal", first.stdout)
+        self.assertIn(str(self.launcher), first.stdout)
+        manifest = json.loads((directory / ".complete").read_text())
+        self.assertEqual(manifest["version"], directory.name)
+        self.assertIsNone(manifest["tag"])
+        self.assertNotIn("__pycache__/ignored.pyc", manifest["files"])
+        self.assertIn("bot.py", manifest["files"])
+        self.assertEqual(
+            releases.file_hashes(directory)["bot.py"], manifest["files"]["bot.py"]
+        )
+        for folder in ("data", "ComfyUI"):
+            (self.home / folder).mkdir()
+            (self.home / folder / "keep").write_text("keep")
+        (self.home / ".env").write_text("keep")
+        (directory / "fixture.txt").write_text("modified by user")
+
+        rerun = self.run_install()
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertIn("already up to date", rerun.stdout)
+        self.assertNotIn("Installing", rerun.stdout)
+        self.assertEqual((self.home / "current").read_text().strip(), directory.name)
+        self.assertEqual(self.log.read_text().count("sync --locked"), 1)
+        self.assertIn("tool update-shell", self.log.read_text())
+        self.assertEqual((directory / "fixture.txt").read_text(), "modified by user")
+        for fixture in ("data/keep", "ComfyUI/keep", ".env"):
+            self.assertEqual((self.home / fixture).read_text(), "keep")
+
+        args = ["", "quoted ' phrase", "中文", "$HOME", "a b"]
+        launched = self.execute([self.launcher, "--fixture", *args])
+        self.assertEqual(launched.returncode, 37, launched.stderr)
+        self.assertEqual(json.loads(launched.stdout), args)
+        env = self.env.pop("TELECHANT_HOME")
+        self.addCleanup(self.env.update, TELECHANT_HOME=env)
+        self.assertEqual(
+            self.execute([self.launcher, "--version"]).stdout,
+            f"{directory.name} (test version)\n",
+        )
+        for invalid in ("../bad", f"{directory.name}\nextra", "name with spaces"):
+            (self.home / "current").write_text(invalid)
+            failed = self.execute([self.launcher, "--version"])
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("Reinstall TeleChant", failed.stderr)
+
+    def test_interrupted_extraction_can_resume(self):
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(releases, "unpack", side_effect=KeyboardInterrupt),
+        ):
+            self.assertEqual(releases.main(), 130)
+        self.assertFalse((self.home / "current").exists())
+        (pending,) = (self.home / "versions").iterdir()
+        self.assertFalse((pending / ".complete").exists())
+        (pending / "partial").touch()
+        self.assertEqual(self.assert_installed(self.run_install()), pending)
+        self.assertFalse((pending / "partial").exists())
+
+    def test_sync_failure_preserves_old_version(self):
+        previous = self.assert_installed(self.run_install())
+        source = self.archive("another")
+        result = self.run_install(TELECHANT_SOURCE=str(source), TEST_SYNC_FAIL="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("simulated sync error", result.stderr)
+        self.assertEqual((self.home / "current").read_text().strip(), previous.name)
+        self.assertEqual(
+            list(self.home.glob("versions/*/.complete")), [previous / ".complete"]
+        )
+        self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
+
+    def test_switch_failure_rolls_back(self):
+        previous = self.assert_installed(self.run_install())
+        source = self.archive("another")
+        before = self.launcher.read_bytes()
+        write = releases.atomic_write
+
+        def fail_launcher(path, *args):
+            if path == self.launcher:
+                raise OSError("simulated launcher write error")
+            return write(path, *args)
+
+        with (
+            patch.dict(
+                os.environ,
+                {**self.env, "TELECHANT_SOURCE": str(source), "LC_ALL": "ja"},
+            ),
+            patch.object(releases, "atomic_write", fail_launcher),
+        ):
+            self.assertEqual(releases.main(), 1)
+        self.assertEqual((self.home / "current").read_text().strip(), previous.name)
+        self.assertEqual(self.launcher.read_bytes(), before)
+        self.assertEqual(
+            list(self.home.glob("versions/*/.complete")), [previous / ".complete"]
+        )
+
+    def test_no_release_or_commit_archive(self):
+        commit = "0123456789abcdef" * 2 + "01234567"
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(releases, "github_releases", return_value=[]),
+        ):
+            del os.environ["TELECHANT_SOURCE"]
+            self.assertEqual(releases.main(), 0)
+            self.assertFalse((self.home / "current").exists())
+
+            os.environ["TELECHANT_SOURCE"] = commit
+            with (
+                patch.object(
+                    releases,
+                    "github",
+                    return_value=io.BytesIO(self.source.read_bytes()),
+                ) as github,
+                patch.object(releases, "github_releases") as list_releases,
+            ):
+                self.assertEqual(releases.main(), 0)
+            github.assert_called_once_with(f"{releases.ARCHIVES}/{commit}")
+            list_releases.assert_not_called()
+        self.assertEqual(
+            (self.home / "current").read_text().strip(), f"test-{commit[:12]}"
+        )
+
+    def test_beta_display_and_downgrade_prevention(self):
+        with patch.dict(os.environ, self.env):
+            del os.environ["TELECHANT_SOURCE"]
+            beta = self.archive("beta", version="0.3.0b1")
+            output = io.StringIO()
+            with (
+                patch.object(
+                    releases, "github_releases", return_value=[entry("v0.3.0-beta.1")]
+                ),
+                patch.object(
+                    releases, "github", return_value=io.BytesIO(beta.read_bytes())
+                ),
+                redirect_stdout(output),
+            ):
+                self.assertEqual(releases.main(), 0)
+            self.assertIn("Install TeleChant 0.3.0 beta 1", output.getvalue())
+            self.assertIn("Downloading TeleChant", output.getvalue())
+            output = io.StringIO()
+            with (
+                patch.object(
+                    releases, "github_releases", return_value=[entry("v0.2.0")]
+                ),
+                patch.object(releases, "github") as github,
+                redirect_stdout(output),
+            ):
+                self.assertEqual(releases.main(), 0)
+                github.assert_not_called()
+            self.assertIn("0.3.0 beta 1 is newer than 0.2.0", output.getvalue())
+            self.assertEqual((self.home / "current").read_text(), "0.3.0b1\n")
+        self.assertGreater(
+            releases.version_key("0.2.0"), releases.version_key("0.2.0b10")
+        )
+        self.assertGreater(
+            releases.version_key("0.2.0b10"), releases.version_key("0.2.0b2")
+        )
+
+    def test_test_version_can_switch_to_stable(self):
+        self.assert_installed(self.run_install())
+        stable = self.archive("stable", version="0.2.0")
+        with (
+            patch.dict(os.environ, self.env),
+            patch.object(releases, "github_releases", return_value=[entry("v0.2.0")]),
+            patch.object(
+                releases, "github", return_value=io.BytesIO(stable.read_bytes())
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            del os.environ["TELECHANT_SOURCE"]
+            self.assertEqual(releases.main(), 0)
+        self.assertEqual((self.home / "current").read_text(), "0.2.0\n")
+
+    def test_unsafe_archive_entries(self):
+        for name, kind, target in (
+            ("/absolute", tarfile.REGTYPE, ""),
+            ("project/../escape", tarfile.REGTYPE, ""),
+            ("project/jump", tarfile.SYMTYPE, "../../escape"),
+            ("project/hard", tarfile.LNKTYPE, "outside/files"),
+            ("project/pipe", tarfile.FIFOTYPE, ""),
+        ):
+            with self.subTest(name=name):
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname = kind, target
+                result = self.run_install(
+                    TELECHANT_SOURCE=str(self.archive("unsafe", info))
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertFalse((self.home / "current").exists())
+        self.assertFalse(list(self.home.glob("versions/*/.complete")))
+        self.assertFalse((self.home / "escape").exists())
+
+    def test_occupied_home_and_launcher(self):
+        self.home.mkdir()
+        (self.home / ".git").mkdir()
+        occupied = self.run_install()
+        self.assertIn("location is already occupied", occupied.stderr)
+        self.assertEqual(list(self.home.iterdir()), [self.home / ".git"])
+        self.bin.mkdir()
+        self.launcher.write_text("foreign launcher")
+        other_home = self.root / "other home"
+        collision = self.run_install(TELECHANT_HOME=str(other_home))
+        self.assertIn("Another launcher already exists", collision.stderr)
+        self.assertEqual(self.launcher.read_text(), "foreign launcher")
+        self.assertFalse((other_home / "current").exists())
+
+    def test_second_install_stops_at_lock(self):
+        with patch.dict(os.environ, self.env):
+            home = releases.install_home()
+            with releases.install_lock(home):
+                result = self.run_install()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Another TeleChant installation is running", result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_bootstrap_dash(self):
+        sh = shutil.which("dash") or shutil.which("sh")
+        script = PROJECT / "install/install.sh"
+        self.assertEqual(self.execute([sh, "-n", script]).returncode, 0)
+        self.assertNotRegex(script.read_text(), r"\bread\b|/dev/tty")
+        self.assertEqual(
+            self.execute(
+                [sh, script], TELECHANT_INSTALLER="https://example.invalid/install.py"
+            ).returncode,
+            1,
+        )
+        self.assert_installed(self.execute([sh, script]))
+        self.assertIn(
+            "run --no-project --no-config --python 3.13", self.log.read_text()
+        )
+        failed = self.execute(
+            [sh, script],
+            TELECHANT_SOURCE=str(self.archive("sync-failure")),
+            TEST_SYNC_FAIL="1",
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("simulated sync error", failed.stderr)
+        self.assertNotIn("Could not run the TeleChant installer", failed.stderr)
+
+    def test_bootstrap_failure_messages(self):
+        fake_bin = self.root / "commands"
+        fake_bin.mkdir()
+        curl = fake_bin / "curl"
+        curl.write_text("""#!/bin/sh
+while [ "$#" -gt 2 ]; do
+    case "$1" in https://*) url=$1 ;; esac
+    shift
+done
+case "$url" in
+    https://astral.sh/*)
+        [ "$FAIL_STEP" != uv_download ] || exit 1
+        printf '%s\n' '[ "$FAIL_STEP" != uv_install ] || exit 1' \\
+            'mkdir -p "$HOME/.local/bin"' 'cp "$FAKE_UV" "$HOME/.local/bin/uv"' > "$2"
+        ;;
+    https://telechant.com/*)
+        [ "$FAIL_STEP" != installer_download ] || exit 1
+        : > "$2"
+        ;;
+    *) exit 99 ;;
+esac
+""")
+        curl.chmod(0o755)
+        self.uv.write_text("""#!/bin/sh
+if [ "$FAIL_STEP" = explained ]; then
+    printf 'Shared installer explained the failure.\n' >&2
+    : > "$TELECHANT_INSTALL_STATUS"
+fi
+exit 17
+""")
+        self.env.pop("TELECHANT_INSTALLER")
+        sh = shutil.which("dash") or shutil.which("sh")
+        script = PROJECT / "install/install.sh"
+        for step, line in (
+            ("uv_download", "Could not download uv from astral.sh."),
+            ("uv_install", "Could not install uv."),
+            (
+                "installer_download",
+                "Could not download the TeleChant installer from telechant.com.",
+            ),
+            ("installer_run", "Could not run the TeleChant installer."),
+            ("explained", "Shared installer explained the failure."),
+        ):
+            with self.subTest(step=step):
+                result = self.execute(
+                    [sh, script],
+                    PATH=str(fake_bin) + os.pathsep + os.defpath,
+                    FAKE_UV=str(self.uv),
+                    FAIL_STEP=step,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    17 if step in ("installer_run", "explained") else 1,
+                )
+                self.assertTrue(result.stderr.startswith(line), result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                if step != "explained":
+                    self.assertIn("run the same command again", result.stderr)
+
+    def test_checkout_and_installed_paths(self):
+        checkout = self.root / "checkout" / "versions" / "test-checkout"
+        (checkout / "app").mkdir(parents=True)
+        shutil.copy(PROJECT / "app/paths.py", checkout / "app/paths.py")
+        probe = "from app.paths import HOME, COMMAND; print(HOME); print(COMMAND)"
+        environment = {
+            key: value
+            for key, value in self.env.items()
+            if key not in ("TELECHANT_HOME", "TELECHANT_COMMAND")
+        }
+        environment["PYTHONPATH"] = str(checkout)
+
+        def inspect(env):
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", probe],
+                env=env,
+                cwd=self.root,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            return result.stdout.splitlines()
+
+        self.assertEqual(inspect(environment), [str(checkout), "None"])
+        (checkout / ".complete").touch()
+        self.assertEqual(
+            inspect(environment), [str(checkout.parent.parent), "telechant"]
+        )
+        explicit = {
+            **environment,
+            "TELECHANT_HOME": str(self.home),
+            "TELECHANT_COMMAND": "other",
+        }
+        self.assertEqual(inspect(explicit), [str(self.home), "None"])

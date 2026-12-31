@@ -1,0 +1,61 @@
+#!/bin/sh
+telechant_install() (
+    set -eu
+    case "$(uname -s):$(uname -m)" in
+        Darwin:arm64|Darwin:x86_64|Linux:aarch64|Linux:arm64|Linux:x86_64) ;;
+        *) echo "TeleChant requires macOS, Linux, or WSL on x86-64 or ARM64." >&2; exit 1 ;;
+    esac
+
+    installer=
+    if [ "${TELECHANT_INSTALLER+x}" = x ]; then
+        case "$TELECHANT_INSTALLER" in
+            /*) if [ -f "$TELECHANT_INSTALLER" ]; then installer=$TELECHANT_INSTALLER; fi ;;
+        esac
+        if [ -z "$installer" ]; then
+            echo "TELECHANT_INSTALLER must be an existing absolute file path." >&2
+            exit 1
+        fi
+    fi
+
+    printf 'TeleChant will install uv if needed, Python 3.13, and TeleChant in %s.\n' "${TELECHANT_HOME:-$HOME/TeleChant}"
+    fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+
+    tmp=$(mktemp -d) || fail "Could not create a temporary folder. Check your temporary folder permissions, then try again."
+    trap 'rm -rf "$tmp"' 0
+    trap 'exit 130' INT
+    trap 'exit 1' HUP TERM
+
+    find_uv() {
+        command -v uv && return
+        for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
+            if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+                printf '%s\n' "$candidate"
+                return
+            fi
+        done
+        return 1
+    }
+
+    if ! uv_bin=$(find_uv); then
+        curl -LsSf --proto '=https' --proto-redir '=https' --max-time 60 \
+            https://astral.sh/uv/0.14.0/install.sh -o "$tmp/uv.sh" 2>/dev/null ||
+            fail "Could not download uv from astral.sh. Check your connection, then run the same command again."
+        uv_error="Could not install uv. Install uv from astral.sh, then run the same command again."
+        UV_NO_MODIFY_PATH=1 sh "$tmp/uv.sh" </dev/null >/dev/null 2>&1 || fail "$uv_error"
+        uv_bin=$(find_uv) || fail "$uv_error"
+    fi
+
+    if [ -z "$installer" ]; then
+        installer=$tmp/install.py
+        curl -LsSf --proto '=https' --proto-redir '=https' --max-time 60 \
+            https://telechant.com/install.py -o "$installer" 2>/dev/null ||
+            fail "Could not download the TeleChant installer from telechant.com. Check your connection, then run the same command again."
+    fi
+    TELECHANT_INSTALL_STATUS=$tmp/explained "$uv_bin" run --no-project --no-config --python 3.13 "$installer" </dev/null || {
+        status=$?
+        [ ! -f "$tmp/explained" ] ||
+            exit "$status"
+        fail "Could not run the TeleChant installer. Check that uv can run Python 3.13, then run the same command again." "$status"
+    }
+)
+telechant_install

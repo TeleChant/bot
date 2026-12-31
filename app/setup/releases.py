@@ -1,0 +1,888 @@
+"""Standalone TeleChant release installer, also served as install.py."""
+
+import gzip
+import hashlib
+import json
+import locale
+import ntpath
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+
+REPO = "TeleChant/telechant-bot"
+RELEASES = f"https://api.github.com/repos/{REPO}/releases"
+ARCHIVES = f"https://codeload.github.com/{REPO}/tar.gz"
+TAG = re.compile(
+    r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?"
+)
+VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:b([0-9]+))?")
+CHUNK = 1024 * 1024
+DOWNLOAD_LIMIT = 128 * CHUNK
+EXTRACT_LIMIT = 512 * CHUNK
+MARKER = "TeleChant release installer"
+HOME_MARKER = ".telechant-install"
+WINDOWS = os.name == "nt"
+
+# English, Traditional Chinese, Simplified Chinese, Japanese.
+MESSAGES = {
+    "download": (
+        "Downloading TeleChant…",
+        "正在下載 TeleChant…",
+        "正在下载 TeleChant…",
+        "TeleChant をダウンロードしています…",
+    ),
+    "packages": (
+        "Installing required packages. The first run may take a few minutes…",
+        "正在安裝所需套件，第一次可能要幾分鐘…",
+        "正在安装所需软件包，第一次可能需要几分钟…",
+        "必要なパッケージをインストールしています。初回は数分かかることがあります…",
+    ),
+    "checking": (
+        "Checking that TeleChant can start…",
+        "正在確認 TeleChant 可以啟動…",
+        "正在确认 TeleChant 可以启动…",
+        "TeleChant が起動できることを確認しています…",
+    ),
+    "latest": (
+        "TeleChant {version} is already up to date.",
+        "TeleChant {version} 已是最新版本。",
+        "TeleChant {version} 已是最新版本。",
+        "TeleChant {version} は既に最新です。",
+    ),
+    "newer": (
+        "Installed version {current} is newer than {version}. Keeping {current}.",
+        "已安裝的 {current} 比 {version} 更新，將保留 {current}。",
+        "已安装的 {current} 比 {version} 更新，将保留 {current}。",
+        "インストール済みの {current} は {version} より新しいため、{current} を維持します。",
+    ),
+    "plan": (
+        "Install TeleChant {version} and a Python 3.13 environment in {path}.",
+        "將 TeleChant {version} 和 Python 3.13 環境安裝到 {path}。",
+        "将 TeleChant {version} 和 Python 3.13 环境安装到 {path}。",
+        "TeleChant {version} と Python 3.13 環境を {path} にインストールします。",
+    ),
+    "launcher": (
+        "Launcher: {path}",
+        "啟動檔：{path}",
+        "启动文件：{path}",
+        "起動ファイル：{path}",
+    ),
+    "test": (" (test version)", "（測試版）", "（测试版）", "（テスト版）"),
+    "ready": (
+        "Enter telechant to get started.",
+        "輸入 telechant 開始使用。",
+        "输入 telechant 开始使用。",
+        "telechant と入力して始めてください。",
+    ),
+    "restart": (
+        "Reopen your terminal, or run this now: {command}",
+        "請重開終端機，或立即執行：{command}",
+        "请重新打开终端，或立即执行：{command}",
+        "端末を開き直すか、今すぐ実行してください：{command}",
+    ),
+    "empty": (
+        "No releases have been published yet.",
+        "還沒有發布版本。",
+        "还没有发布版本。",
+        "まだリリースされていません。",
+    ),
+    "rate": (
+        "GitHub's rate limit was reached. Try again later.",
+        "已達 GitHub 的請求上限，請稍後再試。",
+        "已达到 GitHub 的请求上限，请稍后再试。",
+        "GitHub のリクエスト上限に達しました。しばらくしてからお試しください。",
+    ),
+    "network": (
+        "Could not reach GitHub: {detail}",
+        "無法連到 GitHub：{detail}",
+        "无法连接 GitHub：{detail}",
+        "GitHub に接続できません：{detail}",
+    ),
+    "occupied": (
+        "The install location is already occupied: {path}",
+        "安裝位置已被占用：{path}",
+        "安装位置已被占用：{path}",
+        "インストール先は既に使われています：{path}",
+    ),
+    "busy": (
+        "Another TeleChant installation is running.",
+        "另一個 TeleChant 安裝正在執行。",
+        "另一个 TeleChant 安装正在运行。",
+        "別の TeleChant インストールが実行中です。",
+    ),
+    "collision": (
+        "Another launcher already exists: {path}",
+        "已有其他啟動檔：{path}",
+        "已有其他启动文件：{path}",
+        "別の起動ファイルが既にあります：{path}",
+    ),
+    "interrupted": (
+        "Installation interrupted.",
+        "安裝已中斷。",
+        "安装已中断。",
+        "インストールを中断しました。",
+    ),
+    "failed": (
+        "Installation stopped: {detail}",
+        "安裝已停止：{detail}",
+        "安装已停止：{detail}",
+        "インストールを停止しました：{detail}",
+    ),
+    "missing": (
+        "TeleChant could not start. Reinstall TeleChant.",
+        "無法啟動 TeleChant，請重新安裝。",
+        "无法启动 TeleChant，请重新安装。",
+        "TeleChant を起動できません。再インストールしてください。",
+    ),
+    "bad_archive": (
+        "Invalid or unsafe archive entry: {entry}",
+        "壓縮檔包含無效或不安全的項目：{entry}",
+        "压缩包包含无效或不安全的项目：{entry}",
+        "アーカイブに無効または安全でない項目があります：{entry}",
+    ),
+    "archive_size": (
+        "The archive exceeds the {limit} MiB limit.",
+        "壓縮檔超過 {limit} MiB 的上限。",
+        "压缩包超过 {limit} MiB 的上限。",
+        "アーカイブが上限の {limit} MiB を超えています。",
+    ),
+    "bad_releases": (
+        "GitHub returned an invalid or oversized release list.",
+        "GitHub 傳回無效或過大的發布清單。",
+        "GitHub 返回无效或过大的发布列表。",
+        "GitHub が無効またはサイズ上限を超えたリリース一覧を返しました。",
+    ),
+    "absolute_path": (
+        "{name} must be an absolute path.",
+        "{name} 必須是絕對路徑。",
+        "{name} 必须是绝对路径。",
+        "{name} には絶対パスを指定してください。",
+    ),
+    "bad_source": (
+        "TELECHANT_SOURCE needs an absolute .tar.gz path or a 40-character commit.",
+        "TELECHANT_SOURCE 必須是 .tar.gz 的絕對路徑或 40 字元的 commit。",
+        "TELECHANT_SOURCE 必须是 .tar.gz 的绝对路径或 40 字符的 commit。",
+        "TELECHANT_SOURCE には .tar.gz の絶対パスか 40 文字のコミットを指定してください。",
+    ),
+    "no_uv": ("Cannot find uv.", "找不到 uv。", "找不到 uv。", "uv が見つかりません。"),
+    "verify": (
+        "Expected version {expected}, got {actual}.",
+        "預期版本為 {expected}，實際為 {actual}。",
+        "预期版本为 {expected}，实际为 {actual}。",
+        "バージョンの想定値は {expected}、実際の値は {actual} です。",
+    ),
+}
+
+
+def message(key, **values):
+    name = next(
+        (
+            os.environ[key]
+            for key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE")
+            if os.environ.get(key)
+        ),
+        None,
+    )
+    if not os.environ.get("LC_ALL") and sys.platform == "darwin":
+        try:
+            result = subprocess.run(
+                ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3,
+            )
+            match = re.search(r'\(\s*"?([\w-]+)', result.stdout)
+            name = match[1] if match else name
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not name and WINDOWS:
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(85)
+        if ctypes.windll.kernel32.GetUserDefaultLocaleName(buffer, len(buffer)):
+            name = buffer.value
+    code = (name or locale.getlocale()[0] or "").lower().replace("_", "-")
+    parts = re.split(r"[-.:@]", code)
+    index = 0
+    if parts[0] == "zh":
+        index = 1 if {"hant", "tw", "hk", "mo"}.intersection(parts) else 2
+    elif parts[0] == "ja":
+        index = 3
+    return MESSAGES[key][index].format(**values)
+
+
+class InstallError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Release:
+    version: str
+    tag: str | None
+    url: str | None = None
+
+
+def version_key(version):
+    match = VERSION.fullmatch(version) if len(version) <= 100 else None
+    if match:
+        major, minor, patch, beta = match.groups()
+        return int(major), int(minor), int(patch), beta is None, int(beta or 0)
+
+
+def display_version(version):
+    match = VERSION.fullmatch(version)
+    if match and match[4] is not None:
+        return ".".join(match.groups()[:3]) + f" beta {match[4]}"
+    return version
+
+
+def select_release(entries):
+    best = None
+    for entry in entries:
+        tag = entry.get("tag_name")
+        match = TAG.fullmatch(tag) if isinstance(tag, str) else None
+        if entry.get("draft") or not match:
+            continue
+        major, minor, patch, beta = match.groups()
+        if len(tag) > 100 or (beta is None and entry.get("prerelease")):
+            continue
+        version = f"{major}.{minor}.{patch}" + (f"b{beta}" if beta else "")
+        key = (beta is None, version_key(version))
+        if best is None or key > best[0]:
+            best = key, Release(version, tag, f"{ARCHIVES}/refs/tags/{tag}")
+    return best[1] if best else None
+
+
+class HTTPSRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise InstallError(message("network", detail=newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+@contextmanager
+def github(url):
+    request = Request(url, headers={"User-Agent": "TeleChant installer"})
+    try:
+        with build_opener(HTTPSHandler(), HTTPSRedirects()).open(
+            request, timeout=30
+        ) as response:
+            yield response
+    except HTTPError as error:
+        if error.code in (403, 429):
+            raise InstallError(message("rate")) from None
+        raise InstallError(message("network", detail=f"HTTP {error.code}")) from None
+    except (URLError, TimeoutError, ConnectionError, HTTPException) as error:
+        raise InstallError(message("network", detail=error)) from None
+
+
+def github_releases():
+    for page in range(1, 1001):
+        with github(f"{RELEASES}?per_page=100&page={page}") as response:
+            limit = 8 * CHUNK
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise InstallError(message("bad_releases"))
+            entries = json.loads(data)
+            if not isinstance(entries, list) or any(
+                not isinstance(entry, dict) for entry in entries
+            ):
+                raise InstallError(message("bad_releases"))
+            next_page = re.search(r'\brel="next"', response.headers.get("Link", ""))
+        yield from entries
+        if not next_page:
+            return
+    raise InstallError(message("bad_releases"))
+
+
+def copy_archive(source, destination):
+    digest = hashlib.sha256()
+    size = 0
+    with destination.open("xb") as output:
+        while block := source.read(CHUNK):
+            size += len(block)
+            if size > DOWNLOAD_LIMIT:
+                raise InstallError(
+                    message("archive_size", limit=DOWNLOAD_LIMIT // CHUNK)
+                )
+            digest.update(block)
+            output.write(block)
+    return digest.hexdigest()
+
+
+class LimitedTar:
+    def __init__(self, stream):
+        self.stream = stream
+        self.left = EXTRACT_LIMIT
+
+    def read(self, size):
+        block = self.stream.read(min(size, self.left + 1))
+        self.left -= len(block)
+        if self.left < 0:
+            raise InstallError(message("archive_size", limit=EXTRACT_LIMIT // CHUNK))
+        return block
+
+    @contextmanager
+    def open_tar(self):
+        with tarfile.open(fileobj=self, mode="r|") as tar:
+            yield tar
+        while self.read(CHUNK):
+            pass
+
+
+def archive_parts(name):
+    parts = name.rstrip("/").split("/")
+    for part in parts:
+        if (
+            part in ("", ".", "..")
+            or any(char in part for char in '\\:<>|?*"')
+            or any(ord(char) < 32 for char in part)
+            or part.endswith((" ", "."))
+            or ntpath.isreserved(part)
+        ):
+            raise InstallError(message("bad_archive", entry=repr(name)))
+    return parts
+
+
+def unpack(archive, destination):
+    root = None
+    seen = set()
+    links = []
+    with gzip.open(archive, "rb") as stream, LimitedTar(stream).open_tar() as tar:
+        for member in tar:
+            parts = archive_parts(member.name)
+            if root is None:
+                root = parts[0]
+            if parts[0] != root or len(seen) >= 50_000:
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+            if len(parts) == 1 and member.isdir():
+                continue
+            if len(parts) == 1 or parts[1].lower() in (".complete", ".venv"):
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+            relative = Path(*parts[1:])
+            if relative in seen:
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+            seen.add(relative)
+            target = destination / relative
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile() and not member.issparse():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output, CHUNK)
+                if member.mode & 0o111:
+                    target.chmod(target.stat().st_mode | 0o111)
+            elif member.issym() or member.islnk():
+                links.append((member, target))
+            else:
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+
+    # Create links last so archive entries cannot write through them.
+    for member, target in links:
+        link = member.linkname
+        if target.parent.resolve() != target.parent:
+            raise InstallError(message("bad_archive", entry=repr(member.name)))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if member.islnk():
+            parts = archive_parts(link)
+            if parts[0] != root:
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+            source = destination.joinpath(*parts[1:])
+            if (
+                source.is_symlink()
+                or not source.is_file()
+                or not source.resolve().is_relative_to(destination)
+            ):
+                raise InstallError(message("bad_archive", entry=repr(member.name)))
+            target.hardlink_to(source)
+            continue
+        relative = target.relative_to(destination).parent.as_posix()
+        if not link or link.startswith("/") or "\\" in link or ":" in link:
+            raise InstallError(message("bad_archive", entry=repr(member.name)))
+        resolved = posixpath.normpath(posixpath.join(relative, link))
+        if resolved == ".." or resolved.startswith("../"):
+            raise InstallError(message("bad_archive", entry=repr(member.name)))
+        if resolved != ".":
+            archive_parts(resolved)
+        target.symlink_to(link, target_is_directory=(destination / resolved).is_dir())
+
+    for member, target in links:
+        if not target.resolve().is_relative_to(destination):
+            raise InstallError(message("bad_archive", entry=repr(member.name)))
+    for file in ("bot.py", "pyproject.toml"):
+        if not (destination / file).is_file():
+            raise InstallError(message("bad_archive", entry=file))
+
+
+def file_hashes(directory):
+    hashes = {}
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if (
+            relative == Path(".complete")
+            or {".venv", "__pycache__"}.intersection(relative.parts)
+            or path.suffix == ".pyc"
+        ):
+            continue
+        if path.is_symlink():
+            digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        elif path.is_file():
+            with path.open("rb") as file:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+        else:
+            continue
+        hashes[relative.as_posix()] = digest
+    return hashes
+
+
+def is_link(path):
+    return path.is_symlink() or (WINDOWS and path.is_junction())
+
+
+def install_home():
+    override = os.environ.get("TELECHANT_HOME")
+    home = Path(override) if override is not None else Path.home() / "TeleChant"
+    if not home.is_absolute():
+        raise InstallError(message("absolute_path", name="TELECHANT_HOME"))
+    if is_link(home):
+        raise InstallError(message("occupied", path=home))
+    try:
+        home.mkdir(parents=True)
+    except FileExistsError:
+        marker = home / HOME_MARKER
+        if (
+            not home.is_dir()
+            or not marker.is_file()
+            or is_link(marker)
+            or marker.read_bytes() != MARKER.encode("ascii")
+        ):
+            raise InstallError(message("occupied", path=home)) from None
+    else:
+        try:
+            (home / HOME_MARKER).write_bytes(MARKER.encode("ascii"))
+        except BaseException:
+            (home / HOME_MARKER).unlink(missing_ok=True)
+            home.rmdir()
+            raise
+    return home.resolve()
+
+
+@contextmanager
+def install_lock(home):
+    with (home / HOME_MARKER).open("r+b") as lock:
+        try:
+            if WINDOWS:
+                import msvcrt
+
+                # Lock beyond EOF so another process can still read the ownership marker.
+                lock.seek(65536)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise InstallError(message("busy")) from None
+        yield
+
+
+def find_uv():
+    filename = "uv.exe" if WINDOWS else "uv"
+    for candidate in (
+        os.environ.get("UV"),
+        shutil.which(filename),
+        Path.home() / ".local" / "bin" / filename,
+        Path.home() / ".cargo" / "bin" / filename,
+    ):
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return Path(candidate).absolute()
+    raise InstallError(message("no_uv"))
+
+
+def run(arguments, *, live=False, **options):
+    result = subprocess.run(
+        arguments,
+        stdin=subprocess.DEVNULL,
+        capture_output=not live,
+        encoding="utf-8",
+        errors="replace",
+        **options,
+    )
+    if result.returncode:
+        operation = (
+            Path(options["executable"]).name
+            if isinstance(arguments, str)
+            else " ".join(str(arg) for arg in arguments[1:3])
+        )
+        lines = (result.stderr or result.stdout or "").strip().splitlines()
+        detail = lines[-1][:1000] if lines else ""
+        raise InstallError(f"{operation}: exit {result.returncode}\n{detail}".rstrip())
+    return (result.stdout or "").rstrip("\r\n")
+
+
+def build_environment(uv, directory, release, home):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("UV_")
+        and key not in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONHOME", "PYTHONPATH")
+    }
+    env.update(UV_NO_CONFIG="1", PYTHONIOENCODING="utf-8", LC_ALL="en")
+    print(message("packages"), flush=True)
+    run(
+        [uv, "sync", "--locked", "--no-dev", "--python", "3.13"],
+        cwd=directory,
+        env=env,
+        live=True,
+    )
+    print(message("checking"), flush=True)
+    env.pop("TELECHANT_VERSION", None)
+    env.update(TELECHANT_HOME=str(home), TELECHANT_COMMAND="telechant")
+    expected = display_version(release.version)
+    if release.tag is None:
+        env["TELECHANT_VERSION"] = release.version
+        expected += MESSAGES["test"][0]
+    python = directory / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+    actual = run(
+        [python, "-B", directory / "bot.py", "--version"],
+        cwd=directory,
+        env=env,
+        timeout=60,
+    )
+    if actual != expected:
+        raise InstallError(
+            message("verify", expected=repr(expected), actual=repr(actual))
+        )
+
+
+def atomic_write(path, content, mode=None):
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    staged = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(content)
+        if mode is not None:
+            staged.chmod(mode)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+POSIX_LAUNCHER = """#!/bin/sh
+# TeleChant release installer
+home={home}
+missing() {{
+    printf '%s\\n' {missing} >&2
+    exit 1
+}}
+version=$(cat "$home/current" 2>/dev/null && printf .) || missing
+version=${{version%.}}
+version=${{version%'
+'}}
+case "$version" in
+    ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) missing ;;
+esac
+folder=$home/versions/$version
+[ -f "$folder/.complete" ] && [ -x "$folder/.venv/bin/python" ] &&
+    [ -f "$folder/bot.py" ] || missing
+exec "$folder/.venv/bin/python" -B "$folder/bot.py" "$@"
+"""
+
+WINDOWS_LAUNCHER = r"""@echo off
+@rem TeleChant release installer
+setlocal DisableDelayedExpansion
+set "root={home}"
+set "version="
+2>nul <"%root%\current" set /p "version="
+if not defined version goto missing
+for %%F in ("%root%\current") do set "size=%%~zF"
+setlocal EnableDelayedExpansion
+set "bad=!version!"
+for %%C in (a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 . _ -) do if defined bad set "bad=!bad:%%C=!"
+if defined bad goto missing
+if "!version:~0,1!"=="." goto missing
+if "!version:~0,1!"=="_" goto missing
+if "!version:~0,1!"=="-" goto missing
+if "!version:~-1!"=="." goto missing
+set "length=2"
+for /l %%I in (0,1,99) do if not "!version:~%%I,1!"=="" set /a length+=1
+if not "!length!"=="!size!" goto missing
+endlocal
+set "folder=%root%\versions\%version%"
+if not exist "%folder%\.complete" goto missing
+if not exist "%folder%\.venv\Scripts\python.exe" goto missing
+if not exist "%folder%\bot.py" goto missing
+endlocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%folder%\.venv\Scripts\python.exe" -B "%folder%\bot.py" %*
+:missing
+echo TeleChant could not start. Reinstall TeleChant. 1>&2
+exit /b 1
+"""
+
+
+def launcher_bytes(path):
+    if not path.exists() and not is_link(path):
+        return None
+    if not is_link(path) and path.is_file():
+        with path.open("rb") as file:
+            prefix = file.read(256).splitlines()
+            if len(prefix) > 1 and prefix[1] in (
+                f"# {MARKER}".encode("ascii"),
+                f"@rem {MARKER}".encode("ascii"),
+            ):
+                file.seek(0)
+                return file.read()
+    raise InstallError(message("collision", path=path))
+
+
+def windows_home(home, launcher):
+    if home == (Path.home() / "TeleChant").resolve():
+        return r"%USERPROFILE%\TeleChant", None
+    # A junction lets cmd use a custom Unicode path without parsing it as batch text.
+    suffix = hashlib.sha256(os.fsencode(str(home))).hexdigest()[:16]
+    junction = launcher.with_name(f".telechant-home-{suffix}")
+    if junction.is_junction():
+        if junction.resolve() != home:
+            raise InstallError(message("collision", path=junction))
+        return f"%~dp0{junction.name}", None
+    if junction.exists() or junction.is_symlink():
+        raise InstallError(message("collision", path=junction))
+    env = {
+        **os.environ,
+        "_TELECHANT_JUNCTION": str(junction),
+        "_TELECHANT_TARGET": str(home),
+    }
+    cmd = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    try:
+        run(
+            f'"{cmd}" /d /v:off /c mklink /j "%_TELECHANT_JUNCTION%" "%_TELECHANT_TARGET%"',
+            executable=cmd,
+            env=env,
+        )
+    except BaseException:
+        if junction.is_junction() and junction.resolve() == home:
+            junction.rmdir()
+        raise
+    return f"%~dp0{junction.name}", junction
+
+
+def switch(home, release, launcher, manifest=None):
+    """Publish a verified version and make it the active one."""
+    old_launcher = launcher_bytes(launcher)
+    current = home / "current"
+    if is_link(current) or (current.exists() and not current.is_file()):
+        raise InstallError(message("occupied", path=current))
+    previous = current.read_bytes() if current.exists() else None
+    newline = "\r\n" if WINDOWS else "\n"
+    selected = (release.version + newline).encode("ascii")
+    complete = home / "versions" / release.version / ".complete"
+    junction = None
+    replacement = None
+    try:
+        if WINDOWS:
+            location, junction = windows_home(home, launcher)
+            replacement = (
+                WINDOWS_LAUNCHER.format(home=location)
+                .replace("\n", "\r\n")
+                .encode("ascii")
+            )
+        else:
+            replacement = POSIX_LAUNCHER.format(
+                home=shlex.quote(str(home)), missing=shlex.quote(message("missing"))
+            ).encode("utf-8")
+        if manifest is not None:
+            atomic_write(
+                complete, json.dumps(manifest, indent=2).encode("utf-8") + b"\n"
+            )
+        if previous != selected:
+            atomic_write(current, selected)
+        if old_launcher != replacement:
+            atomic_write(launcher, replacement, 0o755)
+    except BaseException:
+        if manifest is not None:
+            complete.unlink(missing_ok=True)
+        if (
+            previous != selected
+            and current.is_file()
+            and current.read_bytes() == selected
+        ):
+            if previous is None:
+                current.unlink()
+            else:
+                atomic_write(current, previous)
+        if (
+            replacement is not None
+            and old_launcher != replacement
+            and launcher_bytes(launcher) == replacement
+        ):
+            if old_launcher is None:
+                launcher.unlink()
+            else:
+                atomic_write(launcher, old_launcher, 0o755)
+        if junction is not None:
+            junction.rmdir()
+        raise
+
+
+def on_path(directory):
+    return any(Path(item).resolve() == directory for item in os.get_exec_path() if item)
+
+
+def resolve_release(archive):
+    source = os.environ.get("TELECHANT_SOURCE")
+    if source is None:
+        return select_release(github_releases())
+    if re.fullmatch(r"[0-9a-fA-F]{40}", source):
+        commit = source.lower()
+        return Release(f"test-{commit[:12]}", None, f"{ARCHIVES}/{commit}")
+    source = Path(source)
+    if (
+        not source.is_absolute()
+        or not source.is_file()
+        or not source.name.endswith(".tar.gz")
+    ):
+        raise InstallError(message("bad_source"))
+    with source.open("rb") as file:
+        digest = copy_archive(file, archive)
+    return Release(f"test-{digest[:12]}", None)
+
+
+def current_version(home):
+    current = home / "current"
+    if is_link(current) or (current.exists() and not current.is_file()):
+        raise InstallError(message("occupied", path=current))
+    return current.read_text(encoding="ascii").strip() if current.exists() else ""
+
+
+def install_release(home, uv, release, archive, launcher):
+    """Prepare a release and return its manifest for switch, or None if installed."""
+    versions = home / "versions"
+    if is_link(versions) or (versions.exists() and not versions.is_dir()):
+        raise InstallError(message("occupied", path=versions))
+    versions.mkdir(exist_ok=True)
+    directory = versions / release.version
+    if (
+        is_link(directory)
+        or directory.parent.resolve() != versions
+        or (directory.exists() and not directory.is_dir())
+    ):
+        raise InstallError(message("occupied", path=directory))
+    complete = directory / ".complete"
+    if is_link(complete) or (complete.exists() and not complete.is_file()):
+        raise InstallError(message("occupied", path=complete))
+    if complete.is_file():
+        saved = json.loads(complete.read_text(encoding="utf-8"))
+        if (
+            not isinstance(saved, dict)
+            or saved.get("version") != release.version
+            or saved.get("tag") != release.tag
+        ):
+            raise InstallError(f"Invalid installation marker: {complete}")
+        return None
+
+    label = display_version(release.version)
+    if release.tag is None:
+        label += message("test")
+    print(message("plan", version=label, path=directory), flush=True)
+    print(message("launcher", path=launcher), flush=True)
+    if not archive.exists():
+        print(message("download"), flush=True)
+        with github(release.url) as response:
+            copy_archive(response, archive)
+    if directory.exists():
+        shutil.rmtree(directory)
+    directory.mkdir()
+    unpack(archive, directory)
+    manifest = {
+        "version": release.version,
+        "tag": release.tag,
+        "files": file_hashes(directory),
+    }
+    build_environment(uv, directory, release, home)
+    return manifest
+
+
+def install(home, uv):
+    launcher_dir = Path(run([uv, "tool", "dir", "--bin"]))
+    if not launcher_dir.is_absolute():
+        raise InstallError(message("absolute_path", name="uv tool dir --bin"))
+    launcher_dir = launcher_dir.resolve()
+    launcher = launcher_dir / ("telechant.cmd" if WINDOWS else "telechant")
+    launcher_bytes(launcher)
+    with tempfile.TemporaryDirectory(prefix=".telechant-", dir=home) as temporary:
+        archive = Path(temporary) / "release.tar.gz"
+        release = resolve_release(archive)
+        if release is None:
+            print(message("empty"))
+            return
+        current = current_version(home)
+        installed, selected = version_key(current), version_key(release.version)
+        if installed is not None and selected is not None and installed > selected:
+            print(
+                message(
+                    "newer",
+                    current=display_version(current),
+                    version=display_version(release.version),
+                )
+            )
+            return
+        manifest = install_release(home, uv, release, archive, launcher)
+
+    if manifest is None and current == release.version and launcher.is_file():
+        print(message("latest", version=display_version(release.version)))
+        return
+    launcher_dir.mkdir(parents=True, exist_ok=True)
+    if not on_path(launcher_dir):
+        run([uv, "tool", "update-shell"])
+    switch(home, release, launcher, manifest)
+    print(message("ready"))
+    active = shutil.which("telechant")
+    if not active or Path(active).resolve() != launcher:
+        command = (
+            "& '" + str(launcher).replace("'", "''") + "'"
+            if WINDOWS
+            else shlex.quote(str(launcher))
+        )
+        print(message("restart", command=command))
+
+
+def report_failure(text):
+    print(text, file=sys.stderr, flush=True)
+    marker = os.environ.get("TELECHANT_INSTALL_STATUS")
+    if marker and Path(marker).is_absolute():
+        try:
+            Path(marker).touch(exist_ok=False)
+        except OSError:
+            pass
+
+
+def main():
+    try:
+        home = install_home()
+        with install_lock(home):
+            install(home, find_uv())
+    except KeyboardInterrupt:
+        report_failure(message("interrupted"))
+        return 130
+    except Exception as error:
+        text = str(error) or type(error).__name__
+        report_failure(message("failed", detail=text))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

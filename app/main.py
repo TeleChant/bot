@@ -11,7 +11,7 @@ from http.client import HTTPException
 from queue import SimpleQueue
 from urllib.error import HTTPError
 
-from app.cli import TEST_VERSION, cli, version_text
+from app.cli import TEST_VERSION, cli, version, version_text
 from app.chat.bot import Bot
 from app.chat.bot.rooms import group_rooms_file, has_enabled_groups
 from app.chat.commands import queue_commands, run_command_updates
@@ -55,7 +55,7 @@ from app.messaging.telegram_api import (
 )
 from app.messaging.telegram_api import request as telegram_request
 from app.network_wait import interrupt as network_interrupt
-from app.paths import action_hint, command
+from app.paths import INSTALLED, action_hint, command
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
 from app.setup.first_start import (
     first_start,
@@ -165,9 +165,9 @@ def main():
                 run_log(state.DATA / "bot.log"),
                 publish_status(state.DATA / STATUS_FILE, screen),
             ):
-                if TEST_VERSION is not None:
+                if TEST_VERSION is not None or INSTALLED:
                     language = saved_host_language(state.DATA / "owner.local.json")
-                    say(version_text(TEST_VERSION, language) + "\n")
+                    say(version_text(TEST_VERSION or version(), language) + "\n")
                 run_bot(screen)
     except DataFolderError as error:
         raise SystemExit(str(error)) from None
