@@ -181,5 +181,7 @@ def handle_update(
                 "data", ""
             ).startswith(("t:", "cover:")):
                 return
+            if action in ("launch", "started") and host_setup is not None:
+                host_setup.leave_gpu_settings(group, query)
             group.handle_callback(query)
             return True

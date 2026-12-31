@@ -21,7 +21,9 @@ def configured_override(root, fallback_args):
     try:
         values = read_settings(
             root / ".env",
-            case_insensitive=gpus.OVERRIDE_ENV if system == "Windows" else (),
+            case_insensitive=(
+                gpus.WINDOWS_DEVICE_SETTINGS if system == "Windows" else ()
+            ),
         )
         args = values.get("COMFY_LAUNCH_ARGS")
         return gpus.device_override(
@@ -59,7 +61,7 @@ def result_notes(result, tr, language):
     return notes
 
 
-def installed_backend(workspace, args):
+def installed_backend(workspace, args, *, build=False):
     try:
         path = install_marker(workspace)
         if not path.is_symlink():
@@ -79,11 +81,9 @@ def installed_backend(workspace, args):
             workspace, platform.system(), os.environ
         )
         cwd = workspace.parent if portable else workspace
-        return probe_backend(
-            python,
-            cwd,
-            args,
-            launch_environment(os.environ, environment, workspace=workspace),
-        )
+        env = launch_environment(os.environ, environment, workspace=workspace)
+        if build:
+            return probe_backend(python, cwd, args, env, build=True)
+        return probe_backend(python, cwd, args, env)
     except (LaunchError, OSError, ValueError):
         return None

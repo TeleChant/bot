@@ -40,8 +40,13 @@ import torch
 import torchvision
 import tqdm
 
+build = "--build" in sys.argv
 backend = None
-if torch.backends.mps.is_available():
+if build and torch.version.hip:
+    backend = "amd"
+elif build and torch.version.cuda:
+    backend = "nvidia"
+elif torch.backends.mps.is_available():
     backend = "mac"
 elif torch.cuda.is_available():
     backend = "amd" if torch.version.hip else "nvidia"
@@ -49,6 +54,8 @@ if "--directml" in sys.argv:
     import torch_directml
     if torch_directml.device_count():
         backend = "directml"
+if build and backend is None:
+    backend = "cpu"
 print(json.dumps(backend))
 """
 
@@ -503,12 +510,14 @@ def python_output_environment(env):
     return env
 
 
-def probe_backend(python, workspace, args, env):
+def probe_backend(python, workspace, args, env, *, build=False):
     flags = (
         ["--directml"]
         if any(arg.split("=", 1)[0] == "--directml" for arg in args)
         else []
     )
+    if build:
+        flags.append("--build")
     try:
         result = subprocess.run(
             [str(python), "-s", "-c", PROBE, *flags],

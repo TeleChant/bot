@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
-from app.setup import comfy_screen, engine, gpus, setup_host
+from app.setup import comfy_screen, engine, gpu_selection, gpus, setup_host
 from app.host.live import CONTROL, parts, width
 from app.translations import CATALOGS, translate
 from types import SimpleNamespace
@@ -39,6 +39,20 @@ def windows_card(vendor, name, memory=None):
 
 
 class DetectionTest(unittest.TestCase):
+    def test_gpu_names_hide_paths_after_punctuation_but_keep_product_names(self):
+        for name in (
+            r"Intel (C:\Users\me\driver)",
+            "Intel (/home/me/x)",
+            "[/Users/me]",
+            'Intel "/Users/me"',
+            "Intel '//server/share'",
+            r"Intel [..\private]",
+            r"\\server\share",
+        ):
+            self.assertEqual(gpus.clean_name(name, "intel"), "Intel", name)
+        for name in ("AMD Radeon RX 6800/6800 XT / 6900 XT", "Iris Xe Graphics"):
+            self.assertEqual(gpus.clean_name(name, "intel"), name)
+
     def test_nvidia_query_formats(self):
         args = [
             "/trusted/nvidia-smi",
@@ -388,6 +402,22 @@ class SelectionTest(unittest.TestCase):
         environment = patch.dict(os.environ, {}, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
+
+    def test_override_uses_first_windows_spelling_and_keeps_linux_case_sensitive(self):
+        config = self.root / ".env"
+        config.write_text("comfy_launch_args=--cpu\nCOMFY_LAUNCH_ARGS=--listen\n")
+        with patch("platform.system", return_value="Windows"):
+            self.assertEqual(
+                gpu_selection.configured_override(self.root, ()), (True, None)
+            )
+            with patch.dict(os.environ, {"COMFY_LAUNCH_ARGS": "--listen"}):
+                self.assertEqual(
+                    gpu_selection.configured_override(self.root, ()), (False, None)
+                )
+        with patch("platform.system", return_value="Linux"):
+            self.assertEqual(
+                gpu_selection.configured_override(self.root, ()), (False, None)
+            )
 
     def test_installation_vendor_uses_detected_vendors_and_device_variables(self):
         for args, env, cards, expected in (

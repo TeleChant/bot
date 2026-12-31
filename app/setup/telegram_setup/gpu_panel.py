@@ -215,6 +215,39 @@ class GPUPanels:
             next_job,
         )
 
+    def leave_gpu_settings(self, group, query):
+        """The page was left, so a late press on its buttons no longer counts."""
+        message = query["message"]
+        back = group.launch_entry(group.gpu_panel_prefix(message))["callback_data"]
+        if query.get("data") != back:
+            return
+        buttons = {
+            entry.get("callback_data", "")
+            for row in message.get("reply_markup", {}).get("inline_keyboard", [])
+            for entry in row
+        }
+        if (
+            back not in buttons
+            or not any(
+                data.startswith("launch-gpu:") and not data.endswith(":open")
+                for data in buttons
+            )
+            or not message.get("date")
+            or not group.accepts_gpu_panel(message)
+            or not group.tuning.own_message(message)
+            or not group.is_admin(query["from"].get("id"))
+        ):
+            return
+        scope = (group.chat_id, message["message_id"])
+        self.gpu_settings = {
+            token: offer
+            for token, offer in self.gpu_settings.items()
+            if offer[0] != scope
+        }
+        pending = self.gpu_pending.pop(scope, None)
+        if pending is not None and pending[2] is not None:
+            pending[2].cancel()
+
     def scan_gpu_settings(self, expected, index):
         result = gpus.query_gpus(platform.system())
         if expected is None or result != expected:

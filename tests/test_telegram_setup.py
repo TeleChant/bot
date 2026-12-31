@@ -583,7 +583,7 @@ class TelegramSetupTest(SetupCase):
         )
         open_button = "launch-gpu:-65:open"
 
-        def press(data, message_id, topic):
+        def press(data, message_id, topic, keyboard=None):
             prefix, _, action = data.rpartition(":")
             self.confirm(
                 prefix,
@@ -592,7 +592,9 @@ class TelegramSetupTest(SetupCase):
                 **{
                     "from": {"id": 42},
                     "message_thread_id": topic,
-                    "reply_markup": {"inline_keyboard": [[{"callback_data": data}]]},
+                    "reply_markup": {
+                        "inline_keyboard": keyboard or [[{"callback_data": data}]]
+                    },
                 },
             )
             return self.methods("answerCallbackQuery")[-1].get("text")
@@ -649,6 +651,22 @@ class TelegramSetupTest(SetupCase):
             for message_id, topic in ((third, 30), (third + 1, 31), (third + 2, 32)):
                 self.assertIsNone(press(open_button, message_id, topic))
                 prefix = "started:" if message_id == third else ""
+                pick = finish(message_id, prefix)
+                keyboard = self.methods("editMessageText")[-1]["reply_markup"][
+                    "inline_keyboard"
+                ]
+                back = group.launch_entry(prefix)["callback_data"]
+                retry = pick.rsplit(":", 1)[0] + ":r"
+                before = scan.call_count
+                saved_before = save.call_count
+                press(back, message_id, topic, keyboard)
+                self.assertEqual(press(pick, message_id, topic, keyboard), expired)
+                self.assertEqual(press(retry, message_id, topic, keyboard), expired)
+                self.assertEqual(scan.call_count, before)
+                self.assertEqual(save.call_count, saved_before)
+                self.assertFalse(self.route.gpu_pending)
+
+                self.assertIsNone(press(open_button, message_id, topic))
                 pick = finish(message_id, prefix)
                 self.assertIsNone(press(pick, message_id, topic))
                 finish(message_id, prefix)

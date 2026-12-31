@@ -31,6 +31,7 @@ REASONS = {
 VISIBILITY = {"nvidia": "CUDA_VISIBLE_DEVICES", "amd": "ROCR_VISIBLE_DEVICES"}
 OVERRIDE_FLAGS = {"--cuda-device", "--default-device", "--cpu", "--directml"}
 OVERRIDE_ENV = {*VISIBILITY.values(), "HIP_VISIBLE_DEVICES"}
+WINDOWS_DEVICE_SETTINGS = OVERRIDE_ENV | {"COMFY_LAUNCH_ARGS"}
 
 
 def device_variables(env, system):
@@ -96,7 +97,8 @@ def clean_name(name, vendor):
     name = tidy_name("".join(c for c in name if category(c)[0] != "C"))
     # Host-reported names are also displayed in Telegram.
     if re.search(
-        r"(?:^|\s)(?:[A-Za-z]:[\\/]|\\\\|/\S)|[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
+        r"(?<!\w)(?:[A-Za-z]:[\\/]|(?:\.{1,2}|~)[\\/]|/{1,2}[^\s/])|\\\\|"
+        r"[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|GPU-[0-9a-f]{16}",
         name,
         re.IGNORECASE,

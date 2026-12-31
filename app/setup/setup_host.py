@@ -13,7 +13,7 @@ from tempfile import gettempdir
 from time import monotonic
 
 from app.cli import BotArguments, version
-from app.setup import gpus, portable_git
+from app.setup import gpu_selection, gpus, portable_git
 from app.comfy.comfy_launch import (
     comfy_folders,
     configured_port,
@@ -240,19 +240,20 @@ def _setup(args, root, *, asset_root, preview, progress):
     original = config.read_bytes() if config.is_file() else None
     system = platform.system()
     values = read_settings(
-        config, case_insensitive=gpus.OVERRIDE_ENV if system == "Windows" else ()
+        config,
+        case_insensitive=(gpus.WINDOWS_DEVICE_SETTINGS if system == "Windows" else ()),
     )
     try:
         port = configured_port(values.get("COMFYUI_PORT"))
     except ValueError as error:
         raise SetupError(str(error)) from None
     configured = values.get("COMFYUI_DIR")
-    requested = args.workspace or configured
-    if not requested or requested == "/path/to/ComfyUI":
+    requested_workspace = args.workspace or configured
+    if not requested_workspace or requested_workspace == "/path/to/ComfyUI":
         raise SetupError(
             "Specify --workspace with the installed ComfyUI path or a new destination."
         )
-    workspace = workspace_path(Path(requested).expanduser().resolve())
+    workspace = workspace_path(Path(requested_workspace).expanduser().resolve())
     if (
         configured
         and configured != "/path/to/ComfyUI"
@@ -365,15 +366,19 @@ def _setup(args, root, *, asset_root, preview, progress):
             observed = gpu_result or getattr(args, "gpu_inventory", None)
             if observed and len(observed.usable) >= 2 and overridden:
                 gpu_overridden = True
-            requested = gpu_card.vendor if gpu_card else args.backend
-            if gpu_overridden and gpu_result and gpu_id is None and not requested:
-                requested = gpus.installation_vendor(gpu_result.usable, vendor_hint)
-                if requested is None and getattr(args, "use_terminal_vendor", False):
+            wanted_backend = gpu_card.vendor if gpu_card else args.backend
+            if gpu_overridden and gpu_result and gpu_id is None and not wanted_backend:
+                wanted_backend = gpus.installation_vendor(
+                    gpu_result.usable, vendor_hint
+                )
+                if wanted_backend is None and getattr(
+                    args, "use_terminal_vendor", False
+                ):
                     terminal_vendor = gpus.terminal_install_vendor(place)
                     if any(
                         card.vendor == terminal_vendor for card in gpu_result.usable
                     ):
-                        requested = terminal_vendor
+                        wanted_backend = terminal_vendor
             if (
                 tracker is not None
                 and tracker.report is not None
@@ -384,7 +389,7 @@ def _setup(args, root, *, asset_root, preview, progress):
                 backend = host_backend(
                     system,
                     platform.machine(),
-                    requested,
+                    wanted_backend,
                     data=None if gpu_overridden else place,
                     gpu_id=gpu_id,
                     result=gpu_result,
@@ -409,13 +414,9 @@ def _setup(args, root, *, asset_root, preview, progress):
                 if not gpu_overridden or gpu_id is not None:
                     selected_gpu = error.result, gpu_card
                 backend = gpu_card.vendor
-            if (
-                gpu_overridden
-                and gpu_id is not None
-                and gpu_card is None
-                and gpu_result
-            ):
-                gpu_card = GPUChoiceRequired(gpu_result).select(gpu_id)
+            if gpu_id is not None and gpu_result and selected_gpu is None:
+                # An explicit card counts also when it is the only usable one.
+                gpu_card = gpu_card or GPUChoiceRequired(gpu_result).select(gpu_id)
                 selected_gpu = gpu_result, gpu_card
             if gpu_result and gpu_card is None and not gpu_overridden:
                 usable = gpu_result.usable
@@ -484,8 +485,8 @@ def _setup(args, root, *, asset_root, preview, progress):
             environment = venv if rebuild else choose_environment(workspace)
             # ComfyUI reports its folders only after it is installed. Until then, a
             # model is counted only if nothing else can turn up to be used instead.
-            base, unknown = model_folders(workspace, flags)
-            new_models = base / "models"
+            model_base, unknown = model_folders(workspace, flags)
+            new_models = model_base / "models"
             _, new_output = comfy_folders(workspace, flags)
 
             def new_files(*assets):
@@ -502,7 +503,7 @@ def _setup(args, root, *, asset_root, preview, progress):
                 return has_models(new_models / "upscale_models")
 
             def own_tagger():
-                entry = find_tagger([base / "custom_nodes"])
+                entry = find_tagger([model_base / "custom_nodes"])
                 return entry is not None and not bundled_tagger(entry)
 
             downloads = {}
@@ -597,7 +598,7 @@ def _setup(args, root, *, asset_root, preview, progress):
             confirmed = True
             workspace.parent.mkdir(parents=True, exist_ok=True)
             if selected_gpu is not None:
-                save_gpu(*selected_gpu, explicit=gpu_overridden and gpu_id is not None)
+                save_gpu(*selected_gpu, explicit=gpu_id is not None)
             if not restore:
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
                 if gpu_overridden:
@@ -635,6 +636,17 @@ def _setup(args, root, *, asset_root, preview, progress):
             check_start()
             if tracker is not None:
                 tracker.engine_done = True
+
+    if gpu_id is not None and gpu_card is None and not preview:
+        # ComfyUI is installed already, but the card can still be changed.
+        gpu_result = gpus.query_gpus(system)
+        gpu_card = GPUChoiceRequired(gpu_result).select(gpu_id)
+        installed_vendor = gpu_selection.installed_backend(workspace, flags, build=True)
+        if installed_vendor is not None and gpu_card.vendor != installed_vendor:
+            raise SetupError(translate(system_language(), "gpu_reinstall"))
+        if overridden:
+            say(translate(system_language(), "gpu_overridden"))
+        save_gpu(gpu_result, gpu_card, explicit=True)
 
     python, cwd, process_env, catalog = inspect_workspace(
         workspace, flags, port, data=place, **launch_options
@@ -866,7 +878,7 @@ def _setup(args, root, *, asset_root, preview, progress):
     selected.append(f"Save first-image setup in {place}.")
     updates = {
         "COMFYUI_DIR": (
-            requested if configured and configured != "/path/to/ComfyUI" else workspace
+            configured if configured and configured != "/path/to/ComfyUI" else workspace
         ),
     }
     if cpu_flag and "--cpu" not in parse_launch_args(
@@ -975,7 +987,16 @@ def _setup(args, root, *, asset_root, preview, progress):
     save_workflow(with_models(None))
     report("setup_configuring")
     # The base is complete here. Whatever happens to an option, it stays.
-    write_env(config, original, updates)
+    file_updates = updates.copy()
+    file_values = read_settings(config, include_environment=False)
+    if file_values.get("COMFYUI_DIR") == updates["COMFYUI_DIR"]:
+        del file_updates["COMFYUI_DIR"]
+    if system == "Windows" and "COMFY_LAUNCH_ARGS" in file_updates:
+        for key, value in file_values.items():
+            if key.upper() == "COMFY_LAUNCH_ARGS" and value is not None:
+                file_updates[key] = file_updates.pop("COMFY_LAUNCH_ARGS")
+                break
+    write_env(config, original, file_updates)
     marker.unlink(missing_ok=True)
 
     def prepare_upscaler():

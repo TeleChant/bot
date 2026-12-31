@@ -312,6 +312,110 @@ class HostSetupTest(unittest.TestCase):
             self.assertEqual(install.call_args.args[1], "nvidia")
             self.assertEqual(gpus.read_choice(self.project).id, replacement)
 
+    def test_complete_gpu_installs_preserve_configured_workspace_and_env_bytes(self):
+        first = gpus.GPU(
+            "nvidia", "RTX A", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        second = gpus.GPU(
+            "nvidia", "RTX B", id="GPU-22222222-2222-2222-2222-222222222222"
+        )
+        other = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        self.existing_checkpoint()
+
+        def install(workspace, backend, *args, **kwargs):
+            self.assertEqual(backend, "nvidia")
+            workspace.mkdir()
+            (workspace / "main.py").touch()
+
+        for mode, cards, options in (
+            ("auto", (first,), {}),
+            ("backend", (first, second), {"backend": "nvidia"}),
+            ("gpu", (first, second), {"gpu": second.id}),
+            ("menu", (first, second), {"interactive_gpu": True}),
+            (
+                "telegram",
+                (first, other),
+                {"gpu_card": first, "gpu_inventory": gpus.GPUResult((first, other))},
+            ),
+            ("override", (first, other), {}),
+            ("new-config", (first,), {"gpu": first.id}),
+        ):
+            with self.subTest(mode=mode):
+                self.workspace = self.root / f"{mode} 工作區"
+                args = Namespace(
+                    **(
+                        vars(self.args)
+                        | {"workspace": str(self.workspace), "backend": None}
+                        | options
+                    )
+                )
+                text = "# 本機設定\r\nOTHER = '保持原樣'  # comment\r\n"
+                if mode != "new-config":
+                    text += f'export COMFYUI_DIR = "{self.workspace.as_posix()}"  # 工作區\r\n'
+                if mode == "override":
+                    text += "CUDA_VISIBLE_DEVICES=0\r\n"
+                original = text.encode()
+                self.config.write_bytes(original)
+                (self.project / gpus.GPU_FILE).unlink(missing_ok=True)
+                if mode == "new-config":
+                    gpus.remember_choice(
+                        self.project, gpus.GPUResult((first, second)), second
+                    )
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(
+                        gpus, "query_gpus", return_value=gpus.GPUResult(cards)
+                    ),
+                    patch.object(
+                        setup_host, "choose_install_gpu", return_value=second
+                    ) as choose,
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=install
+                    ) as run,
+                    patch.object(setup_host, "check_workspace_start"),
+                    self.inspected(),
+                ):
+                    self.apply(args)
+                run.assert_called_once()
+                self.assertEqual(choose.call_count, int(mode == "menu"))
+                self.assertEqual(
+                    dotenv_values(self.config)["COMFYUI_DIR"],
+                    (
+                        str(self.workspace)
+                        if mode == "new-config"
+                        else self.workspace.as_posix()
+                    ),
+                )
+                if mode == "new-config":
+                    self.assertEqual(gpus.read_choice(self.project).id, first.id)
+                else:
+                    self.assertEqual(self.config.read_bytes(), original)
+
+    def test_existing_workspace_saves_explicit_gpu_only_for_matching_pytorch(self):
+        self.existing_workspace()
+        previous = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        gpus.remember_choice(self.project, gpus.GPUResult((previous, card)), previous)
+        self.args.gpu = card.id
+        self.args.backend = None
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(gpus, "query_gpus", return_value=gpus.GPUResult((card,))),
+            patch.object(
+                setup_host.gpu_selection,
+                "installed_backend",
+                side_effect=["amd", "nvidia"],
+            ),
+            self.inspected(),
+        ):
+            with self.assertRaisesRegex(SetupError, "reinstall"):
+                self.apply()
+            self.assertEqual(gpus.read_choice(self.project).id, previous.id)
+            self.apply()
+        self.assertEqual(gpus.read_choice(self.project).id, card.id)
+
     def test_interactive_install_reuses_saved_gpu_unless_id_is_explicit(self):
         saved = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")
         other = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
@@ -410,8 +514,11 @@ class HostSetupTest(unittest.TestCase):
             key: str(index) for index, key in enumerate(sorted(gpus.OVERRIDE_ENV))
         }
         self.config.write_text(
+            "comfy_launch_args=--default-device=0\n"
+            "COMFY_LAUNCH_ARGS=--default-device=1\n"
             "CUDA_VISIBLE_DEVICES=first\n"
             + "".join(f"{key.lower()}={value}\n" for key, value in device_env.items())
+            + "HIP_VISIBLE_DEVICES=second\n"
         )
         self.workspace.mkdir()
         (self.workspace / "main.py").touch()
@@ -466,6 +573,8 @@ class HostSetupTest(unittest.TestCase):
         expected = device_env | {"CUDA_VISIBLE_DEVICES": "system"}
         for env in (run.call_args.kwargs["env"], probe.call_args_list[0].kwargs["env"]):
             self.assertEqual({key: env[key] for key in expected}, expected)
+        self.assertIn("--default-device=0", run.call_args.args[0])
+        self.assertNotIn("--default-device=1", run.call_args.args[0])
         query.assert_not_called()
 
     def test_install_with_device_override_keeps_choice_unless_gpu_is_explicit(self):
