@@ -71,6 +71,34 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
+if os.environ.get("WINDOWS_ENV_CASE"):
+    from app.setup import setting_files
+    setting_files.platform = SimpleNamespace(system=lambda: "Windows")
+if os.environ.get("WATCH_ENV_TEMP"):
+    import errno, stat
+    open_file, publish_file = os.open, os.replace
+
+    def checked_open(path, flags, *args, **kwargs):
+        fd = open_file(path, flags, *args, **kwargs)
+        if isinstance(path, (str, Path)) and flags & os.O_EXCL:
+            path = Path(path)
+            if path.parent == root and path.name.startswith((".telechant-", ".tmp_")):
+                mode = stat.S_IMODE(os.fstat(fd).st_mode)
+                assert not mode & ~stat.S_IMODE((root / ".env").stat().st_mode)
+                (root / "env-temp-checked").touch()
+        return fd
+
+    def publish(path, target, *args, **kwargs):
+        if Path(target) == root / ".env":
+            assert not stat.S_IMODE(Path(path).stat().st_mode) & ~stat.S_IMODE(
+                Path(target).stat().st_mode
+            )
+            if os.environ.get("FAIL_ENV_PUBLISH"):
+                raise OSError(errno.ENOSPC, "Test disk is full")
+        return publish_file(path, target, *args, **kwargs)
+
+    os.open, os.replace = checked_open, publish
+
 if os.environ.get("PRIVATE_CLOCK"):
     clock_file = root / "private-clock"
     private_screen.monotonic = lambda: float(clock_file.read_text())
@@ -117,7 +145,9 @@ pid = os.environ.get("FAKE_PID")
 port = os.environ.get("FAKE_PORT")
 comfy_launch.psutil.process_iter = lambda: [psutil.Process(int(pid))] if pid else []
 occupied = comfy_screen.occupied
-comfy_screen.occupied = lambda candidate: candidate == port and occupied(candidate)
+comfy_screen.occupied = lambda candidate: (
+    (root / "port-occupied").exists() or (candidate == port and occupied(candidate))
+)
 if os.environ.get("MANY_COMFY"):
     def list_workspaces(deadline, found, workspace=None):
         if workspace is None:
@@ -163,6 +193,8 @@ def telegram(api, method, fields, **kwargs):
         if method == "getWebhookInfo":
             return {"result": {"url": ""}}
         if method == "getUpdates":
+            if expected := os.environ.get("EXPECTED_COMFY"):
+                assert state.COMFY_DIR == Path(expected)
             assert api.endswith(os.environ["TELEGRAM_BOT_TOKEN"])
             from app.comfy.comfy_launch import child_environment
             assert all(os.environ["TELEGRAM_BOT_TOKEN"] not in value
@@ -1221,14 +1253,56 @@ server.serve_forever()
             self.assertTrue(all(token not in data for data in contents))
 
     def test_configured_token_with_no_owner(self):
-        for mode in ("choose", "external_comfy", "replace"):
-            with self.subTest(mode=mode):
-                replacing = mode == "replace"
+        cases = (
+            ("choose", False),
+            ("choose_private", False),
+            ("disk_full", False),
+            ("env_changed", False),
+            ("env_case", False),
+            ("workspace_gone", False),
+            ("port_occupied", False),
+            ("external_comfy", False),
+            ("replace", False),
+            ("replace_private", False),
+            ("read_only", False),
+            ("read_only", True),
+            ("linked", False),
+            ("linked", True),
+        )
+        for mode, saved_language in cases:
+            with self.subTest(mode=mode, saved_language=saved_language):
+                replacing = mode in ("replace", "replace_private")
+                save_fails = mode in ("disk_full", "env_changed", "env_case")
+                invalid = mode in ("workspace_gone", "port_occupied")
+                choosing = mode in ("choose", "choose_private") or save_fails or invalid
                 path = self.token_fixture(
                     token=REJECTED_TOKEN if replacing else TOKEN_ENTRY.strip()
                 )
+                file_mode = (
+                    0o600 if mode in ("choose_private", "replace_private") else 0o640
+                )
+                path.chmod(file_mode)
+                if mode == "env_case":
+                    with path.open("ab") as file:
+                        file.write(b"\ncomfyui_dir=old\n")
                 original = path.read_bytes()
                 environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                if choosing or replacing:
+                    environment["WATCH_ENV_TEMP"] = "1"
+                if mode in ("read_only", "linked"):
+                    environment["CHOOSE_COMFY"] = "1"
+                    if mode == "read_only":
+                        path.chmod(0o440)
+                    else:
+                        target = path.with_name("linked.env")
+                        path.rename(target)
+                        path.symlink_to(target)
+                    if saved_language:
+                        data = self.root / "data"
+                        data.mkdir()
+                        (data / "host-language.local.json").write_text(
+                            '{"language":"en"}'
+                        )
                 clock = self.root / "private-clock"
                 if replacing:
                     environment["PRIVATE_CLOCK"] = "1"
@@ -1241,17 +1315,56 @@ server.serve_forever()
 
                 if mode == "external_comfy":
                     environment.update(CHOOSE_COMFY="1", EXTERNAL_COMFY_TEST="1")
-                elif mode == "choose":
+                elif choosing:
                     environment["CHOOSE_COMFY"] = "1"
                     workspace = self.workspace("Chosen")
+                    if save_fails:
+                        environment["EXPECTED_COMFY"] = str(workspace.resolve())
+                        if mode == "disk_full":
+                            environment["FAIL_ENV_PUBLISH"] = "1"
+                        if mode == "env_case":
+                            environment["WINDOWS_ENV_CASE"] = "1"
                 self.launch(environment=environment)
-                self.read_language("en")
-                self.type(b"\r")
-                if mode == "choose":
-                    self.read("Choose your ComfyUI folder")
+                if not saved_language:
+                    self.read_language("en")
+                    self.type(b"\r")
+                if choosing:
+                    title = translate("en", "host_comfy_title")
+                    self.read(title)
                     self.enter_comfy_path(1, workspace)
                     self.read("Use this ComfyUI?")
+                    if mode in ("env_changed", "workspace_gone", "port_occupied"):
+                        original += b"\n# user edit during confirmation\n"
+                        path.write_bytes(original)
+                    if mode == "workspace_gone":
+                        workspace.rename(workspace.with_name("Moved"))
+                    if mode == "port_occupied":
+                        (self.root / "port-occupied").touch()
+                    if invalid:
+                        self.output = ""
                     self.type(b"\r")
+                    if invalid:
+                        self.read(
+                            "The folder does not exist"
+                            if mode == "workspace_gone"
+                            else "Port 8188 is in use."
+                        )
+                        self.read(title)
+                        self.type(b"\x03")
+                        self.assertEqual(self.ended(), 130)
+                        self.assertNotIn("Bot owner code", self.output)
+                        self.assertTrue(path.read_bytes() == original)
+                        self.assertFalse(list(self.root.glob(".telechant-*")))
+                        continue
+                    if save_fails:
+                        key = (
+                            "host_comfy_env_case"
+                            if mode == "env_case"
+                            else "host_comfy_save_failed"
+                        )
+                        warning = translate("en", key)
+                        self.read(f"WARNING {warning}")
+                        self.read(f"\r\n{warning}")
                 if replacing:
                     self.read("Invalid token")
                     self.read("9876••••")
@@ -1276,7 +1389,7 @@ server.serve_forever()
                         path.read_bytes()
                         == original.replace(REJECTED_TOKEN, TOKEN_ENTRY.strip())
                     )
-                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
                 else:
                     self.assertNotIn("BotFather", self.output)
                     self.assertNotIn(translate("en", "host_private_title"), self.output)
@@ -1285,11 +1398,46 @@ server.serve_forever()
                         translate("en", "host_comfy_external"), self.output
                     )
                     self.assertNotIn(translate("en", "host_comfy_title"), self.output)
-                if mode == "choose":
+                if mode in ("choose", "choose_private"):
                     self.assertEqual(
                         dotenv_values(path)["COMFYUI_DIR"], str(workspace.resolve())
                     )
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
+                if mode in ("read_only", "linked"):
+                    self.assertNotIn(translate("en", "host_comfy_title"), self.output)
+                    self.assertNotIn(
+                        translate("en", "host_comfy_save_failed"), self.output
+                    )
+                    self.assertTrue(path.read_bytes() == original)
+                    self.assertEqual(path.is_symlink(), mode == "linked")
+                    self.assertEqual(
+                        stat.S_IMODE(path.stat().st_mode),
+                        0o440 if mode == "read_only" else 0o640,
+                    )
+                if saved_language:
+                    self.assertNotIn(
+                        translate("en", "host_language_title"), self.output
+                    )
                 self.assert_tokens_private()
+                if replacing or choosing:
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
+                if save_fails:
+                    self.assertTrue(path.read_bytes() == original)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), file_mode)
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
+                    path.chmod(0o640)
+                    self.launch(
+                        environment={
+                            "REAL_POLL": "1",
+                            "TERM": "dumb",
+                            "CHOOSE_COMFY": "1",
+                        }
+                    )
+                    self.read("Choose your ComfyUI folder")
+                    self.type(b"\x03")
+                    self.assertEqual(self.ended(), 130)
                 if replacing:
                     self.launch(environment={"REAL_POLL": "1", "TERM": "dumb"})
                     self.read("Bot owner code (valid until")
@@ -1385,7 +1533,14 @@ server.serve_forever()
                 self.assert_tokens_private()
 
     def test_rejected_token_without_input_or_interrupted_replacement(self):
-        for mode in ("redirected", "external", "interrupt", "changed", "complex"):
+        for mode in (
+            "redirected",
+            "external",
+            "interrupt",
+            "changed",
+            "complex",
+            "disk",
+        ):
             with self.subTest(mode=mode):
                 path = self.token_fixture(
                     token=TOKEN_ENTRY.strip() if mode == "external" else REJECTED_TOKEN
@@ -1395,6 +1550,8 @@ server.serve_forever()
                         file.write(b"\nTELEGRAM_BOT_TOKEN=" + REJECTED_TOKEN)
                 original = path.read_bytes()
                 environment = {"REAL_POLL": "1", "TERM": "dumb"}
+                if mode == "disk":
+                    environment.update(WATCH_ENV_TEMP="1", FAIL_ENV_PUBLISH="1")
                 if mode == "redirected":
                     result = subprocess.run(
                         [sys.executable, "-c", PROGRAM, str(self.root)],
@@ -1432,16 +1589,21 @@ server.serve_forever()
                                 original += b"\n# changed during replacement"
                                 path.write_bytes(original)
                             self.type(TOKEN_ENTRY)
-                            self.read(
-                                ".env changed during setup"
-                                if mode == "changed"
-                                else "Could not read the token back without changing other .env settings."
-                            )
+                            message = {
+                                "changed": ".env changed during setup",
+                                "complex": "Could not read the token back without changing other .env settings.",
+                                "disk": "Test disk is full",
+                            }
+                            self.read(message[mode])
                             self.assertNotEqual(self.ended(), 0)
                 if mode in ("redirected", "external"):
                     self.assertNotIn("BotFather", self.output)
                     self.assertEqual(self.telegram_methods(), ["getMe"])
                 self.assertTrue(path.read_bytes() == original)
+                if mode == "disk":
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+                    self.assertTrue((self.root / "env-temp-checked").is_file())
+                    self.assertFalse(list(self.root.glob(".telechant-*")))
                 self.assert_tokens_private()
 
     def test_path_input_does_not_show_an_accidentally_pasted_token(self):

@@ -250,7 +250,16 @@ def first_start(
 
     actor = current_actor(owner_path.parent)
     language = saved
-    original = read_env(root / ".env", writable=not token)
+    env = root / ".env"
+    # A choice that cannot be saved must not keep a configured Bot from starting.
+    fixed = bool(token) and (
+        env.is_symlink()
+        or not os.access(root, os.W_OK)
+        or (env.exists() and not os.access(env, os.W_OK))
+    )
+    if fixed and language is not None:
+        return token, actor, language, languages
+    original = None if fixed else read_env(env, writable=not token)
 
     with keyboard() as keys:
         choose_language = language is None
@@ -259,13 +268,15 @@ def first_start(
             if choose_language:
                 language = ask_language(actor, language, keys)
                 save_language(languages, owner, language)
+            if fixed:
+                break
             selection = select_comfy(
                 language,
                 keys,
                 original,
                 actor=actor,
                 revisit=revisit,
-                quiet_external=bool(token),
+                has_token=bool(token),
             )
             if selection is False:
                 choose_language = True

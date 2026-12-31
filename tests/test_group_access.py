@@ -488,14 +488,20 @@ class GroupAccessTest(unittest.TestCase):
         self.press(PREFIX + "toggle", user=OWNER + 1)
         self.assertEqual(self.changes(), [])
 
+        def assert_one_button_per_row():
+            keyboard = self.chat[self.menu_id()]["reply_markup"]["inline_keyboard"]
+            self.assertEqual([len(row) for row in keyboard], [1, 1, 1])
+
         for second in (False, True):
             self.press(PREFIX + "toggle")
             self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+            assert_one_button_per_row()
             if second:
                 self.press(PREFIX + "yes")
                 self.assertEqual(
                     self.labels(), ["Absolutely sure", "No", "Definitely No"]
                 )
+                assert_one_button_per_row()
             self.press(PREFIX + "cancel")
             self.press(PREFIX + "sure")
             self.assertEqual(self.changes(), [])

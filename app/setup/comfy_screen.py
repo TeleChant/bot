@@ -1,5 +1,6 @@
 """Choose a local ComfyUI from the host terminal."""
 
+import logging
 import math
 import os
 import platform
@@ -696,7 +697,7 @@ def choose_comfy(
     owns_port,
     actor=None,
     launch_args=(),
-    quiet_external=False,
+    has_token=False,
 ):
     """Return the updated .env snapshot, or False to go back to language."""
 
@@ -706,7 +707,7 @@ def choose_comfy(
         )
 
     if external:
-        if not quiet_external:
+        if not has_token:
             say(tr("host_comfy_external") + "\n")
         return original, None
 
@@ -831,6 +832,7 @@ def choose_comfy(
                 continue
         selected_port = port
         running = isinstance(choice, tuple)
+        confirmed = False
         try:
             with notice("host_comfy_checking", entered):
                 if running:
@@ -899,32 +901,59 @@ def choose_comfy(
             ):
                 continue
 
+            confirmed = True
             updates = {}
             if moved and (choice != "new" or configured):
                 updates[DIR] = str(workspace.resolve())
             if selected_port != port:
                 updates[PORT] = selected_port
 
+            def validate_selection():
+                try:
+                    if choice != "new":
+                        check_workspace(workspace, python=True)
+                    if running and not running_workspace(workspace, selected_port):
+                        raise ChoiceError("host_comfy_gone")
+                    if setup and changed:
+                        stop()
+                    if not running and occupied(selected_port):
+                        raise ChoiceError("host_comfy_occupied")
+                    if choice == "new" and not installable():
+                        raise ChoiceError(INVALID)
+                except OSError as error:
+                    if not has_token:
+                        raise
+                    key = (
+                        "host_comfy_missing"
+                        if isinstance(error, FileNotFoundError)
+                        else "host_comfy_access"
+                    )
+                    raise ChoiceError(key) from None
+
             def before_replace():
                 if updates and not os.access(
                     root / ".env" if original is not None else root, os.W_OK
                 ):
                     raise PermissionError
-                if choice != "new":
-                    check_workspace(workspace, python=True)
-                if running and not running_workspace(workspace, selected_port):
-                    raise ChoiceError("host_comfy_gone")
-                if setup and changed:
-                    stop()
-                if not running and occupied(selected_port):
-                    raise ChoiceError("host_comfy_occupied")
-                if choice == "new" and not installable():
-                    raise ChoiceError(INVALID)
+                validate_selection()
 
             if updates:
-                saved = write_env(
-                    root / ".env", original, updates, before_replace=before_replace
-                )
+                try:
+                    saved = write_env(
+                        root / ".env", original, updates, before_replace=before_replace
+                    )
+                except (OSError, SetupError) as error:
+                    if not has_token:
+                        raise
+                    validate_selection()
+                    key = (
+                        "host_comfy_env_case"
+                        if isinstance(error, EnvCaseError)
+                        else "host_comfy_save_failed"
+                    )
+                    logging.warning("%s", translate("en", key))
+                    say(tr(key) + "\n")
+                    return original, updates
             else:
                 before_replace()
                 saved = original
@@ -940,10 +969,15 @@ def choose_comfy(
             note = tr(key, port=selected_port)
             if key == "host_comfy_python" and can_install:
                 note += "\n" + tr("host_comfy_try_new")
-            if choice == "path" and key in (
-                INVALID,
-                "host_comfy_missing",
-                "host_comfy_access",
+            if (
+                choice == "path"
+                and not (has_token and confirmed)
+                and key
+                in (
+                    INVALID,
+                    "host_comfy_missing",
+                    "host_comfy_access",
+                )
             ):
                 retry = entered, [tr("host_comfy_path_invalid"), *note.splitlines()]
                 note = ""

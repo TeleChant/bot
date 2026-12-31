@@ -179,7 +179,7 @@ def select_host_comfy(
     actor=None,
     setup=False,
     revisit=False,
-    quiet_external=False,
+    has_token=False,
 ):
     from app.setup.comfy_screen import ChoiceError, choose_comfy
 
@@ -217,7 +217,7 @@ def select_host_comfy(
         owns_port=lambda: own_comfy(remember=False) is not None,
         actor=actor,
         launch_args=state.COMFY_ARGS,
-        quiet_external=quiet_external,
+        has_token=has_token,
     )
     if selection is not False and selection[1]:
         apply_setup_config(selection[1], None)

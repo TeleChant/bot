@@ -33,6 +33,8 @@ def write_env(path, original, updates, *, before_replace=None):
         nonlocal saved
         for key, value in updates.items():
             set_key(str(temp), key, value)
+        if original is not None:
+            shutil.copymode(path, temp)
         if before_replace is None:
             return
         saved = temp.read_bytes()
