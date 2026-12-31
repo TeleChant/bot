@@ -457,6 +457,71 @@ print(json.dumps({
             self.assertEqual(updates[-1], ("packages", 0))
             stop.assert_called_once_with(process, set())
 
+    def test_install_download_peak_is_independent_of_activity(self):
+        from app.setup import install_progress
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = root / "events"
+            events.write_text("torch\n", encoding="ascii")
+            tracker = install_progress.Installation(root, root / "install.log")
+            process = MagicMock(returncode=None)
+            clock = 10
+            observed = []
+            sizes = [
+                None,
+                100,
+                1_000_000_100,
+                800_000_100,
+                None,
+                800_000_100,
+                1_000_000_100,
+                10,
+                5,
+                None,
+                20,
+            ]
+
+            def wait(timeout):
+                nonlocal clock
+                report = tracker.current
+                observed.append((report.step, report.downloaded, report.activity))
+                if len(observed) == len(sizes):
+                    process.returncode = 0
+                    return 0
+                clock += 2
+                if len(observed) == 9:
+                    events.write_text("torch\npackages\n", encoding="ascii")
+                raise subprocess.TimeoutExpired([], timeout)
+
+            process.wait.side_effect = wait
+            with (
+                patch.object(engine, "temporary_size", side_effect=sizes),
+                patch.object(engine, "installer_children", return_value=()),
+                patch.object(engine, "monotonic", lambda: clock),
+                patch.object(install_progress, "monotonic", lambda: clock),
+            ):
+                engine.watch_installer(
+                    process, events, root, tracker.update, tracker.warn, set()
+                )
+
+            self.assertEqual(
+                observed,
+                [
+                    ("torch", None, 10),
+                    ("torch", 0, 12),
+                    ("torch", 1_000_000_000, 14),
+                    ("torch", 1_000_000_000, 16),
+                    ("torch", 1_000_000_000, 16),
+                    ("torch", 1_000_000_000, 16),
+                    ("torch", 1_000_000_000, 22),
+                    ("torch", 1_000_000_000, 24),
+                    ("torch", 1_000_000_000, 26),
+                    ("packages", None, 28),
+                    ("packages", 0, 30),
+                ],
+            )
+
     def check_installer_interrupt(self, mode):
         from tests.test_status_screen import BOT
         import psutil

@@ -458,7 +458,7 @@ def watch_installer(process, events, scratch, progress, warn, children):
                 for latest in lines[seen:]:
                     if latest in STAGES[:4] and latest != stage:
                         stage, baseline = latest, None
-                        progress(stage, 0)
+                        progress(stage, None)
                 seen = len(lines)
             except Exception:
                 warn()
@@ -479,7 +479,7 @@ def watch_installer(process, events, scratch, progress, warn, children):
                 if size is not None and duration <= 0.2:
                     if baseline is None:
                         baseline = size
-                    amount = max(0, size - baseline)
+                    amount = size - baseline
                 try:
                     progress(stage, amount)
                 except Exception:

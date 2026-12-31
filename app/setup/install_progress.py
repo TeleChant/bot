@@ -57,7 +57,7 @@ class Installation:
         self.finished = None
         self.failures = {}
         self.current = None
-        self.last_download = None
+        self.last_measurement = None
         self.workspace = workspace
         self.log = log
         self.lock = Lock()
@@ -70,7 +70,7 @@ class Installation:
             with self.lock:
                 old = self.current
                 if old is None or (step, model) != (old.step, old.model):
-                    self.last_download = downloaded
+                    self.last_measurement = downloaded
                     self.current = InstallProgress(
                         step,
                         STAGES.index(step) + 1,
@@ -81,13 +81,12 @@ class Installation:
                         model,
                         now,
                     )
-                elif downloaded != old.downloaded:
-                    activity = old.activity
-                    if downloaded is not None and downloaded != self.last_download:
-                        self.last_download = downloaded
-                        activity = now
+                elif downloaded is not None and downloaded != self.last_measurement:
+                    self.last_measurement = downloaded
                     self.current = replace(
-                        old, downloaded=downloaded, activity=activity
+                        old,
+                        downloaded=max(old.downloaded or 0, downloaded),
+                        activity=now,
                     )
         except Exception:
             self.warn()
