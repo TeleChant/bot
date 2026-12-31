@@ -353,8 +353,19 @@ class Session:
         return []
 
 
+def four_states_ready(records):
+    return (
+        [job["stage"] for job in records]
+        == ["rendered", "rendered", "running", "queued"]
+        and records[0]["result"]["images"][0]["message_id"] is not None
+        and records[2]["prompt_id"] == "prompt-3"
+    )
+
+
 def worker(root):
     session = Session(root)
+    jobs = []
+    ready = root / "jobs-ready"
     session.settings(GROUP)
     session.on_upload = lambda number, index: (
         None
@@ -372,10 +383,29 @@ def worker(root):
             group.queue_image_reply(
                 reply(seed), workflow(seed), group.render_and_reply, owner=7
             )
+        jobs[:] = sorted(
+            (progress.saved for _, progress in group.running.values()),
+            key=lambda job: job.path,
+        )
         return True
+
+    def saved_states_ready():
+        with ExitStack() as locks:
+            for job in jobs:
+                # SavedJob holds this lock until its write completes.
+                if not job.lock.acquire(blocking=False):
+                    return False
+                locks.callback(job.lock.release)
+                if job.done:
+                    return False
+            return four_states_ready([job.data for job in jobs])
 
     def poll(fields):
         time.sleep(0.01)
+        if not ready.exists() and saved_states_ready():
+            # Avoid polling job files while the worker runs. On Windows a read can
+            # block the Bot's save, after which it stops saving that job (#92, still open).
+            ready.touch()
         return [] if fields["offset"] else [{"update_id": 1}]
 
     session.on_poll = poll
@@ -891,20 +921,12 @@ class SavedJobsTest(unittest.TestCase):
                 ):
                     try:
 
-                        def ready():
-                            records = [
-                                json.loads(path.read_text())
-                                for path in sorted(session.store.folder.glob("*.json"))
-                            ]
-                            return (
-                                [job["stage"] for job in records]
-                                == ["rendered", "rendered", "running", "queued"]
-                                and records[0]["result"]["images"][0]["message_id"]
-                                is not None
-                                and records[2]["prompt_id"] == "prompt-3"
-                            )
-
-                        wait_for(ready)
+                        wait_for((root / "jobs-ready").exists)
+                        records = [
+                            json.loads(path.read_text(encoding="utf-8"))
+                            for path in sorted(session.store.folder.glob("*.json"))
+                        ]
+                        self.assertTrue(four_states_ready(records))
                         if signum is None:
                             kill_tree(child)
                         elif signum == signal.SIGINT:
