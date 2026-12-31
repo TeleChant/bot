@@ -12,6 +12,7 @@ from app.host.host_screen import current_actor
 from app.host.live import Timed, say
 from app.setup.owner import OWNER_RECORD_ERRORS, read_owner
 from app.setup.owner_language import OwnerLanguage
+from app.setup.private_screen import ask_private
 from app.setup.token_screen import (
     MenuSelection,
     MISSING,
@@ -269,7 +270,7 @@ def first_start(
                 continue
             original, updates = selection
             revisit = updates is not None
-            token = ask_token(
+            token, identity = ask_token(
                 root,
                 check,
                 actor=actor,
@@ -277,10 +278,13 @@ def first_start(
                 back=True,
                 keys=keys,
                 original=original,
+                with_identity=True,
             )
             if token:
-                if owner is None and token_saved is not None:
-                    token_saved(token)
+                if owner is None:
+                    if token_saved is not None:
+                        token_saved(token)
+                    ask_private(actor, language, identity, keys)
                 break
             choose_language = not revisit
     return token, actor, language, languages

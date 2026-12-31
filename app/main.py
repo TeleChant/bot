@@ -64,14 +64,18 @@ from app.setup.first_start import (
 from app.setup.owner import OwnerRegistration
 from app.setup.startup_checks import next_steps, setup_stage, startup_issues
 from app.setup.telegram_setup import TelegramSetup
-from app.setup.token_screen import check_token_permissions, interactive_terminal
+from app.setup.token_screen import (
+    BotIdentity,
+    check_token_permissions,
+    interactive_terminal,
+)
 from app.status import status
 from app.storage.data_files import DataFolderError, prepare_data
 from app.translations import DEFAULT_LANGUAGE, translate
 
 
 def bot_name(token):
-    """Return the name of a token's bot, or None if Telegram does not know it.
+    """Return the bot's username and display name, or None for an invalid token.
 
     Raise OSError if Telegram cannot tell. An error can hold the address with the token,
     so none may leave this function.
@@ -79,7 +83,14 @@ def bot_name(token):
     try:
         with telegram_transport():
             api = f"https://api.telegram.org/bot{token}"
-            return telegram_request(api, "getMe", {}, timeout=15)["result"]["username"]
+            result = telegram_request(api, "getMe", {}, timeout=15)["result"]
+            username = result["username"]
+            if not isinstance(username, str) or not username:
+                raise ValueError
+            name = result.get("first_name")
+            return BotIdentity(
+                username, name if isinstance(name, str) and name else username
+            )
     except HTTPError as error:
         if error.code in (401, 404):
             return None

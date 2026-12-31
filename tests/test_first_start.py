@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import select
+import signal
 import stat
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from unittest.mock import patch
 
 from dotenv import dotenv_values
 
+import tests  # noqa: F401  Install the test guard.
 from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.comfy import state
@@ -30,6 +33,8 @@ from app.host.setup_layout import PEOPLE
 from app.host.playback import Actions, PICTURE, WIDTH
 from app.setup import comfy_screen
 from app.setup.first_start import LanguageScreen
+from app.setup.private_screen import CHOICES, TIMES, PrivateScreen, private_step
+from app.setup.token_screen import BotIdentity
 from app.translations import LANGUAGES, translate
 
 PROGRAM = """
@@ -49,6 +54,7 @@ from app.paths import PROJECT
 from app.storage import files as storage_files
 from app.setup import owner_language
 from app.setup import token_screen
+from app.setup import private_screen
 if os.environ.get("FAIL_LANGUAGE_SAVE"):
     def fail_language_save(*_):
         raise PermissionError
@@ -63,6 +69,16 @@ if os.environ.get("SPLIT_KEY"):
     token_screen.select = SimpleNamespace(select=wait_for_escape)
     token_screen.ESC_WAIT = 30
 root = Path(sys.argv[1])
+if os.environ.get("PRIVATE_CLOCK"):
+    clock_file = root / "private-clock"
+    private_screen.monotonic = lambda: float(clock_file.read_text())
+    handle_private = private_screen.PrivateScreen.handle
+    def acknowledge_small_window(screen, keys, live, drop):
+        result = handle_private(screen, keys, live, drop)
+        if "\\t" in keys and os.get_terminal_size(0).columns < 40:
+            (root / "small-keys-read").touch()
+        return result
+    private_screen.PrivateScreen.handle = acknowledge_small_window
 picker_bin = root / "bin"
 if os.environ.get("FAKE_PICKER"):
     folder_picker.platform = SimpleNamespace(system=lambda: "Darwin")
@@ -109,7 +125,16 @@ if os.environ.get("NO_PORTRAIT"):
 bot.use_comfy_folders = lambda: None
 bot.comfy_configured = lambda: False
 bot.startup_issues = lambda *_: []
-bot.bot_name = lambda _: "test_bot"
+def telegram(api, method, fields, **kwargs):
+    with (root / "telegram-methods").open("a") as calls:
+        print(method, file=calls)
+    if method == "getMe":
+        return {"result": {"username": "test_bot", "first_name": "Display-Only Bot"}}
+    if method == "setMySettings":
+        assert fields == {"can_join_groups": False}
+        return {"result": True}
+    raise AssertionError(method)
+bot.telegram_request = telegram
 if os.environ.get("TOKEN_RETRY"):
     def check_token(token):
         if token.startswith("9"):
@@ -168,6 +193,11 @@ class FirstStartTerminalTest(TerminalCase):
     def read_language(self, language):
         self.read(translate(language, "host_language_title"))
 
+    def finish_private(self, language="en"):
+        self.read(translate(language, "host_private_title"))
+        time.sleep(1.1)  # An earlier Enter does not count.
+        self.type(b"\r")
+
     @unittest.skipIf(os.name == "nt", "POSIX file modes")
     def test_first_start_and_restart_without_links_or_posix_modes(self):
         self.root = folder(self)
@@ -181,6 +211,7 @@ class FirstStartTerminalTest(TerminalCase):
         self.type(b"\n")
         self.read("BotFather")
         self.type(TOKEN_ENTRY)
+        self.finish_private()
         self.read(translate("en", "host_scan"))
         (self.root / "claim").touch()
         self.read("POLL en")
@@ -194,7 +225,17 @@ class FirstStartTerminalTest(TerminalCase):
         self.launch(environment={**environment, "EXPECT_OWNER": "1"})
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
+        self.assertNotIn(translate("en", "host_private_title"), self.plain)
         self.assertEqual(self.plain.count(warning), 1)
+        self.assert_true_token_saved()
+
+        (self.root / ".env").unlink()
+        self.launch(environment={**environment, "EXPECT_OWNER": "1"})
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assertNotIn(translate("en", "host_private_title"), self.plain)
         self.assert_true_token_saved()
 
         self.root = folder(self)
@@ -227,6 +268,7 @@ class FirstStartTerminalTest(TerminalCase):
         self.launch()
         self.read("BotFather")
         self.type(TOKEN_ENTRY)
+        self.finish_private()
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
         self.assert_true_token_saved()
@@ -258,6 +300,12 @@ class FirstStartTerminalTest(TerminalCase):
         self.type(b"[A\r")
         self.read(translate("zh-Hans", "host_token_step_1"))
         self.type(TOKEN_ENTRY)
+        self.read("Display-Only Bot")
+        self.assertEqual(
+            (self.root / "telegram-methods").read_text().splitlines(),
+            ["getMe", "setMySettings"],
+        )
+        self.finish_private("zh-Hans")
         self.read(translate("zh-Hans", "host_scan"))
         (self.root / "claim").touch()
         self.read(translate("zh-Hans", "host_done"))
@@ -265,6 +313,146 @@ class FirstStartTerminalTest(TerminalCase):
         self.assertEqual(self.ended(), 0)
         self.assert_true_token_saved()
         self.expect_language(42, "zh-Hans")
+        for path in (self.root / "data").iterdir():
+            if path.is_file():
+                contents = path.read_bytes()
+                self.assertNotIn(b"Display-Only Bot", contents)
+                self.assertNotIn(TOKEN_ENTRY.strip(), contents)
+
+    def test_private_guide_keeps_playing_and_only_skips_after_two_confirmations(self):
+        def read_fresh(start, *texts):
+            deadline = time.monotonic() + 10
+            while not any(text in self.output[start:] for text in texts):
+                self.assertLess(time.monotonic(), deadline, texts)
+                if select.select([self.main], [], [], 0.1)[0]:
+                    self.output += self.decoder.decode(os.read(self.main, 65536))
+
+        def press_and_read(keys, *texts):
+            start = len(self.output)
+            self.type(keys)
+            read_fresh(start, *texts)
+
+        def set_clock(seconds):
+            pending = self.root / "private-clock.next"
+            pending.write_text(str(seconds))
+            pending.replace(self.root / "private-clock")
+
+        def reaction(suffix):
+            return tuple(
+                translate("en", f"host_private_{kind}_{suffix}")
+                for kind in ("girl", "cat", "butler")
+            )
+
+        def hold_enter(seconds, *, through):
+            output_start = len(self.output)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.type(b"\r")
+                if select.select([self.main], [], [], 0.03)[0]:
+                    self.output += self.decoder.decode(os.read(self.main, 65536))
+                if through and through in self.output[output_start:]:
+                    through = None
+                    deadline = time.monotonic() + seconds
+                time.sleep(0.03)
+            self.assertIsNone(through, "Holding Enter did not reach the private guide")
+            self.assertNotIn("POLL", self.plain)
+
+        self.root = folder(self)
+        set_clock(0)
+        self.launch(environment={"PRIVATE_CLOCK": "1"}, columns=40, lines=10)
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY + b"\r\t")
+        self.read("Tab Skip")
+        self.assertIn("1/5", "\n".join(self.screen_lines))
+
+        set_clock(144)
+        press_and_read(b" ", "2/5")
+        self.assertNotIn("POLL", self.plain)
+        press_and_read(b"\x1b[D\x1b[D", "5/5")
+        self.resize(80, 24)
+        self.read("You  ›")
+        ask1 = "Let strangers use your bot too?"
+        step5 = translate("en", "host_private_step_5")
+        press_and_read(b"\t\r\r", ask1)
+        press_and_read(b"\r\r\r", *reaction("no"))
+        self.assertNotIn("Strangers can use your GPU too.", self.output)
+        self.assertNotIn("POLL", self.plain)
+        set_clock(146)
+        press_and_read(b" ", step5)
+        self.assertIn("5/5", "\n".join(self.screen_lines))
+        press_and_read(b"\t", ask1)
+        ask2 = "Strangers can use your GPU too."
+        press_and_read(b"3\r\r", ask2)
+        self.resize(39, 9)
+        self.read("The window is too small.")
+        self.type(b"1\r\t")
+        deadline = time.monotonic() + 10
+        while not (self.root / "small-keys-read").exists():
+            self.assertLess(time.monotonic(), deadline, "Keys not read while small")
+            if select.select([self.main], [], [], 0.03)[0]:
+                self.output += self.decoder.decode(os.read(self.main, 65536))
+        self.resize(40, 10)
+        self.read("> 2. No")
+        self.type(b"\x1b[A")
+        self.read("> 1. Absolutely sure")
+        start = len(self.output)
+        self.resize(80, 24)
+        read_fresh(start, "Absolutely sure")
+        self.assertIn("Absolutely sure", "\n".join(self.screen_lines))
+        press_and_read(b"\x1b[B\r", *reaction("no"))
+        set_clock(148)
+        press_and_read(b" ", step5)
+        self.assertIn("5/5", "\n".join(self.screen_lines))
+        self.assertNotIn("POLL", self.plain)
+
+        press_and_read(b"\t", ask1)
+        press_and_read(b"3\r", ask2)
+        press_and_read(b"1\r\r", *reaction("yes"))
+        set_clock(150)
+        press_and_read(b" ", "POLL en")
+        self.assertEqual(self.ended(), 0)
+
+        self.root = folder(self)
+        self.launch(environment={"TERM": "dumb"})
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY.strip())
+        hold_enter(1.1, through="Tab Skip")
+        self.type(b"\t")
+        self.read("> 1. No")
+        hold_enter(0.3, through="Tab Skip")
+        self.assertTrue(self.plain.rstrip().endswith("Tab Skip"))
+        time.sleep(1.05)
+        self.type(b"\r")
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+
+    def test_private_guide_plain_terminal_and_restart_after_interruption(self):
+        self.root = folder(self)
+        self.launch(environment={"TERM": "dumb"})
+        self.read_language("en")
+        self.type(b"\r")
+        self.read("BotFather")
+        self.type(TOKEN_ENTRY)
+        self.read("Tab Skip")
+        for step in range(1, 6):
+            self.assertIn(translate("en", f"host_private_step_{step}"), self.plain)
+        self.type(b"\t")
+        self.read("> 1. No")
+        self.type(b"3\r")
+        self.read("> 2. No")
+        self.read("if others may add it to groups.")
+        self.assert_true_token_saved()
+        os.kill(self.pid, signal.SIGTERM)
+        self.assertEqual(self.ended(), 128 + signal.SIGTERM)
+
+        self.launch()
+        self.read("POLL en")
+        self.assertEqual(self.ended(), 0)
+        self.assertNotIn(translate("en", "host_private_title"), self.plain)
 
     def launch_comfy(self, *args, **environment):
         self.launch(*args, environment={"CHOOSE_COMFY": "1", **environment})
@@ -343,6 +531,7 @@ class FirstStartTerminalTest(TerminalCase):
         self.type(b"\r")
         masked("1234", "success")
         self.type(b"\r\r")
+        self.finish_private()
         self.read("POLL en")
         self.assertEqual(self.ended(), 0)
         self.assert_true_token_saved()
@@ -928,6 +1117,7 @@ server.serve_forever()
         self.assertEqual(self.ended(), 0)
         self.assertNotIn("Choose your ComfyUI folder", self.output)
         self.assertNotIn("Welcome! Choose a language.", self.output)
+        self.assertNotIn(translate("en", "host_private_title"), self.plain)
         log = data / "bot.log"
         self.assertEqual(
             set(data.iterdir()),
@@ -969,6 +1159,101 @@ server.serve_forever()
             b"TELEGRAM_BOT_TOKEN=" + TOKEN_ENTRY in (self.root / ".env").read_bytes()
         )
         self.assertNotIn("x" * 20, self.output)
+
+
+class PrivateFrameTest(unittest.TestCase):
+    def test_private_layouts_fit_and_preserve_the_guide_and_answer_on_resize(self):
+        name = "長い採用名\u202e\x1b[31m👩‍👧か\u3099" * 25
+        actors = [
+            Actor(
+                next(
+                    i
+                    for i, character in enumerate(characters())
+                    if character.kind == kind
+                )
+            )
+            for kind in ("girl", "cat", "butler")
+        ]
+        for language in LANGUAGES:
+            notice = translate(language, "host_private_group_notice").splitlines()
+            self.assertEqual(len(notice), 2)
+            self.assertTrue(all(width(line) <= 35 for line in notice))
+            for actor in actors:
+                with (
+                    self.subTest(language=language, actor=actor.character.kind),
+                    patch(
+                        "app.setup.private_screen.monotonic", return_value=0
+                    ) as clock,
+                    patch(
+                        "app.setup.private_screen.layout.can_choose", return_value=True
+                    ),
+                ):
+                    screen = PrivateScreen(
+                        actor, language, BotIdentity("test_bot", name)
+                    )
+                    live = SimpleNamespace(fd=None)
+
+                    def check(now, columns, rows, *, screen=screen):
+                        clock.return_value = now
+                        lines = screen(0, columns, rows).lines
+                        self.assertEqual(len(lines), rows)
+                        self.assertTrue(all(extent(line) <= columns for line in lines))
+                        visible = CONTROL.sub(
+                            "",
+                            "\n".join(
+                                "".join(text for _, text in parts(line))
+                                for line in lines
+                            ),
+                        )
+                        self.assertNotIn("\u202e", visible)
+                        return visible
+
+                    for step, begin in enumerate(TIMES[:-1]):
+                        for columns, rows in ((80, 24), (40, 10)):
+                            visible = check(begin, columns, rows)
+                            self.assertIn(f"{step + 1}/5", visible)
+                            for key in ("access", "limit", f"step_{step + 1}"):
+                                expected = translate(language, f"host_private_{key}")
+                                self.assertIn(
+                                    "".join(expected.split()), "".join(visible.split())
+                                )
+                            for key in ("← →", "Enter", "Tab"):
+                                self.assertIn(key, visible)
+                        self.assertNotIn("test_bot", visible)
+
+                    # Freeze the phone halfway through step 5, including across
+                    # both questions and the answer animation.
+                    clock.return_value = TIMES[4] + 0.75
+                    screen.handle(["\t"], live, lambda: None)
+                    for question, selection in (("ask1", 3), ("ask2", 2)):
+                        screen.handle([str(selection)], live, lambda: None)
+                        for columns, rows in ((40, 10), (80, 24)):
+                            visible = check(18, columns, rows)
+                            self.assertEqual(screen.question, question)
+                            self.assertEqual(screen.index, selection - 1)
+                            for item in (*CHOICES[question], *notice):
+                                self.assertIn(item, visible)
+                        screen.handle(["\r"], live, lambda: None)
+                    self.assertEqual(screen.pose, "ask_no")
+                    for columns, rows in ((40, 10), (80, 24)):
+                        visible = check(18.1, columns, rows)
+                        self.assertIn(screen.reaction(language), visible)
+                        self.assertNotIn("Enter", visible)
+                    check(18.2, 39, 9)
+                    check(25, 40, 10)
+                    self.assertEqual(screen.pose, "ask_no")
+                    clock.return_value = 30
+                    screen.handle([], live, lambda: None)
+                    self.assertEqual(
+                        private_step(screen.clock(False) - screen.guide_at), (4, 0.75)
+                    )
+                    screen.enter("ask2", screen.clock(False))
+                    screen.handle(["1", "\r"], live, lambda: None)
+                    self.assertEqual(screen.pose, "ask_yes")
+                    for columns, rows in ((80, 24), (40, 10)):
+                        visible = check(30.1, columns, rows)
+                        self.assertIn(screen.reaction(language), visible)
+                        self.assertIn("Absolutely sure", visible)
 
 
 class FirstStartTest(unittest.TestCase):

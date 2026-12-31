@@ -116,13 +116,22 @@ def rounded(pixels, x, y, columns, rows, shade):
     fill(pixels, x, y + 1, columns, rows - 2, shade)
 
 
-def phone_shell(pixels, x, y, columns, rows):
+def phone_shell(pixels, x, y, columns, rows, *, bar_width=5):
     rounded(pixels, x, y, columns, rows, RULE)
     rounded(pixels, x + 1, y, columns - 2, rows - 1, SECONDARY)
     rounded(pixels, x + 1, y + 1, columns - 2, rows - 3, None)
-    center = x + (columns - 5) // 2
+    center = x + (columns - bar_width) // 2
     for bar in (y + 1, y + rows - 2):
-        fill(pixels, center, bar, 5, 1, RULE)
+        fill(pixels, center, bar, bar_width, 1, RULE)
+
+
+def phone_field(text, x, row, columns, label, *, edge=RULE, ink=SECONDARY):
+    line = "─" * (columns - 2)
+    text(x, row - 1, "╭" + line + "╮", edge)
+    text(x, row, "│", edge)
+    text(x + columns - 1, row, "│", edge)
+    text(x + (columns - width(label)) // 2, row, label, ink)
+    text(x, row + 1, "╰" + line + "╯", edge)
 
 
 def circle(pixels, x, y, columns, rows, shade):
@@ -130,6 +139,17 @@ def circle(pixels, x, y, columns, rows, shade):
     inset = 2 if columns >= 7 else 1
     fill(pixels, x + inset, y, columns - 2 * inset, rows, shade)
     fill(pixels, x, y + 1, columns, rows - 2, shade)
+
+
+def phone_oval(pixels, x, y, columns, rows, shade):
+    """Pixel silhouettes of the wide phone's avatar and contact ovals."""
+    insets = {
+        (5, 4): (1, 0, 0, 1),
+        (5, 5): (1, 0, 0, 0, 1),
+        (7, 7): (2, 1, 0, 0, 0, 1, 2),
+    }
+    for dy, inset in enumerate(insets[columns, rows]):
+        fill(pixels, x + inset, y + dy, columns - 2 * inset, 1, shade)
 
 
 def phone_button(pixels, runs, x, row, columns, label, tick):
@@ -221,7 +241,7 @@ class Portrait:
         self.leaving = False
 
     @lru_cache(maxsize=3)
-    def picture(self, number, shift, end, row, height):
+    def picture(self, number, shift, end, row, height, half=0):
         grid = [[None] * end for _ in range(2 * ROWS)]
         if number is not None:
             actions = self.player.actions
@@ -231,7 +251,7 @@ class Portrait:
                 raise ValueError("Incomplete character picture")
             for y in range(height):
                 offset = y * WIDTH + shift
-                grid[2 * row + y] = [
+                grid[2 * row + half + y] = [
                     actions.colors[value] for value in pixels[offset : offset + end]
                 ]
         for (x, y), shade in self.overlay.items():
@@ -261,6 +281,10 @@ class Portrait:
         height=HEIGHT,
         start_loop=False,
         variant=0,
+        half=0,
+        loop_start=None,
+        once=False,
+        pixel_overlay=None,
     ):
         art, until = None, math.inf
         if self.overlay:
@@ -279,15 +303,29 @@ class Portrait:
                     leave=self.leaving,
                     start_loop=start_loop,
                     variant=variant,
+                    loop_start=loop_start,
+                    once=once,
                 )
                 if frame is not None:
-                    art = self.picture(frame.picture, shift, end, row, height)
+                    art = self.picture(frame.picture, shift, end, row, height, half)
                     until = seconds + (frame.until - now)
                 else:
                     self.finished.set()
             except (ArithmeticError, IndexError, KeyError, TypeError, ValueError):
                 self.player = None
                 self.finished.set()
+        if pixel_overlay:
+            # The phone can cover just one half of a cell on the actor's hand.
+            combined = {
+                (x, row * 2 + half): shade
+                for row, pair in enumerate(art or ())
+                if pair is not None
+                for half, strip in enumerate(pair)
+                for x, shade in enumerate(strip)
+                if shade is not None
+            }
+            combined.update(pixel_overlay)
+            art, spans = None, pixel_spans(combined)
         return Timed(compose(art, pixels, runs, spans=spans), until)
 
     def small(self):

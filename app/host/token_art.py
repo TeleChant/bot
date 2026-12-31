@@ -54,38 +54,78 @@ def mounted_code(link, x, y, *, quiet, version):
     return layout.pixel_spans(pixels)
 
 
-def bot_avatar(pixels, x, y, shade):
-    layout.circle(pixels, x, y, 5, 5, shade)
-    layout.fill(pixels, x + 1, y + 1, 3, 3, layout.FOREGROUND)
-    for eye in (x + 1, x + 3):
-        pixels[eye, y + 2] = PINE
+def bot_avatar(
+    pixels,
+    x,
+    y,
+    shade,
+    *,
+    columns=5,
+    rows=5,
+    face=layout.FOREGROUND,
+    shape=layout.circle,
+    eye_row=2,
+):
+    shape(pixels, x, y, columns, rows, shade)
+    layout.fill(pixels, x + 1, y + 1, columns - 2, rows - 2, face)
+    middle = x + columns // 2
+    for eye in (middle - 1, middle + 1):
+        pixels[eye, y + eye_row] = PINE
 
 
-def bot_list(pixels, text, tick):
-    layout.circle(pixels, 66, 10, 5, 4, SEA)
-    layout.fill(pixels, 67, 11, 3, 2, layout.FOREGROUND)
-    for x in (67, 69):
-        pixels[x, 12] = PINE
-    text(64, 7, "BotFather", layout.ACCENT)
-    for row, border in ((8, "╭───────────────╮"), (10, "╰───────────────╯")):
-        text(60, row, border, layout.RULE)
-    for edge in (60, 76):
-        text(edge, 9, "│", layout.RULE)
-    text(65, 9, "Search", layout.SECONDARY)
-    text(60, 11, "My bots")
-    text(59, 12, "╭", layout.GOLD)
-    for i in range(17):
-        shade = layout.GLINT if i - tick % 16 in (0, 1) else layout.GOLD
-        text(60 + i, 12, "─", shade)
-    text(77, 12, "╮", layout.GOLD)
-    text(59, 13, "│+Create a New Bot│", layout.GOLD)
-    text(59, 14, "├─────────────────┤", layout.GOLD)
-    for row in (15, 16):
-        for edge in (59, 77):
+def bot_list(pixels, text, tick=0, *, identity=None):
+    wide = identity is not None
+    left, right, top = (46, 76, 2) if wide else (59, 77, 5)
+    middle = (left + right) // 2
+    if wide:
+        text(47, top, "×", layout.SECONDARY)
+    shape = layout.phone_oval if wide else layout.circle
+    bot_avatar(pixels, middle - 2, 2 * top, SEA, rows=4, shape=shape)
+    text(middle - 4, top + 2, "BotFather", layout.ACCENT)
+    layout.phone_field(text, left + 1, top + 4, right - left - 1, "Search")
+    text(left + 1, top + 6, "My bots")
+
+    create = top + 8
+    rule = "─" * (right - left - 1)
+    if wide:
+        text(left, create - 1, "╭" + rule + "╮", layout.RULE)
+        text(left, create, "│", layout.RULE)
+        text(right, create, "│", layout.RULE)
+        text(left + 1, create, "+", layout.SECONDARY)
+        text(left + 3, create, "Create a New Bot", layout.SECONDARY)
+    else:
+        text(left, create - 1, "╭", layout.GOLD)
+        for i in range(len(rule)):
+            shade = layout.GLINT if i - tick % 16 in (0, 1) else layout.GOLD
+            text(left + 1 + i, create - 1, "─", shade)
+        text(right, create - 1, "╮", layout.GOLD)
+        text(left, create, "│+Create a New Bot│", layout.GOLD)
+    text(left, create + 1, "├" + rule + "┤", layout.GOLD)
+    for row in range(create + 2, 18 if wide else 17):
+        for edge in (left, right):
             text(edge, row, "│", layout.RULE)
-    bot_avatar(pixels, 61, 31, layout.RULE)
-    text(68, 16, "Bot A", layout.SECONDARY)
-    text(75, 16, "›", layout.SECONDARY)
+    if wide:
+        name, username = identity
+        text(left, 18, "╰" + rule + "╯", layout.RULE)
+        bot_avatar(pixels, 48, 24, SEA, shape=shape)
+        text(55, 12, layout.shorten(name, 18), layout.GOLD)
+        text(55, 13, layout.shorten(username, 18), layout.GOLD)
+        text(74, 13, "›", layout.GOLD)
+        text(left + 1, 15, rule, layout.GOLD)
+        bot_avatar(
+            pixels,
+            left + 2,
+            32,
+            layout.RULE,
+            rows=4,
+            face=layout.SECONDARY,
+            shape=shape,
+            eye_row=1,
+        )
+    else:
+        bot_avatar(pixels, left + 2, 31, layout.RULE)
+    text(left + 9, 16, "Bot A", layout.SECONDARY)
+    text(right - 2, 16, "›", layout.SECONDARY)
 
 
 def phone_step(step, tick, start):
@@ -97,14 +137,6 @@ def phone_step(step, tick, start):
 
     def center(row, label, shade=layout.FOREGROUND):
         text(59 + (19 - layout.width(label)) // 2, row, label, shade)
-
-    def fields(x, row, columns, label):
-        line = "─" * (columns - 2)
-        text(x, row - 1, "╭" + line + "╮", layout.RULE)
-        text(x, row, "│", layout.RULE)
-        text(x + columns - 1, row, "│", layout.RULE)
-        text(x + (columns - layout.width(label)) // 2, row, label, layout.SECONDARY)
-        text(x, row + 1, "╰" + line + "╯", layout.RULE)
 
     text(60, 5, "×" if step == 3 else "←", layout.SECONDARY)
     if step in (1, 2):
@@ -147,7 +179,7 @@ def phone_step(step, tick, start):
         text(65, 15, "╮", layout.GOLD)
         text(60, 16, "│Open│", layout.GOLD)
         text(60, 17, "╰────╯", layout.GOLD)
-        fields(67, 16, 10, "Message")
+        layout.phone_field(text, 67, 16, 10, "Message")
     elif step == 3:
         bot_list(pixels, text, tick)
     elif step == 4:
@@ -169,7 +201,7 @@ def phone_step(step, tick, start):
         text(65, 12, "username_bot")
         layout.phone_button(pixels, runs, 59, 16, 19, "Create Bot", tick)
     else:
-        fields(60, 11, 17, "1234•••••••••")
+        layout.phone_field(text, 60, 11, 17, "1234•••••••••")
         layout.phone_button(pixels, runs, 59, 15, 8, "Copy", tick)
-        fields(68, 15, 9, "Revoke")
+        layout.phone_field(text, 68, 15, 9, "Revoke")
     return pixels, runs

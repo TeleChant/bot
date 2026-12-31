@@ -24,6 +24,7 @@ from app.comfy.idle import IdleTimer
 from app.messaging import telegram_api
 from app.setup import first_start
 from app.setup.owner import OwnerRegistration
+from app.setup.token_screen import BotIdentity
 from app.translations import translate
 
 OWNER = 81
@@ -153,7 +154,10 @@ class GroupAccessTest(unittest.TestCase):
 
         def save_token(*_args, **_kwargs):
             (self.root / ".env").write_text("TELEGRAM_BOT_TOKEN=TEST\n")
-            return "TEST"
+            return "TEST", BotIdentity("test_bot", "Test Bot")
+
+        def private_guide(*_args):
+            self.assertEqual(self.changes(), [False])
 
         self.probe = probe
         with (
@@ -169,9 +173,11 @@ class GroupAccessTest(unittest.TestCase):
             patch.object(first_start, "ask_language", return_value="en"),
             patch.object(main, "select_host_comfy", return_value=(None, None)),
             patch.object(first_start, "ask_token", side_effect=save_token),
+            patch.object(first_start, "ask_private", side_effect=private_guide) as page,
             patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "" if new_token else "TEST"}),
         ):
             main.run_bot_session(lambda: None)
+        self.assertEqual(page.call_count, int(new_token))
 
     def menus(self, *, owner=True):
         if owner:
