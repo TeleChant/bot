@@ -129,8 +129,8 @@ from app.setup.first_start import LanguageScreen, setup_language
 owner = Path(sys.argv[1])
 def setup(language, keys, original, *, actor, setup):
     assert actor.character.id == "girl-3"
-    frame = LanguageScreen(actor, language).frame(0, 120, 40)
-    assert frame and frame == LanguageScreen(Actor(2), language).frame(0, 120, 40)
+    frame = LanguageScreen(actor, language)(0, 120, 40).lines
+    assert frame and frame == LanguageScreen(Actor(2), language)(0, 120, 40).lines
 
 with (
     patch("app.setup.first_start.keyboard", return_value=nullcontext()),

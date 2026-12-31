@@ -14,6 +14,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import contextmanager, suppress
+from unicodedata import category
 
 from dotenv.parser import parse_stream
 
@@ -37,6 +38,7 @@ from app.host.live import (
     Live,
     beside,
     can_draw,
+    clusters,
     in_front,
     pad,
     say,
@@ -195,11 +197,14 @@ class Entry:
             elif key == ESC and back:
                 return ESC
             elif key in "\x7f\b":
-                self.text = self.text[:-1]
+                remove = (
+                    len(list(clusters(self.text))[-1]) if visible and self.text else 1
+                )
+                self.text = self.text[:-remove]
             elif key == "\x15":
                 self.text = ""
             elif len(key) == 1 and (
-                key.isprintable()
+                category(key) not in ("Cc", "Cs")
                 if visible
                 else "!" <= key <= "~" and len(self.text) < LONGEST
             ):
@@ -325,36 +330,39 @@ def readable(text, fallback):
     return text
 
 
+def page_can_draw():
+    return interactive_terminal() and can_draw(sys.stdout, NEEDED)
+
+
 def run_page(screen, keys, *, refresh=False):
     """Run a terminal page until its key handler returns a result."""
     try:
         read, drop = keys
+        update = getattr(screen, "refresh_options", None)
+        if update:
+            update()
         plain = screen.plain
-        live = Live(sys.stdout, screen.frame, plain)
+        live = Live(sys.stdout, screen if callable(screen) else screen.frame, plain)
         try:
-            drawn = can_draw(sys.stdout, NEEDED) and bool(
-                screen.frame(0, *terminal_size(sys.stdout))
-            )
+            drawn = page_can_draw()
             if drawn:
                 live.start()
         except (OSError, RuntimeError, ValueError):
             drawn = False
-        if not drawn and hasattr(screen, "active"):
-            screen.active = False  # The page can have been laid out for drawing.
         status = getattr(screen, "plain_status", None) if not drawn else None
         previous = ""
+        leaving = False
         try:
             if not drawn:
                 say(plain)
             while True:
                 # Show changes before reading the keys that act on them.
-                if refresh and (updated := screen.plain) != plain:
+                if update:
+                    update()
+                if refresh and not drawn and (updated := screen.plain) != plain:
                     plain = updated
-                    if drawn:
-                        live.show(screen.frame, plain)
-                    else:
-                        say(("\n" if previous else "") + plain)
-                        previous = ""
+                    say(("\n" if previous else "") + plain)
+                    previous = ""
                 if status:
                     try:
                         columns = terminal_size(sys.stdout)[0]
@@ -386,10 +394,15 @@ def run_page(screen, keys, *, refresh=False):
                 result = screen.handle(keys, live, drop)
                 live.wake.set()
                 if result is not None:
+                    if drawn and (portrait := getattr(screen, "portrait", None)):
+                        leaving = True
+                        portrait.leave(live)
                     return result
         finally:
             if drawn:
                 live.close()
+                if leaving:
+                    drop()  # Those keys were not for a page that nobody saw.
             elif previous:
                 say("\n")
     except KeyboardInterrupt:

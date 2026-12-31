@@ -79,9 +79,13 @@ class TokenTerminalTest(TerminalCase):
         return path.read_bytes()
 
     def test_a_pasted_token_is_checked_and_saved(self):
-        self.ask(columns=50, lines=12)
+        self.ask(columns=9, lines=5)
         self.read("BotFather")
-        self.type(f"  \n {TOKEN} \r\nsecond line\n".encode())
+        self.type(f"  \n {TOKEN[:12]}".encode())
+        self.resize(80, 24)
+        self.read("╰───────━━━━━━───────╯")
+        self.read("8123••••••••")
+        self.type(f"{TOKEN[12:]} \r\nsecond line\n".encode())
         self.read("GOT")
         self.assertEqual(self.ended(), 0)
         self.assertIn(f"CHECKED 1 GOT {len(TOKEN)}", self.plain)
