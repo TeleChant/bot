@@ -712,6 +712,7 @@ def _poll_bot(
                 access.tick()
                 for group in groups.values():
                     group.forget_jobs()
+                    group.retry_discards()
                     group.topic_sessions.tick()
                     group.tuning.prune()
             if online:

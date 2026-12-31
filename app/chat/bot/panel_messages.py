@@ -130,7 +130,7 @@ class PanelMessages:
     def discard(self, ids=(), *, menus=(), bot_ids=()):
         """Use individual deletes for keyboards so failures can remove their buttons.
 
-        Return the messages that Telegram refused to delete.
+        What Telegram refuses is kept for the next cleanup of the settings topic.
         """
         refused = set()
         pending = self.pending_discards
@@ -143,6 +143,8 @@ class PanelMessages:
             deleted = self.discard_request("deleteMessage", fields)
             if deleted is None:
                 self.pending_discards[message_id] = "menu"
+            if deleted is False:
+                refused.add(message_id)
             if deleted is not True:
                 self.clear_panel_buttons(message_id)
         for message_id in ids:
@@ -176,7 +178,16 @@ class PanelMessages:
                 )
         for message_id in list(self.pending_discards)[:-100]:
             del self.pending_discards[message_id]
-        return refused
+        if refused and SETTINGS in self.rooms:
+            room = self.rooms[SETTINGS]
+            kept = dict.fromkeys((*room.get("refused", []), *sorted(refused)))
+            room["refused"] = list(kept)[-300:]
+            self.save_panel_messages()
+
+    def retry_discards(self):
+        """Delete what waited for a limit or a lost connection to end."""
+        if self.pending_discards and time.monotonic() >= self.discard_after:
+            self.discard()
 
     def clear_panel_buttons(self, message_id):
         self.discard_request(

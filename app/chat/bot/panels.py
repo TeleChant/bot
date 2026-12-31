@@ -113,10 +113,9 @@ class Panels:
         if destination != message.get("message_thread_id"):
             return
         replied = (message.get("reply_to_message") or {}).get("message_id")
-        if replied != prompt and any(
-            replied == other for _, _, other, _ in self.asking.values()
-        ):
-            return  # Telegram also opens the reply to another member's prompt.
+        # Without a reply, Telegram names the message that started the topic.
+        if replied not in (None, destination, prompt):
+            return  # Such as another member's prompt, which can still be there.
         _, widget, kind, low, high, _ = NUMBERS[name]
         try:
             value = kind(text)
@@ -243,7 +242,10 @@ class Panels:
         except ValueError:
             value = None
         if value is None or not 0.05 <= value <= 1:
-            self.show_threshold("threshold_range", trigger=message)
+            # Words are more likely to be chat than a threshold.
+            self.show_threshold(
+                "threshold_range", trigger=message if value is not None else None
+            )
             return
         saved = self.save_generation_settings(tag_threshold=value)
         self.show_threshold(

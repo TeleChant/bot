@@ -240,7 +240,7 @@ class GroupNegativeTest(unittest.TestCase):
                     (custom, "/settings"),
                     (self.settings_topic, "/settings"),
                     (self.negative_topic, f"negative {index}"),
-                    (self.tagger_topic, "invalid" if index == 2 else "0.5"),
+                    (self.tagger_topic, "5" if index == 2 else "0.5"),
                     (custom, "/start"),
                 ):
                     triggers.append(self.forum_message(forum, chat, thread, value))
@@ -326,7 +326,7 @@ class GroupNegativeTest(unittest.TestCase):
         self.forum_message(forum, chat, settings, "/settings")
         self.assertIn((chat, help_answer), forum.deleted)
         self.assertIn((chat, help_command), forum.messages)
-        forum.refuse.remove((chat, help_command))
+        forum.refuse.clear()  # The permission is back.
         self.forum_message(forum, chat, settings, "/settings")
         self.assertIn((chat, help_command), forum.deleted)
 

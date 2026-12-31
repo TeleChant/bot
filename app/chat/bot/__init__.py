@@ -74,6 +74,10 @@ class Bot(
                 room.pop("panel", None)
                 room.pop("messages", None)
                 room.pop("refused", None)
+        for room in self.rooms.values():
+            refused = room.get("refused", [])
+            if not isinstance(refused, list) or not all(map(positive_id, refused)):
+                del room["refused"]
         self.panel_messages = load_panel_messages(saved, chat_id)
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})

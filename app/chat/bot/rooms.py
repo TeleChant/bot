@@ -308,20 +308,19 @@ class Rooms:
         ]
         own = self.own_settings_messages.intersection(obsolete)
         self.own_settings_messages.intersection_update(messages)
-        refused = self.discard(
+        before = [
+            message_id
+            for message_id in self.rooms[SETTINGS].pop("refused", [])
+            if message_id not in protected
+        ]
+        self.discard(
             [message_id for message_id in obsolete if message_id not in own],
             bot_ids=own,
         )
-        # The permission to delete can come back later. Try these on their own, because
-        # one refused message fails the whole request.
-        room = self.rooms[SETTINGS]
-        before = room.get("refused", [])
-        again = self.discard(before) if before else set()
-        room["refused"] = [
-            message_id
-            for message_id in dict.fromkeys((*before, *obsolete))
-            if message_id in refused or message_id in again
-        ][-300:]
+        if before:
+            # The permission to delete can come back later. Try these on their own,
+            # because one refused message fails the whole request.
+            self.discard(before)
 
     def room_of(self, message):
         thread = message.get("message_thread_id")
