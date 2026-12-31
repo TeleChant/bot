@@ -38,6 +38,48 @@ WINDOWS = os.name == "nt"
 
 # English, Traditional Chinese, Simplified Chinese, Japanese.
 MESSAGES = {
+    "update_checkout": (
+        "Run git pull to update this checkout.",
+        "請用 git pull 更新這份原始碼。",
+        "请用 git pull 更新这份源代码。",
+        "このチェックアウトを更新するには git pull を実行してください。",
+    ),
+    "updated_running": (
+        "Update complete. Restart the Bot to use the new version.",
+        "更新完成，重新啟動 Bot 後生效。",
+        "更新完成，重新启动 Bot 后生效。",
+        "更新しました。Bot を再起動すると新しいバージョンが有効になります。",
+    ),
+    "backup_saved": (
+        "Backup saved to {path}.",
+        "備份已存到 {path}。",
+        "备份已保存到 {path}。",
+        "バックアップを {path} に保存しました。",
+    ),
+    "backup_failed": (
+        "Could not back up the data to {path}.",
+        "無法將資料備份到 {path}。",
+        "无法将数据备份到 {path}。",
+        "データを {path} にバックアップできませんでした。",
+    ),
+    "format_invalid": (
+        "Could not determine the data format from {path}.",
+        "無法判斷 {path} 的資料格式。",
+        "无法判断 {path} 的数据格式。",
+        "{path} のデータ形式を確認できませんでした。",
+    ),
+    "kept_modified": (
+        "Kept the modified version at {path}.",
+        "已保留修改過的版本：{path}。",
+        "已保留修改过的版本：{path}。",
+        "変更のあるバージョンを {path} に残しました。",
+    ),
+    "cleanup_failed": (
+        "Could not remove the older version at {path}.",
+        "無法刪除舊版本 {path}。",
+        "无法删除旧版本 {path}。",
+        "古いバージョンを削除できませんでした：{path}。",
+    ),
     "download": (
         "Downloading TeleChant…",
         "正在下載 TeleChant…",
@@ -437,23 +479,35 @@ def unpack(archive, destination):
 
 def file_hashes(directory):
     hashes = {}
-    for path in sorted(directory.rglob("*")):
-        relative = path.relative_to(directory)
-        if (
-            relative == Path(".complete")
-            or {".venv", "__pycache__"}.intersection(relative.parts)
-            or path.suffix == ".pyc"
-        ):
-            continue
-        if path.is_symlink():
-            digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
-        elif path.is_file():
-            with path.open("rb") as file:
-                digest = hashlib.file_digest(file, "sha256").hexdigest()
-        else:
-            continue
-        hashes[relative.as_posix()] = digest
-    return hashes
+
+    def fail(error):
+        raise error
+
+    for folder, dirs, files in directory.walk(on_error=fail):
+        files.extend(name for name in dirs if is_link(folder / name))
+        dirs[:] = [
+            name
+            for name in dirs
+            if name not in (".venv", "__pycache__") and not is_link(folder / name)
+        ]
+        for name in files:
+            path = folder / name
+            relative = path.relative_to(directory)
+            if (
+                relative == Path(".complete")
+                or name in (".venv", "__pycache__")
+                or path.suffix == ".pyc"
+            ):
+                continue
+            if is_link(path):
+                digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+            elif path.is_file():
+                with path.open("rb") as file:
+                    digest = hashlib.file_digest(file, "sha256").hexdigest()
+            else:
+                raise ValueError(f"Not a regular release file: {path}")
+            hashes[relative.as_posix()] = digest
+    return dict(sorted(hashes.items()))
 
 
 def is_link(path):
@@ -843,13 +897,17 @@ def install_release(home, uv, release, archive, launcher):
     return manifest
 
 
-def install(home, uv):
+def find_launcher(uv):
     launcher_dir = Path(run([uv, "tool", "dir", "--bin"]))
     if not launcher_dir.is_absolute():
         raise InstallError(message("absolute_path", name="uv tool dir --bin"))
     launcher_dir = launcher_dir.resolve()
     launcher = launcher_dir / ("telechant.cmd" if WINDOWS else "telechant")
     launcher_bytes(launcher)
+    return launcher
+
+
+def prepare_release(home, uv, launcher, *, updating=False):
     with tempfile.TemporaryDirectory(prefix=".telechant-", dir=home) as temporary:
         archive = Path(temporary) / "release.tar.gz"
         release = resolve_release(archive)
@@ -857,6 +915,8 @@ def install(home, uv):
             print(message("empty"))
             return
         current = current_version(home)
+        if updating and current == release.version:
+            return release, current, None
         installed, selected = version_key(current), version_key(release.version)
         if installed is not None and selected is not None and installed > selected:
             print(
@@ -868,6 +928,15 @@ def install(home, uv):
             )
             return
         manifest = install_release(home, uv, release, archive, launcher)
+    return release, current, manifest
+
+
+def install(home, uv):
+    launcher = find_launcher(uv)
+    if (prepared := prepare_release(home, uv, launcher)) is None:
+        return
+    release, current, manifest = prepared
+    launcher_dir = launcher.parent
 
     if manifest is None and current == release.version and launcher.is_file():
         print(message("latest", version=display_version(release.version)))
@@ -902,15 +971,35 @@ class Terminated(KeyboardInterrupt):
     pass
 
 
-def main():
+def configure_output():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
+def run_installer(action, home=None):
+    configure_output()
+
     def terminate(_signum, _frame):
         raise Terminated
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
-        home = install_home()
+        if home is None:
+            home = install_home()
+        elif not home.is_absolute() or is_link(home):
+            raise InstallError(message("occupied", path=home))
+        else:
+            home = home.resolve()
+        marker = home / HOME_MARKER
+        if (
+            is_link(marker)
+            or not marker.is_file()
+            or marker.read_bytes() != MARKER.encode("ascii")
+        ):
+            raise InstallError(message("occupied", path=home))
         with install_lock(home):
-            install(home, find_uv())
+            action(home, find_uv())
     except KeyboardInterrupt as error:
         report_failure(message("interrupted"))
         return 143 if isinstance(error, Terminated) else 130
@@ -921,6 +1010,10 @@ def main():
     finally:
         signal.signal(signal.SIGTERM, previous)
     return 0
+
+
+def main():
+    return run_installer(install)
 
 
 if __name__ == "__main__":

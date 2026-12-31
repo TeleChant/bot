@@ -15,9 +15,11 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+import tests
+
 from app import cli
 from app.paths import PROJECT
-from app.setup import releases
+from app.setup import releases, update
 
 FAKE_UV = """
 import os, pathlib, shlex, sys
@@ -26,6 +28,7 @@ args = sys.argv[1:]
 with open(os.environ['TEST_UV_LOG'], 'a', encoding='utf-8') as log:
     log.write(' '.join(args) + '\\n')
 if args == ['tool', 'dir', '--bin']:
+    sys.stdout.reconfigure(encoding='utf-8')
     print(os.environ['TEST_UV_BIN'])
 elif args == ['tool', 'update-shell']:
     home = pathlib.Path(os.environ['TELECHANT_HOME'])
@@ -152,6 +155,12 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn("Reinstall TeleChant.", text)
 
 
+needs_installer = unittest.skipUnless(
+    sys.version_info >= (3, 13),
+    "The installer targets Python 3.13 and uses newer filesystem APIs.",
+)
+
+
 @unittest.skipIf(os.name == "nt", "The integration fixture uses a POSIX fake uv.")
 class InstallTest(unittest.TestCase):
     def setUp(self):
@@ -183,7 +192,7 @@ class InstallTest(unittest.TestCase):
             "PATH": str(self.root) + os.pathsep + os.defpath,
         }
 
-    def archive(self, name, extra=None, version=None):
+    def archive(self, name, extra=None, version=None, *, full=False, data_format=1):
         path = self.root / f"{name}.tar.gz"
         files = [
             "bot.py",
@@ -198,13 +207,23 @@ class InstallTest(unittest.TestCase):
                 for file in (PROJECT / "app/locales").glob("*.json")
             ),
         ]
+        if full:
+            files += sorted(
+                path.relative_to(PROJECT).as_posix()
+                for path in (PROJECT / "app").rglob("*")
+                if path.is_file() and "__pycache__" not in path.parts
+            )
         with tarfile.open(path, "w:gz") as tar:
-            for file in files:
+            for file in dict.fromkeys(files):
                 contents = (PROJECT / file).read_bytes()
                 if file == "bot.py":
                     contents = ARGV_FIXTURE + contents
                 if file == "pyproject.toml" and version:
                     contents = f'[project]\nversion = "{version}"\n'.encode()
+                if file == "app/storage/data_files.py" and data_format != 1:
+                    contents = contents.replace(
+                        b"DATA_FORMAT = 1", f"DATA_FORMAT = {data_format}".encode()
+                    )
                 self.add_file(tar, f"project/{file}", contents)
             self.add_file(tar, "project/fixture.txt", name.encode())
             self.add_file(tar, "project/__pycache__/ignored.pyc", b"ignore")
@@ -240,6 +259,7 @@ class InstallTest(unittest.TestCase):
         current = (self.home / "current").read_text().strip()
         return self.home / "versions" / current
 
+    @needs_installer
     def test_first_install_rerun_and_launcher(self):
         first = self.run_install()
         directory = self.assert_installed(first)
@@ -289,6 +309,7 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(failed.returncode, 1)
             self.assertIn("Reinstall TeleChant", failed.stderr)
 
+    @needs_installer
     def test_path_update_is_best_effort(self):
         for on_path, fail in ((True, False), (False, False), (False, True)):
             with self.subTest(on_path=on_path, fail=fail):
@@ -320,6 +341,7 @@ class InstallTest(unittest.TestCase):
                 if not on_path:
                     self.assertIn(str(self.launcher), result.stdout)
 
+    @needs_installer
     def test_signals_cancel_each_stage_and_allow_retry(self):
         extract = """
 import os, sys, time
@@ -333,14 +355,14 @@ def pause(_source, _output, _length=0):
 releases.shutil.copyfileobj = pause
 sys.exit(releases.main())
 """
-        previous = self.assert_installed(self.run_install())
+        previous = self.install_update_fixture()
         current = self.home / "current"
         checkpoint = self.root / "checkpoint"
         for stage in ("extract", "sync", "verify"):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 with self.subTest(stage=stage, signal=sig.name):
                     checkpoint.unlink(missing_ok=True)
-                    source = self.archive(f"{stage}-{sig.name}")
+                    source = self.archive(f"{stage}-{sig.name}", full=True)
                     env = {
                         **self.env,
                         "TELECHANT_SOURCE": str(source),
@@ -350,11 +372,13 @@ sys.exit(releases.main())
                     }
                     if stage == "extract":
                         command = [sys.executable, "-c", extract]
-                    elif stage == "sync":
+                    elif stage == "sync" and sig == signal.SIGTERM:
                         command = [
                             shutil.which("dash") or "/bin/sh",
                             PROJECT / "install/install.sh",
                         ]
+                    elif stage == "sync":
+                        command = [self.launcher, "update"]
                     else:
                         command = [sys.executable, releases.__file__]
                     updates = self.log.read_text().count("tool update-shell")
@@ -367,6 +391,7 @@ sys.exit(releases.main())
                         stderr=subprocess.PIPE,
                         text=True,
                         start_new_session=True,
+                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                     ) as process:
                         try:
                             for _ in range(500):
@@ -403,6 +428,7 @@ sys.exit(releases.main())
                     )
                     self.assertFalse((previous / "partial").exists())
 
+    @needs_installer
     def test_sync_failure_preserves_old_version(self):
         previous = self.assert_installed(self.run_install())
         source = self.archive("another")
@@ -415,6 +441,7 @@ sys.exit(releases.main())
         )
         self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
 
+    @needs_installer
     def test_switch_failure_rolls_back(self):
         previous = self.assert_installed(self.run_install())
         source = self.archive("another")
@@ -442,6 +469,174 @@ sys.exit(releases.main())
             list(self.home.glob("versions/*/.complete")), [previous / ".complete"]
         )
 
+    def install_update_fixture(self):
+        self.env["TELECHANT_SOURCE"] = str(self.archive("update-base", full=True))
+        return self.assert_installed(self.run_install())
+
+    def test_update_checkout(self):
+        result = self.execute(
+            [sys.executable, PROJECT / "bot.py", "--update"],
+            LC_ALL="zh-TW",
+            PYTHONIOENCODING="cp1252",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("請用 git pull", result.stdout)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.home.exists())
+
+    @needs_installer
+    def test_redirected_output_with_legacy_encoding(self):
+        self.env["PYTHONIOENCODING"] = "cp1252"
+        original = self.install_update_fixture()
+        source = self.archive("encoded-update", full=True)
+        updated = self.execute([self.launcher, "update"], TELECHANT_SOURCE=str(source))
+        self.assert_installed(updated)
+        self.assertIn(str(self.home), updated.stdout)
+        occupied = self.root / "已使用"
+        occupied.mkdir()
+        failure = self.run_install(TELECHANT_HOME=str(occupied))
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.assertIn(str(occupied), failure.stderr)
+        self.assertTrue(original.exists())
+
+    @needs_installer
+    def test_update_preserves_modified_versions(self):
+        original = self.install_update_fixture()
+        (original / "fixture.txt").write_text("edited")
+        second_source = self.archive("update-second", full=True)
+        second = self.assert_installed(
+            self.execute([self.launcher, "update"], TELECHANT_SOURCE=str(second_source))
+        )
+        self.assertIn("update", self.execute([self.launcher, "--help"]).stdout)
+        latest = self.execute(
+            [self.launcher, "--update"], TELECHANT_SOURCE=str(second_source)
+        )
+        self.assertEqual(latest.returncode, 0, latest.stderr)
+        self.assertIn("already up to date", latest.stdout)
+        self.assertFalse((self.home / "backups").exists())
+
+        self.assert_installed(
+            self.execute(
+                [self.launcher, "update"],
+                TELECHANT_SOURCE=str(self.archive("update-third", full=True)),
+            )
+        )
+        partial = self.home / "versions/test-0123456789ab"
+        partial.mkdir()
+        os.utime(partial, (1, 1))
+        result = self.execute(
+            [self.launcher, "update"],
+            TELECHANT_SOURCE=str(self.archive("update-fourth", full=True)),
+        )
+        self.assert_installed(result)
+        self.assertIn(str(original), result.stdout)
+        self.assertTrue(original.exists())
+        self.assertFalse(second.exists())
+        self.assertFalse(partial.exists())
+        self.assertEqual(len(list((self.home / "versions").iterdir())), 3)
+
+    @needs_installer
+    def test_update_running_keeps_old_versions_and_lock(self):
+        from app.setup.first_start import runtime_lock
+
+        original = self.install_update_fixture()
+        newer = self.archive("update-second", full=True)
+        self.assert_installed(
+            self.execute([self.launcher, "update"], TELECHANT_SOURCE=str(newer))
+        )
+        data = self.home / "data"
+        lock_file = data / "bot.lock"
+        self.assertFalse(lock_file.exists())
+        with runtime_lock(data) as held:
+            self.assertTrue(held)
+            lock_stat = lock_file.stat()
+            result = self.execute(
+                [self.launcher, "update"],
+                TELECHANT_SOURCE=str(self.archive("update-running", full=True)),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Restart the Bot", result.stdout)
+            self.assertEqual(lock_file.stat().st_ino, lock_stat.st_ino)
+            self.assertEqual(lock_file.stat().st_mtime_ns, lock_stat.st_mtime_ns)
+            with runtime_lock(data) as still_running:
+                self.assertFalse(still_running)
+        self.assertFalse(update.bot_running(data))
+        self.assertTrue(original.exists())
+
+    @needs_installer
+    def test_update_selects_public_release_without_downgrading(self):
+        original = self.install_update_fixture()
+        stable = self.archive("public", version="0.2.0", full=True)
+        output = io.StringIO()
+        with patch.dict(os.environ, self.env), redirect_stdout(output):
+            del os.environ["TELECHANT_SOURCE"]
+            with (
+                patch.object(
+                    releases, "github_releases", return_value=[entry("v0.2.0")]
+                ),
+                patch.object(
+                    releases, "github", return_value=io.BytesIO(stable.read_bytes())
+                ),
+            ):
+                self.assertEqual(releases.run_installer(update.update, self.home), 0)
+            with (
+                patch.object(
+                    releases, "github_releases", return_value=[entry("v0.1.0")]
+                ),
+                patch.object(releases, "github") as download,
+            ):
+                self.assertEqual(releases.run_installer(update.update, self.home), 0)
+                download.assert_not_called()
+        self.assertTrue(original.exists())
+        self.assertIn("0.2.0 is newer than 0.1.0", output.getvalue())
+        self.assertEqual((self.home / "current").read_text().strip(), "0.2.0")
+
+    @needs_installer
+    def test_update_backup_and_sync_failure(self):
+        original = self.install_update_fixture()
+        source = str(self.archive("update-format", full=True, data_format=2))
+        data = self.home / "data"
+        data.mkdir()
+        (data / "format.local").write_text("1\n")
+        (data / "settings.json").write_text("private fixture")
+        (data / "picture.png").touch()
+        (data / "bot.lock").touch()
+        (data / "outside").symlink_to(self.uv)
+        env = self.home / ".env"
+        env.write_text("TOKEN=private fixture\n")
+        current = self.home / "current"
+        failed = self.execute(
+            [self.launcher, "update"], TELECHANT_SOURCE=source, TEST_SYNC_FAIL="1"
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("simulated sync error", failed.stderr)
+        self.assertEqual(current.read_text().strip(), original.name)
+        backup_root = self.home / "backups"
+        backup_root.symlink_to(self.root, target_is_directory=True)
+        failed = self.execute([self.launcher, "update"], TELECHANT_SOURCE=source)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("Could not back up", failed.stderr)
+        self.assertEqual(current.read_text().strip(), original.name)
+        self.assertEqual(
+            list((self.home / "versions").glob("*/.complete")), [original / ".complete"]
+        )
+        backup_root.unlink()
+        success = self.execute([self.launcher, "update"], TELECHANT_SOURCE=source)
+        self.assert_installed(success)
+        self.assertNotIn("private fixture", success.stdout + success.stderr)
+        (saved,) = backup_root.iterdir()
+        self.assertEqual((saved / ".env").read_bytes(), env.read_bytes())
+        self.assertEqual(
+            (saved / "data/settings.json").read_bytes(),
+            (data / "settings.json").read_bytes(),
+        )
+        self.assertTrue((saved / "data/picture.png").is_file())
+        self.assertFalse((saved / "data/bot.lock").exists())
+        self.assertFalse((saved / "data/outside").exists())
+        for path in (saved, saved / "data", saved / ".env"):
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    @needs_installer
     def test_no_release_or_commit_archive(self):
         commit = "0123456789abcdef" * 2 + "01234567"
         with (
@@ -468,6 +663,7 @@ sys.exit(releases.main())
             (self.home / "current").read_text().strip(), f"test-{commit[:12]}"
         )
 
+    @needs_installer
     def test_beta_display_and_downgrade_prevention(self):
         with patch.dict(os.environ, self.env):
             del os.environ["TELECHANT_SOURCE"]
@@ -504,6 +700,7 @@ sys.exit(releases.main())
             releases.version_key("0.2.0b10"), releases.version_key("0.2.0b2")
         )
 
+    @needs_installer
     def test_test_version_can_switch_to_stable(self):
         self.assert_installed(self.run_install())
         stable = self.archive("stable", version="0.2.0")
@@ -519,6 +716,7 @@ sys.exit(releases.main())
             self.assertEqual(releases.main(), 0)
         self.assertEqual((self.home / "current").read_text(), "0.2.0\n")
 
+    @needs_installer
     def test_unsafe_archive_entries(self):
         for name, kind, target in (
             ("/absolute", tarfile.REGTYPE, ""),
@@ -561,6 +759,7 @@ sys.exit(releases.main())
         self.assertIn("Another TeleChant installation is running", result.stderr)
         self.assertFalse(self.log.exists())
 
+    @needs_installer
     def test_bootstrap_dash(self):
         sh = shutil.which("dash") or shutil.which("sh")
         script = PROJECT / "install/install.sh"

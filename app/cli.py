@@ -41,7 +41,7 @@ class BotArguments(argparse.ArgumentParser):
 
 def cli(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if args and args[0] in ("watch", "setup", "install"):
+    if args and args[0] in ("watch", "setup", "install", "update"):
         args[0] = "--" + args[0]
 
     if "--watch" in args:
@@ -66,6 +66,9 @@ def cli(argv=None):
         "--setup", action="store_true", help="choose the host language and ComfyUI"
     )
     mode.add_argument("--version", action="store_true", help="print the version")
+    mode.add_argument(
+        "--update", action="store_true", help="update an installed copy (also: update)"
+    )
     parser.epilog = (
         f"Use {action_hint('watch')} on its own to view a running Bot. "
         "Set TELECHANT_TEXT=1 in the environment or .env to disable terminal animation."
@@ -74,6 +77,16 @@ def cli(argv=None):
     if options.version:
         print(version_text(version(), system_language()))
         return
+    if options.update:
+        from app.setup import releases
+
+        if not INSTALLED:
+            releases.configure_output()
+            print(releases.message("update_checkout"))
+            return
+        from app.setup.update import main
+
+        raise SystemExit(main())
 
     require_home()
     check_data_format(DATA)
