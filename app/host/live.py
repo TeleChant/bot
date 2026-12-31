@@ -310,6 +310,8 @@ def console_mode(stream):
 
 
 def change_console_mode(stream, *, enable=0, disable=0):
+    if WINDOWS and enable & VT_OUTPUT and isinstance(stream, Live):
+        raise OSError("The previous drawing still owns the console output mode")
     console, handle, before = console_mode(stream)
     after = (before | enable) & ~disable
     if before == after:
@@ -483,7 +485,7 @@ class Live:
         self.quits = False
         self.fd = None
         self.undo = []
-        self.restore_mode = None
+        self.restore_mode = deque()
         self.pending_bytes = b""
         self.raw = None
         self.write_failures = 0
@@ -534,7 +536,10 @@ class Live:
             if WINDOWS:
                 self.raw = windows_raw(self.stream)
                 self.stream.flush()
-                self.restore_mode = change_console_mode(self.stream, enable=VT_OUTPUT)
+                restore = change_console_mode(self.stream, enable=VT_OUTPUT)
+                if restore is not None:
+                    self.restore_mode.append(restore)
+                    atexit.register(self.restore_console)
                 terminal_size(self.stream)
                 if self.keyboard is not None:
                     self.keyboard.prepare(self.accepts_keys)
@@ -630,8 +635,6 @@ class Live:
                 self.ended = True
         if not alive:
             self.release()
-        elif WINDOWS and self.stuck:
-            self.restore_console()
         self.restore_handler()
         atexit.unregister(self.close)
 
@@ -640,11 +643,14 @@ class Live:
             self.keyboard.restore(close=True)
 
     def restore_console(self):
-        with self.lock:
-            restore, self.restore_mode = self.restore_mode, None
-        if restore is not None:
-            with suppress(Exception):
-                restore()
+        # Claim restoration once, even if shutdown interrupts the terminal writer.
+        try:
+            restore = self.restore_mode.popleft()
+        except IndexError:
+            return
+        atexit.unregister(self.restore_console)
+        with suppress(Exception):
+            restore()
 
     def restore_handler(self):
         if threading.current_thread() is not threading.main_thread():
@@ -818,8 +824,9 @@ class Live:
                             self.ended = True
                             self.stuck = False
                             break
-                self.release()
+                # Keep stdout in our care until a new page can set its own mode.
                 self.restore_console()
+                self.release()
             else:
                 with self.lock:
                     self.ended = True
