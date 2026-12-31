@@ -281,7 +281,7 @@ class HostSetupTest(unittest.TestCase):
                 tracker = status.installation
                 tracker.update("source", downloaded=1024, at=100)
                 tracker.finish_step("finished", 112.5)
-                tracker.update("torch", at=114)
+                tracker.update("torch", downloaded=0, at=114)
                 raise error
 
             with (
@@ -313,27 +313,66 @@ class HostSetupTest(unittest.TestCase):
 
     def test_startup_check_records_only_comfy_reported_device(self):
         env = self.workspace / ".venv"
-        output = CompletedProcess(
-            [],
-            0,
-            b"ignored /fixture/path\n",
-            b"Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n",
-        )
-        with (
-            status.installing() as tracker,
-            patch.object(
-                setup_engine, "environments", return_value=[(env, env / "python")]
-            ),
-            patch.object(setup_engine, "run_install_command", return_value=output),
+        cpu = b"\x1b[32m[INFO]\x1b[0m Device: cpu\n"
+        nvidia = b"\x1b[32m[INFO]\x1b[0m Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
+        for devices, expected in (
+            (cpu, "cpu"),
+            (nvidia, "NVIDIA GeForce RTX 3060"),
+            (nvidia + cpu, "NVIDIA GeForce RTX 3060"),
+            (cpu + nvidia, "cpu"),
         ):
-            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
-            tracker.update("check")
-            setup_engine.check_workspace_start(self.workspace, ())
-            tracker.finish_report("finished")
-        summary = install_report.read(self.project)
-        self.assertEqual(summary["device"], "NVIDIA GeForce RTX 3060")
-        self.assertEqual(summary["steps"][0]["result"], "finished")
-        self.assertNotIn("fixture", (self.project / install_report.FILE).read_text())
+            with (
+                self.subTest(devices=devices),
+                status.installing() as tracker,
+                patch.object(
+                    setup_engine, "environments", return_value=[(env, env / "python")]
+                ),
+                patch.object(
+                    setup_engine,
+                    "run_install_command",
+                    return_value=CompletedProcess(
+                        [], 0, b"ignored /fixture/path\n", devices
+                    ),
+                ),
+            ):
+                tracker.report = install_report.Report(
+                    self.project, "0.2.0b2", "0.50.0"
+                )
+                tracker.update("check")
+                setup_engine.check_workspace_start(self.workspace, ())
+                tracker.finish_report("finished")
+            report = install_report.read(self.project)
+            self.assertEqual(report["device"], expected)
+            self.assertEqual(report["steps"][0]["result"], "finished")
+            self.assertNotIn(
+                "fixture", (self.project / install_report.FILE).read_text()
+            )
+
+    def test_report_omits_empty_downloads_and_formats_backend_names(self):
+        report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+        step = {"step": "torch", "seconds": 2.5, "result": "finished"}
+        report.steps = [step, {**step, "downloaded": 0}]
+        path = self.project / install_report.FILE
+        for code, label in (
+            ("nvidia", "NVIDIA"),
+            ("amd", "AMD"),
+            ("mac", "Mac"),
+            ("cpu", "CPU"),
+        ):
+            with self.subTest(backend=code):
+                report.header["backend"] = code
+                report.save("finished")
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved["backend"], code)
+                self.assertEqual(saved["steps"], [step, step])
+                self.assertIn(f" · {label} · ", install_report.summary(saved, "en"))
+
+        # Reports written by earlier versions may still contain a zero sample.
+        saved["steps"][0]["downloaded"] = 0
+        path.write_text(json.dumps(saved))
+        self.assertEqual(install_report.read(self.project)["steps"], [step, step])
+        for language in LANGUAGES:
+            self.assertNotIn("MiB", install_report.summary(saved, language))
 
     def test_report_schema_redacts_names_both_when_written_and_when_read(self):
         data = self.project
@@ -351,7 +390,7 @@ class HostSetupTest(unittest.TestCase):
             )
             report.selected = card
             report.device = install_report.device_from_output(
-                "Other line ignored\nDevice: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
+                "Other line ignored\n\x1b[32m[INFO]\x1b[0m Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
             )
             report.steps = [{"step": "check", "seconds": 25.5, "result": "finished"}]
             report.save("finished")

@@ -116,7 +116,7 @@ class Installation:
             "seconds": round(max(0, at - current.started), 3),
             "result": result,
         }
-        if current.downloaded is not None:
+        if current.downloaded:
             row["downloaded"] = current.downloaded
         return row
 

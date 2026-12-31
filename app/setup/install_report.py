@@ -20,7 +20,13 @@ from app.translations import translate, user_language
 FILE = "install-report.local.json"
 LIMIT = 256 * 1024
 RESULTS = ("running", "finished", "failed", "interrupted")
-BACKENDS = ("cpu", "mac", "nvidia", "amd", "unknown")
+BACKENDS = {
+    "cpu": "CPU",
+    "mac": "Mac",
+    "nvidia": "NVIDIA",
+    "amd": "AMD",
+    "unknown": None,
+}
 SYSTEMS = ("Windows", "Windows 10", "Windows 11", "Linux", "macOS", "Other")
 GPU_REASONS = ("timeout", "failed", "driver", "amd_windows", "intel")
 TEST_VERSION = r"test-[0-9a-f]{7,40}"
@@ -152,8 +158,8 @@ def checked(value, secret=""):
             "seconds": seconds,
             "result": enum(step["result"], RESULTS),
         }
-        if "downloaded" in step:
-            row["downloaded"] = integer(step["downloaded"], 2**64 - 1)
+        if downloaded := integer(step.get("downloaded", 0), 2**64 - 1):
+            row["downloaded"] = downloaded
         result["steps"].append(row)
     if "device" in value:
         result["device"] = safe_name(value["device"], words, secrets)
@@ -172,8 +178,11 @@ def host_system():
 
 
 def device_from_output(output):
-    for line in reversed(output.splitlines()):
-        if match := re.fullmatch(r"(?:INFO:root:)?Device:\s*(.+)", line):
+    from app.host.live import CONTROL
+
+    for line in output.splitlines():
+        line = CONTROL.sub("", line).strip()
+        if match := re.fullmatch(r"(?:\[INFO\]\s*|INFO:root:\s*)?Device:\s*(.+)", line):
             device = re.sub(r"^(?:cuda|xpu|mps|hip|rocm):\d+\s+", "", match[1])
             return re.split(r"\s+:\s+", device, maxsplit=1)[0]
     return None
@@ -272,9 +281,7 @@ def summary(value, language):
         if "reason" in card:
             name += " — " + tr("gpu_" + card["reason"])
         lines.append(tr("gpu_line", name=name))
-    backend = (
-        tr("host_comfy_unknown") if value["backend"] == "unknown" else value["backend"]
-    )
+    backend = BACKENDS[value["backend"]] or tr("host_comfy_unknown")
     lines.append(
         f"ComfyUI {value['comfyui']} · {backend} · {tr('report_' + value['result'])}"
     )
@@ -285,7 +292,7 @@ def summary(value, language):
             else "host_status_install_" + step["step"]
         )
         fields = [tr(key), tr("report_seconds", seconds=f"{step['seconds']:.1f}")]
-        if "downloaded" in step:
+        if step.get("downloaded"):
             fields.append(
                 tr("report_download", amount=f"{step['downloaded'] / 1024**2:.1f} MiB")
             )
