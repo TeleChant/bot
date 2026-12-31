@@ -52,6 +52,8 @@ class GroupAccessTest(unittest.TestCase):
         self.profile_override = []
         self.failures = []
         self.tag_error = None
+        self.menu_send_error = None
+        self.text_edit_error = None
         self.animation = lambda *_: None
         self.calls = []
         self.chat = {}
@@ -121,11 +123,15 @@ class GroupAccessTest(unittest.TestCase):
         elif method == "setChatMemberTag" and self.tag_error:
             raise self.tag_error
         elif method == "sendMessage":
+            if fields["chat_id"] == OWNER and self.menu_send_error:
+                raise self.menu_send_error()
             self.message_id += 1
             if fields["chat_id"] == OWNER:
                 self.chat[self.message_id] = fields
             return {"result": {"message_id": self.message_id}}
         elif method.startswith("editMessage") and fields["chat_id"] == OWNER:
+            if method == "editMessageText" and self.text_edit_error:
+                raise self.text_edit_error()
             message_id = fields["message_id"]
             if method == "editMessageMedia":
                 self.assertEqual(
@@ -739,6 +745,147 @@ class GroupAccessTest(unittest.TestCase):
         self.assertNotEqual(self.menu_id(), original)
         self.assertEqual(list(self.chat), [self.menu_id()])
         self.assertIn("Who can add the Bot: Only me", self.labels())
+
+    def test_result_menu_retries_are_scoped_and_bounded(self):
+        self.animated_menu()
+        animations = self.private.access_animation
+        for code, delay in ((429, 3), (403, 5), (None, 5)):
+            original = self.menu_id()
+            self.press(PREFIX + "toggle")
+            self.finish_animation()
+            self.press(PREFIX + "cancel")
+            self.finish_animation()
+            self.menu_send_error = lambda: (
+                HTTPError(
+                    API,
+                    code,
+                    "send rejected",
+                    {},
+                    io.BytesIO(b'{"parameters":{"retry_after":3}}'),
+                )
+                if code is not None
+                else OSError("disconnected")
+            )
+            before = len(self.fields("sendMessage"))
+            if code == 429:
+                self.message("hello")  # The immediate return uses the same retry path.
+            else:
+                self.clock += 2
+                animations.tick()
+            self.assertEqual(self.menu_id(), original)
+            self.assertIn(original, self.chat)
+            self.clock += delay - 1
+            animations.tick()
+            self.assertEqual(len(self.fields("sendMessage")), before + 1)
+            if code is None:
+                for _ in range(access_animation.TRIES):
+                    self.clock += delay
+                    animations.tick()
+                self.assertEqual(
+                    len(self.fields("sendMessage")), before + access_animation.TRIES
+                )
+                self.assertEqual(animations.poll_timeout(), 25)
+                self.menu_send_error = None
+                self.message("/settings")
+            else:
+                self.menu_send_error = None
+                self.clock += 1
+                animations.tick()
+                self.assertNotEqual(self.menu_id(), original)
+            self.assertEqual(
+                [key for key, record in self.chat.items() if isinstance(record, dict)],
+                [self.menu_id()],
+            )
+
+    def test_rejected_text_edit_and_replacement_keep_the_current_question(self):
+        original = self.animated_menu()
+        self.animation = Mock(
+            side_effect=HTTPError(API, 400, "media rejected", {}, None)
+        )
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.text_edit_error = lambda: HTTPError(API, 403, "text rejected", {}, None)
+        self.menu_send_error = lambda: OSError("disconnected")
+        self.press(PREFIX + "yes")
+        self.assertEqual(self.menu_id(), original)
+        self.assertEqual(self.labels(), ["No", "Hell no", "Yes"])
+        self.assertEqual(self.private.access_confirmation[OWNER], (original, "yes"))
+        self.menu_send_error = None
+        self.clock += 5
+        self.private.access_animation.tick()
+        self.finish_animation()
+        self.assertNotEqual(self.menu_id(), original)
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertEqual(self.menu_text(), translate("en", "group_access_sure"))
+        self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+        self.press(PREFIX + "sure")
+        self.assertTrue(self.open)
+
+    def test_late_clip_cannot_leave_an_earlier_question_after_repair(self):
+        original = self.animated_menu()
+        entered, release = self.block_animation(translate("en", "group_access_ask"))
+        block = self.animation
+
+        def late(fields, file):
+            block(fields, file)
+            raise TimeoutError()
+
+        self.animation = late
+        self.press(PREFIX + "toggle")
+        self.assertTrue(entered.wait(3))
+        first = self.chat[original]
+        self.press(PREFIX + "yes")
+        self.menu_send_error = lambda: OSError("disconnected")
+        release.set()
+        self.finish_animation()
+        self.assertEqual(self.menu_id(), original)
+        self.chat[original] = {
+            "caption": first["text"],
+            "animation": {"file_id": "late"},
+            "reply_markup": first["reply_markup"],
+        }
+        self.clock += 5
+        self.private.access_animation.tick()
+        self.assertEqual(
+            self.chat[original]["caption"], translate("en", "group_access_sure")
+        )
+        self.assertEqual(self.labels(), ["Absolutely sure", "No", "Definitely No"])
+        self.assertEqual(self.private.access_confirmation[OWNER], (original, "sure"))
+        self.menu_send_error = None
+        self.animation = lambda *_: None
+        self.clock += 5
+        self.private.access_animation.tick()
+        self.finish_animation()
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertNotEqual(self.menu_id(), original)
+        self.assertEqual(
+            self.private.access_confirmation[OWNER], (self.menu_id(), "sure")
+        )
+
+    def test_failed_close_caption_matches_menu_and_old_add_group_is_rejected(self):
+        self.choice.write_text('{"bot": "TEST", "open": false, "asked": true}')
+        self.failures = [OSError("disconnected")] * 3
+        self.menus(animate=True)
+        self.stack.enter_context(
+            patch.object(access_animation, "monotonic", side_effect=lambda: self.clock)
+        )
+        self.message("/settings")
+        status = translate("en", "group_access_closing_pending")
+        self.assertIn(status, self.labels())
+        original = self.menu_id()
+        self.press(PREFIX + "toggle")
+        self.finish_animation()
+        self.press(PREFIX + "cancel")
+        self.finish_animation()
+        self.assertEqual(self.chat[original]["caption"], status)
+        self.message_id += 1
+        old = self.message_id
+        self.chat[old] = {"text": "old group list"}
+        changes = self.changes()
+        self.press(PICK_GROUP, message_id=old)
+        self.assertEqual(self.changes(), changes)
+        self.assertEqual(list(self.chat), [self.menu_id()])
+        self.assertIn(status, self.labels())
 
     def test_animation_errors_keep_text_confirmation(self):
         original = self.animated_menu()

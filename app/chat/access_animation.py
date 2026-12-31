@@ -6,6 +6,7 @@ from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+from http.client import HTTPException
 from io import BytesIO
 from time import monotonic
 from urllib.error import HTTPError
@@ -13,13 +14,21 @@ from urllib.error import HTTPError
 from app.host.host_screen import current_actor, read_selection
 from app.host.playback import HEIGHT, PICTURE, WIDTH, Actions
 from app.messaging.private_menu import clear_buttons
-from app.messaging.telegram_api import delivery_uncertain, request, upload
+from app.messaging.telegram_api import (
+    delivery_uncertain,
+    request,
+    telegram_error,
+    upload,
+)
 from app.messaging.topic_sessions import positive_id
 from app.paths import ASSETS
 
 PEOPLE = ASSETS / "host" / "people"
 LIMIT = 10
 HOLD = 2
+RETRY = 5
+TRIES = 5
+MENU_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
 
 
 @lru_cache(maxsize=4)
@@ -118,6 +127,7 @@ class AccessView:
     action: str
     caption: str
     markup: dict
+    stage: str | None = None
 
 
 @dataclass
@@ -136,6 +146,9 @@ class AccessScene:
     deadline: float | None = None
     return_at: float | None = None
     warned: bool = False
+    restart_after_restore: bool | None = None
+    retry_at: float = 0
+    failures: int = 0
 
 
 class AccessAnimation:
@@ -182,27 +195,40 @@ class AccessAnimation:
         if scene is None or scene.language is None:
             yield
             return
-        self.menu.remove(user_id, message_id)
+        view = scene.view
         try:
+            # The menu stays current meanwhile, so that no older one is accepted.
             yield
         finally:
-            if self.menu.current.get(user_id) in (None, message_id):
-                self.show_groups(user_id, scene.language)
+            if self.menu.current.get(user_id) == message_id and scene.view is view:
+                scene.return_at = 0
+                self._tick(user_id, message_id, scene)
 
     def question(self, user_id, message_id, action, text, markup, next_stage):
-        self.menu.show(
-            user_id,
-            text,
-            markup,
-            message_id=message_id,
-            replace_old=True,
-            question=True,
-        )
+        view = AccessView(action, text, markup, next_stage)
+        try:
+            self.menu.show(
+                user_id,
+                text,
+                markup,
+                message_id=message_id,
+                replace_old=True,
+                question=True,
+            )
+        except MENU_ERRORS as error:
+            scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
+            scene.view = view
+            scene.language = scene.deadline = scene.return_at = None
+            scene.restart_after_restore = True
+            self._retry(scene, error)
+            return
         message_id = self.menu.current[user_id]
         self.confirmation[user_id] = message_id, next_stage
-        view = AccessView(action, text, markup)
         scene = self.scenes.setdefault((user_id, message_id), AccessScene(view))
         scene.view = view
+        scene.language = scene.deadline = scene.return_at = None
+        scene.restart_after_restore = None
+        scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
 
     def result(self, user_id, message_id, action, caption, language):
@@ -222,6 +248,10 @@ class AccessAnimation:
         scene.view = view
         scene.language = language
         scene.deadline = monotonic() + 6
+        scene.return_at = None
+        scene.warned = False
+        scene.restart_after_restore = None
+        scene.retry_at = scene.failures = 0
         self._start(user_id, message_id, scene)
         return True
 
@@ -263,29 +293,51 @@ class AccessAnimation:
 
     def tick(self):
         for (user_id, message_id), scene in list(self.scenes.items()):
-            active = self.menu.current.get(user_id) == message_id
-            if scene.upload is not None and scene.upload.future.done():
-                self._finish(user_id, message_id, scene, active)
-            if active and scene.language is not None:
-                now = monotonic()
-                waiting = (
-                    now < scene.return_at
-                    if scene.return_at is not None
-                    else scene.upload is not None and now < scene.deadline
-                )
-                if not waiting:
-                    if (
-                        scene.return_at is None
-                        and now >= scene.deadline
-                        and not scene.warned
-                    ):
-                        warn_access_animation()
-                        scene.warned = True
-                    self.show_groups(user_id, scene.language, message_id=message_id)
-            if scene.upload is None and (
-                scene.return_at is None or self.menu.current.get(user_id) != message_id
-            ):
-                del self.scenes[user_id, message_id]
+            self._tick(user_id, message_id, scene)
+
+    def _retry(self, scene, error):
+        delay = RETRY
+        if isinstance(error, HTTPError):
+            with error:
+                if error.code == 429:
+                    delay = telegram_error(error)[1]
+        scene.retry_at = monotonic() + delay
+        scene.failures += 1
+        logging.warning(
+            "Could not update the group access menu", extra={"notice": False}
+        )
+
+    def _tick(self, user_id, message_id, scene):
+        active = self.menu.current.get(user_id) == message_id
+        if scene.upload is not None and scene.upload.future.done():
+            self._finish(user_id, message_id, scene, active)
+        now = monotonic()
+        if active and scene.failures < TRIES and now >= scene.retry_at:
+            try:
+                if scene.restart_after_restore is not None and scene.upload is None:
+                    self._restore(user_id, message_id, scene)
+                elif scene.language is not None:
+                    self._return_to_groups(user_id, message_id, scene, now)
+            except MENU_ERRORS as error:
+                self._retry(scene, error)
+        if scene.upload is None and (
+            self.menu.current.get(user_id) != message_id
+            or scene.failures >= TRIES
+            or (scene.language is None and scene.restart_after_restore is None)
+        ):
+            del self.scenes[user_id, message_id]
+
+    def _return_to_groups(self, user_id, message_id, scene, now):
+        if scene.return_at is not None:
+            if now < scene.return_at:
+                return
+        elif now >= scene.deadline:
+            if not scene.warned:
+                warn_access_animation()
+                scene.warned = True
+        elif scene.upload is not None:
+            return
+        self.show_groups(user_id, scene.language, message_id=message_id)
 
     def _finish(self, user_id, message_id, scene, active):
         upload = scene.upload
@@ -306,36 +358,56 @@ class AccessAnimation:
         if active and success is None:
             # An edit with no response can still arrive at Telegram after the timeout.
             if scene.language is None:
-                current = self._restore(user_id, message_id, view)
                 if sent is not view:
-                    replacement = self.scenes[user_id, current] = AccessScene(view)
-                    self._start(user_id, current, replacement)
+                    self._sync_question(user_id, message_id, view)
+                scene.restart_after_restore = sent is not view
             return
-        superseded = (
-            active
-            and sent is not view
-            and (scene.deadline is None or monotonic() < scene.deadline)
-        )
-        # Telegram can apply the upload after the immediate text or caption edit.
-        if superseded and success:
-            self.menu.edit_question(user_id, message_id, view.caption, view.markup)
         if self.menu.media_edits.get(user_id) == message_id:
             del self.menu.media_edits[user_id]
-        if superseded:
-            self._start(user_id, message_id, scene)
-        elif active and sent is view:
-            if scene.language is not None:
-                if success and completed < scene.deadline:
-                    scene.return_at = completed + HOLD
-            elif not success and self.menu.media.get(user_id) == message_id:
-                self._restore(user_id, message_id, view)
+        if not active or scene.return_at == 0 or scene.failures >= TRIES:
+            return
+        if sent is not view:
+            if scene.deadline is not None and monotonic() >= scene.deadline:
+                return
+            # Telegram can apply the upload after the immediate text or caption edit.
+            if (
+                success
+                and not self._sync_question(user_id, message_id, view)
+                and scene.language is None
+            ):
+                scene.restart_after_restore = True
+            if scene.restart_after_restore is None:
+                self._start(user_id, message_id, scene)
+        elif scene.language is not None:
+            if success and completed < scene.deadline:
+                scene.return_at = completed + HOLD
+        elif not success and self.menu.media.get(user_id) == message_id:
+            scene.restart_after_restore = False
 
-    def _restore(self, user_id, message_id, view):
+    def _sync_question(self, user_id, message_id, view):
+        if not self.menu.edit_question(user_id, message_id, view.caption, view.markup):
+            return False
+        if view.stage is not None:
+            self.confirmation[user_id] = message_id, view.stage
+        return True
+
+    def _restore(self, user_id, message_id, scene):
+        view = scene.view
+        if (
+            scene.failures
+            and scene.restart_after_restore
+            and message_id
+            in (self.menu.media_edits.get(user_id), self.menu.media.get(user_id))
+        ):
+            self._sync_question(user_id, message_id, view)
         self.menu.show(
             user_id, view.caption, view.markup, message_id=message_id, replace_old=True
         )
         current = self.menu.current[user_id]
-        stage = self.confirmation.get(user_id)
-        if stage is not None and stage[0] == message_id:
-            self.confirmation[user_id] = current, stage[1]
-        return current
+        self.confirmation[user_id] = current, view.stage
+        restart = scene.restart_after_restore
+        scene.restart_after_restore = None
+        if restart:
+            if current != message_id:
+                scene = self.scenes[user_id, current] = AccessScene(view)
+            self._start(user_id, current, scene)

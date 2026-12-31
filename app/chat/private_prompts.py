@@ -314,12 +314,16 @@ class PrivatePromptSettings:
         access = self.group_join.access
         if access is None:
             return []
+        return [
+            [button(self.access_status(access, tr), GROUP_ACCESS_CALLBACK + "toggle")]
+        ]
+
+    @staticmethod
+    def access_status(access, tr):
         status = {True: "open", False: "closed", None: "unknown"}[access.preferred]
         if access.closing_pending:
             status = "closing_pending"
-        return [
-            [button(tr(f"group_access_{status}"), GROUP_ACCESS_CALLBACK + "toggle")]
-        ]
+        return tr(f"group_access_{status}")
 
     def handle_access_callback(self, user_id, message_id, action, language, tr):
         if not self.menu.accepts_callback(user_id, message_id):
@@ -330,7 +334,7 @@ class PrivatePromptSettings:
         access = self.group_join.access if self.group_join else None
         if access is None:
             return
-        stage = self.access_confirmation.pop(user_id, None)
+        stage = self.access_confirmation.get(user_id)
         if action == "toggle" and access.preferred is not True:
             key, options, next_stage = "ask", ("No", "Hell no", "Yes"), "yes"
         elif action == "yes" and stage == (message_id, "yes"):
@@ -340,6 +344,7 @@ class PrivatePromptSettings:
                 "sure",
             )
         else:
+            self.access_confirmation.pop(user_id, None)
             error = None
             pose = None
             if action == "toggle":
@@ -352,9 +357,8 @@ class PrivatePromptSettings:
                 pose = "ask_no"
             notice = tr(f"group_access_{error[0]}", **error[1]) if error else None
             if pose and not error:
-                status = "open" if pose == "ask_yes" else "closed"
                 if self.access_animation.result(
-                    user_id, message_id, pose, tr(f"group_access_{status}"), language
+                    user_id, message_id, pose, self.access_status(access, tr), language
                 ):
                     return
             self.show_groups(user_id, language, message_id=message_id, notice=notice)
