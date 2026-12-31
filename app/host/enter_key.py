@@ -1,5 +1,6 @@
 """Read Enter while a live page owns the terminal."""
 
+import _thread
 import os
 import select
 import signal
@@ -7,7 +8,15 @@ import sys
 from contextlib import suppress
 from threading import RLock
 
+from app.host import live
 from app.host.live import in_front
+
+
+def drop_windows_keys():
+    import msvcrt
+
+    while msvcrt.kbhit():
+        msvcrt.getwch()
 
 
 class EnterKey:
@@ -22,9 +31,16 @@ class EnterKey:
         with self.lock:
             if self.closed or not active():
                 return False
+            if live.WINDOWS:
+                if self.settings is None:
+                    restore = live.change_console_mode(
+                        self.stream, disable=live.VT_INPUT
+                    )
+                    self.settings = (restore,)
+                return True
             try:
                 if self.stream.isatty() and in_front(self.stream):
-                    return os.name == "nt" or self._enable_posix()
+                    return self._enable_posix()
             except (AttributeError, OSError, ValueError):
                 pass
             self._restore()
@@ -55,8 +71,10 @@ class EnterKey:
         with self.lock:
             if self.closed or not active():
                 return False
+            if live.WINDOWS:
+                return self._windows()
             try:
-                return self._windows() if os.name == "nt" else self._posix()
+                return self._posix()
             except (OSError, ValueError):
                 return False
 
@@ -81,6 +99,9 @@ class EnterKey:
             if not msvcrt.kbhit():
                 break
             key = msvcrt.getwch()
+            if key == "\x03":
+                _thread.interrupt_main()
+                break
             if self.extended:
                 self.extended = False
             elif key in ("\0", "\xe0"):
@@ -97,6 +118,14 @@ class EnterKey:
     def _restore(self):
         self.extended = False
         if self.settings is None:
+            return
+        if live.WINDOWS:
+            (restore,), self.settings = self.settings, None
+            with suppress(Exception):
+                drop_windows_keys()
+            if restore is not None:
+                with suppress(Exception):
+                    restore()
             return
         import termios
 

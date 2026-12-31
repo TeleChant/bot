@@ -39,6 +39,7 @@ from app.comfy.process import (
     stop_comfy,
     stop_owned_comfy,
 )
+from app.host import live
 from app.host.host_screen import NEEDED
 from app.host.live import Live, can_draw, say
 from app.host.run_log import run_log
@@ -369,7 +370,8 @@ def run_bot(screen=None):
         handlers.callback(forced_exits.put, None)
         signals = [signal.SIGINT]
         if (
-            hasattr(signal, "SIGHUP")
+            not live.WINDOWS
+            and hasattr(signal, "SIGHUP")
             and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN
         ):
             signals.append(signal.SIGHUP)

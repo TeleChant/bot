@@ -740,8 +740,10 @@ def choose_comfy(
             return
         live = Live(sys.stdout, screen, plain)
         try:
-            live.start()
+            started = live.start()
         except (OSError, RuntimeError, ValueError):
+            started = None
+        if started is None:
             say(plain)
             yield
             return

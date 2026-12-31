@@ -4,6 +4,9 @@ import logging
 import os
 import sys
 
+from contextlib import suppress
+
+from app.host import live
 from app.host.live import say, understands_colors
 
 QUIET_ZONE = 4  # Light cells around the code, which a camera needs.
@@ -66,6 +69,25 @@ def beside_code(words, link, stream):
 def show(text, words, link):
     """Print a link as a QR code with some words, or only the text."""
     stream = sys.stdout
-    if stream is not None:  # There is none without a console.
-        text = beside_code(words, link, stream) or text
-    say(text)
+    restore = None
+    try:
+        if stream is not None:  # There is none without a console.
+            if (
+                live.WINDOWS
+                and stream.isatty()
+                and not (os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb")
+            ):
+                try:
+                    restore = live.change_console_mode(stream, enable=live.VT_OUTPUT)
+                except Exception as error:
+                    logging.info(
+                        "Could not draw the QR code (%s)", type(error).__name__
+                    )
+                    say(text)
+                    return
+            text = beside_code(words, link, stream) or text
+        say(text)
+    finally:
+        if restore is not None:
+            with suppress(Exception):
+                restore()

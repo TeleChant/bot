@@ -6,6 +6,7 @@ from math import inf
 from threading import Lock
 from time import monotonic
 
+from app.host import live as terminal
 from app.host import private_art
 from app.host import setup_layout as layout
 from app.host.live import Timed, display_name, shorten, terminal_size, width
@@ -316,7 +317,13 @@ class PrivateScreen(MenuSelection):
             repeated = pressed - self.enter_at < ENTER_GAP
             self.enter_at = pressed
         if not layout.can_choose(live) or (
-            live.fd is not None and live.size is None and not live.ended
+            (
+                live.fd is not None
+                or (terminal.WINDOWS and live.thread.ident is not None)
+            )
+            and live.size is None
+            and not live.ended
+            and not (terminal.WINDOWS and live.text_only)
         ):
             return None
         with self.lock:

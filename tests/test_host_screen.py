@@ -344,7 +344,12 @@ class HostScreenTest(unittest.TestCase):
                 self.subTest(size=size),
                 tempfile.TemporaryDirectory() as folder,
                 patch.dict(os.environ, environment, clear=True),
-                patch.object(owner_screen.live, "DRAWS", False),
+                patch.object(owner_screen.live, "WINDOWS", True),
+                patch.object(
+                    owner_screen.live,
+                    "console_mode",
+                    return_value=(Mock(), 1, owner_screen.live.VT_OUTPUT),
+                ),
                 patch.object(owner_screen, "Live", side_effect=AssertionError),
                 patch.object(
                     os, "get_terminal_size", return_value=os.terminal_size(size)

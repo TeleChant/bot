@@ -26,6 +26,7 @@ from tests.terminal import TerminalCase, folder
 from app import main as bot
 from app.comfy import state
 from app.paths import PROJECT
+from app.host import live
 from app.host.host_screen import Actor, halves
 from app.host.mascot import characters
 from app.host.live import CONTROL, extent, parts, redraw, width
@@ -1648,6 +1649,295 @@ server.serve_forever()
             b"TELEGRAM_BOT_TOKEN=" + TOKEN_ENTRY in (self.root / ".env").read_bytes()
         )
         self.assertNotIn("x" * 20, self.output)
+
+
+WINDOWS_CONSOLE = """
+import atexit, codecs, ctypes, logging, select, signal, termios, tty
+from collections import deque
+from ctypes import wintypes
+from types import SimpleNamespace
+from app.host import live
+
+live.WINDOWS = True
+original = termios.tcgetattr(0)
+restore_pty = termios.tcsetattr
+tty.setraw(0)
+stream = sys.stdout
+root = Path(sys.argv[1])
+failure = os.environ.get("CONSOLE_FAILURE")
+modes = {0: live.VT_INPUT | 7, 1: 4}
+changed = []
+duplicate = []
+handle_base = 1 << 40
+ready = select.poll()
+ready.register(0, select.POLLIN)
+decode = codecs.getincrementaldecoder("utf-8")()
+keys = deque()
+
+def kbhit():
+    if not keys and ready.poll(0):
+        text = decode.decode(os.read(0, 8192))
+        if not modes[0] & live.VT_INPUT:
+            text = text.replace("\\x1b[A", "\\xe0H").replace("\\x1b[B", "\\xe0P")
+        units = text.encode("utf-16-le")
+        keys.extend(chr(int.from_bytes(units[i:i+2], "little")) for i in range(0, len(units), 2))
+    return bool(keys)
+
+def getwch():
+    assert kbhit(), "getwch would block"
+    return keys.popleft()
+
+def get_mode(handle, mode):
+    assert get_mode.argtypes[0] is wintypes.HANDLE
+    mode._obj.value = modes[handle - handle_base]
+    return True
+
+def set_mode(handle, mode):
+    assert set_mode.argtypes == (wintypes.HANDLE, wintypes.DWORD)
+    fd = handle - handle_base
+    if (failure, fd) in (("input", 0), ("output", 1)):
+        raise RuntimeError("fake secret in an exception")
+    if modes[fd] == mode:
+        duplicate.append((fd, mode))
+    modes[fd] = mode
+    changed.append((fd, mode))
+    return True
+
+def check_console():
+    restore_pty(0, termios.TCSANOW, original)
+    assert modes == {0: live.VT_INPUT | 7, 1: 4} and not duplicate, changed
+    if failure is None and os.environ.get("EXPECT_DRAW"):
+        assert (0, 7) in changed and (1, live.VT_OUTPUT) in changed, changed
+    assert not kbhit(), "Keys left for the shell"
+    stream.write("Console modes and input restored\\n")
+    stream.flush()
+
+atexit.register(check_console)
+sys.modules["msvcrt"] = SimpleNamespace(
+    kbhit=kbhit, getwch=getwch, get_osfhandle=lambda fd: handle_base + fd,
+)
+ctypes.windll = SimpleNamespace(kernel32=SimpleNamespace(
+    GetConsoleMode=get_mode, SetConsoleMode=set_mode,
+))
+
+def forbidden(*_):
+    raise AssertionError("POSIX terminal API on Windows")
+
+class WindowsSignals(type(signal)):
+    def __getattribute__(self, name):
+        if name in ("SIGTSTP", "SIGQUIT", "SIGHUP"):
+            forbidden()
+        return super().__getattribute__(name)
+
+signal.__class__ = WindowsSignals
+signal.pthread_sigmask = select.select = os.ttyname = forbidden
+sys.modules["termios"] = sys.modules["curses"] = None
+original_write = os.write
+def write(fd, data):
+    assert not os.isatty(fd), "Raw bytes written to the Windows console"
+    return original_write(fd, data)
+os.write = write
+"""
+
+WINDOWS_BOT = """
+from app.host import owner_screen
+owner_screen.SUCCESS_SECONDS = 0
+if os.environ.get("EXPECT_DRAW"):
+    def poll(api, idle, workers, *, actor=None, language="en", languages=None,
+             screen=None, **kwargs):
+        registration = OwnerRegistration(
+            api, lambda *_: None, state.DATA / "owner.local.json",
+            next_steps=lambda _: [], actor=actor, language=language, languages=languages,
+        )
+        screen.identity = lambda: ("@test_bot", language)
+        screen.counts = lambda _: (False, 0)
+        registration.running_screen = lambda *_: (screen, "Status in text\\n")
+        workers.callback(registration.screen.close)
+        registration.open("test_bot")
+        while not (root / "claim").exists():
+            time.sleep(0.02)
+        assert registration.handle_update({"message": {
+            "chat": {"type": "private", "id": 42},
+            "from": {"id": 42},
+            "text": "/start " + registration.code,
+        }})
+        while True:
+            time.sleep(0.02)
+    bot.poll_bot = poll
+"""
+
+
+class WindowsTerminalTest(TerminalCase):
+    def launch_windows(self, code="", *, bot=True, **environment):
+        self.root = folder(self)
+        script = (
+            "\nimport os, sys, time\nfrom pathlib import Path\nimport tests\n"
+            + f"windows_environment = {environment!r}\n"
+            + "os.environ.update(windows_environment)\n"
+            + WINDOWS_CONSOLE
+        )
+        if bot:
+            program, launch = PROGRAM.split("\nwith allow_port(port, pid=int(pid))", 1)
+            # Load the normal bot and fixtures, then run its real CLI with the fake console.
+            script = (
+                program
+                + script
+                + WINDOWS_BOT
+                + code
+                + ("\nwith allow_port(port, pid=int(pid))" + launch)
+            )
+        else:
+            script += code
+        self.start(
+            sys.executable,
+            "-c",
+            script,
+            str(self.root),
+            columns=100,
+            lines=30,
+            environment={
+                "LC_ALL": "en_US.UTF-8",
+                "CHOOSE_COMFY": "1",
+            },
+        )
+
+    def assert_console_restored(self, code):
+        self.assertEqual(self.ended(), code)
+        self.assertIn("Console modes and input restored", self.plain)
+
+    def test_windows_first_start_and_status(self):
+        self.launch_windows(WT_SESSION="test", EXPECT_DRAW="1")
+        workspace = self.root / "測試 空間 😀"
+        (workspace / ".venv/bin").mkdir(parents=True)
+        (workspace / ".venv/bin/python").touch()
+        (workspace / "main.py").touch()
+        (workspace / "comfyui_version.py").write_text('__version__ = "1.2.3"\n')
+        self.read(translate("en", "host_language_title"))
+        self.assertIn(live.ENTER, self.output)
+        self.type(b"\x1b[B\x1b[A\r")
+        self.read("Choose your ComfyUI folder")
+        self.type(b"\x1b[B\x1b[A\r")
+        self.read("Type or drag")
+        self.type(f"{workspace}\r".encode())
+        self.read("Use this ComfyUI?")
+        self.type(b"\r")
+        self.read(translate("en", "host_token_step_1"))
+        token = "123456789:" + "aB1_2-zY" * 12
+        self.type((token + "\r").encode())
+        self.read(translate("en", "host_private_title"))
+        self.read(translate("en", "host_private_step_2"))
+        self.type(b"\r")
+        self.read(translate("en", "host_scan"))
+        (self.root / "claim").touch()
+        self.read("ComfyUI off")
+        self.assertTrue(self.screen[1])
+        self.type(b"discard me\x03leftover")
+        self.assert_console_restored(130)
+        self.assertNotIn(token, self.plain)
+        saved = dotenv_values(self.root / ".env")
+        self.assertEqual(saved["TELEGRAM_BOT_TOKEN"], token)
+        self.assertEqual(saved["COMFYUI_DIR"], str(workspace.resolve()))
+        owner = json.loads((self.root / "data/owner.local.json").read_bytes())
+        self.assertEqual(owner, {"owner_id": 42})
+
+    def test_windows_uses_text_without_wt_session_or_with_dotenv_override(self):
+        for environment, code in (
+            ({}, ""),
+            (
+                {"WT_SESSION": "test"},
+                '\n(root / ".env").write_text("TELECHANT_TEXT=1\\n")\n'
+                'state.load_bot_env(root / ".env")\n',
+            ),
+        ):
+            with self.subTest(environment=environment):
+                self.launch_windows(code, **environment)
+                self.read(translate("en", "host_language_title"))
+                self.type(b"\x03")
+                self.assert_console_restored(130)
+                self.assertNotIn(live.ENTER, self.output)
+
+    def test_windows_retries_and_keeps_queued_console_text(self):
+        self.launch_windows(
+            """
+class Console:
+    failures = 0
+
+    def __getattr__(self, name):
+        return getattr(stream, name)
+
+    def write(self, text):
+        if "警告" in text and not (root / "recover").exists():
+            self.failures += 1
+            if self.failures == 4:
+                stream.write("Console write retried\\n")
+                stream.flush()
+            raise OSError("private")
+        return stream.write(text)
+
+sys.stdout = Console()
+logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+drawing = live.Live(sys.stdout, lambda _, columns, rows: [f"動畫 {columns}"]).start()
+assert drawing is not None
+while not drawing.drawing:
+    time.sleep(0.02)
+while not (root / "warn").exists():
+    time.sleep(0.02)
+logging.warning("警告")
+drawing.show(lambda *_: None, "登記代碼 CODE\\n")
+while not (root / "finish").exists():
+    time.sleep(0.02)
+drawing.close()
+""",
+            bot=False,
+            WT_SESSION="test",
+        )
+        self.read("動畫 100")
+        self.resize(85, 30)
+        self.read("動畫 85")
+        (self.root / "warn").touch()
+        self.read("Console write retried")
+        (self.root / "recover").touch()
+        self.read("登記代碼 CODE")
+        (self.root / "finish").touch()
+        self.assert_console_restored(0)
+        self.assertEqual(self.screen[0].count("警告"), 1)
+        self.assertEqual(self.screen[0].count("登記代碼 CODE"), 1)
+
+    def test_windows_initialization_error_continues_in_text(self):
+        for failure in ("input", "output"):
+            with self.subTest(failure=failure):
+                self.launch_windows(WT_SESSION="test", CONSOLE_FAILURE=failure)
+                self.read("Could not draw (RuntimeError)")
+                self.read(translate("en", "host_language_title"))
+                self.type(b"\r")
+                self.read("Choose your ComfyUI folder")
+                self.type(b"\x03")
+                self.assert_console_restored(130)
+                self.assertNotIn("fake secret", self.plain)
+                self.assertNotIn(live.ENTER, self.output)
+
+        self.launch_windows(
+            """
+from app.setup.first_start import LanguageScreen
+draw_language = LanguageScreen.__call__
+def draw(screen, *args):
+    if (root / "fail-frame").exists():
+        raise RuntimeError("fake secret in a frame")
+    return draw_language(screen, *args)
+LanguageScreen.__call__ = draw
+""",
+            WT_SESSION="test",
+        )
+        self.read(translate("en", "host_language_title"))
+        self.assertTrue(self.screen[1])
+        (self.root / "fail-frame").touch()
+        self.read("Could not draw (RuntimeError)")
+        self.assert_restored()
+        self.type(b"\r")
+        self.read("Choose your ComfyUI folder")
+        self.type(b"\x03")
+        self.assert_console_restored(130)
+        self.assertNotIn("fake secret", self.plain)
 
 
 class PrivateFrameTest(unittest.TestCase):
