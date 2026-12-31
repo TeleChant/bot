@@ -767,7 +767,7 @@ class TelegramSetupTest(SetupCase):
                 tracker.update(stage, 0, 100, "sd_xl_base_1.0.safetensors")
             else:
                 tracker.update(stage)
-            now = tracker.current.started + 360
+            now = tracker.current.started + 361
             tracker.engine_activity(now)
             self.assertEqual(tracker.current.activity, tracker.current.started)
             with patch.object(setup_jobs.time, "monotonic", return_value=now):

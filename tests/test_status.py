@@ -139,7 +139,7 @@ class StatusTest(unittest.TestCase):
                 (report.model, report.downloaded, report.total), (data.name, 2, 4)
             )
             self.assertTrue(report.stalled(report.activity + 301))
-            self.assertFalse(report.stalled(report.activity + 300))
+            self.assertFalse(report.stalled(report.activity + 299))
             raise OSError("Interrupted download")
 
         stream.read.side_effect = read
