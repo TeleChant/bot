@@ -5,6 +5,7 @@ import signal
 import tempfile
 import unittest
 from contextlib import ExitStack
+from copy import deepcopy
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -23,6 +24,18 @@ from app.comfy import state
 from app.messaging import telegram_api
 
 API = "https://telegram.test/botTEST"
+
+
+class ButtonRowsTest(unittest.TestCase):
+    def test_wide_rows_split_at_19_columns_and_preserve_buttons(self):
+        short = telegram_api.button("Back", "back")
+        fits = telegram_api.button("界" * 9, "fits")
+        wide = telegram_api.button("a" * 16, "selected", selected=True)
+        link = {"text": "Original", "url": "https://t.me/c/1/2"}
+        keyboard = [[fits, short], [link, wide, short], [wide]]
+        expected = deepcopy([[fits, short], [link], [wide], [short], [wide]])
+
+        self.assertEqual(telegram_api.fit_button_rows(keyboard), expected)
 
 
 class TelegramTransportTest(unittest.TestCase):

@@ -25,7 +25,9 @@ from app.comfy import images as comfy_images
 from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
+from app.host.live import width
 from app.messaging import telegram_api, topic_sessions
+from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
 from app.workflow import upscale as workflow_upscale
@@ -270,6 +272,30 @@ class TuningTest(unittest.TestCase):
             self.press(panel, "menu:" + field, user=user)
         self.press(panel, "ask:" + field, user=user)
         self.reply(self.deliveries[-1], text, user=user, **fields)
+
+    def test_main_menu_fits_button_rows_in_every_language(self):
+        group = self.groups[self.chat]
+        panel = tuning.TunePanels(group)
+        route = topic_sessions.TopicSession(
+            self.topic, 300, self.alice, None, source_image=self.source_id
+        )
+        draft = tuning.TuneDraft(route, "source.png", None, {}, False)
+        expected = {
+            "en": [1, 1, 2, 2, 2, 2, 1, 2],
+            "ja": [1, 1, 1, 1, 2, 2, 2, 1, 2],
+            "zh-Hans": [2, 2, 2, 2, 2, 1, 2],
+            "zh-Hant": [2, 2, 2, 2, 2, 1, 2],
+        }
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                group.language = language
+                keyboard = panel.view("token", draft)["reply_markup"]["inline_keyboard"]
+                self.assertEqual(list(map(len, keyboard)), expected[language])
+                for row in keyboard:
+                    if len(row) > 1:
+                        self.assertLessEqual(
+                            max(width(entry["text"]) for entry in row), 18
+                        )
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))
