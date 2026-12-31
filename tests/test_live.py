@@ -90,7 +90,9 @@ class TextColumnsTest(unittest.TestCase):
                         workspace / folder, "9000", "1.0", "0 models", None, []
                     ),
                 )
-                self.assertEqual(next(page.text_confirmation(80)), f"{expected} (9000)")
+                self.assertEqual(
+                    page.small_confirmation(80, 24)[0], f"{expected} (9000)"
+                )
                 for columns, rows in ((40, 10), (80, 24)):
                     text = [
                         live.CONTROL.sub("", span)

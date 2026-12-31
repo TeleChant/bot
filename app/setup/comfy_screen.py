@@ -289,23 +289,6 @@ class Page(MenuSelection):
             yield self.tr("host_comfy_current")
             yield from location(*self.current, columns)
 
-    def text_confirmation(self, columns):
-        confirm = self.confirmation
-        yield from full_path(confirm.workspace, columns, f" ({confirm.port})")
-        yield (
-            self.tr("host_comfy_port")
-            + "  "
-            + str(confirm.port)
-            + "   "
-            + self.tr("host_comfy_version", version=confirm.version)
-        )
-        yield confirm.models
-        if confirm.output is not None:
-            yield self.tr("host_comfy_output")
-            yield from full_path(confirm.output, columns)
-        yield self.tr("host_comfy_writes")
-        yield from confirm.notes
-
     def small_confirmation(self, columns, room):
         """Leave out details, but never a part of a location. None if it cannot fit."""
         confirm = self.confirmation
@@ -341,24 +324,18 @@ class Page(MenuSelection):
         shown, selected = self.selection
         count = len(shown)
         pairs = self.key_pairs(count)
-        if columns < 24 and pairs:
-            keys = [pairs[0][0], "Enter / Esc"] if len(pairs) == 3 else ["Enter / Esc"]
-        else:
-            keys = ["   ".join(f"{key} {label}" for key, label in pairs)]
-        footer = [line for text in keys if text for line in wrapped(text, columns)]
+        keys = "   ".join(f"{key} {label}" for key, label in pairs)
+        footer = list(wrapped(keys, columns)) if keys else []
         title = list(wrapped(self.title, columns))
         room = max(0, rows - len(title) - len(footer))
         marked = None
         enlarge = list(wrapped(self.tr("host_comfy_enlarge"), columns))
-        if self.confirmation and plain and rows >= 22:
-            body = [
-                line
-                for item in self.text_confirmation(columns)
-                for line in wrapped(item, columns, literal=True)
-                if line
-            ]
-            rows = max(rows, len(title) + len(body) + len(footer))
-            room = len(body)
+        # The plain text leaves the last row and column free.
+        small = (
+            columns + plain < layout.SMALL_COLUMNS or rows + plain < layout.SMALL_ROWS
+        )
+        if small and self.entry is None and not self.checking:
+            body, marked = enlarge, False
         elif self.confirmation:
             body = self.small_confirmation(columns, room)
             if body is None:
@@ -551,14 +528,8 @@ class Page(MenuSelection):
         options = [choice for choice, _ in self.selection[0]]
         drawn = live.drawing
         marked = self.presented if drawn else self.plain_presented
-        try:
-            size = terminal_size(live.stream)
-            if drawn and size != live.size:
-                marked = False
-            if self.confirmation and (size[0] < 12 or size[1] < 5):
-                marked = False
-        except (AttributeError, OSError, ValueError):
-            pass
+        if not layout.can_choose(live):
+            marked = False
         for key in keys:
             if key in ("\r", "\n") and (
                 marked is False

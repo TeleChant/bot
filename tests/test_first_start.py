@@ -450,7 +450,7 @@ class FirstStartTerminalTest(TerminalCase):
             live = SimpleNamespace(stream=None, drawing=not plain)
             for batches in ((["4", "\r"],), (["4"], ["\r"]), (["\033[A", "\r"],)):
                 with self.subTest(plain=plain, batches=batches):
-                    options = tuple((i, f"Option {i}") for i in range(1, 8))
+                    options = tuple((i, f"Option {i}") for i in range(1, 15))
                     page = comfy_screen.Page(
                         "host_comfy_title",
                         lambda: options,
@@ -458,10 +458,10 @@ class FirstStartTerminalTest(TerminalCase):
                     )
                     page.refresh_options()
                     with patch.object(
-                        comfy_screen, "terminal_size", return_value=(80, 6)
+                        comfy_screen, "terminal_size", return_value=(80, 10)
                     ):
                         draw = (
-                            (lambda: page.plain) if plain else (lambda: page(0, 80, 6))
+                            (lambda: page.plain) if plain else (lambda: page(0, 80, 10))
                         )
                         draw()
                         for batch in batches:
@@ -469,16 +469,17 @@ class FirstStartTerminalTest(TerminalCase):
                         draw()
                         self.assertEqual(
                             page.handle(["\r"], live, None),
-                            7 if batches[0][0] == "\033[A" else 4,
+                            14 if batches[0][0] == "\033[A" else 4,
                         )
                     with patch.object(
                         comfy_screen, "terminal_size", return_value=(80, 24)
                     ):
+                        self.assertIsNone(page.handle(["2"], live, None))
                         if plain:
                             _ = page.plain
                         else:
                             page(0, 80, 24)
-                        self.assertEqual(page.handle(["2", "\r"], live, None), 2)
+                        self.assertEqual(page.handle(["\r"], live, None), 2)
 
         for language in LANGUAGES:
 
@@ -510,7 +511,7 @@ class FirstStartTerminalTest(TerminalCase):
                     for note in notes:
                         self.assertIn("".join(note.split()), "".join(shown.split()))
             self.assertIn(
-                "Enter / Esc",
+                "Esc",
                 rendered(
                     comfy_screen.Page("host_comfy_paste", tuple, tr, entry=True),
                     20,

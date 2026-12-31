@@ -12,6 +12,7 @@ from app.host.live import (
     clusters,
     fitting_groups,
     shorten,
+    terminal_size,
     text_page,
     width,
 )
@@ -19,6 +20,7 @@ from app.host.playback import Actions, PICTURE, Playback, WIDTH
 from app.paths import ASSETS
 
 COLUMNS, ROWS = 80, 24
+SMALL_COLUMNS, SMALL_ROWS = 40, 10  # A smaller window only asks for more room.
 FOREGROUND = (236, 238, 250)
 SECONDARY = (174, 183, 215)
 ACCENT = (140, 235, 245)
@@ -127,6 +129,17 @@ def visible_options(count, selected, room):
     room = max(0, min(room, count))
     start = max(0, selected - room + 1)
     return range(start, start + room)
+
+
+def can_choose(live):
+    """Return whether the window still is as it was drawn, and large enough."""
+    try:
+        size = terminal_size(live.stream)
+    except (AttributeError, OSError, ValueError):
+        return True
+    if live.drawing and size != live.size:
+        return False
+    return size[0] >= SMALL_COLUMNS and size[1] >= SMALL_ROWS
 
 
 def compact_page(items, columns, rows):

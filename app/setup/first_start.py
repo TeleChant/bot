@@ -9,7 +9,7 @@ from app.paths import action_hint, command
 from app.storage.data_files import DataFolderError
 from app.host import setup_layout as layout
 from app.host.host_screen import current_actor
-from app.host.live import Timed, say, text_page
+from app.host.live import Timed, say
 from app.setup.owner import OWNER_RECORD_ERRORS, read_owner
 from app.setup.owner_language import OwnerLanguage
 from app.setup.token_screen import (
@@ -122,7 +122,6 @@ def runtime_lock(data):
 class LanguageScreen(MenuSelection):
     def __init__(self, actor, language=None):
         self.portrait = layout.Portrait(actor)
-        self.presented = True
         preferred = system_language()
         self.codes = (preferred, *(code for code in LANGUAGES if code != preferred))
         super().__init__(self.codes.index(language or preferred))
@@ -173,29 +172,19 @@ class LanguageScreen(MenuSelection):
         if columns < layout.COLUMNS or rows < layout.ROWS:
             self.portrait.small()
             footer = "   ".join(f"{key} {label}" for key, label in pairs)
-            # The options are more important than the words around them.
-            if len(text_page((title, footer), columns, rows)) >= rows:
-                footer = ""
-            if len(text_page((title, footer), columns, rows)) >= rows:
-                title = ""
-            shown = layout.visible_options(
-                len(self.codes),
-                self.index,
-                rows - len(text_page((title, footer), columns, rows)),
-            )
-            options = self.options()
-            lines = layout.compact_page(
-                (
+            if columns < layout.SMALL_COLUMNS or rows < layout.SMALL_ROWS:
+                items = [translate(language, "host_comfy_enlarge")]
+            else:
+                items = [
                     title,
-                    *(("> " if i == self.index else "  ") + options[i] for i in shown),
+                    *(
+                        ("> " if index == self.index else "  ") + option
+                        for index, option in enumerate(self.options())
+                    ),
                     footer,
-                ),
-                columns,
-                rows,
-            )
-            self.presented = "> " + options[self.index] in lines
+                ]
+            lines = layout.compact_page(items, columns, rows)
             return Timed(lines, math.inf)
-        self.presented = True
         pixels = {}
         runs = [(38, 6, title, layout.ACCENT)]
         layout.header(pixels, runs, 38, 3, 1, "TeleChant")
@@ -207,7 +196,7 @@ class LanguageScreen(MenuSelection):
         return self.portrait.draw("welcome", seconds, 5, 38, pixels, runs)
 
     def handle(self, keys, live, drop):
-        if not self.presented:
+        if live is not None and live.drawing and not layout.can_choose(live):
             keys = [key for key in keys if key not in ("\r", "\n")]
         return self.choose(keys, self.codes, back=False)
 
