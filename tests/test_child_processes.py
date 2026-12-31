@@ -580,7 +580,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
             root = Path(directory)
             events = root / "events"
             events.write_text("torch\n", encoding="ascii")
-            tracker = install_progress.Installation(root, root / "install.log")
+            tracker = install_progress.Installation(root / "install.log")
             process = MagicMock(returncode=None)
             clock = 10
             observed = []
@@ -638,6 +638,56 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 ],
             )
 
+    def test_installer_stall_uses_its_cpu_activity_without_disk_pressure(self):
+        from app.setup import install_progress
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = root / "events"
+            scratch = root / "downloads"
+            scratch.mkdir()
+            events.write_text("source\n", encoding="ascii")
+            workloads = {
+                "sleeping": "import time; time.sleep(2.5)",
+                "computing": (
+                    "import subprocess, sys\n"
+                    "subprocess.run([sys.executable, '-I', '-c', "
+                    "'import time\\nend = time.monotonic() + 2.5\\n"
+                    "while time.monotonic() < end: sum(range(5000))'], check=True)\n"
+                ),
+            }
+
+            for name, workload in workloads.items():
+                with (
+                    self.subTest(workload=name),
+                    patch.object(install_progress, "STALL_SECONDS", 0.85),
+                    patch.object(engine, "CPU_WINDOW_SECONDS", 2),
+                    patch.object(engine, "CPU_WORK_SECONDS", 0.08),
+                    patch.object(
+                        shutil,
+                        "disk_usage",
+                        side_effect=[
+                            SimpleNamespace(free=10**9),
+                            SimpleNamespace(free=0),
+                        ],
+                    ) as disk_usage,
+                    engine.status.installing(root / "install.log") as tracker,
+                ):
+                    engine.wait_for_install(
+                        [sys.executable, "-I", "-c", workload],
+                        root,
+                        os.environ,
+                        {},
+                        events,
+                        scratch,
+                        tracker.update,
+                        tracker.warn,
+                    )
+                    self.assertEqual(
+                        tracker.current.stalled(time.monotonic()), name == "sleeping"
+                    )
+                    disk_usage.assert_not_called()
+
     def check_installer_interrupt(self, mode):
         from tests.test_status_screen import BOT
         import psutil
@@ -692,7 +742,7 @@ import threading
 class Setup(TelegramSetup):
     def tick(self):
         if not (root / "ready").exists() and self.job is None:
-            group = SimpleNamespace(chat_id=-101)
+            group = SimpleNamespace(chat_id=-101, language="en")
             start = StartRequest(group, {}, {}, 1)
             self.panels[start.panel] = 123
             self.remember_install(start)

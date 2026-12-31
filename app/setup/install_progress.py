@@ -1,7 +1,6 @@
 """Installation measurements shared by the host and Telegram."""
 
 import logging
-import shutil
 from dataclasses import dataclass, replace
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -15,6 +14,8 @@ def check_install_stop():
 
 
 STAGES = ("source", "python", "torch", "packages", "check", "model")
+ENGINE_STAGES = STAGES[:4]
+STALL_SECONDS = 300
 
 
 def model_percent(downloaded, total, complete=False):
@@ -34,7 +35,7 @@ class InstallProgress:
     complete: bool = False
 
     def stalled(self, now):
-        return now - self.activity > 300
+        return self.step != "check" and now - self.activity > STALL_SECONDS
 
 
 class ProgressWarning:
@@ -53,7 +54,7 @@ class ProgressWarning:
 
 
 class Installation:
-    def __init__(self, workspace, log):
+    def __init__(self, log):
         self.started = monotonic()
         self.backend = None
         self.engine_events = False
@@ -62,7 +63,6 @@ class Installation:
         self.failures = {}
         self.current = None
         self.last_measurement = None
-        self.workspace = workspace
         self.log = log
         self.lock = Lock()
         self.ending = Event()
@@ -99,27 +99,25 @@ class Installation:
         with self.lock:
             self.current = replace(self.current, complete=True, activity=monotonic())
 
+    def engine_activity(self, now):
+        with self.lock:
+            if self.current is not None and self.current.step in ENGINE_STAGES:
+                self.current = replace(
+                    self.current, activity=max(now, self.current.activity)
+                )
+
     def monitor(self):
-        old_log = old_free = None
-        folder = self.workspace
+        old_log = None
         while not self.ending.is_set():
             try:
                 try:
                     size = self.log.stat().st_size
                 except FileNotFoundError:
                     size = 0
-                while not folder.exists() and folder != folder.parent:
-                    folder = folder.parent
-                free = shutil.disk_usage(folder).free
-                disk_changed = old_free is not None and abs(free - old_free) > 1_000_000
-                if (old_log is not None and size != old_log) or disk_changed:
-                    with self.lock:
-                        if self.current is not None:
-                            self.current = replace(self.current, activity=monotonic())
+                if old_log is not None and size != old_log:
+                    self.engine_activity(monotonic())
                 old_log = size
-                if old_free is None or disk_changed:
-                    old_free = free
-            except Exception:
+            except OSError:
                 self.warn()
             self.ending.wait(2)
 

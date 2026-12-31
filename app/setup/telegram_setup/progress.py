@@ -19,6 +19,7 @@ from app.setup.install_progress import (
 )
 from app.setup.telegram_setup.requests import ProgressUpdate, StartRequest
 from app.storage.files import write_json
+from app.translations import LANGUAGES, translate
 
 
 def model_name(progress):
@@ -197,6 +198,9 @@ class ProgressMessages:
                 "message_id": panel,
                 "panel": "options" if start.optional else "start",
             }
+            language = start.group.language
+            if isinstance(language, str) and language in LANGUAGES:
+                self.install_messages[start.panel]["language"] = language
             self.save_installs()
         self.install_text = self.install_fields = self.install_sent = None
 
@@ -231,7 +235,8 @@ class ProgressMessages:
                             or not 0 < len(record["result"]) <= 4096
                         )
                     )
-                    or record.keys() - {"chat_id", "message_id", "panel", "result"}
+                    or record.keys()
+                    - {"chat_id", "message_id", "panel", "result", "language"}
                 ):
                     raise ValueError
         except FileNotFoundError:
@@ -260,7 +265,13 @@ class ProgressMessages:
                     recovered=True,
                 )
             else:
-                self.show(start, "install_interrupted", recovered=True)
+                language = record.get("language")
+                text = (
+                    translate(language, "install_interrupted")
+                    if isinstance(language, str) and language in LANGUAGES
+                    else start.group.tr("install_interrupted")
+                )
+                self.show(start, text=text, recovered=True)
         if not starts:
             self.save_installs()
         return set(starts)

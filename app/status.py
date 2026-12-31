@@ -64,9 +64,9 @@ class Status:
         return self._installations.get(get_ident())
 
     @contextmanager
-    def installing(self, workspace, log):
+    def installing(self, log):
         thread = get_ident()
-        tracker = Installation(workspace, log)
+        tracker = Installation(log)
         self._installations[thread] = tracker
         worker = tracker.start()
         try:

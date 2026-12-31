@@ -227,9 +227,7 @@ class TelegramSetupTest(SetupCase):
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
-        tracker = start.installation = Installation(
-            self.root, self.root / "install.log"
-        )
+        tracker = start.installation = Installation(self.root / "install.log")
         tracker.started = 0
         tracker.backend = "nvidia"
         tracker.engine_events = True
@@ -400,9 +398,7 @@ class TelegramSetupTest(SetupCase):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
         self.route.panels[start.panel] = 123
-        tracker = start.installation = Installation(
-            self.root, self.root / "install.log"
-        )
+        tracker = start.installation = Installation(self.root / "install.log")
         tracker.backend = "cpu"
         tracker.engine_events = True
         check = InstallProgress("check", 5, 80, 40, None, None, None, 90)
@@ -601,7 +597,14 @@ class TelegramSetupTest(SetupCase):
         self.assertLessEqual(self.route.poll_timeout(), 5)
         self.assertEqual(
             json.loads(self.route.install_file.read_text(encoding="utf-8")),
-            [{"chat_id": -101, "message_id": panel, "panel": "start"}],
+            [
+                {
+                    "chat_id": -101,
+                    "message_id": panel,
+                    "panel": "start",
+                    "language": "en",
+                }
+            ],
         )
         self.route.tick()
         self.assertEqual(len(pending), 1)
@@ -662,6 +665,63 @@ class TelegramSetupTest(SetupCase):
             path.write_text(bad, encoding="utf-8")
             self.assertEqual(self.route.restore_interrupted(self.create_group), set())
             self.assertFalse(path.exists())
+
+    def test_restart_notice_uses_the_language_from_installation(self):
+        path = self.route.install_file
+        path.parent.mkdir()
+        for language in translations.LANGUAGES:
+            with self.subTest(language=language):
+                group = self.create_group(-101)
+                group.language = language
+                start = StartRequest(group, {}, {}, 7)
+                self.route.panels[start.panel] = 123
+                self.route.remember_install(start)
+                [record] = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(record["language"], language)
+
+                def group_after_restart(chat_id):
+                    restored = self.create_group(chat_id)
+                    restored.language = "ja" if language == "en" else "en"
+                    return restored
+
+                self.assertEqual(
+                    self.route.restore_interrupted(group_after_restart), {-101}
+                )
+                self.assertEqual(
+                    self.methods("editMessageText")[-1]["text"],
+                    translations.translate(language, "install_interrupted"),
+                )
+                self.assertFalse(path.exists())
+        record["language"] = ["unsupported"]
+        path.write_text(json.dumps([record]), encoding="utf-8")
+        self.assertEqual(self.route.restore_interrupted(self.create_group), {-101})
+        self.assertEqual(
+            self.methods("editMessageText")[-1]["text"],
+            translations.translate("en", "install_interrupted"),
+        )
+
+    def test_model_stall_ignores_install_activity_and_startup_check_has_no_warning(
+        self,
+    ):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        tracker = start.installation = Installation(self.root / "install.log")
+        tracker.backend = "cpu"
+        tracker.engine_events = True
+        for stage in ("check", "model"):
+            if stage == "model":
+                tracker.engine_done = True
+                tracker.update(stage, 0, 100, "sd_xl_base_1.0.safetensors")
+            else:
+                tracker.update(stage)
+            now = tracker.current.started + 360
+            tracker.engine_activity(now)
+            self.assertEqual(tracker.current.activity, tracker.current.started)
+            with patch.object(setup_jobs.time, "monotonic", return_value=now):
+                text = installation_text(start, tracker.current, "setup_checking", {})
+            self.assertEqual(
+                group.tr("install_stalled", minutes=6) in text, stage == "model"
+            )
 
     def test_pending_install_result_is_restored_without_paths_or_retry_buttons(self):
         group = self.create_group(-101)

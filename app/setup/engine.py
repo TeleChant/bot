@@ -6,6 +6,7 @@ import platform
 import re
 import subprocess
 import sys
+from collections import deque
 from contextlib import contextmanager, suppress
 from importlib.metadata import version
 from pathlib import Path
@@ -29,13 +30,14 @@ from app.host.run_log import installer_output
 from app.setup import portable_git
 from app.setup.assets import missing_file
 from app.setup.install_progress import (
+    ENGINE_STAGES,
     ProgressWarning,
-    STAGES,
     check_install_stop,
     install_stopping,
 )
 from app.setup.releases import find_program, program_directories, uv_environment
 from app.setup.space import GIB
+from app.status import status
 from app.storage.files import SetupError
 from app.translations import system_language, translate
 
@@ -413,6 +415,43 @@ def installer_children(process):
     return ()
 
 
+CPU_WINDOW_SECONDS = 10
+CPU_WORK_SECONDS = 1
+
+
+class InstallerCPU:
+    def __init__(self, tracker):
+        self.tracker = tracker
+        self.previous = {}
+        self.recent = deque()
+
+    def observe(self, process, children):
+        if self.tracker is None or self.tracker.current is None:
+            return
+        if self.tracker.current.step not in ENGINE_STAGES:
+            return
+        times = {}
+        with suppress(psutil.Error, OSError):
+            root = psutil.Process(process.pid)
+            for child in (root, *children):
+                with suppress(psutil.Error, OSError):
+                    cpu = child.cpu_times()
+                    times[child] = cpu.user + cpu.system
+        delta = sum(
+            max(0, reading - self.previous.get(child, reading))
+            for child, reading in times.items()
+        )
+        self.previous = times
+        now = monotonic()
+        if delta:
+            self.recent.append((now, delta))
+        while self.recent and now - self.recent[0][0] > CPU_WINDOW_SECONDS:
+            self.recent.popleft()
+        if sum(seconds for _, seconds in self.recent) >= CPU_WORK_SECONDS:
+            self.recent.clear()
+            self.tracker.engine_activity(now)
+
+
 class InstallerCommandError(subprocess.CalledProcessError):
     pass
 
@@ -471,10 +510,13 @@ def run_install_command(
     if capture_output:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     with installer_process(command, **options) as (process, children):
+        cpu = InstallerCPU(status.installation)
         deadline = monotonic() + timeout if timeout is not None else float("inf")
         while True:
             check_install_stop()
-            children.update(installer_children(process))
+            descendants = installer_children(process)
+            children.update(descendants)
+            cpu.observe(process, descendants)
             try:
                 stdout, stderr = process.communicate(
                     timeout=min(0.5, max(0, deadline - monotonic()))
@@ -493,6 +535,7 @@ def run_install_command(
 
 
 def watch_installer(process, events, scratch, progress, warn, children):
+    cpu = InstallerCPU(status.installation)
     stage = baseline = None
     seen = 0
     measured = -float("inf")
@@ -502,7 +545,7 @@ def watch_installer(process, events, scratch, progress, warn, children):
             try:
                 lines = events.read_text(encoding="ascii").splitlines()
                 for latest in lines[seen:]:
-                    if latest in STAGES[:4] and latest != stage:
+                    if latest in ENGINE_STAGES and latest != stage:
                         stage, baseline = latest, None
                         progress(stage, None)
                 seen = len(lines)
@@ -533,7 +576,9 @@ def watch_installer(process, events, scratch, progress, warn, children):
         if process.returncode is not None:
             break
         check_install_stop()
-        children.update(installer_children(process))
+        descendants = installer_children(process)
+        children.update(descendants)
+        cpu.observe(process, descendants)
         try:
             process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:

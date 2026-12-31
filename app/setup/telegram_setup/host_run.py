@@ -5,7 +5,6 @@ import threading
 from argparse import Namespace
 from contextlib import ExitStack
 from http.client import HTTPException
-from pathlib import Path
 from time import monotonic
 from urllib.error import URLError
 
@@ -72,9 +71,7 @@ def host_setup(
     def install():
         with (
             installation_log(folder),
-            status.installing(
-                Path(args.workspace).expanduser(), folder / INSTALL_LOG
-            ) as tracker,
+            status.installing(folder / INSTALL_LOG) as tracker,
         ):
             if track := getattr(repairs, "track", None):
                 track(tracker)
