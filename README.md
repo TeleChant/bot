@@ -195,6 +195,8 @@ If the default workflow `data/workflow.local.json` is missing, cannot be read, o
 
 Stop the current bot gracefully and wait for it to exit before starting it again with the same token. Telegram can redeliver an update after a crash if the bot acted on it before acknowledging it.
 
+After a restart, TeleChant resumes queued jobs and sends any remaining finished images. It keeps private job records in `data/jobs/` and deletes them as jobs finish. Jobs queued more than 24 hours ago expire.
+
 TeleChant keeps everything that it writes in `data/`, such as the settings of groups and topics, the workflows, and the Bot owner. To back it up or move it to another computer, stop the bot and copy `data/` and `.env`. Only your own user account can read the folder on macOS and Linux. If you write the output of the bot to a file, use `data/bot.log`, and create the folder before the first start. `data/` belongs to the bot. Do not keep your own files in it, because a file with the same name can be overwritten.
 
 ### External disks

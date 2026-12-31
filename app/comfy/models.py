@@ -74,7 +74,9 @@ def use_available_models(workflow, progress):
         ]
         if len(loaders) != 1:
             loaders = []  # Not a workflow that the Bot fills in.
-        tuned = (workflow.get("extra") or {}).get(TUNE_RESULT) is True
+        tuned = (workflow.get("extra") or {}).get(TUNE_RESULT) is True or getattr(
+            progress, "fixed_models", False
+        ) is True
         names = [get_widget(node, "ckpt_name") for node in loaders]
     else:
         tuned = True

@@ -2,6 +2,7 @@
 
 import logging
 from pathlib import Path
+from uuid import uuid4
 
 from app.comfy import state
 from app.comfy.api import ComfyError
@@ -162,15 +163,16 @@ def image_button_name(path):
     return f"@{place[2]}" if place else name
 
 
-def place_images(workflow, folder):
+def place_images(workflow, folder, *, fresh=False):
     """Save a job's images in this folder. The workflow file does not change."""
 
     code = output_location()
+    suffix = "-" + uuid4().hex[:12] if fresh else ""
 
     def place(prefix):
         parent, _, name = place_prefix(prefix, folder).rpartition("/")
         name = PREFIX_CODE.sub("", name) or "ComfyUI"
-        placed = f"{parent}/{name}" + (f"~~{code}" if code else "")
+        placed = f"{parent}/{name}{suffix}" + (f"~~{code}" if code else "")
         if has_links(state.OUTPUT, placed):
             raise ComfyError("output_link")
         return placed

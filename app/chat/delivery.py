@@ -26,6 +26,10 @@ LIMITED_ATTEMPTS = 4  # How often a stop waits for a limited group.
 LIMITED_SECONDS = 60
 
 
+class LeaveReply(Exception):
+    """Keep a prepared reply for the next Bot session."""
+
+
 @dataclass
 class PreparedImage:
     path: str | None
@@ -37,6 +41,7 @@ class PreparedImage:
     content: bytes | None = field(default=None, repr=False)
     message_id: int | None = None
     uncertain_attempts: int = 0
+    telegram_photo: dict | None = None
 
     def read(self):
         if self.file is not None:
@@ -70,6 +75,12 @@ class PreparedReply:
     @property
     def sent_count(self):
         return sum(image.message_id is not None for image in self.images)
+
+    @property
+    def has_uncertain(self):
+        return self.uncertain_attempts or any(
+            image.uncertain_attempts for image in self.images[self.next_image :]
+        )
 
     def release(self):
         for image in self.images:
@@ -113,6 +124,13 @@ class Delivery:
         self.tell_until = None  # For the last edits after the polling has ended.
         self.abandoned = False
         self.sending = None
+        self.rendering = None
+        self.render_progress = None
+        self.keep = None
+        self.keep_progress = None
+        self.draining_current = False
+        self.restoring = False
+        self.stop_requested = lambda: False
         self.worker = ThreadPoolExecutor(1, thread_name_prefix="telegram-delivery")
 
     def __enter__(self):
@@ -129,14 +147,57 @@ class Delivery:
             sleep(0.1)
         self.worker.shutdown(wait=False)
 
-    def end_polling(self):
+    def end_polling(self, *, keep_current=False, offline=False):
         """Nothing tells anymore when an outage is over, so what waits is given up."""
         with self.changed:
             if not self.ending:
+                if keep_current:
+                    self.draining_current = True
+                    self.keep = (
+                        None
+                        if self.restoring
+                        else self.rendering
+                        or self.sending
+                        or (self.pending[0].future if self.pending else None)
+                    )
+                    if self.keep is not None:
+                        self.keep_progress = (
+                            self.render_progress
+                            if self.keep is self.rendering
+                            else next(
+                                (
+                                    job.progress
+                                    for job in self.pending
+                                    if job.future is self.keep
+                                ),
+                                None,
+                            )
+                        )
+                    for job in self.pending:
+                        if job.future is not self.keep and not job.progress.cancelled:
+                            job.given_up = True
                 self.ending = True
-                if self.waiting_for_poll:
+                if offline or self.waiting_for_poll:
                     self.abandon()
-                self.changed.notify()
+                self.changed.notify_all()
+
+    def start_render(self, future, progress):
+        with self.changed:
+            self.changed.wait_for(lambda: not self.restoring or self.ending)
+            if self.ending or self.stop_requested():
+                future.cancel()
+                return False
+            if not future.set_running_or_notify_cancel():
+                return False
+            self.rendering = future
+            self.render_progress = progress
+            return True
+
+    def finish_render(self, future):
+        with self.changed:
+            if self.rendering is future:
+                self.rendering = None
+                self.render_progress = None
 
     def abandon(self):
         images = sum(
@@ -166,6 +227,8 @@ class Delivery:
 
     def edit_timeout(self, final):
         """Return how long a progress edit may take, or None to leave it out."""
+        if self.abandoned:
+            return None
         if self.ending and self.retry_at is not None:
             return STOP_SECONDS if final else None
         if self.waiting_for_poll:
@@ -182,6 +245,9 @@ class Delivery:
                     result,
                     future,
                     offline=self.retry_at is not None,
+                    given_up=self.abandoned
+                    or self.draining_current
+                    and future is not self.keep,
                 )
             )
             self.changed.notify()
@@ -196,14 +262,17 @@ class Delivery:
 
     def poll_done(self, outage, started):
         with self.changed:
+            self.restoring = False
             if outage == self.outage:
                 self.waiting_for_poll = False
-            self.changed.notify()
+            self.changed.notify_all()
             if self.final_edits and self.final_edits[0][0] <= started:
                 return self.final_edits.popleft()[1]
 
     def defer_final(self, edit):
         with self.changed:
+            if self.abandoned:
+                return
             if not self.ending:
                 self.final_edits.append((monotonic(), edit))
                 return
@@ -228,7 +297,9 @@ class Delivery:
                     if job.progress.cancelled:
                         self.sending = job.future
                         return job, CONNECT_SECONDS
-                if self.waiting_for_poll:
+                if self.waiting_for_poll or (
+                    not self.ending and (self.restoring or self.stop_requested())
+                ):
                     self.changed.wait()
                     continue
                 if self.deadline is not None and now >= self.deadline:
@@ -260,14 +331,15 @@ class Delivery:
     def give_up(self, job):
         result, tr = job.result, job.group.tr
         logging.warning("Stopped while Telegram limited a group. A reply was not sent.")
-        job.progress.show(
-            (
-                tr("telegram_partial", sent=result.sent_count, total=result.total)
-                if result.sent_count
-                else tr("telegram_failed")
-            ),
-            final=True,
-        )
+        if job.progress.saved is None:
+            job.progress.show(
+                (
+                    tr("telegram_partial", sent=result.sent_count, total=result.total)
+                    if result.sent_count
+                    else tr("telegram_failed")
+                ),
+                final=True,
+            )
         with self.changed:
             self.pending.remove(job)
         job.complete()
@@ -283,7 +355,8 @@ class Delivery:
                 else:
                     self.send(job, limit)
             finally:
-                self.sending = None
+                with self.changed:
+                    self.sending = None
 
     def send(self, job, limit):
         progress, group = job.progress, job.group
@@ -302,27 +375,46 @@ class Delivery:
                         job.result,
                         connect_limit=limit,
                         resend=lambda: not self.ending,
+                        proceed=lambda: not job.given_up
+                        and (
+                            self.ending
+                            or not self.stop_requested()
+                            or self.rendering in (None, job.future)
+                        ),
                     ),
                     job.reply,
                     progress,
                     delivery=True,
                 )
+        except LeaveReply:
+            with self.changed:
+                self.pending.remove(job)
+            job.complete()
+            return
         except RequestNotSent:
             progress.pause_send()
             with self.changed:
+                ending = self.ending or self.stop_requested()
+                if job.given_up or (
+                    ending and progress.saved is not None and job.result.has_uncertain
+                ):
+                    job.given_up = True
+                    self.pending.remove(job)
+                    job.complete()
+                    return
                 first = self.retry_at is None
                 if job.result.sent_count > sent:
                     self.deadline = None
                 self.retry_at = monotonic() + RETRY_SECONDS
                 self.outage += 1
-                self.waiting_for_poll = self.polling and not self.ending
-                if self.ending and self.deadline is None:
+                self.waiting_for_poll = self.polling and not ending
+                if ending and self.deadline is None:
                     self.deadline = monotonic() + STOP_SECONDS
                 for pending in self.pending:
                     pending.offline = True
             if self.waiting_for_poll:
                 interrupt_poll()
-            if first and not self.ending and not progress.cancelled:
+            if first and not ending and not progress.cancelled:
                 progress.show(waiting, timeout=OFFLINE_EDIT_SECONDS)
             return
         except HTTPError as error:  # finish propagates only HTTP 429.
@@ -343,4 +435,6 @@ class Delivery:
                 self.deadline = None
         with self.changed:
             self.pending.remove(job)
+        if progress.saved is not None:
+            progress.saved.remove()
         job.complete()

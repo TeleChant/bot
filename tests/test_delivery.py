@@ -465,12 +465,8 @@ class DeliveryTest(unittest.TestCase):
             [
                 None,
                 (
-                    "Stopping · 3 jobs left",
+                    "Stopping · 1 jobs left · 2 will resume after restart",
                     "Waiting to connect to Telegram, up to 15 more seconds.",
-                ),
-                (
-                    "Stopping · 2 jobs left",
-                    "Finishing the remaining jobs. Please wait.",
                 ),
             ],
         )
@@ -531,16 +527,24 @@ class DeliveryTest(unittest.TestCase):
         self.assertTrue(future.done())
         self.assertEqual(queue.pending, [])
 
-    def test_sigterm_stops_after_the_offline_grace_period(self):
+    def test_sigterm_saves_the_active_render_without_waiting_when_already_offline(self):
         handlers = {}
         group, future = None, None
         self.offline.set()
         stop_at = None
+        rendering = threading.Event()
+
+        def render(*args, **kwargs):
+            if self.work:
+                rendering.set()
+                self.until(lambda: group.delivery.ending)
+            return self.render(*args, **kwargs)
 
         def update(_, groups, create_group, *args):
             nonlocal group, future
             group = create_group(GROUP)
-            future, _ = self.submit(group)
+            self.submit(group)
+            future, _ = self.submit(group, message_id=11)
             return True
 
         def telegram(api, method, fields, **kwargs):
@@ -556,6 +560,7 @@ class DeliveryTest(unittest.TestCase):
                 if stop_at is not None:
                     raise RequestNotSent("offline")
                 self.until(lambda: group.delivery.retry_at is not None)
+                self.assertTrue(rendering.wait(2))
                 stop_at = time.monotonic()
                 handlers[main.signal.SIGTERM](main.signal.SIGTERM, object())
             return {"result": True}
@@ -573,6 +578,8 @@ class DeliveryTest(unittest.TestCase):
             patch.object(main, "say"),
             patch.object(main.OwnerRegistration, "open"),
             patch.object(main.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(jobs, "comfy", side_effect=render),
+            patch.object(delivery, "STOP_SECONDS", 10),
             self.assertLogs(level="INFO") as logs,
             ExitStack() as workers,
         ):
@@ -581,12 +588,15 @@ class DeliveryTest(unittest.TestCase):
         elapsed = time.monotonic() - stop_at
         self.assertLess(elapsed, 1)
         self.assertTrue(future.done())
-        self.assertTrue(
-            any("Shutting down with 1 jobs remaining" in line for line in logs.output)
-        )
+        self.assertTrue(any("2 jobs were left" in line for line in logs.output))
         self.assertEqual(self.sent, [])
-        self.assertEqual(len(self.work), 1)
-        self.assertTrue((self.output / "1-0.png").is_file())
+        self.assertEqual(self.attempted, [((1, 0), False)])
+        self.assertEqual(len(self.work), 2)
+        self.assertTrue((self.output / "2-0.png").is_file())
+        self.assertEqual(
+            [entry.data["stage"] for entry in group.saved_jobs.read()],
+            ["rendered", "rendered"],
+        )
         self.assertEqual(
             sum("1 images were not sent" in line for line in logs.output), 1
         )

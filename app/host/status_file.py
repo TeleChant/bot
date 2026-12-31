@@ -36,6 +36,7 @@ def record(view, names):
         share=snapshot.share,
         finished=snapshot.finished,
         jobs=view.jobs,
+        retained=view.retained,
         running=view.running,
         reason=snapshot.reason if snapshot.reason in CATALOGS["en"] else None,
         warning=view.warning and (view.warning[0], view.warning[1][:WARNING_LENGTH]),
@@ -129,7 +130,16 @@ def read_status(path, fallback):
             raise ValueError
         if data["stopped"] or not 0 <= age <= 15:
             return View(language, message="stopped")
-        return View(language, snapshot, character, running, jobs, warning, name)
+        return View(
+            language,
+            snapshot,
+            character,
+            running,
+            jobs,
+            warning,
+            name,
+            retained=int(data.get("retained", 0)),
+        )
     except FileNotFoundError:
         return View(
             fallback, message="unreadable" if path.parent.is_dir() else "stopped"

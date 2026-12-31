@@ -170,7 +170,7 @@ class TextTest(unittest.TestCase):
                     0,
                     1,
                     "Stopping · 1 jobs left",
-                    "Finishing the remaining jobs",
+                    "Finishing the current job",
                     host_screen.YELLOW,
                 ),
                 (
