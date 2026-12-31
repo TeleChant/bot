@@ -75,8 +75,8 @@ uv run --locked --no-dev bot.py
 | | 自動安裝新的 ComfyUI | 沿用自己的 ComfyUI |
 |---|---|---|
 | Mac（Apple Silicon） | 可以 | 可以 |
-| Linux（AMD、NVIDIA） | 可以 | 可以 |
-| Windows（NVIDIA） | 可以 | 可以 |
+| Linux（AMD、NVIDIA） | 測試中 | 可以 |
+| Windows（NVIDIA） | 測試中 | 可以 |
 | Windows（AMD） | 不行 | 用 `COMFYUI_DIR` 指定官方的 ROCm Portable |
 
 - Python 由 uv 自動準備，不需要自己安裝。安裝版使用 Python 3.13，用 git clone 時支援 3.10 以上。新裝的 ComfyUI 另外使用 Python 3.13。

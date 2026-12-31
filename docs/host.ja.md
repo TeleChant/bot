@@ -75,8 +75,8 @@ uv run --locked --no-dev bot.py
 | | 新しい ComfyUI を自動でインストール | 既存の ComfyUI を使用 |
 |---|---|---|
 | Mac（Apple Silicon） | 対応 | 対応 |
-| Linux（AMD、NVIDIA） | 対応 | 対応 |
-| Windows（NVIDIA） | 対応 | 対応 |
+| Linux（AMD、NVIDIA） | テスト中 | 対応 |
+| Windows（NVIDIA） | テスト中 | 対応 |
 | Windows（AMD） | 非対応 | `COMFYUI_DIR` で公式の ROCm Portable を指定します |
 
 - Python は uv が用意します。インストール版は Python 3.13、git clone 版は 3.10 以降に対応します。新しくインストールする ComfyUI は、別の Python 3.13 を使います。

@@ -16,6 +16,8 @@
 
 詠動姬會教你跑起來。
 
+建議使用 Mac，或先啟動自己的 ComfyUI。在 Windows、Linux 自動安裝 ComfyUI 還在測試。
+
 **macOS、Linux、WSL**：開啟終端機貼上
 
 ```sh
@@ -28,7 +30,7 @@ curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bi
 irm https://telechant.com/install.ps1 | iex
 ```
 
-舊的主控台視窗也能用，但只會顯示文字版，看不到詠動姬。Windows 還沒有完整驗證過，建議使用 [WSL](https://learn.microsoft.com/windows/wsl/install)。
+舊的主控台視窗也能用，但只會顯示文字版，看不到詠動姬。
 
 裝好後，輸入：
 
@@ -48,7 +50,7 @@ telechant
 
 <img src="docs/images/2-comfyui.zh.gif" width="830" alt="在清單選正在執行的 ComfyUI，或選擇資料夾、輸入裡面有 main.py 的資料夾路徑。確認位置、版本與圖片存放位置後按 Enter">
 
-已經有 ComfyUI 就先開著，會出現在清單上。沒有就選「安裝新的 ComfyUI」，需要 Git 時會先問你要不要下載。目前還不能選 ComfyUI Desktop。
+已經有 ComfyUI 就先開著，會出現在清單上。沒有就選「安裝新的 ComfyUI」（Windows、Linux 測試中），需要 Git 時會先問你要不要下載。目前還不能選 ComfyUI Desktop。
 
 ### 3. 貼上 Bot token
 

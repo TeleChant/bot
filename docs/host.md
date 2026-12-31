@@ -75,8 +75,8 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
 | | Automatically install a new ComfyUI | Use your own ComfyUI |
 |---|---|---|
 | Mac (Apple Silicon) | Yes | Yes |
-| Linux (AMD, NVIDIA) | Yes | Yes |
-| Windows (NVIDIA) | Yes | Yes |
+| Linux (AMD, NVIDIA) | In testing | Yes |
+| Windows (NVIDIA) | In testing | Yes |
 | Windows (AMD) | No | Set `COMFYUI_DIR` to the official ROCm Portable installation |
 
 - uv sets up Python for you. The installed version uses Python 3.13, and a Git checkout supports Python 3.10 or later. A new ComfyUI installation uses its own Python 3.13.

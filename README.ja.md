@@ -16,6 +16,8 @@ TeleChant は独立したプロジェクトで、ComfyUI や Telegram の公式�
 
 チャント姫が起動まで案内します。
 
+Mac で使うか、手持ちの ComfyUI を先に起動しておくことをおすすめします。Windows と Linux での ComfyUI の自動インストールは、まだテスト中です。
+
 **macOS、Linux、WSL** — ターミナルを開き、次のコマンドを貼り付けます。
 
 ```sh
@@ -28,7 +30,7 @@ curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bi
 irm https://telechant.com/install.ps1 | iex
 ```
 
-従来のコンソールでも使えます。その場合はテキスト画面のみで、チャント姫は表示されません。Windows ではまだ十分な動作確認ができていないため、[WSL](https://learn.microsoft.com/windows/wsl/install) の利用をおすすめします。
+従来のコンソールでも使えます。その場合はテキスト画面のみで、チャント姫は表示されません。
 
 インストールが終わったら、次のコマンドを実行します。
 
@@ -48,7 +50,7 @@ Python や Git を先に入れる必要はなく、管理者権限も不要で�
 
 <img src="docs/images/2-comfyui.ja.gif" width="830" alt="一覧から「起動中の ComfyUI」や「フォルダーを選ぶ」を選ぶか、main.py があるフォルダーのパスを入力します。場所、バージョン、画像の保存先を確認して Enter を押します">
 
-すでに ComfyUI がある場合は、起動しておくと一覧に表示されます。まだない場合は「新しく ComfyUI を入れる」を選びます。Git が必要な場合は、ダウンロード前に確認が表示されます。現在、ComfyUI Desktop はここでは選べません。
+すでに ComfyUI がある場合は、起動しておくと一覧に表示されます。まだない場合は「新しく ComfyUI を入れる」（Windows と Linux ではテスト中）を選びます。Git が必要な場合は、ダウンロード前に確認が表示されます。現在、ComfyUI Desktop はここでは選べません。
 
 ### 3. Bot トークンを貼り付ける
 

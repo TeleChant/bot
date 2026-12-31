@@ -16,6 +16,8 @@ TeleChant is an independent project with no official affiliation with ComfyUI or
 
 Chantress will get you up and running.
 
+We recommend using a Mac, or starting your own ComfyUI first. Automatic ComfyUI installation on Windows and Linux is still being tested.
+
 **macOS, Linux, WSL** — Open a terminal and paste this command.
 
 ```sh
@@ -28,7 +30,7 @@ curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bi
 irm https://telechant.com/install.ps1 | iex
 ```
 
-The older Windows console works too and shows a text-only screen without Chantress. Windows testing is still incomplete, so we recommend [WSL](https://learn.microsoft.com/windows/wsl/install).
+The older Windows console works too and shows a text-only screen without Chantress.
 
 After installation, run the following command.
 
@@ -48,7 +50,7 @@ If you leave setup partway through, run `telechant` again to resume where you le
 
 <img src="docs/images/2-comfyui.en.gif" width="830" alt="Select Running ComfyUI or Choose a folder, or enter the path to the folder containing main.py. Check the location, version, and where images will be saved, then press Enter">
 
-If you already have ComfyUI, keep it running so it appears in the list. Otherwise, choose **Install a new ComfyUI**. If Git is needed, TeleChant asks before downloading it. ComfyUI Desktop cannot be selected here yet.
+If you already have ComfyUI, keep it running so it appears in the list. Otherwise, choose **Install a new ComfyUI** (still being tested on Windows and Linux). If Git is needed, TeleChant asks before downloading it. ComfyUI Desktop cannot be selected here yet.
 
 ### 3. Paste your Bot token
 
