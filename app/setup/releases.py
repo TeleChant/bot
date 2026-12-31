@@ -738,6 +738,59 @@ def release_environment():
 
 START_ERRORS = (InstallError, OSError, subprocess.TimeoutExpired)
 
+CHECK_PACKAGES = """
+import csv
+import io
+import re
+import stat
+import sys
+from importlib import import_module, metadata
+
+sys.stderr.reconfigure(encoding="utf-8")
+installed = set()
+for dist in metadata.distributions():
+    name = dist.name or "unknown distribution"
+    installed.add(re.sub(r"[-_.]+", "-", name).lower())
+    try:
+        # Distribution.files can omit entries whose files are already missing.
+        record = dist.read_text("RECORD")
+        files = [
+            (file, int(size) if size else None)
+            for file, _, size in csv.reader(io.StringIO(record or "", newline=""))
+        ]
+    except (OSError, ValueError, csv.Error) as error:
+        sys.exit(f"{name}: cannot read installed file record: {error}")
+    for file, size in files:
+        path = dist.locate_file(file)
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if file.endswith(".pyc"):
+                continue
+            sys.exit(f"{name}: missing {file}")
+        except OSError as error:
+            sys.exit(f"{name}: cannot check {file}: {error}")
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(f"{name}: not a file: {file}")
+        if size is not None and info.st_size != size:
+            sys.exit(f"{name}: wrong size for {file}: expected {size}, got {info.st_size}")
+
+# An older installer may check a release that no longer uses some of these.
+for name, module in (
+    ("python-telegram-bot", "telegram"),
+    ("pillow", "PIL.Image"),
+    ("python-dotenv", "dotenv"),
+    ("segno", "segno"),
+    ("comfy-cli", "comfy_cli"),
+    ("psutil", "psutil"),
+):
+    if name in installed:
+        try:
+            import_module(module)
+        except Exception as error:
+            sys.exit(f"{name}: could not import {module}: {type(error).__name__}: {error}")
+"""
+
 
 def managed_python(uv, home, env):
     try:
@@ -826,6 +879,12 @@ def check_start(directory, release, home, env):
         env["TELECHANT_VERSION"] = release.version
         expected += MESSAGES["test"][0]
     python = directory / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+    run(
+        [python, "-I", "-B", "-c", CHECK_PACKAGES],
+        cwd=directory,
+        env=env,
+        timeout=60,
+    )
     actual = run(
         [python, "-B", directory / "bot.py", "--version"],
         cwd=directory,

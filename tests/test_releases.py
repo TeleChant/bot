@@ -73,8 +73,31 @@ elif args == ['sync', '--locked', '--no-dev', '--python', sys.executable]:
     if pathlib.Path('.venv/stale.dist-info').exists() or os.environ.get('TEST_VERIFY_FAIL'):
         python.write_text('#!/bin/sh\\necho missing-package >&2\\nexit 1\\n')
     else:
-        python.write_text('#!/bin/sh\\nexec ' + shlex.quote(sys.executable) + ' "$@"\\n')
+        fixture_probe = (
+            'import sys; from pathlib import Path; '
+            'sys.path.insert(0, str(Path(sys.argv[1]).parents[1] / "site-packages")); '
+            'exec(sys.argv[2])'
+        )
+        executable = shlex.quote(sys.executable)
+        python.write_text(
+            '#!/bin/sh\\nif [ "$1" = -I ]; then\\n'
+            'exec ' + executable + ' -I -B -S -c ' + shlex.quote(fixture_probe)
+            + ' "$0" "$4"\\nfi\\nexec ' + executable + ' "$@"\\n'
+        )
     python.chmod(0o755)
+    if fixture := os.environ.get('TEST_DIST'):
+        name, module = fixture.split(':')
+        site = pathlib.Path('.venv/site-packages')
+        metadata = site / (name.replace('-', '_') + '-1.dist-info')
+        if not metadata.exists():
+            metadata.mkdir(parents=True)
+            (metadata / 'METADATA').write_text(f'Name: {name}\\nVersion: 1\\n')
+            file = site / module
+            content = b'raise ImportError("broken binary")\\n' if os.environ.get('TEST_IMPORT_FAIL') else b'# fake package\\n'
+            (metadata / 'RECORD').write_text(f'{module},,{len(content)}\\n__pycache__/optional.pyc,,\\n')
+            if not os.environ.get('TEST_RECORD_FAIL'):
+                file.parent.mkdir(parents=True)
+                file.write_bytes(content)
     pathlib.Path('.venv/package').touch()
 else:
     sys.exit('unexpected uv arguments')
@@ -416,6 +439,91 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
         self.assert_installed(self.run_install())
         self.assertTrue(package.is_file())
+
+    @needs_installer
+    def test_repair_rebuilds_packages_whose_records_survived(self):
+        for index, (name, module, wrong_size) in enumerate(
+            (
+                ("pillow", "PIL/Image.py", False),
+                ("psutil", "psutil/__init__.py", False),
+                ("python-telegram-bot", "telegram/__init__.py", False),
+                ("pillow", "PIL/Image.py", True),
+                ("future-runtime", "future_runtime/data.txt", False),
+            )
+        ):
+            with self.subTest(name=name, wrong_size=wrong_size):
+                env = {
+                    "TELECHANT_SOURCE": str(self.archive(f"record-{index}")),
+                    "TEST_DIST": f"{name}:{module}",
+                }
+                directory = self.assert_installed(self.run_install(**env))
+                site = directory / ".venv/site-packages"
+                file = site / module
+                expected = file.read_bytes()
+                unrecorded = site / "future_package-1.dist-info"
+                unrecorded.mkdir()
+                (unrecorded / "METADATA").write_text(
+                    "Name: future-package\nVersion: 1\n"
+                )
+                if index == 0:
+                    self.assert_installed(self.run_install(**env))
+                    self.assertTrue(unrecorded.is_dir())
+                if wrong_size:
+                    file.write_bytes(b"short")
+                else:
+                    shutil.rmtree(file.parent)
+                self.assertEqual(
+                    self.execute([self.launcher, "--version"]).returncode, 0
+                )
+                before = self.log.read_text().count("sync --locked")
+                self.assertEqual(
+                    self.assert_installed(self.run_install(**env)), directory
+                )
+                self.assertEqual(
+                    self.log.read_text().count("sync --locked"), before + 2
+                )
+                self.assertEqual(file.read_bytes(), expected)
+                self.assertFalse(unrecorded.exists())
+
+    @needs_installer
+    def test_update_rejects_unusable_environment_without_affecting_user_data(self):
+        old = self.install_update_fixture()
+        kept = [self.home / item for item in ("data/settings", ".env", "ComfyUI/keep")]
+        for file in kept:
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(file.name.encode())
+        env = {
+            "TELECHANT_SOURCE": str(self.archive("recorded-update", full=True)),
+            "TEST_DIST": "pillow:PIL/Image.py",
+        }
+        command = [self.launcher, "update"]
+        for failure, detail in (
+            ("TEST_RECORD_FAIL", "pillow: missing PIL/Image.py"),
+            (
+                "TEST_IMPORT_FAIL",
+                "pillow: could not import PIL.Image: ImportError: broken binary",
+            ),
+        ):
+            with self.subTest(failure=failure):
+                before = self.log.read_text().count("sync --locked")
+                result = self.execute(command, **env, **{failure: "1"})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(detail, result.stderr)
+                self.assertEqual(
+                    self.log.read_text().count("sync --locked"), before + 2
+                )
+                self.assertEqual(releases.current_version(self.home), old.name)
+                self.assertEqual(
+                    list((self.home / "versions").glob("*/.complete")),
+                    [old / ".complete"],
+                )
+                self.assertEqual(
+                    self.execute([self.launcher, "--version"]).returncode, 0
+                )
+        self.assertNotEqual(self.assert_installed(self.execute(command, **env)), old)
+        self.assertEqual(
+            [file.read_bytes() for file in kept], [file.name.encode() for file in kept]
+        )
 
     @needs_installer
     def test_reinstall_finishes_path_setup_and_restores_launcher_permissions(self):
