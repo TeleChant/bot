@@ -14,6 +14,7 @@ import signal
 import sys
 import time
 from contextlib import contextmanager, suppress
+from typing import NamedTuple
 from unicodedata import category
 
 from dotenv.parser import parse_stream
@@ -67,6 +68,11 @@ KEYS = re.compile(r"\033(?:\[[0-?]*[ -/]*[@-~]|O.|.)?|.", re.DOTALL)
 ESC = "\x1b"
 ESC_PREFIX = re.compile(r"\033(?:\[[0-?]*[ -/]*|O)?")
 ESC_WAIT = 0.15
+
+
+class BotIdentity(NamedTuple):
+    username: str
+    name: str
 
 
 def interactive_terminal():
@@ -233,7 +239,7 @@ def page_can_draw():
     return interactive_terminal() and can_draw(sys.stdout, NEEDED)
 
 
-def run_page(screen, keys, *, refresh=False, finish=None):
+def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
     """Run a terminal page until its key handler returns a result."""
     try:
         read, drop = keys
@@ -283,8 +289,11 @@ def run_page(screen, keys, *, refresh=False, finish=None):
                         else:
                             say("\n" + line)
                         previous = line
-                keys = read(0.1) if refresh and (update or not drawn) else read()
-                if not keys:
+                if key_timeout is not None:
+                    keys = read(key_timeout(live))
+                else:
+                    keys = read(0.1) if refresh and (update or not drawn) else read()
+                if not keys and key_timeout is None:
                     continue
                 if "\x03" in keys:
                     raise KeyboardInterrupt
@@ -334,7 +343,7 @@ class MenuSelection:
 
 
 class TokenScreen:
-    """Ask for the token. `check` returns the bot's name, or None for a wrong token."""
+    """Ask for the token. `check` returns its bot identity or None for a wrong token."""
 
     def __init__(
         self, check, save, actor=None, language=DEFAULT_LANGUAGE, *, back=False
@@ -343,6 +352,7 @@ class TokenScreen:
         self.language, self.back = language, back
         self.portrait = layout.Portrait(actor)
         self.entry, self.state, self.name = Entry(), "wait", None
+        self.identity = None
         self.idle_since = 0
         self.shown_step, self.manual = 1, None
         self.rejected = ""
@@ -504,15 +514,19 @@ class TokenScreen:
         self.state = "check"
         wake.set()
         try:
-            self.name = self.check(token) if TOKEN.fullmatch(token) else None
+            found = self.check(token) if TOKEN.fullmatch(token) else None
         except OSError:
             self.state = "offline"  # The token stays, so that Enter tries it again.
             return False
-        if self.name is None:
+        if found is None:
             self.rejected = self.entry.masked(71)
             self.entry.text = ""
             self.state = "bad"
             return False
+        self.identity = (
+            found if isinstance(found, BotIdentity) else BotIdentity(found, found)
+        )
+        self.name = self.identity.username
         self.save(token)
         self.state = "ok"
         return True
@@ -658,8 +672,9 @@ def ask_token(
     back=False,
     keys=None,
     original=_READ_ENV,
+    with_identity=False,
 ):
-    """Save and return a token, or return an empty string to go back."""
+    """Return the saved token (or an empty string), optionally with the bot identity."""
     if not interactive_terminal():
         raise SystemExit(MISSING)
     path = root / ".env"
@@ -687,6 +702,8 @@ def ask_token(
 
     screen = TokenScreen(check, save, actor or shared_actor(), language, back=back)
     if keys is not None:
-        return run_page(screen, keys, refresh=True, finish=screen.finish)
-    with keyboard() as keyboard_keys:
-        return run_page(screen, keyboard_keys, refresh=True, finish=screen.finish)
+        token = run_page(screen, keys, refresh=True, finish=screen.finish)
+    else:
+        with keyboard() as keyboard_keys:
+            token = run_page(screen, keyboard_keys, refresh=True, finish=screen.finish)
+    return (token, screen.identity) if with_identity else token

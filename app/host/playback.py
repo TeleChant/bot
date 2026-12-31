@@ -132,9 +132,21 @@ class Playback:
         self.segment, self.began, self.entered, self.share = segment, now, now, share
         self.variant = variant
 
-    def frame(self, snapshot, now, *, leave=False, start_loop=False, variant=None):
+    def frame(
+        self,
+        snapshot,
+        now,
+        *,
+        leave=False,
+        start_loop=False,
+        variant=None,
+        loop_start=None,
+        once=False,
+    ):
         """Select a frame. Setup can specify a zero-based row instead of a share.
 
+        An explicit loop start can synchronize a clip with other art. A one-shot
+        holds its last frame until the caller changes the pose.
         Return None at the standing pose when the caller wants to swap characters.
         """
         target = snapshot.state
@@ -152,7 +164,7 @@ class Playback:
                 return None
             self.enter(
                 target,
-                now,
+                now if loop_start is None else loop_start,
                 snapshot.share,
                 segment="loop" if start_loop else "in",
                 variant=variant,
@@ -196,8 +208,9 @@ class Playback:
         else:
             row = rows[round((self.share or 0) * (self.actions.steps - 1))]
         step = max(0, math.floor((now - self.began) / segment.interval + 1e-9))
-        index = step % len(row) if self.segment == "loop" else min(step, len(row) - 1)
-        if self.segment == "loop":
+        looping = self.segment == "loop" and not once
+        index = step % len(row) if looping else min(step, len(row) - 1)
+        if looping:
             changes = next(
                 (
                     offset
@@ -216,7 +229,7 @@ class Playback:
                     for offset in range(index + 1, len(row))
                     if row[offset] != row[index]
                 ),
-                len(row),
+                math.inf if once else len(row),
             )
             until = self.began + next_step * segment.interval
         self.until = until
