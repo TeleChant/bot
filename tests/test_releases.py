@@ -27,17 +27,17 @@ import os, pathlib, shlex, sys
 args = sys.argv[1:]
 with open(os.environ['TEST_UV_LOG'], 'a', encoding='utf-8') as log:
     log.write(' '.join(args) + '\\n')
-if args == ['tool', 'dir', '--bin']:
-    sys.stdout.reconfigure(encoding='utf-8')
-    print(os.environ['TEST_UV_BIN'])
-elif args == ['tool', 'update-shell']:
+if args == ['tool', 'update-shell']:
     home = pathlib.Path(os.environ['TELECHANT_HOME'])
     current = (home / 'current').read_text().strip()
     assert (home / 'versions' / current / '.complete').is_file()
+    bin_dir = pathlib.Path(os.environ['UV_TOOL_BIN_DIR'])
+    assert bin_dir == pathlib.Path.home() / '.local/bin'
+    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_TOOL_BIN_DIR') for name in os.environ)
     if os.environ.get('TEST_PATH_FAIL'):
         sys.exit(2)
     if path_file := os.environ.get('TEST_PATH_FILE'):
-        pathlib.Path(path_file).write_text(os.environ['TEST_UV_BIN'])
+        pathlib.Path(path_file).write_text(str(bin_dir))
 elif args[:2] == ['python', 'install']:
     assert args[2:] == ['--no-config', '--no-bin', '3.13']
     assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG') for name in os.environ)
@@ -194,7 +194,9 @@ class InstallTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.home = self.root / "安裝 it's here"
-        self.bin = self.root / "我的 bin"
+        self.profile = self.root / "我的 profile"
+        self.profile.mkdir()
+        self.bin = self.profile / ".local/bin"
         self.launcher = self.bin / "telechant"
         self.log = self.root / "uv.log"
         self.uv = self.root / "uv"
@@ -221,7 +223,9 @@ class InstallTest(unittest.TestCase):
         self.env = {
             **os.environ,
             "LC_ALL": "en",
-            "HOME": str(self.root),
+            "HOME": str(self.profile),
+            "XDG_BIN_HOME": str(self.root / "xdg-bin"),
+            "XDG_DATA_HOME": str(self.root / "xdg-data"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "TELECHANT_HOME": str(self.home),
             "TELECHANT_SOURCE": str(self.source),
@@ -230,7 +234,7 @@ class InstallTest(unittest.TestCase):
             "UV_PYTHON": "2.7",
             "UV_PROJECT_ENVIRONMENT": str(self.root / "wrong"),
             "VIRTUAL_ENV": str(self.root / "wrong"),
-            "TEST_UV_BIN": str(self.bin),
+            "UV_TOOL_BIN_DIR": str(self.root / "uv-bin"),
             "TEST_UV_LOG": str(self.log),
             "PATH": os.pathsep.join((str(self.root), str(self.tools))),
         }
@@ -309,8 +313,11 @@ class InstallTest(unittest.TestCase):
         self.assertIn("simulated uv progress", first.stderr)
         self.assertIn("Installing required packages", first.stdout)
         self.assertIn("Checking that TeleChant can start", first.stdout)
-        self.assertIn("Reopen your terminal", first.stdout)
+        self.assertIn("If telechant isn't found, run:", first.stdout)
         self.assertIn(str(self.launcher), first.stdout)
+        for name in ("XDG_BIN_HOME", "XDG_DATA_HOME", "UV_TOOL_BIN_DIR"):
+            self.assertFalse(Path(self.env[name]).exists())
+        self.assertNotIn("tool dir --bin", self.log.read_text())
         manifest = json.loads((directory / ".complete").read_text())
         self.assertEqual(manifest["version"], directory.name)
         self.assertIsNone(manifest["tag"])
@@ -412,7 +419,7 @@ class InstallTest(unittest.TestCase):
         rerun = self.run_install()
         self.assert_installed(rerun)
         self.assertEqual(profile.read_text(), str(self.bin))
-        self.assertIn("Reopen your terminal", rerun.stdout)
+        self.assertIn("If telechant isn't found, run:", rerun.stdout)
         self.assertIn(str(self.launcher), rerun.stdout)
         self.assertEqual(self.execute([self.launcher, "--version"]).returncode, 0)
 
@@ -439,14 +446,13 @@ class InstallTest(unittest.TestCase):
                     self.log.read_text().count("tool update-shell"),
                     updates + (not on_path),
                 )
-                self.assertEqual("Reopen your terminal" in result.stdout, not on_path)
+                self.assertNotIn("Reopen your terminal", result.stdout)
+                self.assertIn("If telechant isn't found, run:", result.stdout)
                 self.assertEqual(
-                    "If telechant is still unavailable after reopening"
-                    in result.stdout,
+                    "add this directory to PATH" in result.stdout,
                     fail,
                 )
-                if not on_path:
-                    self.assertIn(str(self.launcher), result.stdout)
+                self.assertIn(str(self.launcher), result.stdout)
 
     @needs_installer
     def test_signals_cancel_each_stage_and_allow_retry(self):
@@ -876,7 +882,7 @@ sys.exit(releases.main())
         occupied = self.run_install()
         self.assertIn("location is already occupied", occupied.stderr)
         self.assertEqual(list(self.home.iterdir()), [self.home / ".git"])
-        self.bin.mkdir()
+        self.bin.mkdir(parents=True)
         self.launcher.write_text("foreign launcher")
         other_home = self.root / "other home"
         collision = self.run_install(TELECHANT_HOME=str(other_home))
@@ -1019,6 +1025,24 @@ sys.exit(releases.main())
         self.assertEqual(failed.returncode, 1)
         self.assertIn("simulated sync error", failed.stderr)
         self.assertNotIn("Could not run the TeleChant installer", failed.stderr)
+
+    @needs_installer
+    def test_bootstrap_pipeline_only_exports_path_on_success(self):
+        sh = shutil.which("dash") or shutil.which("sh")
+        command = [
+            sh,
+            "-c",
+            'cat "$1" | sh && export PATH="$HOME/.local/bin:$PATH" && telechant --version',
+            "install",
+            PROJECT / "install/install.sh",
+        ]
+        failed = self.execute(command, TEST_SYNC_FAIL="1")
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertNotIn("telechant: not found", failed.stderr)
+        self.assertNotIn("tool update-shell", self.log.read_text())
+        result = self.execute(command)
+        current = self.assert_installed(result)
+        self.assertIn(current.name, result.stdout.splitlines()[-1])
 
     def test_bootstrap_failure_messages(self):
         fake_bin = self.root / "commands"

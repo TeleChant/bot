@@ -117,8 +117,14 @@ function Install-TeleChant {
         $statusFile = Join-Path $temp 'explained'
         $env:TELECHANT_INSTALL_STATUS = $statusFile
         $result = Invoke-InstallerProcess $python ('-I "' + $installer + '"')
-        $exitCode = $result.Code
-        if ($exitCode -ne 0) { throw $failure }
+        if ($result.Code -ne 0) { $exitCode = $result.Code; throw $failure }
+        $launcherDir = Join-Path $env:USERPROFILE '.local\bin'
+        $pathEntries = ($env:Path -split ';') | ForEach-Object { $_.TrimEnd('\') }
+        if ($pathEntries -notcontains $launcherDir -and
+            (Test-Path -LiteralPath (Join-Path $launcherDir 'telechant.cmd') -PathType Leaf)) {
+            $env:Path = if ($env:Path) { "$launcherDir;$env:Path" } else { $launcherDir }
+        }
+        $exitCode = 0
     } catch {
         if (!$statusFile -or !(Test-Path -LiteralPath $statusFile)) {
             [Console]::Error.WriteLine($failure)

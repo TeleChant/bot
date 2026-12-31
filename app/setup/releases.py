@@ -132,17 +132,17 @@ MESSAGES = {
         "输入 telechant 开始使用。",
         "telechant と入力して始めてください。",
     ),
-    "restart": (
-        "Reopen your terminal, or run this now: {command}",
-        "請重開終端機，或立即執行：{command}",
-        "请重新打开终端，或立即执行：{command}",
-        "端末を開き直すか、今すぐ実行してください：{command}",
+    "fallback": (
+        "If telechant isn't found, run: {command}",
+        "若找不到 telechant，請執行：{command}",
+        "如果找不到 telechant，请执行：{command}",
+        "telechant が見つからない場合は、次を実行してください：{command}",
     ),
     "manual_path": (
-        "If telechant is still unavailable after reopening, add this directory to PATH: {path}",
-        "重開終端機後若仍找不到 telechant，請將這個資料夾加入 PATH：{path}",
-        "重新打开终端后若仍找不到 telechant，请将此文件夹加入 PATH：{path}",
-        "端末を開き直しても telechant が見つからない場合は、このフォルダーを PATH に追加してください：{path}",
+        "If telechant isn't found, add this directory to PATH: {path}",
+        "若找不到 telechant，請將這個資料夾加入 PATH：{path}",
+        "如果找不到 telechant，请将此文件夹加入 PATH：{path}",
+        "telechant が見つからない場合は、このフォルダーを PATH に追加してください：{path}",
     ),
     "empty": (
         "No releases have been published yet.",
@@ -1112,6 +1112,7 @@ def switch_release(home, release, launcher, manifest, current):
 
 
 def on_path(directory):
+    directory = directory.resolve()
     return any(
         Path(item).is_absolute() and Path(item).resolve() == directory
         for item in os.get_exec_path()
@@ -1121,7 +1122,9 @@ def on_path(directory):
 def update_path(uv, directory):
     try:
         if not on_path(directory):
-            run([uv, "tool", "update-shell"], timeout=30)
+            env = uv_environment(os.environ)
+            env["UV_TOOL_BIN_DIR"] = str(directory)
+            run([uv, "tool", "update-shell"], env=env, timeout=30)
     except (Exception, KeyboardInterrupt):
         return False
     return True
@@ -1202,16 +1205,6 @@ def install_release(home, uv, release, archive, launcher):
     return manifest
 
 
-def find_launcher(uv):
-    launcher_dir = Path(run([uv, "tool", "dir", "--bin"]))
-    if not launcher_dir.is_absolute():
-        raise InstallError(message("absolute_path", name="uv tool dir --bin"))
-    launcher_dir = launcher_dir.resolve()
-    launcher = launcher_dir / ("telechant.cmd" if WINDOWS else "telechant")
-    launcher_bytes(launcher)
-    return launcher
-
-
 def prepare_release(home, uv, launcher, *, updating=False):
     with tempfile.TemporaryDirectory(prefix=".telechant-tmp-", dir=home) as temporary:
         archive = Path(temporary) / "release.tar.gz"
@@ -1236,12 +1229,20 @@ def prepare_release(home, uv, launcher, *, updating=False):
     return release, current, manifest
 
 
+def fixed_launcher():
+    launcher = (
+        Path.home() / ".local" / "bin" / ("telechant.cmd" if WINDOWS else "telechant")
+    )
+    launcher_bytes(launcher)
+    return launcher
+
+
 def install(home, uv):
-    launcher = find_launcher(uv)
+    launcher = fixed_launcher()
+    launcher_dir = launcher.parent
     if (prepared := prepare_release(home, uv, launcher)) is None:
         return
     release, current, manifest = prepared
-    launcher_dir = launcher.parent
 
     latest = manifest is None and current == release.version and launcher.is_file()
     # A run stopped halfway can leave the launcher or PATH unfinished.
@@ -1250,14 +1251,12 @@ def install(home, uv):
     if latest:
         print(message("latest", version=display_version(release.version)))
     print(message("ready"))
-    active = find_program(launcher.name)
-    if not path_updated or not active or Path(active).resolve() != launcher:
-        command = (
-            "& '" + str(launcher).replace("'", "''") + "'"
-            if WINDOWS
-            else shlex.quote(str(launcher))
-        )
-        print(message("restart", command=command))
+    command = (
+        "& '" + str(launcher).replace("'", "''") + "'"
+        if WINDOWS
+        else shlex.quote(str(launcher))
+    )
+    print(message("fallback", command=command))
     if not path_updated:
         print(message("manual_path", path=launcher_dir))
 

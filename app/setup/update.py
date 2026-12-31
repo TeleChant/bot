@@ -41,7 +41,7 @@ def bot_running(data):
 
 
 def update(home, uv):
-    launcher = releases.find_launcher(uv)
+    launcher = releases.fixed_launcher()
     prepared = releases.prepare_release(home, uv, launcher, updating=True)
     if prepared is None:
         return
