@@ -175,6 +175,7 @@
   "group_access_closed": "谁能把 Bot 加进群组：只有我",
   "group_access_open": "谁能把 Bot 加进群组：任何人都能加",
   "group_access_unknown": "谁能把 Bot 加进群组：未知",
+  "group_access_closing_pending": "加进群组：尚未关闭，会自动重试",
   "group_access_ask": "想让别人也能把 Bot 加进他们的群组吗？",
   "group_access_sure": "陌生人也能使用你的显卡资源",
   "group_access_network": "无法连接 Telegram，请重试。",

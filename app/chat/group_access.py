@@ -73,6 +73,18 @@ class GroupAccess:
     def preferred(self):
         return self.actual if self.choice is None else self.choice["open"]
 
+    @property
+    def closing_pending(self):
+        return (
+            self.preferred is False
+            and self.actual is not False
+            and self.deadline is None
+            and (
+                (self.retry is not None and self.retry[1] is False)
+                or (self.flight is not None and self.flight[1] is False)
+            )
+        )
+
     def save(self, choice):
         try:
             write_json(self.path, {"bot": self.bot, **choice})
