@@ -1,14 +1,15 @@
 """Child processes get only the variables that they need."""
 
+import ast
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
@@ -21,6 +22,77 @@ ROOT = PROJECT
 
 
 class ChildProcessTest(unittest.TestCase):
+    def test_app_child_commands_do_not_search_for_bare_names(self):
+        # These commands come from workspace interpreters, bundled paths or
+        # explicit PATH lookups. The two generic runners take those commands.
+        resolved = {
+            "comfy/comfy_launch.py": {"str(plan.python)", "str(python)"},
+            "comfy/process.py": {"state.COMFY_CLI", "command"},
+            "setup/engine.py": {
+                "str(python)",
+                "str(smi)",
+                "shell",
+                "executable",
+                "*uv",
+            },
+            "setup/folder_picker.py": {"argv"},
+            "setup/portable_git.py": {"executable"},
+            "setup/releases.py": {"arguments"},
+            "setup/tagger_node.py": {"str(python)"},
+        }
+        app = ROOT / "app"
+        sources = [
+            (p.relative_to(app).as_posix(), p.read_bytes()) for p in app.rglob("*.py")
+        ]
+        sources.append(("setup/engine.py", engine.INSTALL))
+        for filename, source in sources:
+            for call in ast.walk(ast.parse(source)):
+                if not isinstance(call, ast.Call):
+                    continue
+                name = ast.unparse(call.func)
+                location = f"{filename}:{call.lineno}"
+                self.assertNotEqual(name.rsplit(".", 1)[-1], "which", location)
+                if name not in {
+                    "subprocess.run",
+                    "subprocess.Popen",
+                    "subprocess.call",
+                    "subprocess.check_call",
+                    "subprocess.check_output",
+                }:
+                    continue
+                command = call.args[0]
+                if isinstance(command, (ast.List, ast.Tuple)):
+                    command = command.elts[0]
+                if isinstance(command, ast.Constant) and isinstance(command.value, str):
+                    self.assertTrue(
+                        PurePosixPath(command.value).is_absolute()
+                        or PureWindowsPath(command.value).is_absolute(),
+                        location,
+                    )
+                else:
+                    self.assertIn(
+                        ast.unparse(command),
+                        resolved.get(filename, set()) | {"sys.executable"},
+                        location,
+                    )
+
+    def test_cancelled_startup_check_kills_its_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = root / ".venv"
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.communicate.side_effect = KeyboardInterrupt
+            with (
+                patch.object(
+                    engine, "environments", return_value=[(venv, sys.executable)]
+                ),
+                patch.object(subprocess, "Popen", return_value=child),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                engine.check_workspace_start(root, ())
+            child.kill.assert_called_once()
+
     def test_new_comfy_environment_uses_only_managed_python(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -45,6 +117,9 @@ class ChildProcessTest(unittest.TestCase):
 
             def comfy_cli(command, *, env, **options):
                 self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
+                self.assertEqual(
+                    env["GIT_PYTHON_GIT_EXECUTABLE"], str(root / "system/git")
+                )
                 with (
                     patch.dict(os.environ, env, clear=True),
                     patch.object(sys, "argv", ["-c", *command[4:]]),
@@ -74,6 +149,9 @@ class ChildProcessTest(unittest.TestCase):
                 patch.object(engine, "version", return_value=engine.CLI_VERSION),
                 patch.object(engine, "installer_output", return_value=nullcontext({})),
                 patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
+                patch.object(
+                    engine, "find_program", return_value=str(root / "system/git")
+                ),
                 patch.object(subprocess, "run", side_effect=comfy_cli),
             ):
                 engine.install_comfy(workspace, "cpu", venv)
@@ -178,7 +256,7 @@ class ChildProcessTest(unittest.TestCase):
                     patch.object(
                         subprocess, "Popen", real if name == "manager" else python
                     ),
-                    patch.object(engine.shutil, "which", return_value="powershell"),
+                    patch.object(engine, "find_program", return_value="powershell"),
                 ):
                     try:
                         start()

@@ -29,21 +29,23 @@ telechant_install() (
     find_uv() (
         IFS=:
         set -f
-        for folder in ${PATH-}; do
+        for folder in ${PATH-} "$HOME/.local/bin" "$HOME/.cargo/bin"; do
             case "$folder" in
-                /*) if [ -f "$folder/uv" ] && [ -x "$folder/uv" ]; then
-                    printf '%s\n' "$folder/uv"
-                    return
-                fi ;;
+                /*) ;;
+                *) continue ;;
             esac
-        done
-        for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv"; do
-            case "$candidate" in
-                /*) if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-                    printf '%s\n' "$candidate"
-                    return
-                fi ;;
-            esac
+            [ -f "$folder/uv" ] && [ -x "$folder/uv" ] || continue
+            directory=$(CDPATH= cd -P "$folder" && pwd -P) || continue
+            for active in "${VIRTUAL_ENV-}" "${CONDA_PREFIX-}"; do
+                case "$active" in
+                    /*) root=$(CDPATH= cd -P "$active" 2>/dev/null && pwd -P) || continue ;;
+                    *) continue ;;
+                esac
+                case "$folder/" in "${active%/}/"*) continue 2 ;; esac
+                case "$directory/" in "${root%/}/"*) continue 2 ;; esac
+            done
+            printf '%s\n' "$folder/uv"
+            return
         done
         return 1
     )
@@ -74,11 +76,13 @@ telechant_install() (
             [ "$name" = UV_CACHE_DIR ] || unset "$name"
         done
         unset VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH
-        "$uv_bin" "$@" </dev/null
+        # Variables, because uv before 0.8 rejects the matching options.
+        UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_INSTALL_BIN=0 UV_PYTHON_INSTALL_REGISTRY=0 \
+            "$uv_bin" "$@" </dev/null
     )
-    run_uv python install --no-config --no-bin 3.13 ||
+    run_uv python install --no-config 3.13 ||
         fail "Could not install Python 3.13 with uv. Check your connection or update uv from astral.sh, then try again."
-    python=$(run_uv python find --no-config --no-project --system --managed-python 3.13) ||
+    python=$(run_uv python find --no-config --no-project --system 3.13) ||
         fail "Could not locate uv-managed Python 3.13. Update uv from astral.sh, then try again."
     case "$python" in
         /*) [ -f "$python" ] && [ -x "$python" ] || fail "uv did not return a usable Python path. Update uv, then try again." ;;

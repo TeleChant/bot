@@ -31,6 +31,51 @@ ASSETS = (model_assets.CHECKPOINT, model_assets.UPSCALER, *model_assets.TAGGER_A
 
 
 class HostBackendTest(unittest.TestCase):
+    def test_git_and_powershell_require_absolute_path_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = root / "system"
+            system.mkdir()
+            active_bin = root / ".venv" / "Scripts"
+            active_bin.mkdir(parents=True)
+            git = "git.exe" if os.name == "nt" else "git"
+            for directory in (root, system, active_bin):
+                for name in (git, "powershell.exe"):
+                    candidate = directory / name
+                    candidate.touch()
+                    candidate.chmod(0o755)
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with (
+                    patch.dict(
+                        os.environ, {"PATH": ".", "VIRTUAL_ENV": str(root / ".venv")}
+                    ),
+                    patch.object(setup_engine.subprocess, "check_output") as run,
+                ):
+                    with self.assertRaises(FileNotFoundError):
+                        setup_engine.git_value(root, "rev-parse", "HEAD", git=())
+                    with self.assertRaises(SetupError):
+                        setup_engine.host_backend("Windows", "AMD64", None)
+                    run.assert_not_called()
+                    os.environ["PATH"] = os.pathsep.join(
+                        (".", str(active_bin), str(system))
+                    )
+                    run.side_effect = ["revision\n", "PCI\\VEN_10DE"]
+                    self.assertEqual(
+                        setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
+                        "revision",
+                    )
+                    self.assertEqual(
+                        setup_engine.host_backend("Windows", "AMD64", None), "nvidia"
+                    )
+                    self.assertEqual(
+                        [call.args[0][0] for call in run.call_args_list],
+                        [str(system / git), str(system / "powershell.exe")],
+                    )
+            finally:
+                os.chdir(cwd)
+
     def test_wsl_nvidia_fallback(self):
         command = ["/usr/lib/wsl/lib/nvidia-smi", "-L"]
         for vendor, dxg, smi, output, expected in (
@@ -135,13 +180,14 @@ class HostSetupTest(unittest.TestCase):
         git.start()
         self.addCleanup(git.stop)
 
-    def apply(self, args=None, *, preview=False):
-        with patch.dict(os.environ, clear=True):
+    def apply(self, args=None, *, preview=False, progress=None):
+        with patch.dict(os.environ, {"LC_ALL": "en"}, clear=True):
             return setup_host.setup(
                 args or self.args,
                 root=self.project,
                 asset_root=self.asset_root,
                 preview=preview,
+                progress=progress,
             )
 
     def existing_workspace(self):
@@ -265,19 +311,25 @@ class HostSetupTest(unittest.TestCase):
                 path, Path(self.catalog["models"]) / "checkpoints" / asset.name
             )
 
+        progress = Mock()
         with (
             patch.object(setup_host, "install_comfy", side_effect=install),
             patch.object(setup_host, "check_workspace_start") as check,
+            patch.object(setup_host, "system_language", return_value="en"),
             patch.object(
                 setup_host, "inspect_workspace", return_value=self.inspection()
             ) as inspect,
             patch_users(
                 (setup_host, tagger_node), "install_asset", side_effect=download
             ) as assets,
-            patch("builtins.print"),
+            patch("builtins.print") as console,
         ):
-            self.apply()
+            self.apply(progress=progress)
         check.assert_called_once_with(self.workspace, ["--cpu"])
+        self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
+        self.assertTrue(
+            any("Ctrl+C" in call.args[0] for call in console.call_args_list)
+        )
         assets.assert_called_once()
         self.assertIn("--cpu", inspect.call_args.args[1])
         config = dotenv_values(self.config)
@@ -339,24 +391,30 @@ class HostSetupTest(unittest.TestCase):
         for error in (
             b"ModuleNotFoundError: No module named 'torch'",
             b"ModuleNotFoundError: No module named 'torch._strobelight'",
+            b"ModuleNotFoundError: No module named 'aiohttp'",
+            b"ImportError: DLL load failed while importing _C",
+            b"OSError: libtorch.so: cannot open shared object file",
             b"WARNING IMPORT FAILED: comfy_extras.nodes_canny",
-            b"timeout",
-            b"still broken",
+            None,
+            b"ImportError: still broken",
         ):
             with self.subTest(error=error):
                 marker.write_text(
                     json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "cpu"})
                 )
                 binary.parent.mkdir(parents=True, exist_ok=True)
-                binary.touch()
+                if error is None:
+                    binary.unlink(missing_ok=True)
+                else:
+                    binary.touch()
                 dist_info = venv / "torch-1.dist-info"
                 dist_info.mkdir()
                 failed = CompletedProcess(
-                    [], 0 if error.startswith(b"WARNING") else 1, b"", error
+                    [], 0 if (error or b"").startswith(b"WARNING") else 1, b"", error
                 )
                 good = CompletedProcess([], 0, b"", b"")
-                first = TimeoutExpired([], 120) if error == b"timeout" else failed
-                final = failed if error == b"still broken" else good
+                final = failed if b"still broken" in (error or b"") else good
+                checks = [final] if error is None else [failed, final]
                 with (
                     self.inspected(),
                     patch.object(
@@ -371,7 +429,7 @@ class HostSetupTest(unittest.TestCase):
                         setup_host, "install_comfy", side_effect=install
                     ) as reinstall,
                     patch.object(
-                        setup_engine.subprocess, "run", side_effect=[first, final]
+                        setup_engine.subprocess, "run", side_effect=checks
                     ) as run,
                 ):
                     if final is failed:
@@ -385,7 +443,7 @@ class HostSetupTest(unittest.TestCase):
                 self.assertFalse(dist_info.exists())
                 self.assertTrue(all(file.is_file() for file in keep))
                 reinstall.assert_called_once()
-                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_count, len(checks))
                 for call in run.call_args_list:
                     self.assertEqual(call.args[0][0], str(binary))
                     for flag in (
@@ -396,7 +454,66 @@ class HostSetupTest(unittest.TestCase):
                         "--offline",
                     ):
                         self.assertIn(flag, call.args[0])
-                    self.assertEqual(call.kwargs["timeout"], 120)
+                    self.assertEqual(call.kwargs["timeout"], 600)
+
+    def test_unfinished_workspace_inconclusive_check_preserves_environment(self):
+        marker = self.unfinished_workspace()
+        venv = self.workspace / ".venv"
+        binary = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"existing environment")
+        previous = marker.read_bytes()
+        for outcome, error, detail in (
+            (
+                TimeoutExpired([], 600),
+                SetupError,
+                "computer may be slow.*Run setup again",
+            ),
+            (PermissionError("launch blocked"), SetupError, "launch blocked"),
+            (
+                CompletedProcess([], -9, b"", b"IMPORT FAILED: old warning"),
+                SetupError,
+                "exit -9",
+            ),
+            (
+                CompletedProcess([], 1, b"", b"RuntimeError: no GPU"),
+                SetupError,
+                "no GPU",
+            ),
+            (KeyboardInterrupt(), KeyboardInterrupt, ""),
+        ):
+            with (
+                self.subTest(outcome=outcome),
+                self.inspected(),
+                patch.object(setup_engine, "system_language", return_value="en"),
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[
+                        setup_engine.COMFY_SOURCE,
+                        setup_engine.COMFY_COMMIT,
+                    ]
+                    * 2,
+                ),
+                patch.object(
+                    setup_engine.subprocess,
+                    "run",
+                    side_effect=[
+                        outcome,
+                        CompletedProcess([], 0, b"", b""),
+                    ],
+                ) as run,
+                patch.object(setup_host, "install_comfy") as install,
+            ):
+                with self.assertRaisesRegex(error, detail):
+                    self.apply()
+                self.assertEqual(marker.read_bytes(), previous)
+                self.assertEqual(binary.read_bytes(), b"existing environment")
+                self.apply()
+                install.assert_not_called()
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_args.kwargs["timeout"], 600)
+            marker.write_bytes(previous)
 
     def test_unfinished_workspace_never_removes_linked_environment(self):
         marker = self.unfinished_workspace()

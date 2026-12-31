@@ -636,11 +636,25 @@ def install_lock(home):
         yield
 
 
+def outside_active_environment(path):
+    for value in (os.environ.get("VIRTUAL_ENV"), os.environ.get("CONDA_PREFIX")):
+        if (
+            value
+            and (root := Path(value)).is_absolute()
+            and (
+                path.is_relative_to(root)
+                or path.resolve().is_relative_to(root.resolve())
+            )
+        ):
+            return False
+    return True
+
+
 def find_program(name):
-    """Search PATH only. Windows would look in the current folder first."""
+    """Search absolute PATH entries outside active Python environments."""
     for folder in os.get_exec_path():
         directory = Path(folder)
-        if directory.is_absolute():
+        if directory.is_absolute() and outside_active_environment(directory):
             candidate = directory / name
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
@@ -657,6 +671,7 @@ def find_uv():
         if (
             candidate
             and Path(candidate).is_absolute()
+            and outside_active_environment(Path(candidate).parent)
             and Path(candidate).is_file()
             and os.access(candidate, os.X_OK)
         ):
@@ -709,7 +724,15 @@ def uv_environment(source):
 
 def release_environment():
     env = uv_environment(os.environ)
-    env.update(UV_NO_CONFIG="1", PYTHONIOENCODING="utf-8", LC_ALL="en")
+    env.update(
+        UV_NO_CONFIG="1",
+        # Variables, because uv before 0.8 rejects the matching options.
+        UV_PYTHON_PREFERENCE="only-managed",
+        UV_PYTHON_INSTALL_BIN="0",
+        UV_PYTHON_INSTALL_REGISTRY="0",
+        PYTHONIOENCODING="utf-8",
+        LC_ALL="en",
+    )
     return env
 
 
@@ -724,8 +747,6 @@ def managed_python(uv, home, env):
                 "python",
                 "install",
                 "--no-config",
-                "--no-bin",
-                *(["--no-registry"] if WINDOWS else []),
                 "3.13",
             ],
             cwd=home,
@@ -741,7 +762,6 @@ def managed_python(uv, home, env):
                     "--no-config",
                     "--no-project",
                     "--system",
-                    "--managed-python",
                     "3.13",
                 ],
                 cwd=home,
@@ -761,7 +781,7 @@ def managed_python(uv, home, env):
 
 def sync_packages(uv, directory, env, python):
     run(
-        [uv, "sync", "--locked", "--no-dev", "--managed-python", "--python", python],
+        [uv, "sync", "--locked", "--no-dev", "--python", python],
         cwd=directory,
         env=env,
         live=True,

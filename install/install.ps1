@@ -34,11 +34,21 @@ function Install-TeleChant {
         New-Item -ItemType Directory -Path $temp | Out-Null
 
         function Find-Uv {
+            $absolute = '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+(?:\\|$))'
+            $activeRoots = foreach ($root in $env:VIRTUAL_ENV, $env:CONDA_PREFIX) {
+                if ($root -match $absolute) {
+                    [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+                }
+            }
             $directories = ($env:Path -split ';') + @(
                 "$env:USERPROFILE\.local\bin", "$env:USERPROFILE\.cargo\bin"
             )
-            foreach ($directory in $directories) {
-                if ($directory -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+(?:\\|$))') {
+            :search foreach ($directory in $directories) {
+                if ($directory -match $absolute) {
+                    $full = [IO.Path]::GetFullPath($directory).TrimEnd('\') + '\'
+                    foreach ($root in $activeRoots) {
+                        if ($full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { continue search }
+                    }
                     $candidate = Join-Path $directory 'uv.exe'
                     if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
                 }
@@ -91,6 +101,10 @@ function Install-TeleChant {
                             $environment.Remove($name)
                         }
                     }
+                    # Variables, because uv before 0.8 rejects the matching options.
+                    $environment['UV_PYTHON_PREFERENCE'] = 'only-managed'
+                    $environment['UV_PYTHON_INSTALL_BIN'] = '0'
+                    $environment['UV_PYTHON_INSTALL_REGISTRY'] = '0'
                 } else {
                     $environment['UV'] = $uv
                 }
@@ -105,11 +119,11 @@ function Install-TeleChant {
         }
 
         $failure = 'Could not install Python 3.13 with uv. Check your connection or update uv from astral.sh, then try again.'
-        $result = Invoke-InstallerProcess $uv 'python install --no-config --no-bin --no-registry 3.13' -cleanUv
+        $result = Invoke-InstallerProcess $uv 'python install --no-config 3.13' -cleanUv
         if ($result.Code -ne 0) { $exitCode = $result.Code; throw $failure }
 
         $failure = 'Could not locate uv-managed Python 3.13. Update uv from astral.sh, then try again.'
-        $result = Invoke-InstallerProcess $uv 'python find --no-config --no-project --system --managed-python 3.13' -cleanUv -capture
+        $result = Invoke-InstallerProcess $uv 'python find --no-config --no-project --system 3.13' -cleanUv -capture
         if ($result.Code -ne 0) { $exitCode = $result.Code; throw $failure }
         $python = $result.Output.Trim()
         if ($python -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)' -or

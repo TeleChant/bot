@@ -39,7 +39,7 @@ from app.setup.token_screen import BotIdentity
 from app.translations import LANGUAGES, translate
 
 PROGRAM = """
-import os, runpy, shutil, signal, sys, threading, time
+import os, runpy, signal, sys, threading, time
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
@@ -124,7 +124,7 @@ picker_bin = root / "bin"
 if os.environ.get("FAKE_PICKER"):
     folder_picker.platform = SimpleNamespace(system=lambda: "Darwin")
     os.environ["PATH"] = str(picker_bin) + os.pathsep + os.environ["PATH"]
-folder_picker.which = lambda name: shutil.which(name, path=str(picker_bin))
+folder_picker.OSASCRIPT = picker_bin / "osascript"
 def guard_picker(event, args):
     if event == "subprocess.Popen" and Path(args[0]).name == "osascript":
         assert Path(args[0]) == picker_bin / "osascript", "Real folder picker"

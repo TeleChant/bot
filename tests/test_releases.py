@@ -25,6 +25,11 @@ FAKE_UV = """
 import os, pathlib, shlex, sys
 
 args = sys.argv[1:]
+managed = {
+    'UV_PYTHON_PREFERENCE': 'only-managed',
+    'UV_PYTHON_INSTALL_BIN': '0',
+    'UV_PYTHON_INSTALL_REGISTRY': '0',
+}
 with open(os.environ['TEST_UV_LOG'], 'a', encoding='utf-8') as log:
     log.write(' '.join(args) + '\\n')
 if args == ['tool', 'update-shell']:
@@ -39,15 +44,18 @@ if args == ['tool', 'update-shell']:
     if path_file := os.environ.get('TEST_PATH_FILE'):
         pathlib.Path(path_file).write_text(str(bin_dir))
 elif args[:2] == ['python', 'install']:
-    assert args[2:] == ['--no-config', '--no-bin', '3.13']
-    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG') for name in os.environ)
+    assert args[2:] == ['--no-config', '3.13']
+    assert all(os.environ.get(name) == value for name, value in managed.items())
+    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG', *managed) for name in os.environ)
     assert not any(name in os.environ for name in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONHOME', 'PYTHONPATH'))
 elif args[:2] == ['python', 'find']:
-    assert args[2:] == ['--no-config', '--no-project', '--system', '--managed-python', '3.13']
+    assert args[2:] == ['--no-config', '--no-project', '--system', '3.13']
+    assert all(os.environ.get(name) == value for name, value in managed.items())
     sys.stdout.reconfigure(encoding='utf-8')
     print(sys.executable)
-elif args == ['sync', '--locked', '--no-dev', '--managed-python', '--python', sys.executable]:
-    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG') for name in os.environ)
+elif args == ['sync', '--locked', '--no-dev', '--python', sys.executable]:
+    assert all(os.environ.get(name) == value for name, value in managed.items())
+    assert not any(name.startswith('UV_') and name not in ('UV_CACHE_DIR', 'UV_NO_CONFIG', *managed) for name in os.environ)
     assert not any(name in os.environ for name in ('VIRTUAL_ENV', 'CONDA_PREFIX', 'PYTHONHOME', 'PYTHONPATH'))
     assert pathlib.Path.cwd().parent.name == 'versions'
     print('simulated uv progress', file=sys.stderr, flush=True)
@@ -950,6 +958,30 @@ sys.exit(releases.main())
         self.assert_installed(result)
 
     @needs_installer
+    def test_uv_lookup_skips_active_virtualenv_and_conda(self):
+        active = self.root / "active .venv"
+        conda = self.root / "conda"
+        for root in (active, conda):
+            folder = root / "bin"
+            folder.mkdir(parents=True)
+            uv = folder / "uv"
+            uv.write_text("#!/bin/sh\nexit 99\n")
+            uv.chmod(0o755)
+        env = {
+            "VIRTUAL_ENV": str(active) + "/",
+            "CONDA_PREFIX": str(conda),
+            "UV": str(active / "bin/uv"),
+            "PATH": os.pathsep.join(
+                (str(active / "bin"), str(conda / "bin"), self.env["PATH"])
+            ),
+        }
+        with patch.dict(os.environ, {**self.env, **env}):
+            self.assertEqual(releases.find_uv(), self.uv)
+        self.assert_installed(
+            self.execute(["/bin/sh", PROJECT / "install/install.sh"], **env)
+        )
+
+    @needs_installer
     def test_install_rerun_start_and_update_never_execute_project_or_path_tools(self):
         parent = self.root / "project"
         cwd = parent / "sub"
@@ -1012,9 +1044,9 @@ sys.exit(releases.main())
             1,
         )
         self.assert_installed(self.execute([sh, script]))
-        self.assertIn("python install --no-config --no-bin 3.13", self.log.read_text())
+        self.assertIn("python install --no-config 3.13", self.log.read_text())
         self.assertIn(
-            "python find --no-config --no-project --system --managed-python 3.13",
+            "python find --no-config --no-project --system 3.13",
             self.log.read_text(),
         )
         failed = self.execute(

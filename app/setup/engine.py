@@ -4,7 +4,6 @@ import json
 import os
 import platform
 import re
-import shutil
 import subprocess
 import sys
 from importlib.metadata import version
@@ -23,9 +22,10 @@ from app.comfy.comfy_launch import (
 from app.host.run_log import installer_output
 from app.setup import portable_git
 from app.setup.assets import missing_file
-from app.setup.releases import uv_environment
+from app.setup.releases import find_program, uv_environment
 from app.setup.space import GIB
 from app.storage.files import SetupError
+from app.translations import system_language, translate
 
 COMFY_SOURCE = "https://github.com/Comfy-Org/ComfyUI"
 COMFY_VERSION = "0.50.0"
@@ -178,7 +178,7 @@ def host_backend(system, machine, requested):
                 if any(line.startswith(b"GPU ") for line in devices.splitlines()):
                     found.add("nvidia")
     elif system == "Windows":
-        shell = shutil.which("powershell.exe")
+        shell = find_program("powershell.exe")
         if shell:
             try:
                 devices = subprocess.check_output(
@@ -217,7 +217,10 @@ def python_version(python):
         # With -S, files of installed packages cannot add their own output.
         output = subprocess.run(
             [
-                *(str(python), "-I", "-S", "-c"),
+                str(python),
+                "-I",
+                "-S",
+                "-c",
                 "import platform; print(platform.python_version())",
             ],
             env=launch_environment(os.environ),
@@ -256,6 +259,13 @@ def choose_environment(workspace):
     return new
 
 
+def git_executable():
+    executable = find_program("git.exe" if os.name == "nt" else "git")
+    if executable is None:
+        raise FileNotFoundError("Git was not found on PATH.")
+    return executable
+
+
 def install_comfy(workspace, backend, environment, restore=False, git=None):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
@@ -265,6 +275,8 @@ def install_comfy(workspace, backend, environment, restore=False, git=None):
     if git is not None:
         package, home = git
         env = package.environment(env, package.destination(home))
+    else:
+        env["GIT_PYTHON_GIT_EXECUTABLE"] = git_executable()
     with (
         TemporaryDirectory(prefix="telechant-cli-") as config,
         installer_output() as output,
@@ -315,7 +327,10 @@ def git_value(workspace, *args, git=None):
         prepared = package.environment(env, package.destination(home))
     elif git is None:
         prepared = portable_git.workspace_environment(env, workspace)
-    executable = prepared["GIT_PYTHON_GIT_EXECUTABLE"] if prepared is not env else "git"
+    if prepared is not env:
+        executable = prepared["GIT_PYTHON_GIT_EXECUTABLE"]
+    else:
+        executable = git_executable()
     return subprocess.check_output(
         [executable, "-C", str(workspace), *args],
         env=prepared,
@@ -324,11 +339,21 @@ def git_value(workspace, *args, git=None):
     ).strip()
 
 
+class WorkspaceStartError(SetupError):
+    """The Python environment is missing or failed to load a dependency."""
+
+
+class WorkspaceStartTimeout(SetupError):
+    """The startup check could not finish in the allotted time."""
+
+
 def check_workspace_start(workspace, args):
     found = environments(workspace, platform.system())
     expected = workspace / ".venv"
     if not found or (expected.exists() and found[0][0] != expected):
-        raise SetupError("ComfyUI startup check could not find its Python environment.")
+        raise WorkspaceStartError(
+            "ComfyUI startup check could not find its Python environment."
+        )
     environment, python = found[0]
     # The CI exit precedes serving requests, but follows frontend and node loading.
     # Keep that initialization offline and its temporary files and database isolated.
@@ -380,19 +405,37 @@ def check_workspace_start(workspace, args):
                 cwd=workspace,
                 env=env,
                 capture_output=True,
-                timeout=120,
+                timeout=600,
             )
     except subprocess.TimeoutExpired:
-        raise SetupError("ComfyUI startup check timed out after 120 seconds.") from None
+        raise WorkspaceStartTimeout(
+            translate(system_language(), "setup_startup_timeout")
+        ) from None
     except OSError as error:
         raise SetupError(f"Could not run the ComfyUI startup check: {error}") from None
-    output = (result.stderr + result.stdout).decode("utf-8", errors="replace")
+    output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace")
     failed = [line for line in output.splitlines() if "IMPORT FAILED:" in line]
     if result.returncode or failed:
-        detail = (
-            failed or output.strip().splitlines() or [f"exit {result.returncode}"]
-        )[-1]
-        raise SetupError(f"ComfyUI startup check failed: {detail}")
+        last = (output.strip().splitlines() or ["No diagnostic output."])[-1]
+        detail = failed[-1] if failed and not result.returncode else last
+        broken = (
+            0 <= result.returncode < 128
+            and not re.search(r"MemoryError|out of memory", last, re.IGNORECASE)
+            and (
+                failed
+                or re.match(r"(?:ModuleNotFoundError|ImportError):", detail)
+                or re.search(
+                    r"DLL load failed|cannot open shared object file|Library not loaded:|dlopen\(|"
+                    r"undefined symbol:|Error loading .* or one of its dependencies",
+                    detail,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        error = WorkspaceStartError if broken else SetupError
+        raise error(
+            f"ComfyUI startup check failed (exit {result.returncode}): {detail}"
+        )
 
 
 def inspect_workspace(workspace, args, port=None):

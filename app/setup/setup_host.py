@@ -43,6 +43,7 @@ from app.setup.engine import (
     COMFY_VERSION,
     ENGINE_SPACE,
     GPU_FLAGS,
+    WorkspaceStartError,
     choose_environment,
     git_value,
     host_backend,
@@ -69,6 +70,7 @@ from app.setup.setting_files import (
     write_env,
 )
 from app.setup.space import GIB, folder_size, missing_space, options_without_space
+from app.translations import system_language, translate
 from app.setup.tagger_node import (
     NODE_NAME,
     bundled_tagger,
@@ -138,7 +140,7 @@ def file_lock(*args, **kwargs):
 def say(text):
     """Print on any console. Its encoding can lack characters of a path or model."""
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    print(text.encode(encoding, "replace").decode(encoding))
+    print(text.encode(encoding, "replace").decode(encoding), flush=True)
 
 
 def confirm(lines, yes):
@@ -210,6 +212,18 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     offered = None  # The downloads that were confirmed before installing ComfyUI.
     confirmed = args.yes
     cpu_flag = False
+
+    def check_start():
+        if progress is not None:
+            progress("setup_startup_check")
+        language = system_language()
+        say(
+            translate(language, "setup_startup_check")
+            + " "
+            + translate(language, "setup_startup_cancel")
+        )
+        check_workspace_start(workspace, flags)
+
     if marker.exists() or is_link(marker) or not (workspace / "main.py").is_file():
         if is_link(marker) or (marker.exists() and not marker.is_file()):
             raise SetupError(
@@ -258,8 +272,8 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             and git_value(workspace, "rev-parse", "HEAD", git=git) == COMFY_COMMIT
         ):
             try:
-                check_workspace_start(workspace, flags)
-            except SetupError:
+                check_start()
+            except WorkspaceStartError:
                 rebuild = venv.exists()
             else:
                 ready = True
@@ -392,7 +406,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                 restore=workspace.exists(),
                 **({"git": git} if git else {}),
             )
-            check_workspace_start(workspace, flags)
+            check_start()
 
     python, cwd, process_env, catalog = inspect_workspace(workspace, flags, port)
     models = Path(catalog["models"])

@@ -10,7 +10,7 @@ from urllib.error import URLError
 from app.comfy import state
 from app.paths import command
 from app.setup.assets import AssetVerificationError
-from app.setup.engine import EnvironmentsError
+from app.setup.engine import EnvironmentsError, WorkspaceStartTimeout
 from app.setup.portable_git import GitRequired
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import (
@@ -93,6 +93,8 @@ def failure_reason(error):
         return "setup_needs_git", {"command": command("setup")}
     if isinstance(error, HostSetupBusy):
         return "setup_failed_busy", {}
+    if isinstance(error, WorkspaceStartTimeout):
+        return "setup_startup_timeout", {}
     if isinstance(error, RepairChangedError):
         return "repair_changed", {}
     if isinstance(error, RestoreError):
