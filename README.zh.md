@@ -19,7 +19,7 @@
 **macOS、Linux、WSL**：開啟終端機貼上
 
 ```sh
-curl -LsSf https://telechant.com/install.sh | sh
+curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 **Windows**：開啟 [Windows Terminal](https://aka.ms/terminal) 貼上
@@ -30,7 +30,7 @@ irm https://telechant.com/install.ps1 | iex
 
 舊的主控台視窗也能用，但只會顯示文字版，看不到詠動姬。Windows 還沒有完整驗證過，建議使用 [WSL](https://learn.microsoft.com/windows/wsl/install)。
 
-裝好後，重開終端機，輸入：
+裝好後，輸入：
 
 ```sh
 telechant

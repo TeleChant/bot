@@ -19,7 +19,7 @@ TeleChant は独立したプロジェクトで、ComfyUI や Telegram の公式�
 **macOS、Linux、WSL** — ターミナルを開き、次のコマンドを貼り付けます。
 
 ```sh
-curl -LsSf https://telechant.com/install.sh | sh
+curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 **Windows** — [Windows Terminal](https://aka.ms/terminal) を開き、次のコマンドを貼り付けます。
@@ -30,7 +30,7 @@ irm https://telechant.com/install.ps1 | iex
 
 従来のコンソールでも使えます。その場合はテキスト画面のみで、チャント姫は表示されません。Windows ではまだ十分な動作確認ができていないため、[WSL](https://learn.microsoft.com/windows/wsl/install) の利用をおすすめします。
 
-インストールが終わったら、ターミナルを開き直して次のコマンドを実行します。
+インストールが終わったら、次のコマンドを実行します。
 
 ```sh
 telechant

@@ -16,7 +16,7 @@ To review the script first, download it before running it.
 ```sh
 curl -LsSf https://telechant.com/install.sh -o install.sh
 less install.sh
-sh install.sh
+sh install.sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```powershell

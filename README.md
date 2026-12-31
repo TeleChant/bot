@@ -19,7 +19,7 @@ Chantress will get you up and running.
 **macOS, Linux, WSL** — Open a terminal and paste this command.
 
 ```sh
-curl -LsSf https://telechant.com/install.sh | sh
+curl -LsSf https://telechant.com/install.sh | sh && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 **Windows** — Open [Windows Terminal](https://aka.ms/terminal) and paste this command.
@@ -30,7 +30,7 @@ irm https://telechant.com/install.ps1 | iex
 
 The older Windows console works too and shows a text-only screen without Chantress. Windows testing is still incomplete, so we recommend [WSL](https://learn.microsoft.com/windows/wsl/install).
 
-After installation, reopen your terminal and run the following command.
+After installation, run the following command.
 
 ```sh
 telechant
