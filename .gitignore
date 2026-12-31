@@ -8,3 +8,5 @@ __pycache__/
 /data
 /ComfyUI/
 /.ComfyUI.*-install.json
+
+/tools/

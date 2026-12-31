@@ -90,7 +90,7 @@ def comfy(*args, timeout=120, progress=None, environment=None):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            env=child_environment(env),
+            env=child_environment(env, workspace=state.COMFY_DIR),
             **group,
         )
         _cli_processes.add(process)
@@ -189,7 +189,7 @@ def ensure_comfy():
                     process = subprocess.Popen(
                         command,
                         cwd=cwd,
-                        env=launch_environment(os.environ),
+                        env=launch_environment(os.environ, workspace=state.COMFY_DIR),
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=subprocess.STDOUT,

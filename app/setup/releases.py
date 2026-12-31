@@ -11,6 +11,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -18,7 +19,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import HTTPException
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
@@ -393,6 +394,14 @@ class LimitedTar:
             pass
 
 
+def reserved_name(name):
+    return (
+        ntpath.isreserved(name)
+        if hasattr(ntpath, "isreserved")
+        else PureWindowsPath(name).is_reserved()
+    )
+
+
 def archive_parts(name):
     parts = name.rstrip("/").split("/")
     for part in parts:
@@ -401,28 +410,40 @@ def archive_parts(name):
             or any(char in part for char in '\\:<>|?*"')
             or any(ord(char) < 32 for char in part)
             or part.endswith((" ", "."))
-            or ntpath.isreserved(part)
+            or reserved_name(part)
         ):
             raise InstallError(message("bad_archive", entry=repr(name)))
     return parts
 
 
-def unpack(archive, destination):
+def tar_name(name):
+    while name.startswith("./"):
+        name = name[2:]
+    return name
+
+
+def unpack(archive, destination, *, wrapped=True, check=lambda: None):
     root = None
     seen = set()
     links = []
     with gzip.open(archive, "rb") as stream, LimitedTar(stream).open_tar() as tar:
         for member in tar:
-            parts = archive_parts(member.name)
+            check()
+            name = tar_name(member.name)
+            if member.isdir() and name in ("", "."):
+                continue
+            parts = archive_parts(name)
             if root is None:
                 root = parts[0]
-            if parts[0] != root or len(seen) >= 50_000:
+            if (wrapped and parts[0] != root) or len(seen) >= 50_000:
                 raise InstallError(message("bad_archive", entry=repr(member.name)))
-            if len(parts) == 1 and member.isdir():
+            if wrapped and len(parts) == 1 and member.isdir():
                 continue
-            if len(parts) == 1 or parts[1].lower() in (".complete", ".venv"):
+            if wrapped and (
+                len(parts) == 1 or parts[1].lower() in (".complete", ".venv")
+            ):
                 raise InstallError(message("bad_archive", entry=repr(member.name)))
-            relative = Path(*parts[1:])
+            relative = Path(*(parts[1:] if wrapped else parts))
             if relative in seen:
                 raise InstallError(message("bad_archive", entry=repr(member.name)))
             seen.add(relative)
@@ -440,22 +461,26 @@ def unpack(archive, destination):
             else:
                 raise InstallError(message("bad_archive", entry=repr(member.name)))
 
-    # Create links last so archive entries cannot write through them.
+    # Create links last so files cannot be written through archive links.
+    hardlinks = {target: member for member, target in links if member.islnk()}
     for member, target in links:
-        link = member.linkname
+        check()
         if target.parent.resolve() != target.parent:
             raise InstallError(message("bad_archive", entry=repr(member.name)))
         target.parent.mkdir(parents=True, exist_ok=True)
+        link = member.linkname
         if member.islnk():
-            parts = archive_parts(link)
-            if parts[0] != root:
-                raise InstallError(message("bad_archive", entry=repr(member.name)))
-            source = destination.joinpath(*parts[1:])
-            if (
-                source.is_symlink()
-                or not source.is_file()
-                or not source.resolve().is_relative_to(destination)
-            ):
+            pending = {target}
+            source = target
+            while source in hardlinks:
+                parts = archive_parts(tar_name(hardlinks[source].linkname))
+                if wrapped and parts[0] != root:
+                    raise InstallError(message("bad_archive", entry=repr(member.name)))
+                source = destination.joinpath(*(parts[1:] if wrapped else parts))
+                if source in pending:
+                    raise InstallError(message("bad_archive", entry=repr(member.name)))
+                pending.add(source)
+            if source.resolve() != source or not source.is_file():
                 raise InstallError(message("bad_archive", entry=repr(member.name)))
             target.hardlink_to(source)
             continue
@@ -472,7 +497,7 @@ def unpack(archive, destination):
     for member, target in links:
         if not target.resolve().is_relative_to(destination):
             raise InstallError(message("bad_archive", entry=repr(member.name)))
-    for file in ("bot.py", "pyproject.toml"):
+    for file in ("bot.py", "pyproject.toml") if wrapped else ():
         if not (destination / file).is_file():
             raise InstallError(message("bad_archive", entry=file))
 
@@ -511,7 +536,16 @@ def file_hashes(directory):
 
 
 def is_link(path):
-    return path.is_symlink() or (WINDOWS and path.is_junction())
+    if path.is_symlink():
+        return True
+    if WINDOWS:
+        try:
+            return bool(
+                path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+        except FileNotFoundError:
+            pass
+    return False
 
 
 def install_home():

@@ -38,6 +38,7 @@ from app.host.live import (
 )
 from app.host.live import wrapped as wrap_lines
 from app.setup.engine import install_marker
+from app.setup import portable_git
 from app.setup.folder_picker import picked_path, picker_command
 from app.setup.setting_files import EnvCaseError, write_env
 from app.setup.token_screen import (
@@ -225,11 +226,13 @@ class Page(MenuSelection):
         confirmation=None,
         checking=False,
         checked_path=None,
+        prompt=None,
     ):
         self.selection = (), 0
         super().__init__()
         self.title, self.options, self.tr = tr(title), options, tr
         self.current, self.notes, self.confirmation = current, notes, confirmation
+        self.prompt = prompt
         self.checking, self.checked_path = checking, checked_path
         self.entry = Entry() if entry else None
         if self.entry is not None:
@@ -363,7 +366,11 @@ class Page(MenuSelection):
         else:
             details = [
                 line
-                for detail in (*self.current_lines(columns), *self.notes)
+                for detail in (
+                    *self.current_lines(columns),
+                    *((self.prompt,) if self.prompt else ()),
+                    *self.notes,
+                )
                 for line in wrapped(detail, columns)
             ]
             options = []
@@ -506,6 +513,7 @@ class Page(MenuSelection):
             row = 6
             for detail, shade in [
                 *((line, layout.SECONDARY) for line in self.current_lines(42)),
+                *(((self.prompt, layout.SECONDARY),) if self.prompt else ()),
                 *((line, layout.ERROR) for line in self.notes),
             ]:
                 for line in wrapped(detail, 42):
@@ -525,7 +533,9 @@ class Page(MenuSelection):
             if shown and len(visible) < len(shown):
                 self.presented = shown[selected][0] if visible else False
             layout.hints(runs, 36, 22, pairs)
-            state, end = ("lost" if self.notes else "find"), 35
+            state, end = (
+                "found" if self.prompt else "lost" if self.notes else "find"
+            ), 35
         return self.portrait.draw(state, seconds, 6, end, pixels, runs)
 
     def handle(self, keys, live, drop):
@@ -681,6 +691,27 @@ def running_output(workspace, port):
         return comfy_folders(workspace, args[1:], strict=True)[1]
     except (KeyError, TypeError, ValueError, OSError, RuntimeError):
         return None
+
+
+def download_git(package, destination, read, tr):
+    percent = -5
+    try:
+
+        def progress(size):
+            nonlocal percent
+            if any(key in (ESC, "\x03") for key in read(0)):
+                raise portable_git.GitCancelled
+            shown = size * 100 // package.size
+            if shown >= percent + 5 or (shown == 100 and percent != 100):
+                percent = shown
+                say(tr("host_git_progress", percent=shown) + "\n")
+
+        portable_git.download(package, destination, progress)
+    except (portable_git.GitCancelled, KeyboardInterrupt):
+        return tr("host_git_cancelled")
+    except portable_git.GitDownloadError as error:
+        return tr(error.key, detail=" ".join(str(error).split())[:250])
+    return ""
 
 
 def choose_comfy(
@@ -904,6 +935,42 @@ def choose_comfy(
                 ),
             ):
                 continue
+
+            if choice == "new":
+                try:
+                    portable_git.check_git(root)
+                except portable_git.GitRequired:
+                    package = portable_git.package_for()
+                    if package is None:
+                        command = (
+                            portable_git.linux_install_command()
+                            if platform.system() == "Linux"
+                            else None
+                        )
+                        note = (
+                            tr("host_git_manual_command", command=command)
+                            if command
+                            else tr("host_git_manual")
+                        )
+                        continue
+                    destination = package.destination(root)
+                    decision = page(
+                        "host_git_title",
+                        lambda: [
+                            ("download", tr("host_git_download")),
+                            ("back", tr("host_setup_back")),
+                        ],
+                        prompt=tr(
+                            "host_git_offer",
+                            size=round(package.size / 1_000_000),
+                            path=destination,
+                        ),
+                    )
+                    if decision != "download":
+                        continue
+                    note = download_git(package, destination, keys[0], tr)
+                    if note:
+                        continue
 
             confirmed = True
             updates = {}

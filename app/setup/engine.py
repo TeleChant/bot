@@ -21,6 +21,7 @@ from app.comfy.comfy_launch import (
     running_workspace,
 )
 from app.host.run_log import installer_output
+from app.setup import portable_git
 from app.setup.assets import missing_file
 from app.setup.space import GIB
 from app.storage.files import SetupError
@@ -227,11 +228,15 @@ def choose_environment(workspace):
     return new
 
 
-def install_comfy(workspace, backend, environment, restore=False):
+def install_comfy(workspace, backend, environment, restore=False, git=None):
     if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
+    env = launch_environment(os.environ)
+    if git is not None:
+        package, home = git
+        env = package.environment(env, package.destination(home))
     with (
         TemporaryDirectory(prefix="telechant-cli-") as config,
         installer_output() as output,
@@ -259,20 +264,32 @@ def install_comfy(workspace, backend, environment, restore=False):
                 *(["--restore"] if restore else []),
             ],
             cwd=workspace.parent,
-            env=launch_environment(os.environ),
+            env=env,
             check=True,
             **output,
         )
-    if git_value(workspace, "rev-parse", "HEAD") != COMFY_COMMIT:
+    if git_value(workspace, "rev-parse", "HEAD", git=git or ()) != COMFY_COMMIT:
         raise SetupError(
             "The installed ComfyUI checkout does not match the approved revision."
         )
+    if git is not None:
+        (workspace / portable_git.WORKSPACE_MARKER).touch()
+    else:
+        (workspace / portable_git.WORKSPACE_MARKER).unlink(missing_ok=True)
 
 
-def git_value(workspace, *args):
+def git_value(workspace, *args, git=None):
+    env = child_environment(os.environ)
+    prepared = env
+    if git:
+        package, home = git
+        prepared = package.environment(env, package.destination(home))
+    elif git is None:
+        prepared = portable_git.workspace_environment(env, workspace)
+    executable = prepared["GIT_PYTHON_GIT_EXECUTABLE"] if prepared is not env else "git"
     return subprocess.check_output(
-        ["git", "-C", str(workspace), *args],
-        env=child_environment(os.environ),
+        [executable, "-C", str(workspace), *args],
+        env=prepared,
         text=True,
         stderr=subprocess.DEVNULL,
     ).strip()
@@ -282,7 +299,7 @@ def inspect_workspace(workspace, args, port=None):
     python, environment, portable = interpreter(
         workspace, platform.system(), os.environ
     )
-    env = launch_environment(os.environ, environment)
+    env = launch_environment(os.environ, environment, workspace=workspace)
     cwd = workspace.parent if portable else workspace
     if not running_workspace(
         workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))

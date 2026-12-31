@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import gettempdir
 
 from app.cli import BotArguments
+from app.setup import portable_git
 from app.comfy.comfy_launch import (
     comfy_folders,
     configured_port,
@@ -207,6 +208,8 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
     confirmed = args.yes
     cpu_flag = False
     if marker.exists() or not (workspace / "main.py").is_file():
+        package = portable_git.check_git(root)
+        git = (package, root) if package is not None else ()
         restore = marker.is_file()
         if restore:
             receipt = json.loads(marker.read_text(encoding="utf-8"))
@@ -222,7 +225,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
             backend = host_backend(platform.system(), platform.machine(), args.backend)
         if workspace.exists() and (
             not restore
-            or git_value(workspace, "config", "--get", "remote.origin.url")
+            or git_value(workspace, "config", "--get", "remote.origin.url", git=git)
             != COMFY_SOURCE
         ):
             raise SetupError(
@@ -234,7 +237,7 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
         if (
             restore
             and (workspace / "main.py").is_file()
-            and git_value(workspace, "rev-parse", "HEAD") == COMFY_COMMIT
+            and git_value(workspace, "rev-parse", "HEAD", git=git) == COMFY_COMMIT
         ):
             try:
                 inspected = inspect_workspace(workspace, flags, port)
@@ -343,7 +346,13 @@ def setup(args, root=HOME, *, asset_root=ASSETS, preview=False, progress=None):
                 json_new(marker, {"commit": COMFY_COMMIT, "backend": backend})
             if progress is not None:
                 progress("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
-            install_comfy(workspace, backend, environment, restore=workspace.exists())
+            install_comfy(
+                workspace,
+                backend,
+                environment,
+                restore=workspace.exists(),
+                **({"git": git} if git else {}),
+            )
 
     python, cwd, process_env, catalog = inspected or inspect_workspace(
         workspace, flags, port
