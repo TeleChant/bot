@@ -164,18 +164,14 @@ def path_lines(text, columns):
 
 def full_path(path, columns, suffix=""):
     groups = list(path_groups(str(home_relative(path))))
-    lines = list(path_rows(groups, columns))
+    lines = ["".join(row) for row in path_rows(groups, columns)]
     if not lines:
         return [suffix]
-    if width("".join(lines[-1]) + suffix) > columns:
-        last = lines.pop()
-        # Keep the port together, with as much of the final path line as fits.
-        kept = path_fit(reversed(last[1:]), columns - width(suffix))
-        cut = len(last) - kept
-        lines.extend((last[:cut], last[cut:]))
-    result = ["".join(line) for line in lines]
-    result[-1] += suffix
-    return result
+    if width(lines[-1] + suffix) > columns:
+        lines.append(suffix.strip())
+    else:
+        lines[-1] += suffix
+    return lines
 
 
 def location(path, port, columns, *, single=False):
@@ -296,10 +292,10 @@ class Page(MenuSelection):
         place = full_path(confirm.workspace, columns, f" ({confirm.port})")
         output = []
         if confirm.output is not None:
-            output = [
-                *wrapped(self.tr("host_comfy_output"), columns),
-                *full_path(confirm.output, columns),
-            ]
+            output = full_path(confirm.output, columns)
+            label = list(wrapped(self.tr("host_comfy_output"), columns))
+            if len(place) + len(output) + len(label) <= room:
+                output = label + output
         room -= len(place) + len(output)
         if (
             room < 0
@@ -333,7 +329,7 @@ class Page(MenuSelection):
                 self.plain_presented = False
             else:
                 self.presented = False
-            return layout.compact_page((self.tr("host_comfy_enlarge"),), columns, rows)
+            return layout.compact_page((self.tr("host_setup_enlarge"),), columns, rows)
 
         shown, selected = self.selection
         count = len(shown)
@@ -343,7 +339,7 @@ class Page(MenuSelection):
         title = list(wrapped(self.title, columns))
         room = max(0, rows - len(title) - len(footer))
         marked = None
-        enlarge = list(wrapped(self.tr("host_comfy_enlarge"), columns))
+        enlarge = list(wrapped(self.tr("host_setup_enlarge"), columns))
         if self.confirmation:
             body = self.small_confirmation(columns, room)
             if body is None:
@@ -519,9 +515,10 @@ class Page(MenuSelection):
                 choice, label = shown[index]
                 y = start + 2 * row
                 if isinstance(choice, tuple):
-                    room = 37 - max(0, len(str(index + 1)) - 2)
+                    extra = len(str(index + 1)) - 1
+                    room = 37 - extra
                     label, description = location(*choice, room, single=True)[-1], label
-                    runs.append((42, y + 1, description, layout.SECONDARY))
+                    runs.append((42 + extra, y + 1, description, layout.SECONDARY))
                 layout.option(pixels, runs, y, index + 1, label, index == selected)
             if shown and len(visible) < len(shown):
                 self.presented = shown[selected][0] if visible else False

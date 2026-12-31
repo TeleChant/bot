@@ -14,7 +14,7 @@ from functools import cache
 from app.paths import ASSETS
 
 WIDTH, HEIGHT = 52, 56
-STATES = ("scan", "wait", "bad", "ok", "smile")
+STATE_OFFSETS = {"scan": 0, "ok": 3, "smile": 4}
 STEPS = 4  # Pictures of every state.
 FILE = ASSETS / "host" / "characters.json"
 CLEAR = "......"
@@ -34,7 +34,7 @@ class Character:
     def picture(self, state, step):
         """Return rows of colors. None is transparent."""
         size = WIDTH * HEIGHT
-        start = (STATES.index(state) * STEPS + step % STEPS) * size
+        start = (STATE_OFFSETS[state] * STEPS + step % STEPS) * size
         if state == "smile" and start >= len(self.pixels):
             start -= STEPS * size  # Characters without a separate smile use OK.
         cells = [self.colors[index] for index in self.pixels[start : start + size]]

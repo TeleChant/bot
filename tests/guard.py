@@ -183,5 +183,7 @@ def install():
     socket.socket.bind = guarded_bind
     socket.getaddrinfo = guarded_find
     comfy_launch.listener_process = guarded_listener
+    # Discovery fixtures can name their own processes without scanning the host.
+    psutil.process_iter = lambda *args, **kwargs: iter(())
     unittest.TestCase.run = guarded_run
     sys.addaudithook(audit)
