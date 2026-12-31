@@ -97,6 +97,7 @@ class OwnerPage:
     def __init__(self, actor, language, username):
         self.actor, self.language = actor, language
         self.bot = "@" + username
+        self.scan = None
 
     def tr(self, key):
         return translate(self.language, "host_" + key)
@@ -107,7 +108,8 @@ class OwnerPage:
         return layout.compact_page(items, columns, rows)
 
     def waiting(self, secret, link, seconds_left, valid, replaced, renew):
-        portrait = layout.Portrait(self.actor, overlay=desk(self.actor.character))
+        if self.scan is None:
+            self.scan = layout.Portrait(self.actor, overlay=desk(self.actor.character))
         try:
             qr = token_art.mounted_code(link, x=QR_X, y=QR_Y, quiet=4, version=4)
         except Exception as error:
@@ -117,6 +119,7 @@ class OwnerPage:
 
         def frame(seconds, columns, rows):
             left = seconds_left()
+            last_minute = left <= 60
             countdown = f"{self.tr('owner_time')}  {left // 60:02}:{left % 60:02}"
             note = self.tr("replaced") if replaced else ""
             expired = self.tr("expired")
@@ -157,12 +160,12 @@ class OwnerPage:
                 (2, 16, note, layout.SECONDARY),
                 (2, 18, self.bot, layout.FOREGROUND),
                 (2, 20, secret if left else "--------", layout.GOLD),
-                (18, 20, countdown, layout.ERROR if left <= 60 else layout.SECONDARY),
+                (18, 20, countdown, layout.ERROR if last_minute else layout.SECONDARY),
             ]
             layout.fill(pixels, 2, 43, 30, 1, layout.RULE)
             layout.fill(pixels, 2, 43, math.ceil(30 * left / valid), 1, layout.ACCENT)
             layout.hints(runs, 2, 23, (("Ctrl+C", quit_hint),))
-            return portrait.draw(
+            return self.scan.draw(
                 "scan",
                 seconds,
                 5,
@@ -172,6 +175,7 @@ class OwnerPage:
                 row=0,
                 height=24,
                 spans=qr if left else cover,
+                variant=2 if not left else int(last_minute),
             )
 
         frame.watch = seconds_left
@@ -209,6 +213,7 @@ class OwnerScreen:
     def __init__(self, actor=None, language=DEFAULT_LANGUAGE, *, data):
         self.live, self.actor, self.language = None, actor, language
         self.data = data
+        self.registration_page = None
 
     def show(self, frame, text):
         if self.live is not None and not self.live.ended:
@@ -253,8 +258,14 @@ class OwnerScreen:
             return
         try:
             self.actor = self.actor or current_actor(self.data)
-            page = OwnerPage(self.actor, self.language, username)
-            frame = page.waiting(secret, link, seconds_left, valid, replaced, renew)
+            if (
+                self.registration_page is None
+                or self.registration_page.bot != "@" + username
+            ):
+                self.registration_page = OwnerPage(self.actor, self.language, username)
+            frame = self.registration_page.waiting(
+                secret, link, seconds_left, valid, replaced, renew
+            )
         except Exception as error:
             logging.info("Could not draw the QR code (%s)", type(error).__name__)
             if self.live is None:

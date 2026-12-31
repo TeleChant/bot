@@ -440,7 +440,7 @@
   "host_owner": "Link owner",
   "host_scan": "Scan with your phone. Tap Start",
   "host_or_send": "Or send this code to",
-  "host_expired": "Code expired. Enter for a new one.",
+  "host_expired": "Code expired. Press Enter.",
   "host_replaced": "The previous code no longer works",
   "host_done": "You're the owner!",
   "host_owner_time": "Time",

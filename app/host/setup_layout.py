@@ -260,6 +260,7 @@ class Portrait:
         now=None,
         height=HEIGHT,
         start_loop=False,
+        variant=0,
     ):
         art, until = None, math.inf
         if self.overlay:
@@ -277,6 +278,7 @@ class Portrait:
                     now,
                     leave=self.leaving,
                     start_loop=start_loop,
+                    variant=variant,
                 )
                 if frame is not None:
                     art = self.picture(frame.picture, shift, end, row, height)

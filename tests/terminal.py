@@ -27,7 +27,8 @@ SCREEN = re.compile(r"(\033\[\?1049[hl])")
 # This keeps the terminal, which some systems take away when its first program ends.
 # It also notes how the terminal was before the program, and how it is afterwards.
 HOLDER = """
-import fcntl, os, signal, subprocess, sys, termios
+import fcntl, os, signal, subprocess, sys, termios, time
+parent = int(sys.argv[2])
 os.setsid()
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 for number in (signal.SIGINT, signal.SIGTSTP, signal.SIGTTOU, signal.SIGHUP):
@@ -39,7 +40,7 @@ def usual():
         signal.signal(number, signal.SIG_DFL)
 note = os.fdopen(int(sys.argv[1]), "w", buffering=1)
 before = termios.tcgetattr(0)
-program = subprocess.Popen(sys.argv[2:], preexec_fn=usual)
+program = subprocess.Popen(sys.argv[3:], preexec_fn=usual)
 def hangup(*_):
     # Where the tty hangs up its session leader, relay it as a shell would.
     try:
@@ -48,14 +49,22 @@ def hangup(*_):
         pass
 signal.signal(signal.SIGHUP, hangup)
 print(program.pid, file=note)
-code = program.wait()
+while os.getppid() == parent:
+    try:
+        code = program.wait(timeout=0.2)
+        break
+    except subprocess.TimeoutExpired:
+        continue
+else:
+    sys.exit()
 try:
     os.tcsetpgrp(0, os.getpid())
     same = termios.tcgetattr(0) == before
 except (OSError, termios.error):
     same = "closed"
 print("ended", code, same, file=note)
-signal.pause()
+while os.getppid() == parent:
+    time.sleep(0.2)
 """
 
 
@@ -78,7 +87,7 @@ class TerminalCase(unittest.TestCase):
         self.note, note = os.pipe()
         self.addCleanup(os.close, self.note)
         holder = subprocess.Popen(
-            [sys.executable, "-c", HOLDER, str(note), *command],
+            [sys.executable, "-c", HOLDER, str(note), str(os.getpid()), *command],
             stdin=side,
             stdout=side,
             stderr=side,

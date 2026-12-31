@@ -317,6 +317,40 @@ class TokenFrameTest(unittest.TestCase):
                     player.actions.states["linked"]["loop"].rows[0][0],
                 )
 
+        for kind, actor in (("cat", 6), ("girl", 0), ("butler", 12)):
+            with self.subTest(kind=kind):
+                screen = TokenScreen(None, None, Actor(actor))
+                with patch.object(
+                    screen.portrait, "picture", wraps=screen.portrait.picture
+                ) as picture:
+                    screen(0, 80, 24)
+                    player = screen.portrait.player
+
+                    def check_step(seconds, step):
+                        screen(seconds, 80, 24)
+                        self.assertEqual(screen.shown_step, step)
+                        segment = player.actions.states["guide"][player.segment]
+                        row = segment.rows[step - 1 if kind == "cat" else 0]
+                        index = int((seconds - player.began) / segment.interval + 1e-9)
+                        self.assertEqual(
+                            picture.call_args.args[0], row[index % len(row)]
+                        )
+
+                    for step in range(1, 6):
+                        start = (step - 1) * 2.4
+                        check_step(start, step)
+                        if step < 5:
+                            for offset in (0.5, 1, 1.5, 2):
+                                screen(start + offset, 80, 24)
+                    began = player.began
+                    self.assertEqual(player.segment, "loop")
+                    screen.handle(["\033[D"], live, drop)
+                    check_step(9.6, 4)
+                    self.assertEqual((player.segment, player.began), ("loop", began))
+                    screen.handle(["\033[C"], live, drop)
+                    check_step(9.6, 5)
+                    self.assertEqual((player.segment, player.began), ("loop", began))
+
 
 class TokenFileTest(unittest.TestCase):
     def test_an_error_of_telegram_never_holds_the_token(self):

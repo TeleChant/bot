@@ -291,6 +291,51 @@ class HostScreenTest(unittest.TestCase):
             "".join(text for line in expired for x, text in parts(line) if x >= 36),
         )
 
+        for actor in (0, 6, 12):
+            with self.subTest(actor=actor):
+                page = owner_screen.OwnerPage(
+                    host_screen.Actor(actor), "en", "test_bot"
+                )
+                countdown = 61
+                frame = page.waiting(CODE, LINK, lambda: countdown, 600, False, None)
+                played = []
+                playback = owner_screen.layout.Playback.frame
+
+                def record(player, *args, **kwargs):
+                    result = playback(player, *args, **kwargs)
+                    played.append((player, result))
+                    return result
+
+                with (
+                    patch.object(owner_screen.layout.Playback, "frame", record),
+                    patch.object(
+                        owner_screen.layout, "monotonic", return_value=10
+                    ) as clock,
+                ):
+                    frame(0, 80, 24)
+                    clock.return_value = 11
+                    for countdown, variant in ((61, 0), (60, 1), (1, 1), (0, 2)):
+                        frame(1, 80, 24)
+                        player, drawn = played[-1]
+                        self.assertGreater(drawn.index, 0)
+                        self.assertEqual(drawn.index, played[1][1].index)
+                        self.assertEqual(drawn.segment, "loop")
+                        row = player.actions.states["scan"]["loop"].rows[variant]
+                        self.assertEqual(drawn.picture, row[drawn.index])
+                    countdown = 600
+                    renewed = page.waiting(
+                        CODE, LINK, lambda: countdown, 600, True, None
+                    )
+                    renewed(0, 80, 24)
+                    player, drawn = played[-1]
+                    self.assertEqual(
+                        (drawn.segment, drawn.index), ("loop", played[1][1].index)
+                    )
+                    self.assertEqual(
+                        drawn.picture,
+                        player.actions.states["scan"]["loop"].rows[0][drawn.index],
+                    )
+
     def test_windows_gets_a_code_that_does_not_change(self):
         environment = {"TERM": "xterm-256color"}
         for size, drawn in (((80, 24), True), ((60, 20), False)):

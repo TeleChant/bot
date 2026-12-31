@@ -469,6 +469,7 @@ class TokenScreen:
             spans=spans,
             now=seconds,
             start_loop=state == "ok",
+            variant=step - 1 if state == "wait" else 0,
         )
         return Timed(
             portrait.lines, min(portrait.until, until, (tick + 1) * PHONE_FRAME)
