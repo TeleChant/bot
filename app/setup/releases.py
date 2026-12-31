@@ -661,7 +661,8 @@ def program_directories():
 def find_program(name):
     for directory in program_directories():
         candidate = directory / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        # Unlike Path.is_file(), this skips a folder that cannot be opened.
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return str(candidate)
 
 

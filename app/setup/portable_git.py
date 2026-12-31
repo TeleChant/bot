@@ -166,7 +166,7 @@ def comfy_cli_environment(env, data):
         candidate = directory / name
         if (
             directory.is_absolute()
-            and candidate.is_file()
+            and os.path.isfile(candidate)  # Skips a folder that cannot be opened.
             and os.access(candidate, os.X_OK)
         ):
             if apple_git_available(candidate, env):

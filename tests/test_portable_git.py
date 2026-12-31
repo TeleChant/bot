@@ -15,7 +15,7 @@ import tests
 
 from app.comfy.comfy_launch import launch_environment
 from app.paths import command
-from app.setup import comfy_screen, engine, portable_git as git, setup_host
+from app.setup import comfy_screen, engine, portable_git as git, releases, setup_host
 from app.setup.releases import InstallError
 from app.setup.telegram_setup import host_run
 from app.translations import translate
@@ -103,6 +103,41 @@ class GitTest(unittest.TestCase):
             self.assertIs(git.comfy_cli_environment(configured, self.home), configured)
 
     @unittest.skipIf(
+        os.name == "nt" or os.geteuid() == 0, "Requires POSIX directory permissions."
+    )
+    def test_program_lookups_skip_an_inaccessible_path_entry(self):
+        blocked = self.home / "blocked"
+        hidden_bin = blocked / "bin"
+        hidden_bin.mkdir(parents=True)
+        trusted_bin = self.home / "trusted"
+        trusted_bin.mkdir()
+        active = self.home / "active"
+        active.mkdir()
+        for folder in (hidden_bin, trusted_bin):
+            for name in ("uv", "git"):
+                (folder / name).touch(mode=0o755)
+        env = {
+            "PATH": os.pathsep.join((str(hidden_bin), str(trusted_bin))),
+            "VIRTUAL_ENV": str(active),
+        }
+        mode = blocked.stat().st_mode & 0o777
+        blocked.chmod(0)
+        try:
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(
+                    git.subprocess,
+                    "run",
+                    side_effect=AssertionError("Git must not run"),
+                ),
+            ):
+                self.assertEqual(releases.find_program("git"), str(trusted_bin / "git"))
+                self.assertEqual(releases.find_uv(), trusted_bin / "uv")
+                self.assertIs(git.comfy_cli_environment(env, self.home), env)
+        finally:
+            blocked.chmod(mode)
+
+    @unittest.skipIf(
         os.name == "nt", "The Apple Git stub uses a POSIX executable path."
     )
     def test_comfy_cli_disables_gitpython_for_the_macos_stub(self):
@@ -110,7 +145,7 @@ class GitTest(unittest.TestCase):
         with (
             patch.object(git.platform, "system", return_value="Darwin"),
             patch.object(os, "get_exec_path", return_value=["/usr/bin"]),
-            patch.object(Path, "is_file", return_value=True),
+            patch.object(os.path, "isfile", return_value=True),
             patch.object(os, "access", return_value=True),
             patch.object(
                 git.subprocess,
