@@ -1,5 +1,6 @@
 """Restart real polling sessions against fake Telegram and ComfyUI."""
 
+import asyncio
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ from PIL import Image
 from app import main
 from app.chat import saved_jobs
 from app.chat.bot import jobs as bot_jobs
+from app.chat.bot import Bot
 from app.chat.covers import CoverUpdates
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.delivery import Delivery
@@ -34,7 +37,7 @@ from app.host.status_file import publish_status
 from app.host.status_screen import StatusScreen
 from app.messaging import telegram_api
 from app.messaging.errors import RequestNotSent
-from app.messaging.telegram_ptb import TransportError
+from app.messaging.telegram_ptb import PtbTransport, TransportError
 from app.status import Status
 from app.translations import translate
 
@@ -219,7 +222,9 @@ class Session:
             path.unlink()
         return job
 
-    def poll(self, dispatch=None, *, real_signals=False, real_cli=False):
+    def poll(
+        self, dispatch=None, *, real_signals=False, real_cli=False, transport=None
+    ):
         status = Status()
         delivery = self.delivery = Delivery(polling=True)
         with ExitStack() as stack:
@@ -237,7 +242,9 @@ class Session:
                     main,
                     status=status,
                     Delivery=lambda **_: delivery,
-                    telegram_request=self.request,
+                    telegram_request=(
+                        telegram_api.request if transport else self.request
+                    ),
                     comfy_configured=lambda: False,
                     say=lambda *_: None,
                 )
@@ -249,7 +256,9 @@ class Session:
             stack.enter_context(
                 patch.object(main, "run_command_updates", lambda *_: None)
             )
-            stack.enter_context(patch.object(telegram_api, "_active_transport", self))
+            stack.enter_context(
+                patch.object(telegram_api, "_active_transport", transport or self)
+            )
             stack.enter_context(
                 patch.multiple(
                     bot_jobs,
@@ -313,7 +322,10 @@ class Session:
 
             if real_signals:
                 with patch.object(main, "run_bot_session", run):
-                    main.run_bot(self.screen)
+                    try:
+                        main.run_bot(self.screen)
+                    except KeyboardInterrupt:
+                        raise SystemExit(130) from None
             else:
                 run(lambda: None, self.screen)
 
@@ -431,6 +443,38 @@ def review_worker(root):
         session.poll()
 
 
+def stop_worker(root, where):
+    session = Session(root)
+    session.settings(GROUP)
+    if where != "future":
+
+        class SilentTelegram(PtbTransport):
+            async def request_result(self, api, method, fields, *_):
+                if method == where:
+                    (root / "waiting").touch()
+                    await asyncio.sleep(15)
+                return session.request(api, method, fields)
+
+        with SilentTelegram() as transport:
+            session.poll(real_signals=True, transport=transport)
+        return
+
+    future = Future()
+    session.idle.jobs.append(future)
+
+    def forget(_):
+        # Reproduce the window between acquiring Future's lock and establishing
+        # the cleanup that releases it.
+        future._condition.acquire()
+        os.kill(os.getpid(), signal.SIGINT)
+        future._condition.release()
+        future.set_result(None)
+        (root / "unlocked").touch()
+
+    with patch.object(Bot, "forget_jobs", forget):
+        session.poll(real_signals=True)
+
+
 class SavedJobsTest(unittest.TestCase):
     def setUp(self):
         leaving = patch.object(saved_jobs.SavedJob, "leaving", False, create=True)
@@ -444,6 +488,39 @@ class SavedJobsTest(unittest.TestCase):
         session.settings(GROUP)
         session.on_poll = session.finish
         return session
+
+    def test_first_ctrl_c_does_not_interrupt_a_locked_future(self):
+        root = self.session().root
+        result = subprocess.run(
+            [sys.executable, "-m", "tests.test_saved_jobs", str(root), "stop:future"],
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertTrue((root / "unlocked").exists())
+
+    def test_first_ctrl_c_interrupts_unresponsive_telegram_startup(self):
+        for method in ("getMe", "getWebhookInfo"):
+            with self.subTest(method=method):
+                root = self.session().root
+                with subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "tests.test_saved_jobs",
+                        str(root),
+                        f"stop:{method}",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ) as child:
+                    try:
+                        wait_for(lambda: (root / "waiting").exists())
+                        child.send_signal(signal.SIGINT)
+                        self.assertEqual(child.wait(2), 130)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
 
     def test_forced_terminal_exit_preserves_failed_cli_render_for_restart(self):
         for signum in (signal.SIGINT, signal.SIGHUP):
@@ -1004,4 +1081,8 @@ def stat_mode(path):
 
 if __name__ == "__main__":
     modes = {"cli": cli_worker, "review": review_worker}
-    modes.get(sys.argv[2] if len(sys.argv) > 2 else "", worker)(Path(sys.argv[1]))
+    mode = sys.argv[2] if len(sys.argv) > 2 else ""
+    if mode.startswith("stop:"):
+        stop_worker(Path(sys.argv[1]), mode.partition(":")[2])
+    else:
+        modes.get(mode, worker)(Path(sys.argv[1]))

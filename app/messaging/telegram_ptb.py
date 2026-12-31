@@ -7,6 +7,7 @@ import logging
 from concurrent.futures import CancelledError, wait
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
 from threading import RLock, Thread
 from urllib.error import HTTPError
 
@@ -15,6 +16,7 @@ from telegram.error import NetworkError
 from telegram.request import HTTPXRequest
 
 from app.messaging.errors import PollInterrupted, RequestNotSent
+from app.network_wait import interrupt
 
 CONNECT_TIMEOUT = 30
 # More than the threads that send messages and files at the same time.
@@ -286,6 +288,17 @@ class PtbTransport:
     def run(self, function, *args, polling=False):
         future = self.submit(function, *args, polling=polling)
         try:
+            if wait_for_network := interrupt.get():
+                completed = SimpleQueue()
+                future.add_done_callback(lambda _: completed.put(None))
+                while True:
+                    try:
+                        # Wait on the queue so signals cannot unwind a Future lock.
+                        # The timeout lets Windows dispatch signals during long waits.
+                        wait_for_network(completed.get, timeout=0.5)
+                        break
+                    except Empty:
+                        pass
             return future.result()
         except CancelledError:
             if polling:

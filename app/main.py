@@ -52,6 +52,7 @@ from app.messaging.telegram_api import (
     telegram_transport,
 )
 from app.messaging.telegram_api import request as telegram_request
+from app.network_wait import interrupt as network_interrupt
 from app.paths import action_hint, command
 from app.setup.assets import CHECKPOINT, TAGGER_ASSETS, UPSCALER
 from app.setup.first_start import (
@@ -219,12 +220,48 @@ def close_terminal_comfy(*, force=False):
         warning.join(0.1)
 
 
+class StopPolling(KeyboardInterrupt):
+    pass
+
+
+class PollStop:
+    started = waiting = requested = False
+
+    def __init__(self):
+        self.thread = threading.get_ident()
+
+    def is_set(self):
+        return self.requested
+
+    def set(self):
+        # Signal handlers cannot acquire an Event's condition lock.
+        self.requested = True
+
+    def signal(self, _number=None, frame=None):
+        self.set()
+        status.stopping()
+        if self.waiting and frame is not None:
+            raise StopPolling
+
+    def interruptible(self, call, *args, **kwargs):
+        if threading.get_ident() != self.thread:
+            return call(*args, **kwargs)
+        try:
+            self.waiting = True
+            if self.requested:
+                raise StopPolling
+            return call(*args, **kwargs)
+        finally:
+            self.waiting = False
+
+
 def run_bot(screen=None):
     interrupted = False
     polling = True
     forcing = False
-    stopping = threading.Event()
+    stopping = PollStop()
     delivery = None
+    forced_exits = SimpleQueue()
 
     def remember_delivery(active):
         nonlocal delivery
@@ -234,45 +271,57 @@ def run_bot(screen=None):
         nonlocal polling
         polling = False
 
-    def terminal_signal(number, _frame):
+    def force_exit():
+        number = forced_exits.get()
+        if number is None:
+            return
+        if delivery is not None:
+            delivery.stop_requested = lambda: True
+        progress = delivery.render_progress if delivery is not None else None
+        saved = progress.saved if progress is not None else None
+
+        # Executor and transport joins can block on network requests or queued
+        # work. Give the terminal and our processes time to close, then exit.
+        deadline = time.monotonic() + 3.2
+        rollback = None
+        if saved is not None:
+            rollback = threading.Thread(target=saved.undo_interruption, daemon=True)
+            rollback.start()
+        threading.Thread(target=log_retained_jobs, daemon=True).start()
+        screen = None
+        if isinstance(sys.stdout, Live):
+            screen = threading.Thread(target=sys.stdout.close, daemon=True)
+            screen.start()
+        try:
+            close_terminal_comfy(force=True)
+            if rollback is not None:
+                # Give the atomic write a chance within the existing exit deadline.
+                rollback.join(max(0, min(0.03, deadline - time.monotonic())))
+            if screen is not None:
+                screen.join(max(0, deadline - time.monotonic()))
+        finally:
+            os._exit(128 + number)
+
+    def terminal_signal(number, frame):
         nonlocal forcing, interrupted
         if forcing:
             return
-        if number != signal.SIGINT or interrupted or status.now().state == "stop":
+        if number != signal.SIGINT or interrupted or stopping.is_set():
             forcing = SavedJob.leaving = True
-            if delivery is not None:
-                delivery.stop_requested = lambda: True
-            progress = delivery.render_progress if delivery is not None else None
-            saved = progress.saved if progress is not None else None
-
-            # Executor and transport joins can block on network requests or queued
-            # work. Give the terminal and our processes time to close, then exit.
-            deadline = time.monotonic() + 3.2
-            rollback = None
-            if saved is not None:
-                rollback = threading.Thread(target=saved.undo_interruption, daemon=True)
-                rollback.start()
-            threading.Thread(target=log_retained_jobs, daemon=True).start()
-            screen = None
-            if isinstance(sys.stdout, Live):
-                screen = threading.Thread(target=sys.stdout.close, daemon=True)
-                screen.start()
-            try:
-                close_terminal_comfy(force=True)
-                if rollback is not None:
-                    # Give the atomic write a chance within the existing exit deadline.
-                    rollback.join(max(0, min(0.03, deadline - time.monotonic())))
-                if screen is not None:
-                    screen.join(max(0, deadline - time.monotonic()))
-            finally:
-                os._exit(128 + number)
+            stopping.set()
+            stopping.waiting = False
+            # SimpleQueue.put is reentrant; cleanup runs outside the handler.
+            forced_exits.put(number)
+            return
         interrupted = True
-        stopping.set()
-        status.stopping()
-        if polling:
+        stopping.signal(number, frame)
+        if polling and not stopping.started:
             raise KeyboardInterrupt
 
+    force_worker = threading.Thread(target=force_exit, name="forced-exit", daemon=True)
+    force_worker.start()
     with ExitStack() as handlers:
+        handlers.callback(forced_exits.put, None)
         signals = [signal.SIGINT]
         if (
             hasattr(signal, "SIGHUP")
@@ -287,8 +336,10 @@ def run_bot(screen=None):
                 finish_polling, screen, stopping=stopping, on_delivery=remember_delivery
             )
         finally:
-            if interrupted:
+            if interrupted and not forcing:
                 close_terminal_comfy()
+            if forcing:
+                force_worker.join()  # The worker exits the process with the signal's code.
         if interrupted:
             raise KeyboardInterrupt
 
@@ -385,7 +436,23 @@ def log_retained_jobs():
     )
 
 
-def poll_bot(
+def poll_bot(api, idle, workers, *, stopping=None, **options):
+    stopping = stopping if stopping is not None else PollStop()
+    stopping.started = True
+    previous_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, stopping.signal)
+    workers.callback(signal.signal, signal.SIGTERM, previous_term)
+    context = network_interrupt.set(stopping.interruptible)
+    try:
+        return _poll_bot(api, idle, workers, stopping=stopping, **options)
+    except StopPolling:
+        # A network wait may also be inside a maintenance action or an update.
+        pass
+    finally:
+        network_interrupt.reset(context)
+
+
+def _poll_bot(
     api,
     idle,
     workers,
@@ -595,33 +662,13 @@ def poll_bot(
     recovered_updates = set()
     membership = {}
     command_worker = None
-    stopping = stopping if stopping is not None else threading.Event()
     delivery.stop_requested = stopping.is_set
+    interruptible = stopping.interruptible
 
-    class StopPolling(KeyboardInterrupt):
-        pass
-
-    in_poll = False
-
-    def stop_signal(_number=None, frame=None):
-        status.stopping()
-        stopping.set()
-        if in_poll and frame is not None:
-            raise StopPolling
-
-    def interruptible(call, *args, **kwargs):
-        nonlocal in_poll
-        try:
-            in_poll = True
-            if stopping.is_set():
-                raise StopPolling
-            return call(*args, **kwargs)
-        finally:
-            in_poll = False
-
-    previous_term = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, stop_signal)
-    workers.callback(signal.signal, signal.SIGTERM, previous_term)
+    def poll_request(*args, **kwargs):
+        if telegram_request is telegram_api.request:
+            return telegram_request(*args, **kwargs)
+        return interruptible(telegram_request, *args, **kwargs)
 
     def stop_commands():
         stopping.set()
@@ -668,10 +715,10 @@ def poll_bot(
             )
         try:
             if not online:
-                profile = telegram_request(api, "getMe", {})["result"]
+                profile = poll_request(api, "getMe", {})["result"]
                 telegram_offline = False
                 status.offline(False)
-                if telegram_request(api, "getWebhookInfo", {})["result"]["url"]:
+                if poll_request(api, "getWebhookInfo", {})["result"]["url"]:
                     raise SystemExit("Remove the Telegram webhook to use long polling.")
                 access.connected(
                     profile,
@@ -719,13 +766,12 @@ def poll_bot(
                 registration.open(profile["username"])
             while recovering:
                 saved = recovering[0]
-                interruptible(
-                    restore_job,
+                restore_job(
                     saved,
                     groups.get(saved.data["reply"]["chat_id"]),
-                    lambda method, fields: telegram_request(
-                        api, method, fields, timeout=5
-                    )["result"],
+                    lambda method, fields: poll_request(api, method, fields, timeout=5)[
+                        "result"
+                    ],
                     profile["id"],
                     membership,
                     lambda key: translate(
@@ -745,8 +791,7 @@ def poll_bot(
                 default=25,
             )
             outage, poll_started = delivery.poll_start()
-            updates = interruptible(
-                telegram_request,
+            updates = poll_request(
                 api,
                 "getUpdates",
                 {
@@ -804,7 +849,7 @@ def poll_bot(
             )
             delay = 2 if delivery.poll_start()[0] is not None else 5
         except StopPolling:
-            break
+            return offset  # A cancelled network wait must not trigger another poll.
         if retrying:
             try:
                 interruptible(time.sleep, delay)
@@ -861,7 +906,7 @@ def poll_bot(
             # Final progress edits use the polling thread so replies can keep sending.
             if edit := delivery.poll_done(outage, poll_started):
                 try:
-                    interruptible(edit)
+                    edit()
                 except StopPolling:
                     break
 

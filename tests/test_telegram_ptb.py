@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from queue import SimpleQueue
@@ -24,6 +24,7 @@ from app.comfy import state
 from app.messaging import telegram_api
 from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_ptb import PtbTransport, TransportError
+from app.network_wait import interrupt
 from app.paths import ASSETS
 
 API = "https://api.telegram.org/botTEST"
@@ -32,6 +33,21 @@ LOCAL_API = "https://telegram.test/botTEST"
 
 
 class PtbTransportTest(unittest.TestCase):
+    def test_interruptible_wait_receives_completion_without_waiting_for_timeout(self):
+        future = Future()
+        result = object()
+        client = PtbTransport()
+
+        def wait_for_network(receive, *, timeout):
+            self.assertEqual(timeout, 0.5)
+            future.set_result(result)
+            return receive(timeout=0)
+
+        context = interrupt.set(wait_for_network)
+        self.addCleanup(interrupt.reset, context)
+        with patch.object(client, "submit", return_value=future):
+            self.assertIs(client.run(lambda: None), result)
+
     def test_download_uses_the_file_path_returned_by_telegram(self):
         def receive(request):
             if request.url.path.endswith("/getFile"):

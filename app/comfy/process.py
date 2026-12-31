@@ -33,6 +33,7 @@ from app.comfy.comfy_launch import (
     write_json,
 )
 from app.comfy.folders import use_comfy_folders
+from app.network_wait import wait_for_network
 from app.status import status
 
 _cli_lock = threading.Lock()
@@ -217,7 +218,7 @@ def wait_for_comfy(process=None):
             if process is not None:
                 stop_direct_comfy()
             raise ComfyError("launch_timeout")
-        time.sleep(1)
+        wait_for_network(time.sleep, 1)
 
 
 def check_ready_comfy():
@@ -387,7 +388,9 @@ def answering_processes(pid, address=state.COMFY_HOST):
     """Find the listener accepting this connection and its launchers up to pid."""
     port = int(state.COMFY_PORT)
     try:
-        with socket.create_connection((address, port), timeout=5) as link:
+        with wait_for_network(
+            socket.create_connection, (address, port), timeout=5
+        ) as link:
             client = link.getsockname()[:2]
             parent = psutil.Process(pid)
             for _ in range(20):
@@ -414,7 +417,7 @@ def answering_processes(pid, address=state.COMFY_HOST):
                             if target == parent:
                                 return chain
                         return []
-                time.sleep(0.1)
+                wait_for_network(time.sleep, 0.1)
     except (OSError, psutil.Error):
         pass
     return []
@@ -445,12 +448,14 @@ def can_listen_again(pid):
     port, named = int(state.COMFY_PORT), listen_addresses(state.COMFY_ARGS)
     for name in ("localhost", *named):
         try:
-            found = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
+            found = wait_for_network(
+                socket.getaddrinfo, name, port, type=socket.SOCK_STREAM
+            )
         except OSError:
             return False
         for *_, place in found:
             try:
-                socket.create_connection(place[:2], timeout=5).close()
+                wait_for_network(socket.create_connection, place[:2], timeout=5).close()
             except OSError:
                 if name in named:  # This computer may no longer have it.
                     return False
