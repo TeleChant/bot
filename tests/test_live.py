@@ -1,11 +1,13 @@
 """The drawing at the bottom of a real terminal, run by a real program."""
 
 import ctypes
+import io
 import os
 import re
 import signal
 import sys
 import textwrap
+import threading
 import time
 import unittest
 from ctypes import wintypes
@@ -20,6 +22,100 @@ from app.host import live
 
 
 class TerminalPolicyTest(unittest.TestCase):
+    def test_windows_raw_accepts_only_the_unicode_console(self):
+        class Console(io.BytesIO):
+            pass
+
+        with (
+            patch.object(io, "_WindowsConsoleIO", Console, create=True),
+            Console() as native,
+            io.BytesIO() as legacy,
+        ):
+            self.assertIs(
+                live.windows_raw(SimpleNamespace(buffer=SimpleNamespace(raw=native))),
+                native,
+            )
+            with self.assertRaisesRegex(OSError, "not Unicode"):
+                live.windows_raw(SimpleNamespace(buffer=SimpleNamespace(raw=legacy)))
+
+    def test_windows_stalled_writer_keeps_questions_until_the_handoff(self):
+        entered = threading.Event()
+        stalled = threading.Event()
+        resume = threading.Event()
+        draining = threading.Event()
+        finish = threading.Event()
+        restore = Mock()
+
+        class Raw(io.RawIOBase):
+            def __init__(self):
+                super().__init__()
+                self.data = bytearray()
+
+            def writable(self):
+                return True
+
+            def isatty(self):
+                return True
+
+            def write(self, data):
+                data = bytes(data)
+                if b"second frame" in data:
+                    stalled.set()
+                    if not resume.wait(8):
+                        raise OSError("Writer stayed stopped")
+                if b"NEXT QUESTION" in data:
+                    draining.set()
+                    if not finish.wait(8):
+                        raise OSError("Writer stayed stopped during handoff")
+                self.data.extend(data)
+                if b"first frame" in data:
+                    entered.set()
+                return len(data)
+
+        raw = Raw()
+        with io.TextIOWrapper(io.BufferedWriter(raw), encoding="utf-8") as stream:
+            with (
+                patch.object(live, "WINDOWS", True),
+                patch.object(io, "_WindowsConsoleIO", Raw, create=True),
+                patch.object(live, "MAX_WAITING", 3),
+                patch.object(live, "change_console_mode", return_value=restore),
+                patch.object(live, "terminal_size", return_value=(80, 24)),
+                patch.object(sys, "stdout", stream),
+            ):
+                drawing = live.Live(stream, lambda *_: ["first frame"]).start()
+                self.assertIsNotNone(drawing)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    drawing.show(lambda *_: ["second frame"], "")
+                    self.assertTrue(stalled.wait(3))
+                    drawing.close()
+                    self.assertTrue(drawing.stuck)
+                    for line in (
+                        "discard me",
+                        "keep this",
+                        "keep that",
+                        "NEXT QUESTION",
+                    ):
+                        live.say(line + "\n")
+                    self.assertEqual(len(drawing.waiting), 3)
+                    resume.set()
+                    self.assertTrue(draining.wait(3))
+                    live.say("QUESTION DURING HANDOFF\n")
+                finally:
+                    resume.set()
+                    finish.set()
+                    drawing.thread.join(3)
+                self.assertFalse(drawing.thread.is_alive())
+                self.assertIs(sys.stdout, stream)
+                live.say("Later text\n")
+
+        output = raw.data.decode()
+        self.assertNotIn("discard me", output)
+        for text in ("NEXT QUESTION", "QUESTION DURING HANDOFF", "Later text"):
+            self.assertEqual(output.count(text), 1)
+            self.assertLess(output.rfind(live.LEAVE), output.index(text))
+        restore.assert_called_once()
+
     def test_windows_terminal_requires_wt_session_and_rejects_legacy_console(self):
         window, name = Mock(return_value=0), Mock()
 

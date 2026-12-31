@@ -31,6 +31,7 @@ TOKEN = "123456789:" + "aB1_2-zY" * 12
 BOT = r"""
 import ctypes
 import errno
+import io
 import logging
 import os
 import subprocess
@@ -38,7 +39,6 @@ import sys
 import time
 from contextlib import nullcontext, suppress
 from pathlib import Path
-from types import SimpleNamespace
 
 from dotenv import dotenv_values
 from app.host import live
@@ -56,6 +56,9 @@ subprocess.run(
 )
 kernel = ctypes.windll.kernel32
 assert kernel.GetConsoleCP() == kernel.GetConsoleOutputCP() == int(page)
+if os.environ.get("PYTHONLEGACYWINDOWSSTDIO") == "1":
+    assert isinstance(sys.stdout.buffer.raw, io.FileIO)
+    assert sys.stdout.encoding == f"cp{page}"
 
 import tests  # Install the network and process guard before importing the Bot.
 from app import main as bot
@@ -184,16 +187,19 @@ elif failure in ("write", "recover", "persistent"):
         remaining = 3
         painted = False
         recovered = False
+        injected = False
 
-        def __init__(self, raw):
-            self.raw = raw
+        def __init__(self, write):
+            self.write_real = write
 
         def write(self, data):
             if failure == "write" and live.ENTER.encode() in data and self.remaining:
                 self.remaining -= 1
+                self.injected = True
                 raise OSError("private failure detail")
             if failure == "persistent" and live.CLEAR.encode() in data:
                 if self.painted:
+                    self.injected = True
                     raise OSError("private failure detail")
                 self.painted = True
             if (
@@ -201,23 +207,19 @@ elif failure in ("write", "recover", "persistent"):
                 and data.startswith(live.SYNC.encode()) and live.LEAVE.encode() not in data
                 and live.CLEAR.encode() not in data
             ):
+                self.injected = True
                 raise OSError("private failure detail")
             if failure == "recover" and not self.recovered and b"Console recovery warning" in data:
-                self.recovered = True
+                self.recovered = self.injected = True
                 end = data.index(b"Console recovery warning") + len(b"Console rec")
-                written = self.raw.write(data[:end])
+                written = self.write_real(data[:end])
                 raise BlockingIOError(errno.EAGAIN, "private failure detail", written)
-            return self.raw.write(data)
+            return self.write_real(data)
 
-    class Stream:
-        def __init__(self, stream):
-            self.stream = stream
-            self.buffer = SimpleNamespace(raw=Raw(stream.buffer.raw))
-
-        def __getattr__(self, name):
-            return getattr(self.stream, name)
-
-    sys.stdout = Stream(sys.stdout)
+    raw = sys.stdout.buffer.raw
+    assert isinstance(raw, io._WindowsConsoleIO)
+    fault = Raw(raw.write)
+    raw.write = fault.write
 elif failure in ("input", "output"):
     change = live.change_console_mode
     failed_stream = sys.stdin if failure == "input" else sys.stdout
@@ -238,8 +240,8 @@ finally:
     print(f"MODES AFTER {after[0]} {after[1]}", flush=True)
 
 assert after == before
-if failure == "recover":
-    assert sys.stdout.buffer.raw.recovered, "The raw write fault was not injected"
+if failure in ("write", "recover", "persistent"):
+    assert fault.injected, "The raw write fault was not injected"
 subprocess.run(
     [sys.executable, "-c", 'print("REUSE READY", flush=True); print("READ", input(), flush=True)'],
     check=True, timeout=12,
@@ -276,7 +278,15 @@ if winpty is not None:
 class WindowsTerminalTest(unittest.TestCase):
     @contextmanager
     def session(
-        self, *, page=65001, language="en", wt=True, text=False, failure="", timeout=90
+        self,
+        *,
+        page=65001,
+        language="en",
+        wt=True,
+        text=False,
+        failure="",
+        timeout=90,
+        legacy=False,
     ):
         with tempfile.TemporaryDirectory() as directory:
             self.root = Path(directory)
@@ -293,6 +303,10 @@ class WindowsTerminalTest(unittest.TestCase):
             )
             if wt:
                 env["WT_SESSION"] = "test-conpty"
+            if legacy:
+                env["PYTHONLEGACYWINDOWSSTDIO"] = "1"
+                # The fixture sets the console code page after Python has started.
+                env["PYTHONIOENCODING"] = f"cp{page}"
             self.terminal = winpty.PTY(100, 30, backend=winpty.Backend.ConPTY)
             self.screen = ConsoleScreen(100, 30)
             self.screen.write_process_input = self.type
@@ -540,6 +554,12 @@ class WindowsTerminalTest(unittest.TestCase):
                 self.see("host_language_title")
                 self.stop_and_reuse()
                 self.assertEqual(self.screen.enters, 0)
+
+    def test_legacy_console_code_page_950_shows_traditional_chinese_in_text_mode(self):
+        with self.session(page=950, language="zh-TW", legacy=True):
+            self.see("host_language_title", "zh-Hant")
+            self.stop_and_reuse()
+            self.assertEqual(self.screen.enters, 0)
 
     def test_failures_finish_setup_in_text_mode(self):
         for failure in ("frame", "write", "input", "read", "output", "persistent"):

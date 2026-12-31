@@ -5,6 +5,7 @@ terminal that stops taking output, for example after Ctrl+S, never holds up the 
 """
 
 import atexit
+import io
 import logging
 import os
 import re
@@ -395,6 +396,11 @@ def windows_raw(stream):
         raise OSError("Console has no raw output stream") from error
     if not callable(getattr(raw, "write", None)):
         raise OSError("Console has no raw output stream")
+    console = getattr(io, "_WindowsConsoleIO", None)
+    if (console is None and os.name == "nt") or (
+        console is not None and not isinstance(raw, console)
+    ):
+        raise OSError("Console output is not Unicode")
     return raw
 
 
@@ -505,6 +511,11 @@ class Live:
             if not self.ended:
                 if WINDOWS or len(self.waiting) < MAX_WAITING:
                     self.waiting.append(text)
+                    if WINDOWS and self.stuck:
+                        # Keep the newest page and bound the queue until output resumes.
+                        while len(self.waiting) > MAX_WAITING:
+                            self.waiting.popleft()
+                            self.lost += 1
                 else:
                     self.lost += 1
                 self.wake.set()
@@ -612,13 +623,14 @@ class Live:
                         cancel_console_write(self.thread.native_id)
                     self.thread.join(0.4)
         with self.lock:
-            # Nothing may use a terminal that still takes nothing, or the program could
-            # not end. This object stays in its place then, and drops the output.
-            self.stuck = self.thread.is_alive()
-            self.ended = True
-        if not self.stuck:
+            # Keep the proxy installed while the writer still owns a stopped terminal.
+            alive = self.thread.is_alive()
+            self.stuck = alive and (not WINDOWS or not self.ended)
+            if not WINDOWS or not self.stuck:
+                self.ended = True
+        if not alive:
             self.release()
-        elif WINDOWS:
+        elif WINDOWS and self.stuck:
             self.restore_console()
         self.restore_handler()
         atexit.unregister(self.close)
@@ -795,14 +807,25 @@ class Live:
             with suppress(Exception):
                 self.set_drawing(None, False)
                 self.output(text, [])
-            with self.lock:
-                self.ended = True
-            self.release()
-            with suppress(Exception):
-                self.output("", [])
             if WINDOWS:
+                # Check the queue and hand off under the same lock as write(), so a
+                # page arriving during the last raw write still reaches this writer.
+                while True:
+                    with suppress(Exception):
+                        self.output("", [])
+                    with self.lock:
+                        if not self.waiting:
+                            self.ended = True
+                            self.stuck = False
+                            break
+                self.release()
                 self.restore_console()
             else:
+                with self.lock:
+                    self.ended = True
+                self.release()
+                with suppress(Exception):
+                    self.output("", [])
                 os.close(self.fd)
             self.suspended.set()
 
