@@ -572,9 +572,9 @@ class Jobs:
         resend=lambda: True,
         proceed=lambda: True,
     ):
-        def checkpoint():
+        def checkpoint(*, receipt=False):
             if progress.saved is not None:
-                progress.saved.rendered(result)
+                progress.saved.rendered(result, receipt=receipt)
 
         def next_send():
             progress.check()
@@ -599,7 +599,7 @@ class Jobs:
                         else {"connect_limit": connect_limit}
                     ),
                 )["result"]["message_id"]
-                checkpoint()
+                checkpoint(receipt=True)
                 if self.delivery is not None:
                     self.delivery.connected()
             except (HTTPException, OSError) as error:
@@ -673,7 +673,7 @@ class Jobs:
                         "reply_markup": message["reply_markup"],
                         "has_media_spoiler": covered,
                     }
-                checkpoint()
+                checkpoint(receipt=True)
                 if self.delivery is not None:
                     self.delivery.connected()
                 status.delivered()

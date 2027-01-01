@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -714,7 +715,7 @@ class SavedJobSavingTest(unittest.TestCase):
         leaving = patch.object(saved_jobs.SavedJob, "leaving", False)
         leaving.start()
         self.addCleanup(leaving.stop)
-        self.store = saved_jobs.SavedJobs(Path(folder.name) / "jobs")
+        self.store = saved_jobs.SavedJobs(Path(folder.name).resolve() / "jobs")
         self.job = self.store.create(
             reply(1),
             "tags",
@@ -747,6 +748,8 @@ class SavedJobSavingTest(unittest.TestCase):
             patch.object(
                 Path, "replace", autospec=True, side_effect=replace_job
             ) as write,
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(saved_jobs, "windows_delete_probe") as probe,
             patch.object(saved_jobs.time, "sleep") as sleep,
             self.assertLogs(level="WARNING"),
         ):
@@ -772,6 +775,7 @@ class SavedJobSavingTest(unittest.TestCase):
             self.assertEqual(write.call_count, 2)
             sleep.assert_called_once_with(0.02)
 
+        probe.assert_not_called()
         self.assertEqual(self.read_saved_data(), self.job.data)
         self.assertEqual(self.job.data["stage"], "running")
         self.assertEqual(self.job.data["prompt_id"], "fixture-prompt")
@@ -807,44 +811,219 @@ class SavedJobSavingTest(unittest.TestCase):
         self.assertEqual(self.job.path.read_bytes(), before)
 
     def test_windows_access_denied_keeps_existing_failure_behavior(self):
-        error = PermissionError("fixture access denied")
-        error.winerror = 5
         with (
-            patch.object(Path, "replace", side_effect=error) as replace,
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(saved_jobs, "windows_delete_probe", return_value=5) as probe,
+            patch.object(Path, "replace", side_effect=self.deny_replace) as replace,
             patch.object(saved_jobs.time, "sleep") as sleep,
             self.assertLogs(level="WARNING"),
         ):
             self.job.save(stage="running")
         replace.assert_called_once()
+        probe.assert_called_once_with(self.job.path)
         sleep.assert_not_called()
         self.assertTrue(self.job.done)
         self.assertEqual(list(self.store.folder.iterdir()), [])
+
+    @staticmethod
+    def deny_replace(target):
+        error = PermissionError("fixture access denied")
+        error.winerror = 5
+        error.filename2 = str(target)
+        raise error
+
+    def test_windows_access_denied_retries_only_with_confirmed_reader(self):
+        before = self.job.path.read_bytes()
+        with (
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(saved_jobs, "windows_delete_probe", return_value=32) as probe,
+            patch.object(Path, "replace", side_effect=self.deny_replace) as replace,
+            patch.object(saved_jobs.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING"),
+        ):
+            self.job.save(stage="running")
+        self.assertEqual(probe.call_count, 4)
+        self.assertEqual(replace.call_count, 4)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertFalse(self.job.done)
+        self.assertEqual(self.job.path.read_bytes(), before)
+        self.job.save(prompt_id="fixture-prompt")
+        self.assertEqual(self.read_saved_data()["stage"], "running")
 
     @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
     def test_real_windows_reader(self):
         path = self.job.path
         before = path.read_bytes()
+        replace = Path.replace
+        errors = []
+
+        def observe_replace(temp, target):
+            try:
+                return replace(temp, target)
+            except OSError as error:
+                self.assertEqual(error.filename2, str(path))
+                errors.append(error.winerror)
+                raise
+
         # The Windows CRT opens this reader without FILE_SHARE_DELETE.
-        with path.open("rb") as reader:
-            with self.assertRaises(OSError) as blocked:
-                saved_jobs.write_json(path, self.job.data)
-            self.assertIn(blocked.exception.winerror, (32, 33))
-            with self.assertLogs(level="WARNING"):
+        with (
+            path.open("rb") as reader,
+            patch.object(Path, "replace", autospec=True, side_effect=observe_replace),
+            patch.object(
+                saved_jobs,
+                "windows_delete_probe",
+                wraps=saved_jobs.windows_delete_probe,
+            ) as probe,
+        ):
+            with (
+                patch.object(saved_jobs.time, "sleep", wraps=time.sleep) as sleep,
+                self.assertLogs(level="WARNING"),
+            ):
                 self.job.save(stage="running")
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(set(errors) <= {5, 32, 33}, errors)
+            self.assertEqual(probe.call_count, errors.count(5))
+            self.assertEqual(
+                [call.args[0] for call in sleep.call_args_list], [0.02, 0.04, 0.08]
+            )
             self.assertFalse(self.job.done)
             self.assertEqual(reader.read(), before)
             self.assertEqual(path.read_bytes(), before)
 
-            # Release the real handle after the first replacement fails.
-            with patch.object(
-                saved_jobs.time, "sleep", side_effect=lambda _: reader.close()
-            ) as sleep:
-                self.job.save(prompt_id="fixture-prompt")
-            sleep.assert_called_once_with(0.02)
+        with patch.object(saved_jobs.time, "sleep") as sleep:
+            self.job.save(prompt_id="fixture-prompt")
+        sleep.assert_not_called()
 
         self.assertEqual(self.read_saved_data(), self.job.data)
         self.assertEqual(self.job.data["stage"], "running")
         self.assertEqual(self.job.data["prompt_id"], "fixture-prompt")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows read-only attributes")
+    def test_real_windows_read_only_file_without_reader(self):
+        path = self.job.path
+        before = path.read_bytes()
+        path.chmod(stat.S_IREAD)
+        try:
+            with self.assertRaises(OSError) as denied:
+                saved_jobs.write_json(path, self.job.data)
+            self.assertEqual(denied.exception.winerror, 5)
+            with (
+                patch.object(
+                    saved_jobs,
+                    "windows_delete_probe",
+                    wraps=saved_jobs.windows_delete_probe,
+                ) as probe,
+                patch.object(saved_jobs.time, "sleep") as sleep,
+                self.assertLogs(level="WARNING"),
+            ):
+                self.job.save(stage="running")
+            probe.assert_called_once_with(path)
+            sleep.assert_not_called()
+            self.assertTrue(self.job.done)
+            self.assertEqual(path.read_bytes(), before)
+        finally:
+            path.chmod(stat.S_IWRITE)
+
+    def deliver(self, result, **options):
+        group = bot_jobs.Jobs()
+        group.api = "https://telegram.test"
+        group.tr = lambda key: key
+        group.delivery = None
+        group.covers = SimpleNamespace(add_photo=lambda *_: None)
+        progress = SimpleNamespace(
+            saved=self.job,
+            check=lambda: None,
+            begin_send=lambda: None,
+            show=lambda *_: None,
+            cover=None,
+            owner=None,
+        )
+        with patch.object(bot_jobs, "status", Status()):
+            group.deliver(reply(1), progress, result, **options)
+
+    def test_forced_exit_saves_confirmed_text_receipt(self):
+        result = PreparedReply(text="fixture tags")
+        self.job.rendered(result)
+
+        def send(*_, **__):
+            saved_jobs.SavedJob.leaving = True
+            return {"result": {"message_id": 301}}
+
+        with patch.object(bot_jobs, "telegram_request", side_effect=send):
+            self.deliver(result)
+        (record,) = self.store.read()
+        self.assertEqual(record.result().message_id, 301)
+
+    def test_forced_exit_saves_confirmed_photo_receipt(self):
+        self.job.save(kind="image", argument={})
+        content = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(content, format="PNG")
+        result = PreparedReply(
+            images=[PreparedImage(None, None, content=content.getvalue())], total=1
+        )
+        self.job.rendered(result)
+
+        def upload(api, method, fields, *_):
+            self.assertEqual(method, "sendPhoto")
+            saved_jobs.SavedJob.leaving = True
+            return {
+                "result": {
+                    "message_id": 302,
+                    "photo": [{"file_id": "fixture-photo"}],
+                    "reply_markup": fields()["reply_markup"],
+                }
+            }
+
+        with patch("app.chat.photos.upload", side_effect=upload):
+            self.deliver(result)
+        (record,) = self.store.read()
+        image = record.result().images[0]
+        self.assertEqual(image.message_id, 302)
+        self.assertEqual(image.telegram_photo["photo"], [{"file_id": "fixture-photo"}])
+
+    def test_forced_exit_does_not_retry_locked_receipt(self):
+        result = PreparedReply(text="fixture tags")
+        self.job.rendered(result)
+        before = self.job.path.read_bytes()
+
+        def send(*_, **__):
+            saved_jobs.SavedJob.leaving = True
+            return {"result": {"message_id": 303}}
+
+        with (
+            patch.object(bot_jobs, "telegram_request", side_effect=send),
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(Path, "replace", side_effect=self.deny_replace) as replace,
+            patch.object(saved_jobs, "windows_delete_probe") as probe,
+            patch.object(saved_jobs.time, "sleep") as sleep,
+        ):
+            self.deliver(result)
+        replace.assert_called_once()
+        probe.assert_not_called()
+        sleep.assert_not_called()
+        self.assertFalse(self.job.done)
+        self.assertEqual(self.job.path.read_bytes(), before)
+        self.assertIsNone(self.read_saved_data()["result"]["message_id"])
+
+    def test_forced_exit_skips_uncertain_delivery_checkpoint(self):
+        result = PreparedReply(text="fixture tags")
+        self.job.rendered(result)
+
+        def send(*_, **__):
+            saved_jobs.SavedJob.leaving = True
+            raise TransportError("fixture response lost")
+
+        with (
+            patch.object(bot_jobs, "telegram_request", side_effect=send),
+            patch.object(Path, "replace") as replace,
+            self.assertRaises(RequestNotSent),
+        ):
+            self.deliver(result, connect_limit=1)
+        replace.assert_not_called()
+        self.assertEqual(result.uncertain_attempts, 1)
+        (record,) = self.store.read()
+        self.assertIsNone(record.result().message_id)
+        self.assertEqual(record.result().uncertain_attempts, 0)
 
 
 class SavedJobsTest(unittest.TestCase):
