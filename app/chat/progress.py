@@ -52,6 +52,7 @@ class Progress:
         self.reviewing_output = False
         self.submission_started = False
         self.needs_recovery = False
+        self.retry_recovery = None
         self.observing = False
         self.stopped_prompts = set()
         self.chat_id = reply["chat_id"]
@@ -144,7 +145,11 @@ class Progress:
         if not self.message_lock.acquire(blocking=False):
             return False
         try:
-            if self.message_id and self.closed is None:
+            if self.message_id and (
+                self.closed is None
+                or self.needs_recovery
+                and not (self.cancelled or self.cancel_wanted)
+            ):
                 telegram_request(
                     self.api,
                     "editMessageReplyMarkup",

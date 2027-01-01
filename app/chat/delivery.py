@@ -260,6 +260,13 @@ class Delivery:
         with self.changed:
             return (self.outage if self.waiting_for_poll else None), monotonic()
 
+    def poll_failed(self):
+        """Hold pending replies until polling drains the updates after an outage."""
+        with self.changed:
+            if not self.waiting_for_poll:
+                self.outage += 1
+                self.waiting_for_poll = True
+
     def poll_done(self, outage, started):
         with self.changed:
             self.restoring = False

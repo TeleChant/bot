@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from app import main
 from app.chat import saved_jobs
+from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.saved_jobs import SavedJob, restore_job
 from app.comfy import state
 from app.comfy.api import request_json
@@ -226,6 +227,27 @@ class JobRecoveryTest(unittest.TestCase):
             for message in self.messages("editMessageText")
         )
 
+    def recovery_cancel(self, number):
+        message_id = number + 100
+        self.assertFalse(
+            any(
+                message["message_id"] == message_id
+                for message in self.messages("deleteMessage")
+            )
+        )
+        notice = next(
+            message
+            for message in self.messages("editMessageText")
+            if message["message_id"] == message_id
+            and message["text"] == translate("en", "job_needs_recovery")
+        )
+        return next(
+            button["callback_data"]
+            for row in json.loads(notice["reply_markup"])["inline_keyboard"]
+            for button in row
+            if button["callback_data"].startswith("cancel:")
+        )
+
     def test_completed_render_recovers_after_connection_loss_in_same_poll_session(self):
         session = self.session
         job = session.seed(72)
@@ -324,19 +346,172 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertEqual(record.path, job.path)
         self.assertEqual(record.data["stage"], "running")
         self.assertEqual(record.data["prompt_id"], "prompt-77")
+        self.assertEqual(self.recovery_cancel(77), f"cancel:{opaque(job)}")
+
+    def test_reconnect_drains_backlog_then_rechecks_completed_observations(self):
+        session = self.session
+        verified = session.seed(74, stage="running", prompt_id="original-74")
+        verified.rendered(
+            PreparedReply(
+                total=2,
+                images=[
+                    PreparedImage(None, ("3", 0, 2), message_id=500),
+                    PreparedImage(None, ("3", 1, 2)),
+                ],
+            )
+        )
+        cancelled = session.seed(75, stage="running", prompt_id="original-75")
+        ambiguous = session.seed(76, stage="running", prompt_id="original-76")
+        no_id = session.seed(77, stage="running")
+        self.history["original-76"] = {"status": {"completed": False}}
+        healthy_polls = 0
+        lookup_times, fetched = [], []
+        engine = self.engine
+
+        def transient_engine_failure(method, url, headers, data):
+            path = urlsplit(url)
+            if path.path == "/history/original-74" and "original-74" in self.history:
+                lookup_times.append(time.monotonic())
+                if len(lookup_times) == 1:
+                    self.engine_calls.append((method, path.path, None))
+                    return 503, {}
+            if path.path == "/view":
+                fetched.append(parse_qs(path.query)["filename"][0])
+            return engine(method, url, headers, data)
+
+        def updates(fields):
+            nonlocal healthy_polls
+            offset = fields["offset"]
+            if not offset:
+                return [jobs_message(1)]
+            self.assertLess(time.monotonic(), session.deadline)
+            if offset == 2:
+                if not session.idle.pending():
+                    healthy_polls += 1
+                    if healthy_polls == 3:
+                        for number in (74, 75, 76, 77):
+                            self.recovery_cancel(number)
+                        self.remember_result("original-74", "sent.png", "verified.png")
+                        self.remember_result("original-75", "cancelled.png")
+                        self.reconnect = True
+                    elif healthy_polls == 4:
+                        return [{"update_id": n} for n in range(2, 102)]
+            elif offset == 102:
+                self.assertEqual(self.accepted, [])
+                self.assertEqual(
+                    self.engine_calls.count(("GET", "/history/original-74", None)), 2
+                )
+                return [
+                    callback(102, self.recovery_cancel(75), 175, thread=11),
+                    callback(
+                        103,
+                        "cover:on:7",
+                        174,
+                        thread=11,
+                        reply_markup={
+                            "inline_keyboard": [[{"callback_data": "cover:on:7"}]]
+                        },
+                    ),
+                ]
+            elif self.accepted and not session.idle.pending():
+                healthy_polls += 1
+                if healthy_polls == 8:
+                    session.stop()
+            time.sleep(0.01)
+            return []
+
+        session.on_poll = updates
+        with (
+            patch.object(self, "engine", transient_engine_failure),
+            patch.object(
+                main, "time", SimpleNamespace(sleep=lambda _: time.sleep(0.05))
+            ),
+        ):
+            self.poll()
+
+        self.assertEqual(self.accepted, [(74, GROUP, 11)])
+        self.assertEqual(fetched, ["verified.png"])
+        first_lookup, second_lookup = lookup_times
+        self.assertGreaterEqual(second_lookup - first_lookup, 1)
+        (photo,) = self.messages("sendPhoto")
+        self.assertTrue(photo["has_spoiler"])
+        self.assertCountEqual(
+            [
+                route
+                for method, route, _ in self.engine_calls
+                if method == "GET" and route.startswith("/history/")
+            ],
+            ["/history/original-74"] * 4
+            + ["/history/original-75"] * 2
+            + ["/history/original-76"] * 2,
+        )
+        self.assertEqual(
+            [
+                (route, data)
+                for method, route, data in self.engine_calls
+                if method == "POST"
+            ],
+            [
+                ("/api/jobs/original-75/cancel", {}),
+                ("/queue", {"delete": ["original-75"]}),
+            ],
+        )
+        self.assertEqual(session.renders, [])
+        self.assertFalse(verified.path.exists() or cancelled.path.exists())
+        self.assertEqual(
+            {saved.path for saved in session.store.read()}, {ambiguous.path, no_id.path}
+        )
+
+    def test_transient_history_errors_retry_until_original_result_is_available(self):
+        session = self.session
+        job = session.seed(75, stage="running", prompt_id="original-75")
+        self.remember_result("original-75", "completed-despite-probe-errors.png")
+        engine = self.engine
+        requests = 0
+
+        def temporarily_unavailable(method, url, headers, data):
+            nonlocal requests
+            if method == "GET" and url == "/history/original-75":
+                requests += 1
+                if requests <= 4:
+                    return 503, {}
+            return engine(method, url, headers, data)
+
+        session.on_poll = session.finish
+        with (
+            patch.object(self, "engine", temporarily_unavailable),
+            patch.object(state, "TIMEOUT", 10),
+        ):
+            self.poll()
+
+        self.assertEqual(requests, 5)
+        self.assertEqual(session.renders, [])
+        self.assertEqual(self.accepted, [(75, GROUP, 11)])
+        self.assertFalse(self.edited(75, "job_needs_recovery"))
+        self.assertFalse(job.path.exists())
 
     def test_locked_queued_checkpoint_submits_once_after_release_and_restart(self):
+        self.assert_failed_checkpoint_recovers(winerror=32, expected_attempts=4)
+
+    def test_denied_queued_checkpoint_submits_once_after_restart(self):
+        self.assert_failed_checkpoint_recovers(winerror=5, expected_attempts=1)
+
+    def assert_failed_checkpoint_recovers(self, *, winerror, expected_attempts):
         session = self.session
         job = session.seed(73)
         before = job.path.read_bytes()
-        write_json = saved_jobs.write_json
+        replace = Path.replace
+        attempts = 0
 
-        def locked_write(path, data):
-            if path == job.path:
-                error = PermissionError("Fixture Windows reader")
-                error.winerror = 32
+        def reject_replace(temp, target):
+            nonlocal attempts
+            if target == job.path:
+                attempts += 1
+                error = PermissionError("Fixture Windows replace failure")
+                error.winerror = winerror
+                error.filename2 = str(target)
                 raise error
-            write_json(path, data)
+            return replace(temp, target)
 
         def submit(seed):
             request_json(
@@ -349,8 +524,17 @@ class JobRecoveryTest(unittest.TestCase):
 
         session.on_render = submit_then_disconnect
         session.on_poll = session.finish
-        with patch.object(saved_jobs, "write_json", locked_write):
+        with (
+            patch.object(Path, "replace", reject_replace),
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(saved_jobs, "windows_delete_probe", return_value=5) as probe,
+        ):
             self.poll()
+        self.assertEqual(attempts, expected_attempts)
+        if winerror == 5:
+            probe.assert_called_once_with(job.path)
+        else:
+            probe.assert_not_called()
         self.assertTrue(self.edited(73, "job_needs_recovery"))
         self.assertEqual(job.path.read_bytes(), before)
         self.assertFalse(any(method == "POST" for method, _, _ in self.engine_calls))
@@ -511,11 +695,74 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertEqual(record.path, seed.path)
         self.assertIsNotNone(record.result().images[0].message_id)
         self.assertIsNone(record.result().images[1].message_id)
+        action = self.recovery_cancel(41)
+        self.assertEqual(action, f"cancel:{opaque(seed)}")
         before = record.path.read_bytes()
+
         self.poll()
         self.assertEqual(record.path.read_bytes(), before)
         self.assertEqual(self.accepted, [(41, GROUP, 11)])
         self.assertEqual(session.renders, [])
+
+    def test_partial_delivery_recovery_message_accepts_only_scoped_cancel(self):
+        session = self.session
+        job = session.seed(42, stage="running", prompt_id="partial")
+        self.remember_result("partial", "first.png", "second.png")
+        telegram = self.telegram
+
+        def change_after_upload(*args):
+            response = telegram(*args)
+            if args[1].endswith("/sendPhoto"):
+                session.image(session.output / "second.png", 0)
+            return response
+
+        def updates(fields):
+            self.assertLess(time.monotonic(), session.deadline)
+            offset = fields["offset"]
+            if (
+                not offset
+                and self.edited(42, "job_needs_recovery")
+                and not session.idle.pending()
+            ):
+                action = self.recovery_cancel(42)
+                denied = callback(3, action, 142, thread=11)
+                denied["callback_query"]["from"]["id"] = 8
+                return [
+                    callback(1, action, 142, thread=12),
+                    callback(2, action, 142, chat_id=OTHER, thread=11),
+                    denied,
+                ]
+            if offset == 4:
+                self.assertTrue(job.path.exists())
+                session.members[GROUP] = "administrator"
+                admin = callback(4, self.recovery_cancel(42), 142, thread=11)
+                admin["callback_query"]["from"]["id"] = 9
+                return [admin]
+            if offset == 5:
+                session.stop()
+            time.sleep(0.01)
+            return []
+
+        session.on_poll = updates
+        with patch.object(self, "telegram", change_after_upload):
+            self.poll()
+
+        self.assertEqual(
+            {
+                fields["callback_query_id"]: fields.get("text")
+                for fields in self.messages("answerCallbackQuery")
+            },
+            {
+                "1": translate("en", "finished"),
+                "2": translate("en", "finished"),
+                "3": translate("en", "cancel_denied"),
+                "4": None,
+            },
+        )
+        self.assertTrue(self.edited(42, "cancelled"))
+        self.assertFalse(job.path.exists())
+        self.assertEqual(self.accepted, [(42, GROUP, 11)])
+        self.assertIn(("POST", "/api/jobs/partial/cancel", {}), self.engine_calls)
 
     def test_cancel_is_exact_and_scoped_on_supported_and_older_engines(self):
         for supported, finished in ((True, False), (False, False), (True, True)):

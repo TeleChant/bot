@@ -222,6 +222,11 @@ class Jobs:
         self.submit_job(reply, job, argument, progress)
 
     def submit_job(self, reply, job, argument, progress, *, restored=False):
+        retrying = progress.needs_recovery
+        if retrying:
+            with progress.message_lock:
+                progress.needs_recovery = False
+                progress.closed = None
         if self.delivery is None:
             future = self.renderer.submit(job, reply, argument, progress)
             self.idle.jobs.append(future)
@@ -230,6 +235,10 @@ class Jobs:
             progress.edit_timeout = self.delivery.edit_timeout
             future = Future()
             saved = progress.saved
+            if saved is not None and self.recovery is not None:
+                progress.retry_recovery = partial(
+                    self.submit_job, reply, job, argument, progress, restored=True
+                )
 
             prepared = Future()
 
@@ -294,21 +303,32 @@ class Jobs:
                     max(0, saved.data["queued_at"] + MAX_AGE - time.time()),
                 )
 
-                def observe(*, waiting=False, failures=0):
+                def stopping():
+                    return self.delivery.ending or self.delivery.stop_requested()
+
+                def cancelled():
+                    return progress.cancelled or progress.cancel_wanted
+
+                def observe(*, waiting=False, retry_delay=0):
                     with self.delivery.changed:
                         self.delivery.changed.wait_for(
-                            lambda: not self.delivery.restoring or self.delivery.ending
+                            lambda: stopping()
+                            or cancelled()
+                            or not (
+                                self.delivery.restoring
+                                or self.delivery.waiting_for_poll
+                            )
                         )
-                    if self.delivery.ending or future.cancelled():
+                    if stopping() or future.cancelled():
                         progress.observing = False
                         stop_preparing()
                         return
                     history = None
                     try:
-                        progress.check()
                         if not waiting:
                             progress.show(self.tr("job_checking"))
-                        if waiting or not reusable(saved.result()):
+                        progress.check()
+                        if not stopping() and (waiting or not reusable(saved.result())):
                             active = False
                             try:
                                 history, active = observe_history(prompt_id, deadline)
@@ -317,20 +337,25 @@ class Jobs:
                                     error.close()
                                     if error.code < 500:
                                         raise
-                                failures += 1
+                                retry_delay = min(2, retry_delay * 2 or 1)
                             else:
-                                failures = 0
+                                retry_delay = 0
                             if active:
                                 progress.show(self.tr("job_waiting_engine"))
-                            if (
-                                active or 0 < failures < 4
-                            ) and time.monotonic() < deadline:
-                                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                            if active or retry_delay:
+                                with self.delivery.changed:
+                                    self.delivery.changed.wait_for(
+                                        lambda: stopping() or cancelled(),
+                                        timeout=min(
+                                            retry_delay or 1,
+                                            max(0, deadline - time.monotonic()),
+                                        ),
+                                    )
                                 progress.check()
                                 # Rejoin the pool between checks of the original job.
-                                if not self.delivery.ending:
+                                if not stopping() and time.monotonic() < deadline:
                                     self.recovery.submit(
-                                        observe, waiting=True, failures=failures
+                                        observe, waiting=True, retry_delay=retry_delay
                                     )
                                     return
                     except (Cancelled, *RECOVERY_ERRORS):
@@ -338,7 +363,10 @@ class Jobs:
                     except RuntimeError:  # Recovery is shutting down.
                         pass
                     progress.observing = False
-                    schedule_prepare(recovering=True, history=history)
+                    if stopping():
+                        stop_preparing()
+                    else:
+                        schedule_prepare(recovering=True, history=history)
 
                 try:
                     self.recovery.submit(observe)
@@ -351,9 +379,28 @@ class Jobs:
                 start_observation()
             else:
                 schedule_prepare()
-        self.forget_jobs()
-        # Without a progress message there is nothing to press, but the job still ends.
-        self.running[progress.message_id or progress] = future, progress
+        if retrying:
+            # A restored job can also be indexed by its previous message ID.
+            for key, (_, current) in self.running.items():
+                if current is progress:
+                    self.running[key] = future, progress
+        else:
+            self.forget_jobs()
+            # The job can still run if sending its progress message failed.
+            self.running[progress.message_id or progress] = future, progress
+
+    def retry_recoveries(self):
+        for future, progress in dict(self.running.values()).items():
+            if (
+                progress.retry_recovery is not None
+                and future.done()
+                and progress.needs_recovery
+                and not progress.saved.done
+                and not (progress.cancelled or progress.cancel_wanted)
+                and progress.original_prompt_id
+                and time.time() - progress.saved.data["queued_at"] < MAX_AGE
+            ):
+                progress.retry_recovery()
 
     def prepare_job(
         self,
@@ -1029,6 +1076,8 @@ class Jobs:
                     result.release()
             if notice:
                 progress.show(notice, final=True)
+                return
+            if progress.needs_recovery:
                 return
             progress.close()
             logging.info(

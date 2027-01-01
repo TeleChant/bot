@@ -1009,6 +1009,8 @@ def _poll_bot(
         except StopPolling:
             return offset  # A cancelled network wait must not trigger another poll.
         if retrying:
+            if online and telegram_offline:
+                delivery.poll_failed()
             try:
                 interruptible(time.sleep, delay)
             except StopPolling:
@@ -1064,7 +1066,11 @@ def _poll_bot(
         if len(updates) < 100 and not stopping.is_set():
             recovered_updates.clear()
             # Final progress edits use the polling thread so replies can keep sending.
-            if edit := delivery.poll_done(outage, poll_started):
+            edit = delivery.poll_done(outage, poll_started)
+            if outage is not None and not delivery.waiting_for_poll:
+                for group in groups.values():
+                    group.retry_recoveries()
+            if edit:
                 try:
                     interrupt_waits(edit)
                 except StopPolling:
