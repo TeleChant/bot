@@ -1077,7 +1077,7 @@ class Jobs:
             if notice:
                 progress.show(notice, final=True)
                 return
-            if progress.needs_recovery:
+            if getattr(progress, "needs_recovery", False) is True:
                 return
             progress.close()
             logging.info(
