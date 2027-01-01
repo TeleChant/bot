@@ -142,8 +142,11 @@ def tag_image(name, threshold, progress):
     history = request_json(
         f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}"
     )
+    return tag_result(history.get(prompt_id))
+
+
+def tag_result(record):
     try:
-        record = history[prompt_id]
         status = record["status"]
         texts = record["outputs"]["3"]["text"]
         if (

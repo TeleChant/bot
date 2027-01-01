@@ -13,18 +13,22 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from urllib.error import HTTPError
 
+from PIL import Image
+
 from app.chat.covers import KEEP_SECONDS, cover_owner
 from app.chat.delivery import LeaveReply, PreparedImage, PreparedReply
 from app.chat.photos import send_original, send_photo
-from app.chat.progress import Progress
-from app.chat.saved_jobs import preserve_receipts, reusable, stop_previous_prompt
+from app.chat.progress import Progress, SubmissionCheckpointUnavailable
+from app.chat.saved_jobs import MAX_AGE, check_image, preserve_receipts, reusable
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import add_hires, output_file, place_images
 from app.comfy.jobs import (
     Cancelled,
     fetch_render_image,
+    history_result,
     matching_render_path,
+    observe_history,
     render,
     render_image_name,
 )
@@ -34,16 +38,23 @@ from app.comfy.models import (
     restore_hires_upscalers,
     use_current_upscalers,
 )
-from app.comfy.process import start_comfy
-from app.comfy.tagger import describe, tag_image
+from app.comfy.process import SavedJobExpired, start_comfy
+from app.comfy.tagger import describe, tag_image, tag_result
 from app.messaging.errors import RequestNotSent
-from app.messaging.telegram_api import delivery_uncertain, download, reply_target
+from app.messaging.limits import TELEGRAM_TEXT_LIMIT
+from app.messaging.telegram_api import (
+    delivery_uncertain,
+    download,
+    reply_target,
+    target,
+)
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
 from app.storage.output_folders import (
     IMAGE_CODE,
     LOCATION_RECORD,
     group_number,
+    safe_path,
     topic_number,
     write_location,
 )
@@ -57,6 +68,23 @@ from app.workflow.prompts import (
     tidy_prompt,
 )
 from app.workflow.upscale import dynamic_upscaler
+
+RECOVERY_ERRORS = (
+    HTTPException,
+    OSError,
+    ComfyError,
+    AttributeError,
+    KeyError,
+    IndexError,
+    TypeError,
+    ValueError,
+    SyntaxError,
+    Image.DecompressionBombError,
+)
+
+
+class ObserveJob(Exception):
+    pass
 
 
 class Jobs:
@@ -194,6 +222,13 @@ class Jobs:
         self.submit_job(reply, job, argument, progress)
 
     def submit_job(self, reply, job, argument, progress, *, restored=False):
+        if restored and progress.saved is not None:
+            progress.expires_at = progress.saved.data["queued_at"] + MAX_AGE
+        retrying = progress.needs_recovery
+        if retrying:
+            with progress.message_lock:
+                progress.needs_recovery = False
+                progress.closed = None
         if self.delivery is None:
             future = self.renderer.submit(job, reply, argument, progress)
             self.idle.jobs.append(future)
@@ -202,87 +237,356 @@ class Jobs:
             progress.edit_timeout = self.delivery.edit_timeout
             future = Future()
             saved = progress.saved
+            if saved is not None and self.recovery is not None:
+                # Start from the current generation for both new jobs and retries.
+                progress.observed_outage = self.delivery.drained_outage
+                progress.retry_recovery = partial(
+                    self.submit_job, reply, job, argument, progress, restored=True
+                )
 
-            def prepare():
+            prepared = Future()
+
+            def stop_preparing():
+                if not future.cancel() and not future.done():
+                    future.set_result(None)
+                prepared.set_result(None)
+
+            def prepare(*, recovering=False, history=None):
                 if not self.delivery.start_render(future, progress):
+                    if not future.done():
+                        future.set_result(None)
                     return
                 try:
                     result = self.prepare_job(
-                        reply, job, argument, progress, restored=restored
+                        reply,
+                        job,
+                        argument,
+                        progress,
+                        restored=restored,
+                        recovering=recovering,
+                        history=history,
                     )
                     if result is None:
-                        if saved is not None:
+                        if saved is not None and not progress.needs_recovery:
                             saved.remove()
                         future.set_result(None)
                     else:
                         self.delivery.add(self, reply, progress, result, future)
-                except Exception as error:
+                except ObserveJob:
+                    return True
+                finally:
+                    self.delivery.finish_render(future)
+
+            def schedule_prepare(**options):
+                try:
+                    task = self.renderer.submit(prepare, **options)
+                except RuntimeError:  # The renderer closed during shutdown.
+                    stop_preparing()
+                    return
+                task.add_done_callback(complete)
+
+            def complete(task):
+                if task.cancelled():
+                    stop_preparing()
+                    return
+                if error := task.exception():
                     logging.error(
                         "Could not prepare a reply (%s)", type(error).__name__
                     )
                     future.set_exception(error)
-                finally:
-                    self.delivery.finish_render(future)
+                elif task.result():
+                    start_observation()
+                    return
+                prepared.set_result(None)
 
-            self.idle.track(future, self.renderer.submit(prepare))
-        self.forget_jobs()
-        # Without a progress message there is nothing to press, but the job still ends.
-        self.running[progress.message_id or progress] = future, progress
+            def start_observation():
+                prompt_id = progress.original_prompt_id
+                progress.observing = True
+                expires = saved.data["queued_at"] + MAX_AGE
+                deadline = time.monotonic() + min(state.TIMEOUT, expires - time.time())
+                observed_outage = self.delivery.drained_outage
 
-    def prepare_job(self, reply, job, argument, progress, *, restored):
+                def stopping():
+                    return self.delivery.ending or self.delivery.stop_requested()
+
+                def cancelled():
+                    return progress.cancelled or progress.cancel_wanted
+
+                def wait_for_poll():
+                    with self.delivery.changed:
+                        self.delivery.changed.wait_for(
+                            lambda: stopping()
+                            or cancelled()
+                            or not (
+                                self.delivery.restoring
+                                or self.delivery.waiting_for_poll
+                            )
+                        )
+
+                def observe(*, waiting=False, retry_delay=0):
+                    nonlocal deadline, observed_outage
+                    wait_for_poll()
+                    if stopping() or future.cancelled():
+                        progress.observing = False
+                        stop_preparing()
+                        return
+                    history = None
+                    try:
+                        if not waiting:
+                            progress.show(self.tr("job_checking"))
+                            wait_for_poll()
+                        progress.check()
+                        if not stopping() and (waiting or not reusable(saved.result())):
+                            now = time.monotonic()
+                            age_left = expires - time.time()
+                            drained_outage = self.delivery.drained_outage
+                            if drained_outage != observed_outage:
+                                # Give the original ID one observation window per drain.
+                                deadline = now + min(state.TIMEOUT, age_left)
+                            deadline = min(deadline, now + age_left)
+                            active = False
+                            try:
+                                if now < deadline:
+                                    observed_outage = drained_outage
+                                    progress.observed_outage = drained_outage
+                                    history, active = observe_history(
+                                        prompt_id, deadline
+                                    )
+                            except (HTTPException, OSError) as error:
+                                if isinstance(error, HTTPError):
+                                    error.close()
+                                    if error.code < 500:
+                                        raise
+                                retry_delay = min(2, retry_delay * 2 or 1)
+                            else:
+                                retry_delay = 0
+                            if active:
+                                progress.show(self.tr("job_waiting_engine"))
+                            if active or retry_delay:
+                                with self.delivery.changed:
+                                    self.delivery.changed.wait_for(
+                                        lambda: stopping() or cancelled(),
+                                        timeout=min(
+                                            retry_delay or 1,
+                                            max(0, deadline - time.monotonic()),
+                                        ),
+                                    )
+                                progress.check()
+                                # Rejoin the pool between checks of the original job.
+                                if not stopping() and (
+                                    time.monotonic() < deadline
+                                    or self.delivery.waiting_for_poll
+                                    or self.delivery.drained_outage != observed_outage
+                                ):
+                                    self.recovery.submit(
+                                        observe, waiting=True, retry_delay=retry_delay
+                                    )
+                                    return
+                    except (Cancelled, *RECOVERY_ERRORS):
+                        pass  # Without exact evidence, prepare_job retains the record.
+                    except RuntimeError:  # Recovery is shutting down.
+                        pass
+                    progress.observing = False
+                    if stopping():
+                        stop_preparing()
+                    else:
+                        schedule_prepare(recovering=True, history=history)
+
+                try:
+                    self.recovery.submit(observe)
+                except RuntimeError:  # Recovery closed during shutdown.
+                    progress.observing = False
+                    stop_preparing()
+
+            self.idle.track(future, prepared)
+            if restored and progress.original_prompt_id and self.recovery is not None:
+                start_observation()
+            else:
+                schedule_prepare()
+        if retrying:
+            # A restored job can also be indexed by its previous message ID.
+            for key, (_, current) in self.running.items():
+                if current is progress:
+                    self.running[key] = future, progress
+        else:
+            self.forget_jobs()
+            # The job can still run if sending its progress message failed.
+            self.running[progress.message_id or progress] = future, progress
+
+    def retry_recoveries(self):
+        for future, progress in dict(self.running.values()).items():
+            if (
+                progress.retry_recovery is not None
+                and future.done()
+                and progress.needs_recovery
+                and progress.observed_outage != self.delivery.drained_outage
+                and not progress.saved.done
+                and not (progress.cancelled or progress.cancel_wanted)
+                and progress.original_prompt_id
+                and time.time() - progress.saved.data["queued_at"] < MAX_AGE
+            ):
+                progress.retry_recovery()
+
+    def prepare_job(
+        self,
+        reply,
+        job,
+        argument,
+        progress,
+        *,
+        restored,
+        recovering=False,
+        history=None,
+    ):
         saved = progress.saved
         if saved is None:
             return job(reply, argument, progress)
 
         def work():
             progress.check()
+            progress.check_age()
             data = saved.data
-            previous = saved.result() if restored else None
-            old_prompt = data["prompt_id"]
-            if data["stage"] == "rendered" and reusable(previous):
-                policy = (
-                    job.keywords.get("content_filter")
-                    if isinstance(job, partial)
-                    else None
-                )
-                if policy is not None:
-                    if data["interruptions"] >= 2:
-                        return self.tr("saved_job_interrupted")
-                    saved.begin_attempt("rendered")
-                    if old_prompt:
-                        stop_previous_prompt(old_prompt, progress)
-                    images = [
-                        (
-                            f"{Path(image.path).relative_to(state.OUTPUT).as_posix()} [output]",
-                            image.output_ref,
-                        )
-                        for image in previous.images
-                        if image.message_id is None and image.uncertain_attempts < 2
-                    ]
-                    if notice := self.check_output(images, policy, progress):
-                        return notice
-                    saved.rendered(previous)
-                return previous
-            if data["interruptions"] >= 2:
-                return self.tr("saved_job_interrupted")
-            progress.replaying = restored and data["stage"] != "queued"
+            if (
+                recovering
+                or restored
+                and (data["stage"] != "queued" or data["prompt_id"] or data["result"])
+            ):
+                return self.recover_reply(job, progress, history)
             progress.fixed_models = data["fixed_models"]
-            saved.begin_attempt()
-            if old_prompt:
-                stop_previous_prompt(old_prompt, progress)
-            saved.save(prompt_id=None)
-            result = job(reply, argument, progress, managed=True)
+            try:
+                result = job(reply, argument, progress, managed=True)
+            except SubmissionCheckpointUnavailable:
+                return self.needs_job_recovery(progress)
+            except RECOVERY_ERRORS:
+                if progress.submission_started:
+                    if progress.original_prompt_id and self.recovery is not None:
+                        raise ObserveJob from None
+                    return self.needs_job_recovery(progress)
+                raise
             if isinstance(result, PreparedReply):
-                preserve_receipts(result, previous)
                 saved.rendered(result)
             return result
 
         return self.finish(work, reply, progress)
 
+    def needs_job_recovery(self, progress):
+        progress.check()
+        progress.needs_recovery = True
+        progress.show(self.tr("job_needs_recovery"), final=True, retain_controls=True)
+
+    def recover_reply(self, job, progress, history):
+        saved = progress.saved
+        data = saved.data
+        if not progress.original_prompt_id:
+            progress.show(self.tr("job_checking"))
+        previous = saved.result()
+        result = None
+        outputs = []
+        try:
+            if reusable(previous):
+                result = previous
+                outputs = [
+                    (
+                        f"{Path(image.path).relative_to(state.OUTPUT).as_posix()} [output]",
+                        image.output_ref,
+                    )
+                    for image in result.images
+                    if image.message_id is None and image.uncertain_attempts < 2
+                ]
+            elif history is not None and data["kind"] == "tags":
+                result = self.tag_reply(tag_result(history))
+            elif history is not None:
+                result, outputs = self.recover_images(data, progress, history, previous)
+            if result is not None:
+                policy = (
+                    job.keywords.get("content_filter")
+                    if isinstance(job, partial)
+                    else None
+                )
+                if policy is not None and outputs:
+                    saved.begin_attempt(data["stage"])
+                    if notice := self.check_output(outputs, policy, progress):
+                        result.release()
+                        return notice
+                progress.check()
+                result.next_image = 0
+                progress.show(self.tr("job_recovered"))
+                saved.rendered(result)
+                return result
+        except RECOVERY_ERRORS:
+            if result is not None:
+                result.release()
+        except (Cancelled, SavedJobExpired):
+            if result is not None:
+                result.release()
+            raise
+        self.needs_job_recovery(progress)
+
+    def recover_images(self, data, progress, history, previous):
+        images = history_result(progress.original_prompt_id, history)["images"]
+        result = PreparedReply(
+            total=len(images), can_upscale=data["options"].get("can_upscale", False)
+        )
+        if not images:
+            return None, []
+        result.images = [PreparedImage(None, ref) for _, ref in images]
+        refs = {ref for _, ref in images}
+        if previous is not None and any(
+            old.output_ref is not None
+            and old.message_id is None
+            and old.uncertain_attempts < 2
+            and old.output_ref not in refs
+            for old in previous.images
+        ):
+            return None, []
+        preserve_receipts(result, previous)
+        outputs = []
+        try:
+            for index, (image, ref) in enumerate(images):
+                receipt = result.images[index]
+                if receipt.message_id is not None or receipt.uncertain_attempts == 2:
+                    continue
+                name = render_image_name(image)
+                if (
+                    not image["filename"]
+                    or any(c in image["filename"] for c in "/\\")
+                    or any(
+                        part in (".", "..") or ":" in part
+                        for part in name.replace("\\", "/").split("/")
+                    )
+                    or name.startswith(("/", "\\"))
+                    or image["type"] == "output"
+                    and safe_path(state.OUTPUT, name) is None
+                ):
+                    raise ValueError("Invalid history image reference")
+                code = IMAGE_CODE.search(name)
+                prepared = self.prepare_image(image, ref, code, progress)
+                result.images[index] = prepared
+                prepared.uncertain_attempts = receipt.uncertain_attempts
+                if previous is not None and any(
+                    old.output_ref == ref
+                    and old.digest
+                    and old.digest != prepared.digest
+                    for old in previous.images
+                ):
+                    raise ComfyError("image_retrieve_failed")
+                check_image(prepared)
+                outputs.append((image, ref))
+        except BaseException:
+            result.release()
+            raise
+        return result, outputs
+
     def forget_jobs(self):
         """Forget ended jobs, but keep them long enough for a press on its way."""
         recent = time.monotonic() - KEEP_SECONDS
         for key, (future, progress) in list(self.running.items()):
+            if progress.needs_recovery and not progress.cancelled:
+                if time.time() - progress.saved.data["queued_at"] < MAX_AGE:
+                    continue
+                progress.needs_recovery = False
+                progress.saved.remove()
+                progress.show(self.tr("saved_job_expired"), final=True)
             if future.done() and (progress.closed or 0) <= recent:
                 del self.running[key]
                 if progress.cover is not None:
@@ -323,28 +627,102 @@ class Jobs:
         except OSError:
             pass  # The change is recorded, whether or not the press is answered.
 
-    def cancel_denied(self, message_id, user_id):
-        future, progress = self.running.get(message_id, (None, None))
-        if future is None or future.done():
-            return False
-        return not self.controls_job(progress.owner, user_id)
+    def show_jobs(self, message):
+        scope = target(message)
+        thread = topic_number(scope.get("message_thread_id"))
+        page = ""
+        for future, progress in dict(self.running.values()).items():
+            if (
+                progress.thread_id != thread
+                or progress.cancelled
+                or progress.cancel_wanted
+            ):
+                continue
+            if progress.needs_recovery:
+                key = "job_status_recovery"
+            elif future.done():
+                continue
+            else:
+                key = (
+                    "job_status_running"
+                    if future.running() or progress.observing
+                    else "job_status_pending"
+                )
+            line = f"{progress.job_id} · {self.tr(key)}\n"
+            if len(page) + len(line) > TELEGRAM_TEXT_LIMIT:
+                telegram_request(
+                    self.api, "sendMessage", {**scope, "text": page.rstrip()}
+                )
+                page = ""
+            page += line
+        telegram_request(
+            self.api,
+            "sendMessage",
+            {**scope, "text": page.rstrip() or self.tr("jobs_empty")},
+        )
 
-    def cancel(self, message_id):
-        future, progress = self.running.get(message_id, (None, None))
-        if future is None or future.done():
-            self.edit(message_id, self.tr("finished"), [])
-        elif future.cancel():  # 還在排隊
-            if progress.saved is not None:
-                data = progress.saved.data
-                progress.saved.remove()
-                if data["stage"] == "running" and data["prompt_id"]:
-                    self.transfer_file(stop_previous_prompt, data["prompt_id"])
-            progress.closed = time.monotonic()  # Skip waiting button updates.
-            progress.show(self.tr("cancelled"), final=True)
+    def handle_cancel(self, query, job_id):
+        message = query["message"]
+        entry = self.running.get(message["message_id"])
+        date = message.get("date")
+        if (
+            entry is None
+            and job_id
+            and type(date) is int
+            and date > 0
+            and self.delivery is not None
+            and (self.delivery.restoring or self.delivery.waiting_for_poll)
+        ):
+            # After another restart, a replacement can leave a queued button
+            # pointing to a message ID that is no longer in running.
+            now = time.time()
+            entry = next(
+                (
+                    (future, progress)
+                    for future, progress in self.running.values()
+                    if progress.restored
+                    and progress.job_id == job_id
+                    and progress.expires_at is not None
+                    and now < progress.expires_at
+                ),
+                None,
+            )
+        answer = {"callback_query_id": query["id"]}
+        if (
+            entry is None
+            or date == 0
+            or message.get("photo")
+            or message["chat"]["id"] != self.chat_id
+            or topic_number(message.get("message_thread_id")) != entry[1].thread_id
+            or (job_id and job_id != entry[1].job_id)
+            or not self.cancellable(*entry)
+        ):
+            answer["text"] = self.tr("finished")
+        elif not self.controls_job(entry[1].owner, query["from"].get("id")):
+            answer["text"] = self.tr("cancel_denied")
         else:
-            progress.cancel()
-            if self.delivery is not None:
-                self.delivery.wake()
+            self.cancel(*entry)
+        try:
+            telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
+        except OSError:
+            pass
+
+    @staticmethod
+    def cancellable(future, progress):
+        return not (progress.cancelled or progress.cancel_wanted) and (
+            not future.done() or progress.needs_recovery
+        )
+
+    def cancel(self, future, progress):
+        # Recheck the captured job after the authorization request.
+        if not self.cancellable(future, progress):
+            return
+        pending = future.cancel()
+        progress.cancel(self.transfer_file if self.transfers is not None else None)
+        if pending or progress.needs_recovery:
+            progress.show(self.tr("cancelled"), final=True)
+        if self.delivery is not None:
+            self.delivery.wake()
 
     def image_file(self, message, name, *, strict=False):
         """Find the image that a button on this message names."""
@@ -458,11 +836,7 @@ class Jobs:
             start_comfy(progress)
             painting.enter_context(status.doing("detail" if detail else "paint"))
             folder = self.output_folder(reply)
-            code = (
-                place_images(workflow, folder, fresh=True)
-                if getattr(progress, "replaying", False) is True
-                else place_images(workflow, folder)
-            )
+            code = place_images(workflow, folder)
             images = render(workflow, progress)
             if content_filter is not None:
                 if notice := self.check_output(images, content_filter, progress):
@@ -494,15 +868,18 @@ class Jobs:
                 name = f"{render_image_name(name)} [{name['type']}]"
             progress.check()
             progress.show(self.tr("filter_checking"))
+            progress.reviewing_output = True
             try:
                 tags = tag_image(name, policy.threshold, progress)
-            except Cancelled:
+            except (Cancelled, SavedJobExpired):
                 raise
             except Exception as error:
                 logging.warning(
                     "Output content check failed (%s)", type(error).__name__
                 )
                 return self.tr("filter_unavailable")
+            finally:
+                progress.reviewing_output = False
             if policy.matches(tags):
                 return self.tr("filter_image_blocked")
 
@@ -580,6 +957,7 @@ class Jobs:
             progress.check()
             if not proceed():
                 raise LeaveReply
+            progress.check_age()
 
         if result.text is not None:
             next_send()
@@ -635,8 +1013,12 @@ class Jobs:
                     connect_limit=connect_limit,
                 )
             except ComfyError:
-                result.unavailable += 1
                 logging.warning("ComfyUI returned an invalid image")
+                if progress.saved is not None and not progress.saved.done:
+                    progress.pause_send()
+                    self.needs_job_recovery(progress)
+                    return
+                result.unavailable += 1
             except (HTTPException, OSError, ValueError) as error:
                 if connect_limit is not None and (
                     isinstance(error, RequestNotSent)
@@ -685,6 +1067,14 @@ class Jobs:
             image.content = None
             result.next_image += 1
         sent = result.sent_count
+        if (
+            result.unavailable
+            and progress.saved is not None
+            and not progress.saved.done
+        ):
+            progress.pause_send()
+            self.needs_job_recovery(progress)
+            return
         if any(image.uncertain_attempts == 2 for image in result.images):
             if result.images[-1].uncertain_attempts != 2:
                 status.failed("telegram_failed")
@@ -714,11 +1104,14 @@ class Jobs:
             file_id, threshold = request
             text = describe(download(self.api, file_id), threshold, progress)
             progress.check()
-            return PreparedReply(
-                text=f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>"
-            )
+            return self.tag_reply(text)
 
         return work() if managed else self.finish(work, reply, progress)
+
+    def tag_reply(self, text):
+        return PreparedReply(
+            text=f"{self.tr('image_prompt')} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('no_tags')}</code>"
+        )
 
     def finish(self, work, reply, progress, *, delivery=False):
         try:
@@ -734,14 +1127,20 @@ class Jobs:
             if notice:
                 progress.show(notice, final=True)
                 return
+            if getattr(progress, "needs_recovery", False) is True:
+                return
             progress.close()
             logging.info(
                 "Replied to Telegram message %s",
                 reply["reply_parameters"]["message_id"],
             )
             status.finished()
+        except ObserveJob:
+            raise
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
+        except SavedJobExpired:
+            progress.show(self.tr("saved_job_expired"), final=True)
         except ComfyError as error:
             status.failed("job_failed" if error.values else str(error))
             text = self.tr(str(error), **error.values)

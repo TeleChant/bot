@@ -114,6 +114,7 @@ class Delivery:
         self.pending = []
         self.polling = polling
         self.outage = 0
+        self.drained_outage = 0
         self.waiting_for_poll = False
         self.final_edits = deque()
         self.resume = {}
@@ -187,7 +188,7 @@ class Delivery:
             if self.ending or self.stop_requested():
                 future.cancel()
                 return False
-            if not future.set_running_or_notify_cancel():
+            if not future.running() and not future.set_running_or_notify_cancel():
                 return False
             self.rendering = future
             self.render_progress = progress
@@ -260,10 +261,18 @@ class Delivery:
         with self.changed:
             return (self.outage if self.waiting_for_poll else None), monotonic()
 
+    def poll_failed(self):
+        """Hold pending replies until polling drains the updates after an outage."""
+        with self.changed:
+            if not self.waiting_for_poll:
+                self.outage += 1
+                self.waiting_for_poll = True
+
     def poll_done(self, outage, started):
         with self.changed:
             self.restoring = False
-            if outage == self.outage:
+            if self.waiting_for_poll and outage == self.outage:
+                self.drained_outage = outage
                 self.waiting_for_poll = False
             self.changed.notify_all()
             if self.final_edits and self.final_edits[0][0] <= started:
@@ -435,6 +444,6 @@ class Delivery:
                 self.deadline = None
         with self.changed:
             self.pending.remove(job)
-        if progress.saved is not None:
-            progress.saved.remove()
+        if progress.saved is not None and not progress.needs_recovery:
+            progress.saved.complete()
         job.complete()

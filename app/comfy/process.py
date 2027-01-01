@@ -44,6 +44,10 @@ _cli_processes = set()
 _cli_stopping = False
 
 
+class SavedJobExpired(Exception):
+    pass
+
+
 def abort_comfy_cli():
     """End CLI calls started by this Bot and prevent new ones during forced exit."""
     global _cli_stopping
@@ -92,6 +96,8 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     with _cli_lock:
         if _cli_stopping:
             raise ComfyError("cli_failed")
+        if (check_age := getattr(progress, "check_age", None)) is not None:
+            check_age()
         process = subprocess.Popen(
             [state.COMFY_CLI, "--skip-prompt", "--here", *args],
             cwd=state.COMFY_DIR,
@@ -108,9 +114,10 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     try:
         with process:
             timer.start()
-            if progress:
-                progress.process = process
             try:
+                if progress:
+                    progress.process = process
+                    progress.check()
                 for line in process.stdout:
                     last = line
                     if progress:

@@ -9,15 +9,17 @@ import stat
 import time
 from copy import deepcopy
 from functools import partial
-from http.client import HTTPException
+from io import BytesIO
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from urllib.error import HTTPError
 from uuid import uuid4
 
+from PIL import Image
+
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.progress import Progress
-from app.comfy import api as comfy_api, state
+from app.comfy import state
 from app.comfy.api import ComfyError
 from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
@@ -127,13 +129,14 @@ def windows_replace_denial_probe(error, path):
         return None
 
 
-def remove(path, *, warn=True):
+def remove(path):
     try:
         if not is_link(path.parent):
             path.unlink(missing_ok=True)
+            return True
     except OSError:
-        if warn:
-            logging.warning("Could not remove a saved job")
+        logging.warning("Could not remove a saved job")
+    return False
 
 
 def numbered_path(name):
@@ -186,8 +189,10 @@ class SavedJob:
     # A signal can come at any time, so this is not an Event, which has a lock.
     leaving = False
 
-    def __init__(self, path, data):
+    def __init__(self, path, data, *, persisted=True, store=None):
         self.path, self.data = path, data
+        self.store = store
+        self.persisted_stage = data["stage"] if persisted else None
         self.lock = RLock()
         self.done = False
         self.counted_interruption = False
@@ -228,14 +233,15 @@ class SavedJob:
                         if probe not in WINDOWS_LOCK_ERRORS:
                             raise
                     else:
+                        self.persisted_stage = self.data["stage"]
                         self.unsaved_changes = False
                         return
             except (OSError, TypeError, ValueError):
                 if SavedJob.leaving and receipt:
                     return
-                self.done = True
                 logging.warning("Could not save a job for restart")
-                remove(self.path, warn=False)
+                if self.persisted_stage is None:
+                    self.done = True
             else:
                 logging.warning(
                     "Could not save a job for restart while its file was locked"
@@ -246,19 +252,58 @@ class SavedJob:
             return
         with self.lock:
             self.done = True
-            remove(self.path)
+            if remove(self.path):
+                self.persisted_stage = None
+
+    def confirmed_delivery(self):
+        if self.data["stage"] != "rendered":
+            return False
+        result = self.result()
+        if result.text is not None:
+            return result.message_id is not None
+        return (
+            not result.unavailable
+            and result.total > 0
+            and result.sent_count == result.total
+        )
+
+    def complete(self):
+        if self.store is None:
+            self.remove()
+        else:
+            self.store.complete(self)
 
     def cover(self, message_id, covered):
         """Keep the choice for a sent photo, because its edit can still wait."""
         with self.lock:
             self.save(covers=self.data["covers"] | {str(message_id): covered})
 
-    def begin_attempt(self, stage="running"):
+    def begin_attempt(self, stage="running", **changes):
         with self.lock:
             interruptions = self.data["interruptions"] + 1
-            self.save(stage=stage, interruptions=interruptions)
+            self.save(
+                stage=stage,
+                interruptions=interruptions,
+                **changes,
+            )
             if self.data["interruptions"] == interruptions:
                 self.counted_interruption = not self.done
+
+    def checkpoint_submission(self, workflow):
+        with self.lock:
+            before = self.data.copy()
+            changes = (
+                dict(argument=saved_workflow(workflow), fixed_models=True)
+                if self.data["kind"] == "image"
+                else {}
+            )
+            self.begin_attempt(**changes)
+            if self.persisted_stage == "queued":
+                # A later save (such as a cover change) must leave this job queued.
+                self.data.update(before)
+                self.counted_interruption = False
+                return False
+            return not self.leaving
 
     def undo_interruption(self):
         """Best effort during a forced terminal exit."""
@@ -290,7 +335,17 @@ class SavedJob:
                 receipt=receipt,
                 stage="rendered",
                 interruptions=0,
-                prompt_id=None,
+                prompt_id=(
+                    self.data["prompt_id"]
+                    if result.unavailable
+                    or any(
+                        image.path is None
+                        and image.message_id is None
+                        and image.uncertain_attempts < 2
+                        for image in result.images
+                    )
+                    else None
+                ),
                 result={
                     **{key: getattr(result, key) for key in RESULT_FIELDS},
                     "images": [saved_image(image) for image in result.images],
@@ -324,6 +379,49 @@ class SavedJobs:
         self.folder = folder
         self.order = time.time_ns()
         self.update_id = None
+        self.lock = Lock()
+        self.acknowledged_offset = 0
+        self.awaiting_ack = {}
+
+    def complete(self, record):
+        # Keep the last checkpoint while Telegram can still replay the update.
+        # A failed rendered write leaves the running checkpoint as recovery evidence.
+        with self.lock, record.lock:
+            if record.done or SavedJob.leaving:
+                return
+            update_id = record.data["update_id"]
+            if (
+                update_id is not None
+                and update_id >= self.acknowledged_offset
+                and time.time() - record.data["queued_at"] < MAX_AGE
+                and (
+                    record.persisted_stage == "rendered"
+                    or record.persisted_stage == "running"
+                    and record.data["stage"] == "rendered"
+                )
+            ):
+                record.done = True
+                self.awaiting_ack[record.path] = record
+            else:
+                record.remove()
+
+    def acknowledge(self, offset):
+        if not offset:
+            return
+        with self.lock:
+            self.acknowledged_offset = max(self.acknowledged_offset, offset)
+            for path, record in list(self.awaiting_ack.items()):
+                if record.data["update_id"] < offset:
+                    record.remove()
+                    del self.awaiting_ack[path]
+
+    def expire_completed(self):
+        with self.lock:
+            now = time.time()
+            for path, record in list(self.awaiting_ack.items()):
+                if now - record.data["queued_at"] >= MAX_AGE:
+                    record.remove()
+                    del self.awaiting_ack[path]
 
     def count(self):
         try:
@@ -356,6 +454,8 @@ class SavedJobs:
                 interruptions=0,
                 fixed_models=False,
             ),
+            persisted=False,
+            store=self,
         )
         record.save()
         return record
@@ -375,7 +475,9 @@ class SavedJobs:
                     path.lstat().st_mode
                 ):
                     raise ValueError
-                record = SavedJob(path, json.loads(path.read_text(encoding="utf-8")))
+                record = SavedJob(
+                    path, json.loads(path.read_text(encoding="utf-8")), store=self
+                )
                 validate(record)
             except (
                 OSError,
@@ -493,12 +595,12 @@ def valid_photo(photo):
 
 
 def reusable(result):
-    if result.unavailable:
+    if result is None or result.unavailable or len(result.images) != result.total:
         return False
     for image in result.images:
         if image.message_id is not None or image.uncertain_attempts == 2:
             continue
-        if image.path is None:
+        if image.path is None or image.digest is None:
             return False
         try:
             place = split_output(image.path)
@@ -510,10 +612,21 @@ def reusable(result):
             if path is None or not path.is_file():
                 return False
             image.path = str(path)
-            image.read()
-        except (ComfyError, OSError):
+            check_image(image)
+        except (
+            ComfyError,
+            OSError,
+            SyntaxError,
+            ValueError,
+            Image.DecompressionBombError,
+        ):
             return False
     return True
+
+
+def check_image(image):
+    with Image.open(BytesIO(image.read())) as picture:
+        picture.load()
 
 
 def preserve_receipts(result, previous):
@@ -540,25 +653,6 @@ def preserve_receipts(result, previous):
                     )
                 )
     result.total = max(result.total, len(result.images))
-
-
-def stop_previous_prompt(prompt_id, progress=None):
-    try:
-        queue = comfy_api.request_json(
-            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
-        )
-        running, pending = (
-            any(item[1] == prompt_id for item in queue[key])
-            for key in ("queue_running", "queue_pending")
-        )
-    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
-        return
-    if progress is not None:
-        progress.check()
-    if pending:
-        comfy_api.post_comfy("queue", {"delete": [prompt_id]})
-    if running or pending:
-        comfy_api.post_comfy("interrupt", {"prompt_id": prompt_id})
 
 
 def restore_job(saved, group, request, bot_id, membership, fallback):
@@ -609,6 +703,11 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
 
     if group is None:
         return reject("saved_job_group")
+    if any(
+        progress.saved is not None and progress.saved.path == saved.path
+        for _, progress in group.running.values()
+    ):
+        return
     if time.time() - data["queued_at"] >= MAX_AGE:
         return reject("saved_job_expired")
     if data["interruptions"] >= 2:

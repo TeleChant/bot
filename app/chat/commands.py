@@ -30,6 +30,7 @@ def queue_commands(updates, language=DEFAULT_LANGUAGE, chat_id=None):
                     for command in (
                         "start",
                         "topic_settings",
+                        "jobs",
                         "help",
                     )
                 ],

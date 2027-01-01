@@ -9,19 +9,61 @@ import threading
 import time
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from app.comfy import state
-from app.comfy.api import ComfyError, post_comfy, request_json
+from app.comfy.api import ComfyError, comfy_json, job_path_id, post_comfy, request_json
 from app.comfy.models import use_available_models
-from app.comfy.process import check_comfy_workspace, comfy, start_comfy
+from app.comfy.process import SavedJobExpired, check_comfy_workspace, comfy, start_comfy
 from app.storage.output_folders import safe_path
 from app.workflow.upscale import upscale_names
 
 
 class Cancelled(Exception):
     pass
+
+
+def observe_history(prompt_id, deadline):
+    """Check the exact job once, returning history and whether it is still active."""
+    path = f"history/{job_path_id(prompt_id)}"
+
+    def read(route):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return comfy_json(route, timeout=min(5, remaining))
+
+    def read_history():
+        try:
+            return read(path)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+            return {}
+
+    history = read_history()
+    if prompt_id not in history:
+        queue = read("queue")
+        if any(
+            item[1] == prompt_id
+            for key in ("queue_running", "queue_pending")
+            for item in queue[key]
+        ):
+            return None, True
+        # The engine can move the job to history between these requests.
+        history = read_history()
+    record = history.get(prompt_id)
+    if (
+        record is not None
+        and ("prompt" not in record or record["prompt"][1] == prompt_id)
+        and record["status"]["completed"] is True
+        and record["status"]["status_str"] == "success"
+    ):
+        return record, False
+    return None, False
 
 
 def watch_history(progress, stop, finished):
@@ -96,6 +138,7 @@ def run_workflow(workflow, progress):
             target=watch_history, args=(progress, stop, finished), daemon=True
         )
         watcher.start()
+        expired = False
         try:
             envelope = comfy(
                 "run",
@@ -114,17 +157,22 @@ def run_workflow(workflow, progress):
                 timeout=state.TIMEOUT,
                 progress=progress,
             )
+        except SavedJobExpired:
+            expired = True
+            raise
         except (RuntimeError, ValueError):
             if not finished:
                 raise
         finally:
             stop.set()
             watcher.join()
-            # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
-            post_comfy("free", {"unload_models": True, "free_memory": True})
             prompt_id = progress.prompt_id
             progress.prompt_id = progress.process = None
-            progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
+            if not expired:
+                # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
+                progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
+                post_comfy("free", {"unload_models": True, "free_memory": True})
+                progress.check()
     if finished:
         return history_result(prompt_id, finished)
     if not envelope["ok"]:

@@ -3,15 +3,23 @@
 import logging
 import threading
 import time
+from contextlib import suppress
 from http.client import HTTPException
 from urllib.error import HTTPError
+from uuid import uuid4
 
 from app.chat.covers import JobState, cover_button
-from app.comfy.api import post_comfy
+from app.comfy.api import cancel_job
 from app.comfy.jobs import Cancelled
+from app.comfy.process import SavedJobExpired
 from app.messaging.telegram_api import button
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
+from app.storage.output_folders import topic_number
+
+
+class SubmissionCheckpointUnavailable(Exception):
+    pass
 
 
 class Progress:
@@ -41,8 +49,18 @@ class Progress:
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.saved = restored
-        self.saved_workflow = False
+        self.restored = restored is not None
+        self.expires_at = None
+        self.reviewing_output = False
+        self.submission_started = False
+        self.needs_recovery = False
+        self.retry_recovery = None
+        self.observing = False
+        self.observed_outage = 0
+        self.stopped_prompts = set()
         self.chat_id = reply["chat_id"]
+        self.thread_id = topic_number(reply.get("message_thread_id"))
+        self.job_id = uuid4().hex
         self.message_id = None
         self.note = ""  # Stays above every later text.
         self.shown = text
@@ -52,10 +70,11 @@ class Progress:
         self.executing = None  # 正在執行的節點類型，progress 事件本身不帶
         self.cancelled = False
         self.process = None
-        self.prompt_id = None
+        self.prompt_id = self.original_prompt_id = None
         if restored is not None:
             self.keep(restored)
             self.message_id = restored.data["progress_id"]
+            self.prompt_id = self.original_prompt_id = restored.data["prompt_id"]
             return
         sent = self.call(
             "sendMessage",
@@ -72,10 +91,14 @@ class Progress:
     def keep(self, saved):
         """Use this record to go on after a restart."""
         self.saved = saved
+        if saved is not None and not saved.done:
+            self.job_id = saved.path.stem.partition("-")[2]
         if self.cover is not None:
             self.cover.saved = saved
 
-    def call(self, method, fields, *, final=False, timeout=30):
+    def call(self, method, fields, *, final=False, timeout=30, current=lambda: True):
+        if not current():
+            return
         try:
             return telegram_request(
                 self.api,
@@ -99,7 +122,11 @@ class Progress:
             ):
                 self.defer_final(
                     lambda: self.call(
-                        method, fields, final=True, timeout=self.edit_timeout(True)
+                        method,
+                        fields,
+                        final=True,
+                        timeout=self.edit_timeout(True),
+                        current=current,
                     )
                 )
             logging.warning(
@@ -112,7 +139,8 @@ class Progress:
         if self.cover is not None:
             row.append(cover_button(self.cover.covered, self.owner))
         if not self.sending:
-            row.append(button(self.tr("cancel"), "cancel:"))
+            value = self.job_id if self.message_id is not None or self.saved else ""
+            row.append(button(self.tr("cancel"), f"cancel:{value}"))
         return {"inline_keyboard": [row] if row else []}
 
     def draw_buttons(self):
@@ -120,7 +148,11 @@ class Progress:
         if not self.message_lock.acquire(blocking=False):
             return False
         try:
-            if self.message_id and self.closed is None:
+            if self.message_id and (
+                self.closed is None
+                or self.needs_recovery
+                and not (self.cancelled or self.cancel_wanted)
+            ):
                 telegram_request(
                     self.api,
                     "editMessageReplyMarkup",
@@ -136,8 +168,12 @@ class Progress:
         return True
 
     def check(self):
-        if self.cancelled:
+        if self.cancelled or self.cancel_wanted:
             raise Cancelled
+
+    def check_age(self):
+        if self.expires_at is not None and time.time() >= self.expires_at:
+            raise SavedJobExpired
 
     def begin_send(self):
         with self.send_lock:
@@ -151,42 +187,61 @@ class Progress:
             if self.cancelled and self.saved is not None:
                 self.saved.remove()
 
-    def cancel(self):
+    def cancel(self, submit=None):
         with self.send_lock:
             if self.sending:
                 self.cancel_wanted = True  # In case it must be sent again.
+                if self.saved is not None:
+                    self.saved.remove()
                 return
             self.cancelled = True
+            prompt_id = self.prompt_id or self.original_prompt_id
+            process = self.process
             if self.saved is not None:
                 self.saved.remove()
-        prompt_id, process = self.prompt_id, self.process
         if prompt_id:
-            self.stop_prompt(prompt_id)
+            self.stop_prompt(prompt_id, submit)
         if process:
-            process.terminate()
+            with suppress(OSError):
+                process.terminate()
 
-    def stop_prompt(self, prompt_id):
-        """只停這一個工作，不影響網頁介面送出的其他工作。"""
-        post_comfy("queue", {"delete": [prompt_id]})
-        post_comfy("interrupt", {"prompt_id": prompt_id})
+    def stop_prompt(self, prompt_id, submit=None):
+        with self.send_lock:
+            if prompt_id in self.stopped_prompts:
+                return
+            self.stopped_prompts.add(prompt_id)
+        if submit is None:
+            cancel_job(prompt_id)
+        else:
+            submit(cancel_job, prompt_id)
 
-    def show(self, text, final=False, timeout=None):
+    def show(self, text, final=False, timeout=None, *, retain_controls=False):
         if self.saved is not None and self.saved.leaving:
             return  # The next start goes on with this message.
         if self.note:
             text = f"{self.note}\n\n{text}"
         with self.message_lock:
+            if (not final or retain_controls) and (
+                self.cancelled or self.cancel_wanted
+            ):
+                return
             if final:
                 self.closed = time.monotonic()
             timeout = timeout or self.edit_timeout(final)
             if self.message_id and text != self.shown and timeout is not None:
-                markup = {} if final else {"reply_markup": self.keyboard()}
+                markup = (
+                    {}
+                    if final and not retain_controls
+                    else {"reply_markup": self.keyboard()}
+                )
+                closed = self.closed
                 if (
                     self.call(
                         "editMessageText",
                         {"message_id": self.message_id, "text": text, **markup},
                         final=final,
                         timeout=timeout,
+                        current=lambda: self.closed == closed,
                     )
                     is not None
                 ):
@@ -196,11 +251,16 @@ class Progress:
     def on_event(self, event):
         now = time.monotonic()
         if event.get("type") == "queued":
-            prompt_id = self.prompt_id = event["prompt_id"]
-            if self.saved is not None:
-                self.saved.save(prompt_id=prompt_id)
-            if self.cancelled:  # 取消時還沒拿到工作 ID
+            with self.send_lock:
+                prompt_id = self.prompt_id = event["prompt_id"]
+                if not self.reviewing_output:
+                    self.original_prompt_id = prompt_id
+                    if self.saved is not None:
+                        self.saved.save(prompt_id=prompt_id)
+                cancelled = self.cancelled
+            if cancelled:  # 取消時還沒拿到工作 ID
                 self.stop_prompt(prompt_id)
+                self.check()
             return
         if event.get("type") == "executing":
             self.executing = event.get("class_type")
@@ -231,16 +291,16 @@ class Progress:
             self.show(text)
 
     def on_workflow(self, workflow):
-        if (
-            self.saved is not None
-            and not self.saved_workflow
-            and self.saved.data["kind"] == "image"
-            and self.saved.data["stage"] == "running"
-        ):
-            from app.chat.saved_jobs import saved_workflow
-
-            self.saved_workflow = True
-            self.saved.save(argument=saved_workflow(workflow), fixed_models=True)
+        self.check_age()
+        if self.reviewing_output:
+            return
+        self.check()
+        if self.saved is not None and self.saved.data["stage"] == "queued":
+            if not self.saved.checkpoint_submission(workflow):
+                self.check_age()
+                raise SubmissionCheckpointUnavailable
+        self.check()
+        self.submission_started = True
 
     def close(self):
         with self.message_lock:

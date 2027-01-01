@@ -51,6 +51,7 @@ class Bot(
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
+        self.recovery = None
         self.transfers = transfers
         self.delivery = delivery
         self.shared_prompts = shared_prompts

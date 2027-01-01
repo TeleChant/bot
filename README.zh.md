@@ -88,6 +88,8 @@ telechant
 
 在 General 傳 `/settings`，可以調整語言、模型與其他設定。只想改一個話題時，在那個話題傳 `/topic_settings`。
 
+在話題中傳 `/jobs`，可以查看該話題中排隊、執行及需要恢復的工作。每筆工作都有隨機 ID。提交者或群組管理員可以在進度訊息上取消工作。
+
 ### 自訂工作流
 
 要從 Telegram 傳送新提示詞生圖，請以 TeleChant 內建工作流為起點。修改後儲存為可編輯的 ComfyUI 工作流 JSON，並用它替換 `data/workflow.local.json`。

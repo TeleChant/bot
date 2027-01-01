@@ -237,13 +237,14 @@ class Messages:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
-        if not present and action in ("cancel", "cover") and not message.get("photo"):
+        if action == "cancel":
+            self.handle_cancel(query, value)
+            return
+        if not present and action == "cover" and not message.get("photo"):
             future, progress = self.running.get(message["message_id"], (None, None))
             # A queued press can arrive with the keyboard Telegram shows now.
             present = (
-                future is not None
-                and not future.done()
-                and (action == "cancel" or progress.cover is not None)
+                future is not None and not future.done() and progress.cover is not None
             )
         session = self.topic_sessions.sessions.get(message.get("message_thread_id"))
         if (
@@ -266,18 +267,11 @@ class Messages:
         if action == "cover" and message.get("date") == 0:
             # Telegram no longer lets the bot read or change this message.
             answer["text"] = self.tr("cover_failed")
-        denied = (
-            present
-            and action == "cancel"
-            and self.cancel_denied(message["message_id"], query["from"].get("id"))
-        )
-        if denied:
-            answer["text"] = self.tr("cancel_denied")
         try:
             telegram_request(self.api, "answerCallbackQuery", answer)
         except OSError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
-        if not present or denied:
+        if not present:
             return
         if session is not None:
             if action == "s" and session.source_image is None:
@@ -384,8 +378,6 @@ class Messages:
                 )
             else:
                 self.handle_image(action, message, path, query["from"].get("id"))
-        elif action == "cancel":
-            self.cancel(message["message_id"])
         elif action == "ask" and value in NUMBERS:
             self.ask(value, query["from"]["id"], message.get("message_thread_id"))
         elif action == "negative":
