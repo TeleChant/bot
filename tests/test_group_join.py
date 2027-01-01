@@ -1,3 +1,4 @@
+import json
 from contextlib import ExitStack
 from queue import SimpleQueue
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from app.chat.group_join import (
 )
 from app.comfy import idle as comfy_idle
 from app.messaging import telegram_api
+from app.messaging.errors import RequestNotSent
 from app.setup.telegram_setup import jobs as setup_jobs
 from app.setup.owner_language import OwnerLanguage
 from app.translations import translate
@@ -123,18 +125,20 @@ class GroupJoinTest(SetupCase):
         ):
             super().dispatch(update)
 
-    def message(self, **fields):
+    def message_update(self, update_id=None, **fields):
         self.message_id += 1
-        self.dispatch(
-            {
-                "message": {
-                    "chat": self.chat.copy(),
-                    "from": OWNER,
-                    "message_id": self.message_id,
-                    **fields,
-                }
-            }
-        )
+        return {
+            "update_id": update_id,
+            "message": {
+                "chat": self.chat.copy(),
+                "from": OWNER,
+                "message_id": self.message_id,
+                **fields,
+            },
+        }
+
+    def message(self, **fields):
+        self.dispatch(self.message_update(**fields))
 
     def membership(self, update_id=50, *, old=None, new=None, actor=OWNER, chat=None):
         if old is None:
@@ -362,22 +366,133 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(len(self.methods("getChat")), 2)
         self.assertEqual(len(self.texts()), 2)
 
-    def test_missing_notice_is_reused_by_the_setup_link_in_either_order(self):
+    def check_shared_notice_replay(self, *, link_first):
         self.member["can_manage_topics"] = False
-        self.message(text="/start@qa_bot setup")
-        self.dispatch(self.membership())
+        join = self.membership(910 if link_first else 909)
+        link = self.message_update(
+            909 if link_first else 910, text="/start@qa_bot setup"
+        )
+        events = (link, join) if link_first else (join, link)
+        for event in events:
+            self.dispatch(event)
         self.assertEqual(len(self.texts()), 1)
         self.assertEqual(len(self.methods("getChat")), 2)
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
 
-        self.dispatch(self.membership(51, old=self.member, new={"status": "left"}))
-        self.dispatch(self.membership(52))
-        self.message(text="/start@qa_bot setup")
-        self.assertEqual(len(self.texts()), 2)
-        self.assertEqual(len(self.methods("getChat")), 4)
-        self.member = RIGHTS.copy()
-        self.message(text="/start@qa_bot setup")
+        for fixed in (False, True):
+            if fixed:
+                self.member = RIGHTS.copy()
+            self.restart_join()
+            self.calls.clear()
+            for event in events:
+                self.dispatch(event)
+            self.assertEqual(self.calls, [])
+            self.assertIsNone(self.route.job)
+
+        self.dispatch(self.message_update(911, text="/start@qa_bot setup"))
+        self.assertEqual(len(self.methods("getChat")), 1)
         self.tick_after_job()
         self.assert_activated()
+
+    def test_link_then_join_share_a_durable_notice(self):
+        self.check_shared_notice_replay(link_first=True)
+
+    def test_join_then_link_share_a_durable_notice(self):
+        self.check_shared_notice_replay(link_first=False)
+
+    def check_shared_cooldown_notice(self, *, link_first):
+        link = self.message_update(
+            909 if link_first else 910, text="/start@qa_bot setup"
+        )
+        join = self.membership(910 if link_first else 909)
+        first, second = (link, join) if link_first else (join, link)
+        self.fail_progress["getChatMember"] = 429
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(first)
+        calls = self.calls.copy()
+        self.dispatch(second)
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+
+        self.restart_join()
+        self.dispatch(first)
+        self.dispatch(second)
+        self.assertEqual(self.calls, calls)
+        self.assertIsNone(self.route.job)
+
+    def test_link_then_join_share_one_retry_notice_during_lookup_cooldown(self):
+        self.check_shared_cooldown_notice(link_first=True)
+
+    def test_join_then_link_share_one_retry_notice_during_lookup_cooldown(self):
+        self.check_shared_cooldown_notice(link_first=False)
+
+    def test_retry_notice_coalescing_is_limited_to_the_overlapping_join(self):
+        self.fail_progress["getChatMember"] = 429
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(self.message_update(909, text="/start@qa_bot setup"))
+        self.dispatch(self.membership(910))
+        self.dispatch(self.message_update(911, text="/start@qa_bot setup"))
+        self.assertEqual(len(self.texts()), 2)
+        self.assertEqual(len(self.methods("getChat")), 1)
+
+        self.clock += 10
+        self.member["can_manage_topics"] = False
+        self.dispatch(self.message_update(912, text="/start@qa_bot setup"))
+        self.assertEqual(len(self.texts()), 3)
+        self.assertNotEqual(self.texts()[0], self.texts()[-1])
+        self.assertEqual(len(self.methods("getChat")), 2)
+
+    def test_unrelated_groups_keep_separate_notices_and_offset_prunes_by_id(self):
+        self.fail_progress["getChatMember"] = 429
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(self.message_update(909, text="/start@qa_bot setup"))
+        self.dispatch(self.membership(910, chat=dict(self.chat, id=-102)))
+        self.assertEqual(
+            [fields["chat_id"] for fields in self.methods("sendMessage")], [CHAT, -102]
+        )
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+        self.join.membership.acknowledge(910)
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
+        self.restart_join()
+        self.assertEqual(self.join.membership.notices, {910})
+        self.join.membership.acknowledge(911)
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [])
+
+    def check_definitely_unsent_notice_retry(self, event):
+        self.member["can_manage_topics"] = False
+        self.fail_progress["sendMessage"] = RequestNotSent("not sent")
+        request = self.join.request
+        delivered = []
+
+        def record_delivery(api, method, fields, **options):
+            response = request(api, method, fields, **options)
+            if method == "sendMessage":
+                delivered.append(fields)
+            return response
+
+        with patch.object(self.join, "request", record_delivery):
+            self.dispatch(event)
+        first, second = self.methods("sendMessage")
+        self.assertEqual(first, second)
+        self.assertEqual(delivered, [second])
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertEqual(len(self.methods("getChatMember")), 2)
+        self.assertEqual(
+            json.loads(self.membership_file.read_bytes()), [event["update_id"]]
+        )
+        self.restart_join()
+        self.calls.clear()
+        self.dispatch(event)
+        self.assertEqual(self.calls, [])
+
+    def test_definitely_unsent_join_notice_is_retried_with_the_same_request(self):
+        self.check_definitely_unsent_notice_retry(self.membership(909))
+
+    def test_definitely_unsent_link_notice_is_retried_with_the_same_request(self):
+        self.check_definitely_unsent_notice_retry(
+            self.message_update(910, text="/start@qa_bot setup")
+        )
 
     def test_selection_and_setup_link_preserve_pending_manual_setup(self):
         self.share()
@@ -401,6 +516,25 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(len(self.methods("sendMessage")), 1)
         self.assertEqual(len(self.methods("getChat")), 1)
         self.assertFalse(self.membership_file.exists())
+
+        self.chat["is_forum"] = True
+        self.dispatch(self.message_update(52, text="/start@qa_bot setup"))
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_uncertain_link_notice_leaves_a_new_explicit_link_available(self):
+        self.member["can_manage_topics"] = False
+        self.fail_progress["sendMessage"] = TimeoutError()
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(self.message_update(909, text="/start@qa_bot setup"))
+        self.assertEqual(len(self.methods("sendMessage")), 1)
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertFalse(self.membership_file.exists())
+
+        self.dispatch(self.message_update(910, text="/start@qa_bot setup"))
+        self.assertEqual(len(self.methods("sendMessage")), 2)
+        self.assertEqual(len(self.methods("getChat")), 2)
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
 
     def test_receipt_save_failure_preserves_live_deduplication_and_explicit_retry(self):
         self.member["can_delete_messages"] = False
