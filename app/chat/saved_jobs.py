@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import os
 import re
 import stat
 import time
@@ -22,6 +23,7 @@ from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
 from app.storage.output_folders import (
     ROOT,
+    behind_link,
     find_image,
     is_link,
     safe_path,
@@ -31,6 +33,11 @@ from app.workflow.canvas import graph_nodes
 from app.workflow.workflow_defaults import get_widget, set_widget
 
 MAX_AGE = 24 * 60 * 60
+SAVE_ATTEMPT_DELAYS = (0, 0.02, 0.04, 0.08)
+WINDOWS_LOCK_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+WINDOWS_ACCESS_DENIED = 5
+WINDOWS_PROBE_OPENED = 0
+WINDOWS = os.name == "nt"
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{32}\.json")
 IMAGE_FIELDS = (
     "path",
@@ -51,6 +58,73 @@ RESULT_FIELDS = (
     "uncertain_attempts",
     "next_image",
 )
+
+
+def windows_delete_probe(path):
+    """Return zero for an opened handle, a WinError, or None if unavailable."""
+    from ctypes import WinDLL, get_last_error, wintypes
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = [wintypes.LPCWSTR]
+    drive_type.restype = wintypes.UINT
+    if drive_type(path.anchor) not in (2, 3, 5, 6):  # Local drive types only.
+        return None
+
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+
+    handle = create(
+        str(path),
+        0x10000,  # DELETE access to check whether existing handles share it.
+        0x7,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        None,
+        3,  # OPEN_EXISTING
+        0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+        None,
+    )
+    if handle == wintypes.HANDLE(-1).value:  # INVALID_HANDLE_VALUE
+        return get_last_error() or None
+    close(handle)
+    return WINDOWS_PROBE_OPENED
+
+
+def windows_replace_denial_probe(error, path):
+    if not (
+        WINDOWS
+        and getattr(error, "winerror", None) == WINDOWS_ACCESS_DENIED
+        and error.filename2 == str(path)
+        and NAME.fullmatch(path.name)
+    ):
+        return None
+    path = path.absolute()
+    try:
+        if behind_link(path.parent):
+            return None
+        info = path.lstat()
+        attributes = getattr(info, "st_file_attributes", 0)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            return None
+        if attributes & stat.FILE_ATTRIBUTE_READONLY:
+            return WINDOWS_ACCESS_DENIED
+        return windows_delete_probe(path)
+    except OSError:
+        return None
 
 
 def remove(path, *, warn=True):
@@ -117,22 +191,55 @@ class SavedJob:
         self.lock = RLock()
         self.done = False
         self.counted_interruption = False
+        self.unsaved_changes = False
 
-    def save(self, **changes):
+    def save(self, *, receipt=False, **changes):
+        """Save a job, allowing a confirmed delivery one attempt during forced exit."""
         with self.lock:
-            if self.done:
+            if self.done or (SavedJob.leaving and not receipt):
                 return
             self.data.update(changes)
+            self.unsaved_changes = True
             try:
                 folder = self.path.parent
                 folder.mkdir(mode=0o700, exist_ok=True)
-                if is_link(folder):
-                    raise OSError
-                write_json(self.path, self.data)
+                for delay in SAVE_ATTEMPT_DELAYS:
+                    if delay:
+                        if SavedJob.leaving:
+                            return
+                        time.sleep(delay)
+                    if is_link(folder):
+                        raise OSError
+                    if SavedJob.leaving and (delay or not receipt):
+                        return
+                    try:
+                        write_json(self.path, self.data)
+                    except OSError as error:
+                        if SavedJob.leaving and receipt:
+                            return
+                        winerror = getattr(error, "winerror", None)
+                        if winerror in WINDOWS_LOCK_ERRORS:
+                            continue
+                        probe = windows_replace_denial_probe(error, self.path)
+                        if probe == WINDOWS_PROBE_OPENED:
+                            # The reader may have closed after the failed replace.
+                            logging.warning("Could not replace a saved job for restart")
+                            return
+                        if probe not in WINDOWS_LOCK_ERRORS:
+                            raise
+                    else:
+                        self.unsaved_changes = False
+                        return
             except (OSError, TypeError, ValueError):
+                if SavedJob.leaving and receipt:
+                    return
                 self.done = True
                 logging.warning("Could not save a job for restart")
                 remove(self.path, warn=False)
+            else:
+                logging.warning(
+                    "Could not save a job for restart while its file was locked"
+                )
 
     def remove(self):
         if SavedJob.leaving:
@@ -148,16 +255,21 @@ class SavedJob:
 
     def begin_attempt(self, stage="running"):
         with self.lock:
-            self.save(stage=stage, interruptions=self.data["interruptions"] + 1)
-            self.counted_interruption = not self.done
+            interruptions = self.data["interruptions"] + 1
+            self.save(stage=stage, interruptions=interruptions)
+            if self.data["interruptions"] == interruptions:
+                self.counted_interruption = not self.done
 
     def undo_interruption(self):
         """Best effort during a forced terminal exit."""
         if not self.lock.acquire(blocking=False):
             return
         try:
+            # A failed save leaves pending changes in memory. Preserve the last
+            # committed record if forced exit arrives before another save.
             if (
                 self.done
+                or self.unsaved_changes
                 or not self.counted_interruption
                 or not self.data["interruptions"]
                 or is_link(self.path.parent)
@@ -172,9 +284,10 @@ class SavedJob:
         finally:
             self.lock.release()
 
-    def rendered(self, result):
+    def rendered(self, result, *, receipt=False):
         with self.lock:
             self.save(
+                receipt=receipt,
                 stage="rendered",
                 interruptions=0,
                 prompt_id=None,
