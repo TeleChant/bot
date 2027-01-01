@@ -1,0 +1,21 @@
+name: Windows full suite
+on:
+  push:
+    branches: ['worker/telechant-windows-full-92-44311cf']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {python: ['3.10', '3.13']}}
+    name: windows ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {python-version: '${{ matrix.python }}'}
+      - run: uv sync --locked
+      - {name: Terminal, run: 'uv run --locked --with pywinpty==3.1.2 --with pyte==0.8.2 python -m unittest tests.test_windows_terminal -v'}
+      - {name: Native Windows reader, run: "uv run --locked python -m unittest -v tests.test_saved_jobs.SavedJobSavingTest.test_real_windows_reader"}
+      - {name: Full, if: always(), run: 'uv run --locked python -m unittest discover -v'}
