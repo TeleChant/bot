@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.chat import updates
+from app.chat.bot.rooms import Rooms
 from app.chat.jobs_topic import JobsTopics, display_text
 from app.chat.shared_prompts import SharedPrompts
 from app.comfy import state
@@ -456,6 +457,82 @@ class JobsTopicTest(unittest.TestCase):
             wait_for(
                 lambda: len(s.receipts) == len(jobs) and not (s.posts(A) or s.posts(B))
             )
+
+        try:
+            self.poll(steps())
+        finally:
+            release.set()
+
+    def test_source_rename_refreshes_the_active_card_in_place(self):
+        self.set_prompt_canaries()
+        s = self.session
+        prompt = "synthetic portrait"
+        job = s.send_prompt(A, 11, prompt)
+        number = job["message"]["message_id"]
+        controls = [
+            s.send_prompt(A, 12, "", forum_topic_edited={"name": "Other thread"}),
+            s.send_prompt(B, 11, "", forum_topic_edited={"name": "Other group"}),
+        ]
+        renamed = s.send_prompt(
+            A, 11, "", forum_topic_edited={"name": "Renamed source"}
+        )
+        unsaved = s.send_prompt(
+            A, 11, "", forum_topic_edited={"name": "Unsaved source"}
+        )
+        started, release = threading.Event(), threading.Event()
+
+        def render(_):
+            started.set()
+            self.assertTrue(release.wait(20))
+
+        s.on_render = render
+
+        def steps():
+            yield [job]
+            self.assertTrue(started.wait(8))
+            original_text = f"Job from Synthetic source\n\n{prompt}"
+            wait_for(lambda: s.texts(A) == [original_text])
+            (card,) = s.posts(A)
+            card_id = card["message_id"]
+            progress_id = s.progress_for(job)["message_id"]
+            keyboard = card["reply_markup"]
+            link = keyboard["inline_keyboard"][0][0]["url"]
+            self.assertEqual(link, forum_message_link(A, 11, progress_id))
+
+            def check_card(source):
+                (current,) = s.posts(A)
+                self.assertEqual(current["text"], f"Job from {source}\n\n{prompt}")
+                self.assertEqual(current["message_id"], card_id)
+                self.assertEqual(current["reply_markup"], keyboard)
+                self.assertFalse(s.receipts)
+                self.assertNotIn(B, s.topics)
+
+            yield controls
+            check_card("Synthetic source")
+            yield [renamed]
+            wait_for(lambda: s.texts(A) == [f"Job from Renamed source\n\n{prompt}"])
+            check_card("Renamed source")
+            settings = self.root / f"rooms.{A}.json"
+            self.assertEqual(
+                json.loads(settings.read_text())["topic_names"]["11"], "Renamed source"
+            )
+
+            with (
+                patch.object(Rooms, "save_rooms", side_effect=OSError),
+                self.assertLogs(level="WARNING"),
+            ):
+                yield [unsaved]
+                wait_for(lambda: s.texts(A) == [f"Job from Unsaved source\n\n{prompt}"])
+            check_card("Unsaved source")
+            self.assertEqual(
+                json.loads(settings.read_text())["topic_names"]["11"], "Renamed source"
+            )
+
+            release.set()
+            wait_for(lambda: s.receipts and not s.posts(A))
+            self.assertEqual(s.receipts, [(number, 0, A, 11, False)])
+            self.assertIn((A, card_id), s.forum.deleted)
+            self.assertEqual(s.creates, [("createForumTopic", A), ("sendMessage", A)])
 
         try:
             self.poll(steps())

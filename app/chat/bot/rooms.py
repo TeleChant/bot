@@ -373,6 +373,8 @@ class Rooms:
             self.save_rooms()
         except OSError as error:
             logging.warning("Could not save a topic name (%s)", type(error).__name__)
+        if self.jobs_topics is not None:
+            self.jobs_topics.source_name_changed(self.chat_id, thread_id)
 
     def output_folder(self, reply):
         """Return the folder for images of the topic that asked for them."""

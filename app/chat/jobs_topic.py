@@ -233,6 +233,14 @@ class JobsTopics:
             if progress.job_id in self.cards.get(progress.chat_id, {}):
                 self.mark(progress.chat_id)
 
+    def source_name_changed(self, chat, thread):
+        with self.changed:
+            if any(
+                card.progress.thread_id == thread
+                for card in self.cards.get(chat, {}).values()
+            ):
+                self.mark(chat)
+
     def refresh(self):
         with self.changed:
             for chat in self.groups:
