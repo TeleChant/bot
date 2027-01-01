@@ -137,6 +137,7 @@ class TelegramTransportTest(unittest.TestCase):
             join = {
                 "update_id": 77,
                 "my_chat_member": {
+                    "date": 1798840800,
                     "chat": {"id": -101, "type": "group"},
                     "from": {"id": 7, "is_bot": False},
                     "old_chat_member": {
@@ -152,6 +153,7 @@ class TelegramTransportTest(unittest.TestCase):
             link = {
                 "update_id": 78,
                 "message": {
+                    "date": 1798840800,
                     "chat": join["my_chat_member"]["chat"],
                     "from": join["my_chat_member"]["from"],
                     "message_id": 100,
@@ -222,7 +224,6 @@ class TelegramTransportTest(unittest.TestCase):
                     ),
                     ("dispatch", 75),
                     ("dispatch", 76),
-                    ("join", -101),
                     ("join", -101),
                     ("dispatch", 79),
                     ("dispatch", 80),

@@ -162,7 +162,12 @@ class MembershipReceipts:
         self.seen = {item for item in self.seen if item >= offset}
         # A partner can arrive in a later poll, after the exact receipt is pruned.
         remaining = {item for item in self.notices if item >= offset}
-        expired = [item for item in self.pending if item < offset]
+        # The pairing record keeps suppressing the partner after the intent expires.
+        expired = [
+            item
+            for item, intent in self.pending.items()
+            if item < offset or intent.notice.update_id < offset
+        ]
         for item in expired:
             self.pending.pop(item).updates.discard(item)
         consumed = [key for key in self.pairs if key[1] is not None and key[1] < offset]
@@ -186,7 +191,6 @@ class JoinNotice:
     signature: tuple
     source: str
     date: int | None
-    received_at: float | None
     actor_id: int
     update_id: int | None
     outcome: NoticeDelivery = NoticeDelivery.UNKNOWN
@@ -199,14 +203,6 @@ class JoinNotice:
             and positive_id(self.actor_id)
             and positive_id(self.update_id)
             and "group_join_add" not in self.signature[1]
-        )
-
-    def overlaps(self, date, received_at):
-        if positive_id(self.date) and positive_id(date):
-            return abs(self.date - date) <= JOIN_NOTICE_WINDOW
-        return (
-            self.received_at is not None
-            and received_at - self.received_at <= JOIN_NOTICE_WINDOW
         )
 
     def record(self, chat_id):
@@ -254,7 +250,6 @@ class JoinNotice:
             (status, tuple(missing)),
             source,
             date if positive_id(date) else None,
-            None,
             record.get("actor_id"),
             update_id,
             outcome,
@@ -288,7 +283,7 @@ class NoticeIntent:
         if notice is None or not isinstance(updates := record.get("updates"), list):
             return None
         updates = {item for item in updates if positive_id(item)}
-        if 1 <= len(updates) <= 2:
+        if notice.update_id in updates and len(updates) <= 2:
             return cls(
                 record["chat_id"],
                 notice,
@@ -589,6 +584,9 @@ class GroupJoin:
         intent = self.membership.pending.get(update_id)
         if intent is None:
             return False
+        if update_id != intent.notice.update_id:
+            self.membership.seen.add(update_id)
+            return True
         self.membership.seen.update(intent.updates)
         if not self.active(intent.chat_id):
             self.send_intent(intent, actor, replay=True)
@@ -601,8 +599,8 @@ class GroupJoin:
             if notice.outcome is NoticeDelivery.DELIVERED:
                 self.membership.notices.add(update_id)
             else:
-                # Keep the suppressed ID until ACK. Only an outstanding original
-                # intent can make it eligible for replay.
+                # Keep the suppression until ACK and share confirmed delivery
+                # if the original update later replays successfully.
                 if (
                     intent := self.membership.pending.get(notice.update_id)
                 ) is not None:
@@ -614,8 +612,9 @@ class GroupJoin:
                 )
         self.membership.save()
 
-    def pair_same_event(self, update_id, chat_id, source, date, actor, *, ready=False):
+    def pair_same_event(self, update_id, chat_id, source, date, actor):
         # A membership update can arrive after its setup link with an earlier date.
+        # In that order, keep the link's decision even if permissions have changed.
         previous = self.membership.pairs.get((chat_id, None))
         if (
             positive_id(update_id)
@@ -631,38 +630,20 @@ class GroupJoin:
                 )
             )
             and previous.actor_id == actor["id"]
-            and (
-                ready
-                or previous.outcome is not NoticeDelivery.DELIVERED
-                or previous.signature[0] == "retry"
-            )
         ):
             self.use_pair(update_id, chat_id, previous)
             return True
         return False
 
-    def join_notice(self, update_id, actor, result, source, date, received_at):
+    def join_notice(self, update_id, actor, result, source, date):
         exact_update = positive_id(update_id)
         if exact_update:
             self.membership.seen.add(update_id)
         signature = (result.status, result.missing)
         chat_id = result.chat_id
         key = (chat_id, None)
-        previous = self.membership.pairs.get(key)
-        if (
-            previous is not None
-            and previous.signature == signature
-            and previous.source != source
-            and previous.actor_id == actor["id"]
-            and previous.overlaps(date, received_at)
-        ):
-            self.use_pair(update_id, chat_id, previous)
-            return
-
         self.membership.pairs.pop(key, None)
-        notice = JoinNotice(
-            signature, source, date, received_at, actor["id"], update_id
-        )
+        notice = JoinNotice(signature, source, date, actor["id"], update_id)
         eligible = result.joined or result.status == "retry" or source == "manual"
         if eligible:
             self.membership.remember_pair(chat_id, notice)
@@ -682,7 +663,6 @@ class GroupJoin:
             self.membership.save()
 
     def start_from_group(self, update_id, chat_id, actor, date):
-        received_at = time.monotonic()
         if (
             self.active(chat_id)
             or not human(actor)
@@ -695,21 +675,18 @@ class GroupJoin:
             )
         ):
             return True
-        if positive_id(update_id) and (
-            self.replay_intent(update_id, actor)
-            or (chat_id, update_id) in self.membership.pairs
-        ):
-            return True
+        if positive_id(update_id):
+            if self.replay_intent(update_id, actor):
+                return True
+            if (chat_id, update_id) in self.membership.pairs:
+                self.membership.seen.add(update_id)
+                return True
         if self.pair_same_event(update_id, chat_id, "link", date, actor):
             return True
         result = self.assess(chat_id, actor)
         if result.chat_id != chat_id:
             date = None
         self.note_join(result, actor, "link")
-        if result.status == "ready" and self.pair_same_event(
-            update_id, result.chat_id, "link", date, actor, ready=True
-        ):
-            return True
         result = self.start(result, actor)
         if result.status == "started":
             self.clear_notice(result.chat_id)
@@ -718,11 +695,10 @@ class GroupJoin:
         if result.status in ("missing", "retry", "busy") and not self.setup.pending(
             result.chat_id
         ):
-            self.join_notice(update_id, actor, result, "link", date, received_at)
+            self.join_notice(update_id, actor, result, "link", date)
         return True
 
     def handle_membership(self, update_id, change):
-        received_at = time.monotonic()
         if not positive_id(update_id) or not isinstance(change, dict):
             return
         chat = change.get("chat")
@@ -771,15 +747,11 @@ class GroupJoin:
             return
         self.note_join(result, actor, "manual")
         date = change.get("date") if result.chat_id == chat_id else None
-        if result.status == "ready" and self.pair_same_event(
-            update_id, result.chat_id, "manual", date, actor, ready=True
-        ):
-            return
         result = self.start(result, actor)
         if result.status == "started":
             self.clear_notice(result.chat_id)
         elif result.status in ("missing", "busy", "retry"):
-            self.join_notice(update_id, actor, result, "manual", date, received_at)
+            self.join_notice(update_id, actor, result, "manual", date)
 
     def shared_update(self, message):
         shared, chat = message["chat_shared"], message["chat"]
