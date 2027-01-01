@@ -34,7 +34,8 @@ from app.comfy.comfy_launch import (
     select_launch,
     write_json,
 )
-from app.comfy.folders import use_comfy_folders
+from app.comfy.desktop import DesktopError
+from app.comfy.folders import use_comfy_folders, verify_desktop
 from app.setup import gpus
 from app.setup.portable_git import comfy_cli_environment
 from app.status import status
@@ -72,6 +73,11 @@ def abort_comfy_cli():
 
 def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
+    desktop = state.desktop_mode()
+    if desktop:
+        if args[:1] != ("run",):
+            raise ComfyError("comfy_desktop_start")
+        check_comfy_workspace()
     if not state.COMFY_CLI:
         raise ComfyError("cli_failed")
     last = ""
@@ -83,11 +89,11 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     env["PATH"] = os.pathsep.join(
         (str(Path(state.COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
-    env = comfy_cli_environment(
-        child_environment(env, workspace=state.COMFY_DIR), state.DATA
-    )
-    if gpu_environment and not gpus.device_variables(env, platform.system()):
-        env.update(gpu_environment)
+    cwd = state.DIRECTORY if desktop else state.COMFY_DIR
+    if not desktop:
+        env = comfy_cli_environment(child_environment(env, workspace=cwd), state.DATA)
+        if gpu_environment and not gpus.device_variables(env, platform.system()):
+            env.update(gpu_environment)
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -100,7 +106,7 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
             check_age()
         process = subprocess.Popen(
             [state.COMFY_CLI, "--skip-prompt", "--here", *args],
-            cwd=state.COMFY_DIR,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -143,21 +149,46 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
 
 def comfy_queue():
     """回傳是否有工作在跑或排隊；ComfyUI 沒開時回傳 None。"""
+    instance = None
     try:
+        if state.desktop_mode():
+            instance = verify_desktop()
         queue = request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
         )
         busy = queue_busy(queue)
-    except (HTTPException, OSError, KeyError, TypeError, ValueError):
+        if instance is not None:
+            instance.verify()
+    except (
+        ComfyError,
+        DesktopError,
+        HTTPException,
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
         state.COMFY_RUNNING = False
         return None
     if not state.COMFY_RUNNING:
         state.COMFY_RUNNING = True
-        use_comfy_folders()
+        if instance is None:
+            use_comfy_folders()
+        else:
+            use_comfy_folders(instance)
     return busy
 
 
 def ensure_comfy():
+    if state.desktop_mode():
+        try:
+            instance = verify_desktop()
+        except ComfyError:
+            state.COMFY_RUNNING = False
+            raise
+        use_comfy_folders(instance)
+        state.COMFY_RUNNING = True
+        return
     if comfy_queue() is not None:
         check_ready_comfy()
         use_comfy_folders()
@@ -259,6 +290,11 @@ def check_ready_comfy():
 
 
 def check_comfy_workspace():
+    if state.desktop_mode():
+        instance = verify_desktop()
+        if instance.folders != (state.INPUT, state.OUTPUT):
+            raise ComfyError("comfy_desktop_start")
+        return
     script = state.COMFY_LISTENER.main(state.COMFY_PORT)
     if same_workspace(state.COMFY_DIR, script) is False:
         logging.warning(
@@ -271,6 +307,8 @@ def check_comfy_workspace():
 
 
 def stop_direct_comfy(process=None):
+    if state.desktop_mode():
+        return False
     process = state.COMFY_DIRECT_PROCESS if process is None else process
     if process is None or process.poll() is not None:
         return False
@@ -285,6 +323,9 @@ def stop_direct_comfy(process=None):
 
 def stop_comfy(busy=False, *, require_idle=False):
     """Stop the ComfyUI started by the Bot when the user presses shutdown."""
+    if state.desktop_mode():
+        verify_desktop()
+        raise ComfyError("host_comfy_desktop_writes")
     if (saved := own_comfy()) is None:
         raise ComfyError("stop_external")
     if not busy:
@@ -302,6 +343,8 @@ def stop_comfy(busy=False, *, require_idle=False):
 
 def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
     """Stop the listening process and its launchers, then wait for their exit."""
+    if state.desktop_mode():
+        return False
     pid = saved["pid"]
     targets = answering_processes(pid)
     try:
@@ -358,6 +401,8 @@ def comfy_settings():
 
 def active_process_record():
     """Load a launch record that still refers to a live process."""
+    if state.desktop_mode():
+        return None
     try:
         if (
             state.COMFY_PROCESS is not None
@@ -488,6 +533,8 @@ def can_listen_again(pid):
 
 def restart_blocker(saved=None):
     """Return why the Bot leaves the running ComfyUI alone, or None."""
+    if state.desktop_mode():
+        return "external"
     if saved is None and (saved := own_comfy()) is None:
         return "external"
     # Settings that worked for the last start also work for the next one.
@@ -499,6 +546,9 @@ def restart_blocker(saved=None):
 
 def engine_state():
     """Return idle, busy, off or unknown. A slow answer does not mean off."""
+    if state.desktop_mode():
+        busy = comfy_queue()
+        return "unknown" if busy is None else "busy" if busy else "idle"
     try:
         queue = request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
@@ -518,6 +568,9 @@ def restart_comfy(allowed, commit):
     what restart_blocker says, denied, or ready. Everyone can give up until
     commit, which returns whether somebody with the rights still waits.
     """
+    if state.desktop_mode():
+        verify_desktop()
+        return "external"
     if (engine_status := engine_state()) != "idle":
         return "ready" if engine_status == "off" else engine_status
     if loaded := tagger_loaded():
@@ -571,7 +624,9 @@ def restart_comfy(allowed, commit):
 def start_comfy(progress):
     """Start ComfyUI if needed. Only then are its folders certain."""
     progress.check()
-    if comfy_queue() is None:
+    if state.desktop_mode():
+        ensure_comfy()
+    elif comfy_queue() is None:
         with status.doing("start"):
             progress.show(progress.tr("booting"))
             ensure_comfy()

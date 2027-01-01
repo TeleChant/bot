@@ -16,6 +16,7 @@ from app.comfy.comfy_launch import (
     load_profile,
     save_profile,
 )
+from app.comfy.folders import verify_desktop
 from app.comfy.models import load_workflow
 from app.comfy.process import comfy_queue, ensure_comfy, stop_comfy
 from app.comfy.tagger import get_threshold
@@ -304,7 +305,16 @@ class Panels:
     def launch_entry(self, prefix=""):
         return button(self.tr("launch_title"), f"{prefix}launch:{self.chat_id:x}:menu")
 
+    def desktop_power_notice(self):
+        try:
+            verify_desktop()
+        except ComfyError as error:
+            return self.tr(str(error))
+        return self.tr("host_comfy_desktop_writes")
+
     def launch_view(self, error=None, *, prefix=""):
+        if state.desktop_mode():
+            return self.desktop_power_notice(), []
         try:
             selected = load_profile(state.COMFY_PROFILE)
         except LaunchError as problem:
@@ -344,6 +354,9 @@ class Panels:
         if not self.is_admin(query["from"].get("id")):
             return
         error = None
+        if state.desktop_mode():
+            self.edit(query["message"]["message_id"], *self.launch_view(prefix=prefix))
+            return
         if value in host_profiles(platform.system(), platform.machine()):
             try:
                 save_profile(state.COMFY_PROFILE, value)
@@ -369,7 +382,9 @@ class Panels:
             self.booting = False
 
     def handle_power(self, value):
-        if value == "on" and comfy_queue() is None and not self.booting:
+        if state.desktop_mode() and value in {"on", "off"}:
+            self.send_room(STATUS, {"text": self.desktop_power_notice()})
+        elif value == "on" and comfy_queue() is None and not self.booting:
             self.booting = True
             self.idle.jobs.append(self.renderer.submit(self.boot))
         elif value == "off":

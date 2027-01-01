@@ -27,6 +27,15 @@ from app.comfy.comfy_launch import (
     running_workspace,
     running_workspaces,
 )
+from app.comfy.desktop import (
+    OPEN_DESKTOP,
+    SETTING,
+    DesktopError,
+    desktop_folder,
+    desktop_workspace,
+    node_options,
+    running_desktop,
+)
 from app.host import live as host_live
 from app.host import setup_layout as layout
 from app.host.card_portrait import CardPortrait
@@ -79,12 +88,11 @@ def check_workspace(workspace, *, python=False, default=False):
     ):
         if not python:
             return
-        if not any(part.lower().endswith(".app") for part in workspace.parts):
-            try:
-                interpreter(workspace, platform.system(), {})
-                return
-            except LaunchError:
-                pass
+        try:
+            interpreter(workspace, platform.system(), {})
+            return
+        except LaunchError:
+            pass
         raise ChoiceError("host_comfy_python")
     workspace.stat()
     raise ChoiceError(INVALID)
@@ -728,6 +736,9 @@ def workspace_at(path):
     if not os.access(path, os.R_OK | os.X_OK):
         raise PermissionError
 
+    if desktop_folder(path):
+        raise ChoiceError(OPEN_DESKTOP)
+
     def is_workspace(candidate):
         try:
             check_workspace(candidate)
@@ -735,15 +746,22 @@ def workspace_at(path):
             return False
         return True
 
-    for candidate in (path, path / "ComfyUI"):
-        if is_workspace(candidate):
-            return candidate
-    children = [child for child in path.iterdir() if is_workspace(child)]
-    if children:
-        return children[0] if len(children) == 1 else None
-    return next(
-        (parent for parent in list(path.parents)[:2] if is_workspace(parent)), None
-    )
+    candidate = next((p for p in (path, path / "ComfyUI") if is_workspace(p)), None)
+    if candidate is None:
+        children = [child for child in path.iterdir() if is_workspace(child)]
+        if children:
+            candidate = children[0] if len(children) == 1 else None
+        else:
+            candidate = next(
+                (p for p in list(path.parents)[:2] if is_workspace(p)), None
+            )
+    if (
+        candidate is not None
+        and candidate != path
+        and desktop_folder(candidate.resolve())
+    ):
+        raise ChoiceError(OPEN_DESKTOP)
+    return candidate
 
 
 def entered_workspace(text, *, literal=False):
@@ -974,8 +992,13 @@ def choose_comfy(
     gpu_supported = platform.system() in {"Windows", "Linux"}
     default = root / "ComfyUI"
     configured = names_workspace(os.environ.get(DIR))
+    current_desktop = os.environ.get(SETTING) == "1" or desktop_folder(current)
     problem = None
-    if not setup and not revisit:
+    if not setup and not revisit and current_desktop:
+        if os.environ.get(SETTING) == "1":
+            return original, None
+        problem = OPEN_DESKTOP
+    elif not setup and not revisit:
         try:
             check_workspace(current if configured else default, default=not configured)
             return original, None
@@ -1029,8 +1052,10 @@ def choose_comfy(
         return found, worker
 
     def installable():
-        return not default.is_symlink() and (
-            not default.exists() or install_marker(default).is_file()
+        return (
+            not desktop_workspace(default)
+            and not default.is_symlink()
+            and (not default.exists() or install_marker(default).is_file())
         )
 
     def gpu_query():
@@ -1069,7 +1094,7 @@ def choose_comfy(
                 items.append(("path", tr("host_comfy_path")))
                 if can_install:
                     items.append(("new", tr("host_comfy_new")))
-                if setup and gpu_supported:
+                if setup and gpu_supported and not current_desktop:
                     items.append(("gpu", tr("gpu_title")))
                 if problem:
                     items.append(("check", tr("host_comfy_check")))
@@ -1154,6 +1179,7 @@ def choose_comfy(
                 continue
         selected_port = port
         running = isinstance(choice, tuple)
+        desktop = None
         confirmed = False
         selected_gpu = None
         overridden = False
@@ -1171,10 +1197,16 @@ def choose_comfy(
             with notice("host_comfy_checking", entered):
                 if running:
                     workspace, selected_port = choice
+                    if desktop_folder(workspace) or (
+                        current_desktop and workspace == current
+                    ):
+                        desktop = running_desktop(workspace, selected_port)
                 elif choice == "new":
                     workspace = default
                 else:
                     workspace = entered_workspace(entered, literal=choice == "folder")
+                    if current_desktop and workspace.resolve() == current.resolve():
+                        raise ChoiceError(OPEN_DESKTOP)
                     matches, _ = discover(workspace)
                     ports = {port for _, port in matches}
                     target = workspace.resolve()
@@ -1193,7 +1225,7 @@ def choose_comfy(
                             (workspace, found_port) for found_port in sorted(ports)
                         ]
                         raise ChoiceError("host_comfy_multiple")
-                if choice != "new":
+                if desktop is None and choice != "new":
                     check_workspace(workspace, python=True)
                 moved = current.resolve() != workspace.resolve()
                 changed = moved or selected_port != port
@@ -1203,16 +1235,23 @@ def choose_comfy(
                     and not (setup and changed and owns_port())
                 ):
                     raise ChoiceError("host_comfy_occupied")
-                count, exact = checkpoint_count(workspace)
-                if running:
-                    output = running_output(workspace, selected_port)
-                else:
-                    start, base, folders = launch_folders(workspace, launch_args)
-                    output = (
-                        start / folders.output_directory
-                        if folders.output_directory
-                        else base / "output"
+                if desktop is not None:
+                    catalog = desktop.catalog()
+                    count = len(
+                        node_options(catalog, "CheckpointLoaderSimple", "ckpt_name")
                     )
+                    exact, output = True, desktop.folders[1]
+                else:
+                    count, exact = checkpoint_count(workspace)
+                    if running:
+                        output = running_output(workspace, selected_port)
+                    else:
+                        start, base, folders = launch_folders(workspace, launch_args)
+                        output = (
+                            start / folders.output_directory
+                            if folders.output_directory
+                            else base / "output"
+                        )
                 models = tr(
                     "host_comfy_count" if exact else "host_comfy_at_least", count=count
                 )
@@ -1242,8 +1281,10 @@ def choose_comfy(
                     gpu = gpu_line(card, tr, language, "gpu_line")
             if not running and choice != "new":
                 summary.append(tr("host_comfy_stopped"))
-            summary.append(tr("host_comfy_installs"))
-            if running:
+            summary.append(
+                tr("host_comfy_desktop_writes" if desktop else "host_comfy_installs")
+            )
+            if running and not desktop:
                 summary.append(tr("host_comfy_args"))
             if setup and moved:
                 summary.append(tr("host_comfy_old_images"))
@@ -1303,18 +1344,32 @@ def choose_comfy(
 
             confirmed = True
             updates = {}
-            if moved and (choice != "new" or configured):
+            if (desktop and not configured) or (
+                moved and (choice != "new" or configured)
+            ):
                 updates[DIR] = str(workspace.resolve())
-            if selected_port != port:
+            if desktop or selected_port != port:
                 updates[PORT] = selected_port
+
+            if desktop and os.environ.get(SETTING) != "1":
+                updates[SETTING] = "1"
+            elif not desktop and os.environ.get(SETTING) == "1":
+                updates[SETTING] = "0"
 
             def validate_selection():
                 try:
-                    if choice != "new":
+                    if desktop:
+                        if running_desktop(workspace, selected_port) != desktop:
+                            raise ChoiceError(OPEN_DESKTOP)
+                    elif choice != "new":
                         check_workspace(workspace, python=True)
-                    if running and not running_workspace(workspace, selected_port):
+                    if (
+                        running
+                        and not desktop
+                        and not running_workspace(workspace, selected_port)
+                    ):
                         raise ChoiceError("host_comfy_gone")
-                    if setup and changed:
+                    if setup and changed and not current_desktop:
                         stop()
                     if not running and occupied(selected_port):
                         raise ChoiceError("host_comfy_occupied")
@@ -1342,8 +1397,10 @@ def choose_comfy(
                     saved = write_env(
                         root / ".env", original, updates, before_replace=before_replace
                     )
+                except DesktopError:
+                    raise
                 except (OSError, SetupError) as error:
-                    if not has_token:
+                    if desktop or not has_token:
                         raise
                     validate_selection()
                     key = (
@@ -1374,7 +1431,7 @@ def choose_comfy(
         except (ChoiceError, OSError, SetupError) as error:
             key = (
                 str(error)
-                if isinstance(error, ChoiceError)
+                if isinstance(error, (ChoiceError, DesktopError))
                 else "host_comfy_save_failed"
             )
             note = tr(key, port=selected_port)

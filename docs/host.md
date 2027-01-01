@@ -87,6 +87,7 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
   - Generated images and `TeleChant-Location.txt`, a small file that identifies where images are stored. Both go in `output/TeleChant/`.
   - Models that the owner agrees to install.
   - The `telechant_wd_tagger` node, if the owner agrees to install image tagging. The packages it needs are installed into ComfyUI’s Python environment.
+- Desktop manages its source, packages, models, and nodes. Open and close Desktop yourself and choose the GPU in Desktop.
 - If a previous installation did not finish and the folder already contains a Python environment, Python 3.10 through 3.14 is supported. If the version is outside that range, setup stops and shows which folder to remove.
 - On Windows, open the Bot in [Windows Terminal](https://aka.ms/terminal) to see the character animations. The older console shows a text-only screen. Follow the prompts to enter a number and paste the token.
 - To use [WSL](https://learn.microsoft.com/windows/wsl/install) on Windows, open a WSL terminal and run the install command for macOS, Linux, and WSL. So far, installation has been tested on Linux but not inside WSL, and graphics card support in WSL has not been checked.
@@ -97,6 +98,8 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
 ## Install models and extras
 
 Only the [Bot owner](groups.md#bot-owner) can install from Telegram, and they must also be an admin of the group.
+
+For Desktop, add a compatible checkpoint, optional upscaler, or compatible WDTagger and PreviewAny in Desktop’s model or custom node manager. Send `/start` to recheck. TeleChant can prepare its own workflows with the available options. Basic image generation needs a checkpoint and can run without the optional extras.
 
 | Item | Size |
 |---|---|
@@ -128,18 +131,20 @@ If you run into an installation problem, run `telechant report` and paste the ou
 
 ## Set the ComfyUI location
 
-Initial setup and `telechant setup` handle this for you. To configure it manually, edit `~/TeleChant/.env`.
+Initial setup and `telechant setup` handle this for you. For a manual or Portable install, edit `~/TeleChant/.env`.
+
+Open ComfyUI Desktop and select its **Running ComfyUI** entry in the terminal. This works with the bundled legacy edition and Desktop-managed builds. TeleChant uses the input and output folders and model options reported by that instance. If its port changes, run `telechant setup` and select the running entry again.
 
 | Setting | What it does |
 |---|---|
 | `COMFYUI_DIR` | The ComfyUI folder. If unset, a new installation goes in `~/TeleChant/ComfyUI/`. For [Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows), use the package’s top-level folder or the `ComfyUI` folder inside it |
-| `COMFYUI_PORT` | The port, which defaults to `8188`. ComfyUI Desktop defaults to `8000`. Manual and Portable installs usually use `8188` |
+| `COMFYUI_PORT` | The port, which defaults to `8188`. Desktop’s actual listening port is saved when you select it |
 | `COMFY_LAUNCH_ARGS` | Options passed to ComfyUI when it starts |
 
 - If the location or port is set by an external environment variable, change it there.
 - TeleChant uses [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) to send jobs to ComfyUI on this computer (`127.0.0.1`). It can use ComfyUI if it is already running.
 - When starting ComfyUI, TeleChant first looks for `.venv` or `venv` inside the ComfyUI folder, then for an active ComfyUI environment. For Windows Portable, it checks which GPU the bundled Python supports and uses that Python to start ComfyUI.
-- TeleChant uses the image input and output folders reported by the running ComfyUI and keeps using those locations after ComfyUI closes. Until ComfyUI reports them for the first time, TeleChant uses the launch options. If you start ComfyUI manually and set these folders, use absolute paths.
+- TeleChant uses the image input and output folders reported by the running ComfyUI and keeps using those locations after ComfyUI closes. For manual and Portable installs, TeleChant uses the launch options until ComfyUI first reports those folders. If you start ComfyUI manually and set these folders, use absolute paths.
 
 **Launch profile** — Telegram group creators and admins can open **ComfyUI launch profile** from `/start` and choose **Auto**, **Mac** for Apple Silicon, or **AMD** or **NVIDIA** for Linux or Windows. All groups share this setting. It applies to both manual and automatic starts. Only the registered TeleChant Bot owner can use **🔌 Start**.
 

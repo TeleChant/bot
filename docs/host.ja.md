@@ -87,6 +87,7 @@ uv run --locked --no-dev bot.py
   - 生成した画像と、画像の保存場所を識別する `TeleChant-Location.txt`。どちらも `output/TeleChant/` に入ります。
   - 所有者が同意してインストールしたモデル。
   - 所有者が画像のタグ付けのインストールに同意した場合は、`telechant_wd_tagger` ノード。必要なパッケージは ComfyUI の Python 環境に入ります。
+- ソース、パッケージ、モデル、ノードは Desktop が管理します。Desktop の起動と終了は手動で行い、GPU は Desktop で選んでください。
 - 前回のインストールが完了せず、フォルダー内に環境が残っている場合は、Python 3.10 から 3.14 に対応します。対応外のバージョンでは処理を中止し、削除が必要なフォルダーを表示します。
 - Windows でキャラクターのアニメーションを見るには、[Windows Terminal](https://aka.ms/terminal) で開いてください。従来のコンソールではテキスト画面が表示されるので、案内に従って番号を入力し、トークンを貼り付けます。
 - Windows で [WSL](https://learn.microsoft.com/windows/wsl/install) を使う場合は、WSL のターミナルを開き、macOS、Linux、WSL 用のインストールコマンドを実行します。インストールは Linux で確認済みですが、WSL 上ではまだ確認していません。WSL で GPU を使えるかどうかも未確認です。
@@ -97,6 +98,8 @@ uv run --locked --no-dev bot.py
 ## モデルと追加機能のインストール
 
 Telegram からインストールできるのは、そのグループの管理者でもある [Bot のオーナー](groups.ja.md#bot-のオーナー)だけです。
+
+Desktop のモデルまたはカスタムノードのマネージャーで、対応するチェックポイント、必要に応じてアップスケーラーや対応する WDTagger と PreviewAny を準備し、`/start` を送って再確認してください。TeleChant は利用可能な項目に合わせてワークフローを準備します。基本の画像生成にはチェックポイントがあれば十分です。
 
 | 項目 | 容量 |
 |---|---|
@@ -128,12 +131,14 @@ telechant install
 
 ## ComfyUI の場所を指定する
 
-初回セットアップや `telechant setup` で指定できます。手動で設定する場合は、`~/TeleChant/.env` を編集します。
+初回セットアップや `telechant setup` で指定できます。手動インストール版や Portable を自分で設定する場合は、`~/TeleChant/.env` を編集します。
+
+ComfyUI Desktop で起動し、端末で **起動中の ComfyUI** を選びます。旧バンドル版と Desktop の管理ビルドに対応します。TeleChant はそのインスタンスが報告する入出力フォルダーとモデル候補を使います。ポートが変わった場合は、`telechant setup` で起動中の項目を選び直してください。
 
 | 設定 | 説明 |
 |---|---|
 | `COMFYUI_DIR` | ComfyUI のフォルダーです。未設定の場合、新しい ComfyUI は `~/TeleChant/ComfyUI/` に入ります。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) ではパッケージの最上位フォルダーか、その中の `ComfyUI` を指定できます |
-| `COMFYUI_PORT` | ポートで、既定値は `8188` です。ComfyUI Desktop の既定値は `8000` で、手動インストール版や Portable は通常 `8188` を使います |
+| `COMFYUI_PORT` | ポートで、既定値は `8188` です。Desktop を選ぶと、実際に使用中のポートが保存されます |
 | `COMFY_LAUNCH_ARGS` | ComfyUI を起動する際に渡すオプションです |
 
 - 場所やポートを外部の環境変数で指定している場合は、その環境変数を変更してください。

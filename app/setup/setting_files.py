@@ -61,7 +61,8 @@ def write_env(path, original, updates, *, before_replace=None):
                 if binding.key is not None
             ]
             if platform.system() == "Windows" and any(
-                key.upper() in {"COMFYUI_DIR", "COMFYUI_PORT"} and key != key.upper()
+                key.upper() in {"COMFYUI_DIR", "COMFYUI_PORT", "COMFYUI_DESKTOP"}
+                and key != key.upper()
                 for key, _ in bindings
             ):
                 raise EnvCaseError(

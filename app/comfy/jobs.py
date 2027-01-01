@@ -27,6 +27,8 @@ class Cancelled(Exception):
 
 def observe_history(prompt_id, deadline):
     """Check the exact job once, returning history and whether it is still active."""
+    if state.desktop_mode():
+        check_comfy_workspace()
     path = f"history/{job_path_id(prompt_id)}"
 
     def read(route):
@@ -73,11 +75,13 @@ def watch_history(progress, stop, finished):
         if not progress.prompt_id:
             continue
         try:
+            if state.desktop_mode():
+                check_comfy_workspace()
             history = request_json(
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{progress.prompt_id}",
                 timeout=5,
             )
-        except (OSError, ValueError):
+        except (ComfyError, OSError, ValueError):
             continue
         if progress.prompt_id in history:
             if stop.wait(5):  # 通知正常時 CLI 會自己結束
@@ -162,17 +166,21 @@ def run_workflow(workflow, progress):
             raise
         except (RuntimeError, ValueError):
             if not finished:
+                if state.desktop_mode():
+                    check_comfy_workspace()
                 raise
         finally:
             stop.set()
             watcher.join()
             prompt_id = progress.prompt_id
             progress.prompt_id = progress.process = None
-            if not expired:
+            if not expired and not state.desktop_mode():
                 # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
                 progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
                 post_comfy("free", {"unload_models": True, "free_memory": True})
                 progress.check()
+    if state.desktop_mode():
+        check_comfy_workspace()
     if finished:
         return history_result(prompt_id, finished)
     if not envelope["ok"]:
@@ -221,6 +229,8 @@ def render(workflow, progress):
         prompt_id = result["prompt_id"]
 
         def history(timeout, _deadline):
+            if state.desktop_mode():
+                check_comfy_workspace()
             return request_json(
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}",
                 timeout=timeout,
@@ -236,6 +246,8 @@ def fetch_render_image(image, progress):
     query = urlencode({key: image[key] for key in ("filename", "subfolder", "type")})
 
     def download_image(timeout, deadline):
+        if state.desktop_mode():
+            check_comfy_workspace()
         with urlopen(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/view?{query}",
             timeout=timeout,

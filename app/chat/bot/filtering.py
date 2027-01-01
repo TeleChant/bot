@@ -41,17 +41,23 @@ class Filtering:
                     if self.filter_verified
                     else "filter_probe_available"
                 )
+
+        def notice(key):
+            if key == "setup_desktop_option":
+                return self.tr(key, option="WDTagger + PreviewAny")
+            return self.tr(key)
+
         text = "\n".join(
             (
                 self.tr("filter_status", mode=mode),
                 self.tr("filter_output_status", mode=output_mode),
-                self.tr(status),
+                notice(status),
                 self.tr("filter_help"),
             )
         )
         text += "\n\n" + (preview or self.tr("none"))
         if note and note != status:
-            text = self.tr(note) + "\n\n" + text
+            text = notice(note) + "\n\n" + text
         keyboard = [
             [
                 button(

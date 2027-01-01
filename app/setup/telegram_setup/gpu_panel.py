@@ -117,6 +117,8 @@ class GPUPanels:
         return None, check
 
     def confirm_install_gpu(self, start, expected, index):
+        if state.desktop_mode():
+            return self.run_setup(start, None)
         result = gpus.query_gpus(platform.system())
         start.gpu_card = start.gpu_inventory = None
         start.gpu_save_failed = False
@@ -151,6 +153,8 @@ class GPUPanels:
         next_job = None
         if not self.is_owner(owner) or user.get("is_bot"):
             answer["text"] = tr("group_access_general_owner")
+        elif state.desktop_mode():
+            answer["text"] = tr("host_comfy_desktop_writes")
         elif (
             platform.system() not in {"Windows", "Linux"}
             or state.EXTERNAL_COMFY
@@ -250,6 +254,8 @@ class GPUPanels:
             pending[2].cancel()
 
     def scan_gpu_settings(self, expected, index):
+        if state.desktop_mode():
+            return gpus.GPUResult(), None, None
         result = gpus.query_gpus(platform.system())
         if expected is None or result != expected:
             return result, None, None
@@ -262,6 +268,8 @@ class GPUPanels:
         return result, None, card
 
     def tick_gpu_settings(self, now, blocker=None):
+        if state.desktop_mode() and self.gpu_pending:
+            blocker = "host_comfy_desktop_writes"
         self.gpu_settings = {
             token: offer for token, offer in self.gpu_settings.items() if now < offer[2]
         }

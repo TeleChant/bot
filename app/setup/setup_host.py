@@ -21,6 +21,15 @@ from app.comfy.comfy_launch import (
     parse_launch_args,
     workspace_path,
 )
+from app.comfy.desktop import (
+    SETTING,
+    DesktopError,
+    desktop_folder,
+    desktop_workspace,
+    node_options,
+    running_desktop,
+    tagger_available,
+)
 from app.paths import ASSETS, HOME, command, require_home
 from app.setup.assets import (
     AssetVerificationError,
@@ -61,6 +70,8 @@ from app.setup.repair import (
     RepairChangedError,
     RepairNeeded,
     find_repair,
+    find_model_repair,
+    workflow_models,
     read_workflow,
     refuse_shared,
     repaired_workflow,
@@ -184,6 +195,8 @@ class SetupPlan:
 
 
 def failure_text(error):
+    if isinstance(error, DesktopError):
+        return translate(system_language(), str(error), **error.values)
     # Subprocess exception arguments can contain host-specific environment details.
     return str(error) if isinstance(error, SetupError) else type(error).__name__
 
@@ -266,6 +279,16 @@ def _setup(args, root, *, asset_root, preview, progress):
         raise SetupError("Use a regular .env file in this TeleChant installation.")
     template = asset_root / "examples" / "text-to-image-hires.json"
     workflow_file = place / WORKFLOW
+    if (
+        values.get(SETTING) == "1"
+        or desktop_workspace(workspace)
+        or desktop_folder(Path(requested_workspace).expanduser().resolve())
+    ):
+        if values.get(SETTING) != "1" or not configured:
+            raise DesktopError()
+        return setup_desktop(
+            args, workspace, port, place, template, asset_root, preview, report
+        )
     marker = install_marker(workspace)
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
     overridden, vendor_hint = gpus.device_override(
@@ -1044,6 +1067,176 @@ def _setup(args, root, *, asset_root, preview, progress):
             "Restart ComfyUI when convenient if it was running before WDTagger was installed."
         )
     return SetupPlan((), updates, failures)
+
+
+def setup_desktop(args, workspace, port, place, template, asset_root, preview, report):
+    """Prepare TeleChant workflows using only the running Desktop catalog."""
+    instance = running_desktop(workspace, port)
+    catalog = instance.catalog()
+    checkpoints = sorted(node_options(catalog, "CheckpointLoaderSimple", "ckpt_name"))
+    upscalers = sorted(node_options(catalog, "UpscaleModelLoader", "model_name"))
+    checkpoint_error = DesktopError("setup_desktop_models")
+
+    def option_error(name):
+        return DesktopError("setup_desktop_option", option=name)
+
+    workflow_file = place / WORKFLOW
+    original = read_workflow(workflow_file)
+    repairs = getattr(args, "repairs", None)
+    # The live loader confirms availability. It does not expose checkpoint architecture.
+    known = {CHECKPOINT.name}.intersection(checkpoints)
+    if repairs:
+
+        def no_download(asset):
+            return {
+                "error": (
+                    checkpoint_error
+                    if asset == CHECKPOINT
+                    else option_error("Upscaler")
+                )
+            }
+
+        found = (
+            find_model_repair(
+                workflow_file,
+                original,
+                {"checkpoints": checkpoints, "upscale_models": upscalers},
+                known,
+                no_download,
+                repairs.works,
+            )
+            if original is not None or repairs.expected
+            else None
+        )
+        if repairs.chosen is not None:
+            if found is None:
+                return SetupPlan((), {})
+            if found != repairs.chosen or repairs.model not in {
+                name for name, _ in found.models
+            }:
+                raise RepairChangedError("The workflow or the models changed.")
+            repairs.authorize()
+            workflow = repaired_workflow(
+                found, repairs.model, original, template, repairs.works
+            )
+            recheck_desktop_setup(instance, catalog)
+            refuse_shared(workflow_file)
+            kept = write_repair(workflow_file, workflow, original, repairs.works)
+            return SetupPlan((kept.name,) if kept else (), {})
+        if found is not None:
+            raise RepairNeeded(found)
+
+    workflow = json.loads(original if original is not None else template.read_bytes())
+    current = get_widget(find_node(workflow, "CheckpointLoaderSimple"), "ckpt_name")
+    if original is None:
+        checkpoint = args.checkpoint or (
+            current
+            if current in checkpoints
+            else next(iter(known), checkpoints[0] if checkpoints else None)
+        )
+    else:
+        checkpoint = current
+        if args.checkpoint and args.checkpoint != current:
+            raise SetupError(
+                "Choose the checkpoint in the existing TeleChant workflow."
+            )
+    if checkpoint not in checkpoints:
+        raise checkpoint_error
+
+    tag_workflow = place / TAGGER_WORKFLOW
+    tag_example = asset_root / "examples/image-to-text.json"
+    # Only the unedited shipped example can acquire or omit its Hires branch.
+    example = json.loads(template.read_bytes())
+    fill_models(example, checkpoint=checkpoint)
+    plain = deepcopy(example)
+    omit_example_hires(plain)
+    selected = workflow_models(workflow)["upscaler"]
+    if original is not None and selected.difference(upscalers):
+        raise option_error("Upscaler")
+
+    base = (
+        (f"TeleChant default workflow · {PureWindowsPath(checkpoint).name}",)
+        if original is None
+        else ()
+    )
+    options, failures = {}, {}
+    upgraded = None
+    if args.upscale:
+        if selected:
+            options["Upscaler"] = OptionPlan(installed=True)
+        elif upscalers and (
+            original is None or workflow in (plain, earlier_example(plain))
+        ):
+            upgraded = example
+            fill_models(upgraded, checkpoint=checkpoint, upscaler=upscalers[0])
+            options["Upscaler"] = OptionPlan(
+                (f"{WORKFLOW} Hires · {PureWindowsPath(upscalers[0]).name}",)
+            )
+        else:
+            error = (
+                option_error("Upscaler")
+                if not upscalers
+                else SetupError(
+                    "Choose an available upscaler in the existing TeleChant workflow."
+                )
+            )
+            failures["Upscaler"] = error
+            options["Upscaler"] = OptionPlan(error=error)
+    if args.tagger:
+        if not tagger_available(catalog):
+            failures["WDTagger"] = error = option_error("WDTagger")
+            options["WDTagger"] = OptionPlan(error=error)
+        elif tag_workflow.exists():
+            options["WDTagger"] = (
+                OptionPlan(
+                    error=TaggerWorkflowError(f"{tag_workflow.name} does not work.")
+                )
+                if repairs and not repairs.tagger_works()
+                else OptionPlan(installed=True)
+            )
+            if options["WDTagger"].error:
+                failures["WDTagger"] = options["WDTagger"].error
+        else:
+            options["WDTagger"] = OptionPlan(("WDTagger workflow",))
+
+    items = (*base, *(item for option in options.values() for item in option.items))
+    plan = SetupPlan(items, {}, failures, base, options=options)
+    if preview:
+        return plan
+    if items:
+        confirm(
+            [
+                translate(system_language(), "host_comfy_desktop_writes"),
+                *items,
+                *(failure_text(error) for error in failures.values()),
+            ],
+            args.yes,
+        )
+        report("setup_configuring")
+        recheck_desktop_setup(instance, catalog)
+        prepare_data(place)
+        if original is None:
+            json_new(workflow_file, upgraded or plain)
+        elif upgraded is not None:
+            replace_workflow(workflow_file, upgraded, original)
+        if args.tagger and options["WDTagger"].items:
+            json_new(tag_workflow, json.loads(tag_example.read_bytes()))
+    return plan
+
+
+def recheck_desktop_setup(instance, catalog):
+    checked = running_desktop(instance.workspace, instance.port)
+    if checked != instance:
+        raise DesktopError()
+    current = checked.catalog()
+    for node in (
+        "CheckpointLoaderSimple",
+        "UpscaleModelLoader",
+        "WDTagger",
+        "PreviewAny",
+    ):
+        if current.get(node) != catalog.get(node):
+            raise RepairChangedError("The Desktop model or node options changed.")
 
 
 def choose_install_gpu(result, *, backend_only=False):

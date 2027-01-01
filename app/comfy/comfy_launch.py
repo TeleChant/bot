@@ -322,7 +322,9 @@ def is_portable(workspace, system):
 
 def launch_folders(workspace, args, *, strict=False):
     """Return ComfyUI's start folder, base folder and folder arguments."""
-    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    parser = argparse.ArgumentParser(
+        add_help=False, exit_on_error=False, allow_abbrev=not strict
+    )
     for name in ("base", "input", "output"):
         parser.add_argument(f"--{name}-directory")
     parser.add_argument("--extra-model-paths-config", nargs="+", action="append")
@@ -380,7 +382,7 @@ def folders_path(path, port):
     return path.with_name(f"{name}-{port}.local.json")
 
 
-def known_folders(path, workspace, args, port=DEFAULT_PORT):
+def known_folders(path, workspace, args, port=DEFAULT_PORT, *, desktop=False):
     """Return the folders that ComfyUI last reported for the same setup, or its own."""
     try:
         saved = json.loads(folders_path(path, port).read_text(encoding="utf-8"))
@@ -388,6 +390,10 @@ def known_folders(path, workspace, args, port=DEFAULT_PORT):
             return Path(saved["input"]), Path(saved["output"])
     except (OSError, KeyError, TypeError, ValueError):
         pass
+    if desktop:
+        # Until Desktop reports its folders, keep image lookups away from its source.
+        unknown = path.parent / "unverified-desktop-folders"
+        return unknown / "input", unknown / "output"
     return comfy_folders(workspace, args)
 
 

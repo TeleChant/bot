@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 from uuid import uuid4
 
+from app.comfy.desktop import DesktopError
 from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
 from app.setup import gpus
@@ -110,6 +111,9 @@ class Offers:
                 lines.append(tr("setup_state_installed"))
             elif isinstance(option.error, TaggerWorkflowError):
                 lines.append(tr("setup_tagger_workflow"))
+            elif isinstance(option.error, DesktopError):
+                reason, values = failure_reason(option.error)
+                lines.append(tr(reason, **values))
             elif option.error is not None:
                 lines.append(tr("setup_state_blocked"))
             else:
