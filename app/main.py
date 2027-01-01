@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from app.cli import TEST_VERSION, cli, version, version_text
 from app.chat.bot import Bot
 from app.chat.bot.rooms import group_rooms_file, has_enabled_groups
+from app.chat.channel_runtime import ChannelRuntime
 from app.chat.commands import queue_commands, run_command_updates
 from app.chat.covers import CoverUpdates
 from app.chat.general_access import GeneralAccess
@@ -22,6 +23,7 @@ from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
 from app.chat.jobs_topic import JobsTopics
+from app.chat.jobs_channel import JobsChannel
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
 from app.chat.shared_prompts import SharedPrompts
@@ -594,7 +596,15 @@ def _poll_bot(
     graceful = False
     workers.callback(acknowledge_updates)
     saved_jobs = SavedJobs(state.DATA / "jobs")
-    jobs_topics = JobsTopics(api, state.DATA, telegram_request)
+    channels = None
+    channel_display = JobsChannel(
+        api,
+        state.DATA,
+        telegram_request,
+        verify_destination=lambda destination: channels is not None
+        and channels.verify_display(destination),
+    )
+    jobs_topics = JobsTopics(api, state.DATA, telegram_request, channel=channel_display)
     workers.callback(jobs_topics.close)
 
     workers.callback(log_retained_jobs)
@@ -609,6 +619,9 @@ def _poll_bot(
     renderer = workers.enter_context(ThreadPoolExecutor(1))
     recovery = workers.enter_context(
         ThreadPoolExecutor(4, thread_name_prefix="job-recovery")
+    )
+    channel_executor = workers.enter_context(
+        ThreadPoolExecutor(2, thread_name_prefix="channel-access")
     )
     command_updates = SimpleQueue()
     shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
@@ -638,6 +651,7 @@ def _poll_bot(
     enabled_before = has_enabled_groups(state.ROOMS_FILE)
     # The language menu can be retried after the group is recorded as enabled.
     first_activation = None
+    second_activation = None
     if state.ROOMS_FILE.exists():
         chat_id = json.loads(state.ROOMS_FILE.read_text(encoding="utf-8")).get(
             "chat_id"
@@ -657,7 +671,7 @@ def _poll_bot(
     jobs_topics.start(groups.values())
 
     def activate(group, message, *, retry=False, progress_id=None):
-        nonlocal enabled_before, first_activation
+        nonlocal enabled_before, first_activation, second_activation
         group = groups.get(group.chat_id, group)
         initialized = group.initialized
         first = (
@@ -680,14 +694,21 @@ def _poll_bot(
                 access.activated(group)
             if group.rooms:
                 groups[group.chat_id] = group
+            if group.initialized and not initialized and channels is not None:
+                if sum(other.initialized for other in groups.values()) == 2:
+                    second_activation = group.chat_id
+                channels.refresh()
         return group.initialized
 
     def activation_finished(group, succeeded):
-        nonlocal first_activation
+        nonlocal first_activation, second_activation
         if first_activation == group.chat_id:
             first_activation = None
             if succeeded:
                 general_access.ask(group)
+        if succeeded and second_activation == group.chat_id and channels is not None:
+            second_activation = None
+            channels.offer()
 
     def restart(work):
         """Restart ComfyUI after the jobs that wait now, but not during shutdown."""
@@ -833,6 +854,7 @@ def _poll_bot(
         if host_setup.job is not None and host_setup.job[1]:
             abort_installers()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
+        channel_executor.shutdown(wait=False, cancel_futures=True)
         recovery.shutdown(wait=False)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
@@ -852,6 +874,7 @@ def _poll_bot(
         try:
             if online:
                 access.tick()
+                channels.tick()
                 private_prompts.access_animation.tick()
                 general_access.tick()
                 for group in groups.values():
@@ -919,6 +942,19 @@ def _poll_bot(
                     / f"group-join.{profile['id']}.local.json",
                 )
                 private_prompts.group_join = group_join
+                channels = ChannelRuntime(
+                    api,
+                    state.DATA,
+                    telegram_request,
+                    profile,
+                    groups,
+                    registration,
+                    private_prompts.menu,
+                    jobs_topics,
+                    channel_display,
+                    channel_executor,
+                )
+                private_prompts.channel_selector = channels.selector
                 queue_commands(command_updates)
                 command_updates.put(("deleteMyCommands", {}))
                 restored = host_setup.restore_interrupted(
@@ -997,9 +1033,15 @@ def _poll_bot(
                         access.poll_timeout(),
                         general_access.poll_timeout(),
                         private_prompts.access_animation.poll_timeout(),
+                        channels.poll_timeout(),
                         2 if outage is not None or delivery.final_edits else 25,
                     ),
-                    "allowed_updates": ["message", "callback_query", "my_chat_member"],
+                    "allowed_updates": [
+                        "message",
+                        "callback_query",
+                        "my_chat_member",
+                        "chat_join_request",
+                    ],
                 },
                 # The old connection may be dead. A new one can take longer.
                 timeout=5 if outage is not None and not retrying else 35,
@@ -1013,6 +1055,7 @@ def _poll_bot(
             retrying = False
             if telegram_offline:
                 jobs_topics.refresh()
+                channels.refresh()
             telegram_offline = False
             status.offline(False)
         except PollInterrupted:
@@ -1067,7 +1110,11 @@ def _poll_bot(
             try:
                 with private_prompts.access_animation.observe(update):
                     if (
-                        not group_join.handle_update(update)
+                        not channels.handle_update(update)
+                        and not group_join.handle_update(update)
+                        and not private_prompts.handle_channel_start(
+                            update.get("message")
+                        )
                         and not registration.handle_update(
                             update, on_registered=on_registered
                         )

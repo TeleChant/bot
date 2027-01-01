@@ -42,12 +42,10 @@ from app.comfy.models import (
 from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
 from app.messaging.errors import RequestNotSent
-from app.messaging.limits import TELEGRAM_TEXT_LIMIT
 from app.messaging.telegram_api import (
     delivery_uncertain,
     download,
     reply_target,
-    target,
 )
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
@@ -669,40 +667,6 @@ class Jobs:
             telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
         except OSError:
             pass  # The change is recorded, whether or not the press is answered.
-
-    def show_jobs(self, message):
-        scope = target(message)
-        thread = topic_number(scope.get("message_thread_id"))
-        page = ""
-        for future, progress in dict(self.running.values()).items():
-            if (
-                progress.thread_id != thread
-                or progress.cancelled
-                or progress.cancel_wanted
-            ):
-                continue
-            if progress.needs_recovery:
-                key = "job_status_recovery"
-            elif future.done():
-                continue
-            else:
-                key = (
-                    "job_status_running"
-                    if future.running() or progress.observing
-                    else "job_status_pending"
-                )
-            line = f"{progress.job_id} · {self.tr(key)}\n"
-            if len(page) + len(line) > TELEGRAM_TEXT_LIMIT:
-                telegram_request(
-                    self.api, "sendMessage", {**scope, "text": page.rstrip()}
-                )
-                page = ""
-            page += line
-        telegram_request(
-            self.api,
-            "sendMessage",
-            {**scope, "text": page.rstrip() or self.tr("jobs_empty")},
-        )
 
     def handle_cancel(self, query, job_id):
         message = query["message"]

@@ -218,6 +218,7 @@ class TelegramTransportTest(unittest.TestCase):
                                 "message",
                                 "callback_query",
                                 "my_chat_member",
+                                "chat_join_request",
                             ],
                         },
                         35,

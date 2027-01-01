@@ -415,7 +415,7 @@ class PtbTransportTest(unittest.TestCase):
                         "offset": ["0"],
                         "timeout": ["25"],
                         "allowed_updates": [
-                            '["message", "callback_query", "my_chat_member"]'
+                            '["message", "callback_query", "my_chat_member", "chat_join_request"]'
                         ],
                     },
                 ),
@@ -425,7 +425,7 @@ class PtbTransportTest(unittest.TestCase):
                         "offset": ["0"],
                         "timeout": ["0"],
                         "allowed_updates": [
-                            '["message", "callback_query", "my_chat_member"]'
+                            '["message", "callback_query", "my_chat_member", "chat_join_request"]'
                         ],
                     },
                 ),
@@ -659,7 +659,7 @@ class PtbTransportTest(unittest.TestCase):
                 return httpx.Response(429, json={"parameters": {"retry_after": 60}})
             self.assertEqual(
                 [item["command"] for item in json.loads(fields["commands"][0])],
-                ["start", "topic_settings", "jobs", "help"],
+                ["start", "topic_settings", "help"],
             )
             return response(True)
 

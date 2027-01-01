@@ -7,6 +7,7 @@ from itertools import groupby
 from urllib.error import HTTPError
 
 from app.chat.access_animation import AccessAnimation
+from app.chat.channel_selector import START_PARAMETER
 from app.chat.group_access import CALLBACK as GROUP_ACCESS_CALLBACK
 from app.host import mascot
 from app.host.host_screen import change_character, read_selection
@@ -35,6 +36,7 @@ class PrivatePromptSettings:
         self.pending = {}
         self.menu = PrivateMenu(api, telegram_request)
         self.group_join = None
+        self.channel_selector = None
         self.access_confirmation = {}
         self.access_answers = {}
         self.access_animation = AccessAnimation(
@@ -170,6 +172,12 @@ class PrivatePromptSettings:
                     button(tr("terminal_character"), CHARACTER_CALLBACK + "choose")
                 )
             keyboard.append(settings)
+        if (
+            owner
+            and self.channel_selector
+            and any(group.initialized for group in self.groups.values())
+        ):
+            keyboard.append([self.channel_selector.entry_button(user_id, language)])
         self.show_menu(
             user_id,
             tr,
@@ -568,6 +576,39 @@ class PrivatePromptSettings:
         )
         self.menu.clean_input(user_id, reply_id=message["message_id"])
 
+    def handle_channel_start(self, message):
+        # Reserve the dedicated deep link before owner-code registration sees /start.
+        if not self.channel_selector or not message:
+            return False
+        if (
+            message.get("chat", {}).get("type") != "private"
+            or message.get("message_thread_id") is not None
+        ):
+            return False
+        parts = message.get("text", "").split()
+        username = self.registration.username if self.registration else None
+        commands = {"/start"}
+        if username:
+            commands.add(f"/start@{username.casefold()}")
+        if (
+            len(parts) != 2
+            or parts[0].casefold() not in commands
+            or parts[1] != START_PARAMETER
+        ):
+            return False
+        user = message.get("from") or {}
+        owner = user.get("id")
+        if positive_id(owner) and self.is_owner(owner):
+            language = (
+                self.languages.for_user(user)
+                if self.languages
+                else user_language(user.get("language_code"))
+            )
+            if self.channel_selector.open(message, language):
+                self.pending.pop(owner, None)
+                self.access_animation.leave(owner)
+        return True
+
     def handle_update(self, update):
         query = update.get("callback_query")
         message = query.get("message") if query else update.get("message")
@@ -590,6 +631,12 @@ class PrivatePromptSettings:
             )
             tr = partial(translate, language)
             if query:
+                if self.channel_selector and self.channel_selector.handle_callback(
+                    query, language
+                ):
+                    self.pending.pop(user_id, None)
+                    self.access_animation.leave(user_id)
+                    return True
                 if self.group_join and self.group_join.private_callback(user, query):
                     self.pending.pop(user_id, None)
                     self.access_animation.leave(user_id)

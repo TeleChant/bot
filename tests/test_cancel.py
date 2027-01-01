@@ -5,7 +5,6 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -25,7 +24,6 @@ from app.comfy import jobs as comfy_jobs
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.messaging import telegram_api
-from app.messaging.limits import TELEGRAM_TEXT_LIMIT
 from app.workflow import canvas as workflow_canvas
 from app.workflow import workflow_defaults
 
@@ -173,57 +171,28 @@ class CancelTest(unittest.TestCase):
         self.assertIsNone(self.press(progress, ADMIN))
         self.assertTrue(future.cancelled())
 
-    def test_job_list_paginates_localized_status_and_keeps_fallback_ids(self):
-        group = self.groups[GROUP]
+    def test_retired_jobs_commands_do_not_generate_or_reply(self):
         job, progress = self.submit(**{"from": {"id": ALICE}})
         job.set_running_or_notify_cancel()
         self.assertRegex(progress.job_id, r"^[0-9a-f]{32}$")
-        for index in range(1, 121):
-            group.running[-index] = Future(), SimpleNamespace(
-                thread_id=TOPIC,
-                job_id=f"{index:032x}",
-                cancelled=False,
-                cancel_wanted=False,
-                needs_recovery=index == 1,
-                observing=False,
-            )
-        group.running[-121] = Future(), SimpleNamespace(
-            thread_id=TOPIC + 1,
-            job_id="other-topic",
-            cancelled=False,
-            cancel_wanted=False,
-            needs_recovery=False,
-            observing=False,
-        )
-        message = {
-            "message_id": 5,
-            "message_thread_id": TOPIC,
-            "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
-            "text": "/jobs",
-            "from": {"id": BOB},
-        }
-        for language in ("en", "ja", "zh-Hans", "zh-Hant"):
-            group.language = language
-            start = len(self.calls)
-            updates.handle_update(
-                {"message": message}, self.groups, None, API, "TestBot", 42
-            )
-            pages = [(method, fields) for method, fields in self.calls[start:]]
-            self.assertGreater(len(pages), 1)
-            lines = []
-            for method, fields in pages:
-                self.assertEqual(method, "sendMessage")
-                self.assertEqual(
-                    (fields["chat_id"], fields["message_thread_id"]), (GROUP, TOPIC)
-                )
-                self.assertLessEqual(len(fields["text"]), TELEGRAM_TEXT_LIMIT)
-                lines.extend(fields["text"].splitlines())
-            self.assertEqual(len(lines), 121)
-            self.assertIn(
-                f"{progress.job_id} · {group.tr('job_status_running')}", lines
-            )
-            self.assertIn(f"{1:032x} · {group.tr('job_status_recovery')}", lines)
-            self.assertIn(f"{120:032x} · {group.tr('job_status_pending')}", lines)
+        before = len(self.calls)
+        running = self.groups[GROUP].running.copy()
+        for command in ("/jobs", "/jobs@TestBot"):
+            for thread in (None, TOPIC, TOPIC + 1):
+                with self.subTest(command=command, thread=thread):
+                    message = {
+                        "message_id": 5,
+                        "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+                        "text": command,
+                        "from": {"id": BOB},
+                    }
+                    if thread is not None:
+                        message["message_thread_id"] = thread
+                    updates.handle_update(
+                        {"message": message}, self.groups, None, API, "TestBot", 42
+                    )
+                    self.assertEqual(self.groups[GROUP].running, running)
+                    self.assertEqual(len(self.calls), before)
 
     def test_running_cancellation_interrupts_only_its_render_and_reports_it(self):
         _, progress = self.submit(**{"from": {"id": ALICE}})

@@ -148,7 +148,7 @@ class JobsTopicTest(unittest.TestCase):
     def poll_with_invitation(self, steps, url, chats, dispatch=None):
         start = JobsTopics.start
 
-        def factory(*args):
+        def factory(*args, **kwargs):
             self.topics = JobsTopics(*args)
             return self.topics
 
@@ -161,6 +161,7 @@ class JobsTopicTest(unittest.TestCase):
 
         with (
             patch.object(main, "JobsTopics", factory),
+            patch.object(main.ChannelRuntime, "tick", lambda self: None),
             patch.object(JobsTopics, "start", start_with_invitation),
         ):
             self.poll(steps, dispatch)
@@ -1188,7 +1189,6 @@ class JobsTopicTest(unittest.TestCase):
             "forwarded-foreign-canary",
             forward_origin={"type": "channel", "chat": {"id": B}},
         )
-        jobs = s.send_prompt(A, 12, "/jobs")
         started, release, returned, render_gate = (threading.Event() for _ in range(4))
 
         def stall(action, _):
@@ -1212,21 +1212,15 @@ class JobsTopicTest(unittest.TestCase):
             self.assertIn("group-forced-canary", s.generated[0][0])
             self.assertIn("host-shared-canary", s.generated[0][0])
             self.assertIn("default-negative-canary", s.generated[0][1])
-            yield [jobs]
             record = next(
                 record
                 for record in s.store.read()
                 if record.data["update_id"] == foreign["update_id"]
             )
-            job_id = record.path.stem.split("-", 1)[1]
-            self.assertTrue(
-                any(
-                    chat == A
-                    and post.get("message_thread_id") == 12
-                    and post["from"]["is_bot"]
-                    and post["text"] == f"{job_id} · Pending"
-                    for (chat, _), post in s.forum.messages.copy().items()
-                )
+            original = s.progress_for(foreign)
+            self.assertEqual(
+                original["reply_markup"]["inline_keyboard"][0][-1]["callback_data"],
+                "cancel:",
             )
             self.assertFalse(returned.is_set())
             release.set()

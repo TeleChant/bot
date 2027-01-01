@@ -148,6 +148,28 @@ class ChannelAccess:
         except FAILURES:
             return False
 
+    def check_invitation(self, binding):
+        result = self.call(
+            "editChatInviteLink",
+            chat_id=binding.destination.chat_id,
+            invite_link=binding.invite_link,
+            creates_join_request=True,
+        )
+        return confirmed_link(result, self.bot_id) == binding.invite_link
+
+    def verify_invitation(self, binding):
+        """Recheck the persisted link without changing the current binding."""
+        try:
+            return (
+                binding is not None
+                and self.binding is binding
+                and self.verify_destination(binding.destination)
+                and self.check_invitation(binding)
+                and self.binding is binding
+            )
+        except FAILURES:
+            return False
+
     def bind(self, owner_id, chat_id, *, language=DEFAULT_LANGUAGE):
         """Consume a selection from the verified owner session. None means failure."""
         if not user_id(owner_id) or self.is_owner(owner_id) is not True:
@@ -164,11 +186,10 @@ class ChannelAccess:
                 if self.is_owner(owner_id) is not True:
                     return None
                 if current:
-                    result = self.call(
-                        "editChatInviteLink",
-                        chat_id=chat_id,
-                        invite_link=previous.invite_link,
-                        creates_join_request=True,
+                    url = (
+                        previous.invite_link
+                        if self.check_invitation(previous)
+                        else None
                     )
                 else:
                     result = self.call(
@@ -176,7 +197,7 @@ class ChannelAccess:
                         chat_id=chat_id,
                         creates_join_request=True,
                     )
-                url = confirmed_link(result, self.bot_id)
+                    url = confirmed_link(result, self.bot_id)
                 if url is None:
                     return None
                 same_link = previous is not None and url == previous.invite_link
@@ -253,7 +274,7 @@ class ChannelAccess:
         if initialized_groups is None:
             return "pending"
         try:
-            if not self.verify_destination(binding.destination):
+            if not self.verify_invitation(binding):
                 return "pending"
             incomplete = False
             method, decision = "declineChatJoinRequest", "declined"

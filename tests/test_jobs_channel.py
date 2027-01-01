@@ -126,7 +126,7 @@ class JobsChannelTest(unittest.TestCase):
             else ChannelDestination(CHANNEL, bot_id=42, language="ja")
         )
 
-        def factory(*args):
+        def factory(*args, **kwargs):
             topics = JobsTopics(*args, channel=self.channel)
             topics.set_channel_sources({A, B})
             return topics
@@ -145,6 +145,7 @@ class JobsChannelTest(unittest.TestCase):
         session.on_poll = on_poll
         with (
             patch.object(main, "JobsTopics", factory),
+            patch.object(main.ChannelRuntime, "tick", lambda self: None),
             patch.object(state, "WORKFLOW", self.template),
             patch.object(state, "TAG_WORKFLOW", self.root / "absent-tagger.json"),
         ):
