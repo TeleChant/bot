@@ -29,7 +29,6 @@ from app.comfy.desktop import (
     desktop_folder,
     desktop_workspace,
     node_options,
-    running_desktop,
     selected_desktop,
     tagger_available,
     without_inactive_hires,
@@ -1236,9 +1235,7 @@ def setup_desktop(args, instance, place, template, asset_root, preview, report):
 
 
 def recheck_desktop_setup(instance, catalog):
-    checked = running_desktop(instance.workspace, instance.port)
-    if checked != instance:
-        raise DesktopError()
+    checked = instance.selection.connect()
     current = checked.catalog()
     for node in (
         "CheckpointLoaderSimple",

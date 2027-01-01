@@ -1,6 +1,5 @@
 """Choose a local ComfyUI from the host terminal."""
 
-import json
 import logging
 import math
 import os
@@ -33,6 +32,7 @@ from app.comfy.desktop import (
     OPEN_DESKTOP,
     SETTING,
     DesktopError,
+    DesktopSelection,
     desktop_folder,
     node_options,
     running_desktop,
@@ -227,6 +227,7 @@ class Confirmation:
     gpu: Callable[[int], str] | None = None
     unavailable: tuple[Callable[[int], str], ...] = ()
     gpu_note: str = ""
+    desktop: DesktopSelection | None = None
 
 
 class Page(MenuSelection):
@@ -332,19 +333,29 @@ class Page(MenuSelection):
         """Leave out details, but never a part of a location. None if it cannot fit."""
         confirm = self.confirmation
         place = full_path(confirm.workspace, columns, f" ({confirm.port})")
-        output = []
+        paths = []
+        if confirm.desktop is not None:
+            paths.extend(
+                (
+                    ("host_comfy_desktop_base", confirm.desktop.base),
+                    ("host_comfy_desktop_user", confirm.desktop.user),
+                    ("host_comfy_desktop_input", confirm.desktop.input),
+                )
+            )
         if confirm.output is not None:
-            output = [
-                *wrapped(self.tr("host_comfy_output"), columns),
-                *full_path(confirm.output, columns),
-            ]
+            paths.append(("host_comfy_output", confirm.output))
+        output = [
+            line
+            for label, path in paths
+            for line in (*wrapped(self.tr(label), columns), *full_path(path, columns))
+        ]
         room -= len(place) + len(output)
         if (
             room < 0
             or width(place[-1]) > columns
             or any(
                 width(group) > columns
-                for path in (confirm.workspace, confirm.output or "")
+                for path in (confirm.workspace, *(path for _, path in paths))
                 for group in path_groups(str(path))
             )
         ):
@@ -500,6 +511,13 @@ class Page(MenuSelection):
     def confirmation_rows(self):
         """Place both complete locations beside the character. None without room."""
         confirm = self.confirmation
+        if confirm.desktop is not None:
+            lines = self.small_confirmation(42, 15)
+            if lines is None:
+                return None
+            return [
+                (36, row, line, layout.SECONDARY) for row, line in enumerate(lines, 6)
+            ]
         place = full_path(confirm.workspace, 42)
         output = full_path(confirm.output, 42) if confirm.output is not None else []
         if confirm.gpu is not None:
@@ -1305,6 +1323,7 @@ def choose_comfy(
                     gpu,
                     unavailable,
                     gpu_note,
+                    desktop.selection if desktop else None,
                 ),
                 gpu_page=selected_gpu is not None,
             ):
@@ -1355,9 +1374,7 @@ def choose_comfy(
 
             if desktop:
                 updates[SETTING] = "1"
-                updates[FOLDER_SETTING] = json.dumps(
-                    [updates[DIR], str(selected_port), *map(str, desktop.folders)]
-                )
+                updates[FOLDER_SETTING] = desktop.selection.encode()
             elif not desktop and os.environ.get(SETTING) == "1":
                 updates[SETTING] = "0"
                 updates[FOLDER_SETTING] = ""
@@ -1365,8 +1382,8 @@ def choose_comfy(
             def validate_selection():
                 try:
                     if desktop:
-                        if running_desktop(workspace, selected_port) != desktop:
-                            raise ChoiceError(OPEN_DESKTOP)
+                        if desktop.selection.connect().process != desktop.process:
+                            raise DesktopError()
                     elif choice != "new":
                         check_workspace(workspace, python=True)
                     if (

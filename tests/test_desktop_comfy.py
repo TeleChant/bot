@@ -8,16 +8,19 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from argparse import Namespace
 from contextlib import ExitStack, contextmanager, redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import psutil
+from PIL import Image, PngImagePlugin
 
-from app.chat.bot import messages
+from app.chat.bot import jobs as chat_jobs, messages
 from app.chat.bot.panels import Panels
 from app.comfy import desktop, folders, jobs, models, process, state, tagger
 from app.comfy.api import ComfyError
@@ -31,6 +34,8 @@ from app.workflow.canvas import HIRES_SWITCH, hires_node
 from app.workflow.settings import workflow_works
 from app.workflow.workflow_defaults import (
     TAGGER_WORKFLOW,
+    UPSCALER_PLACEHOLDER,
+    WIDGETS,
     WORKFLOW,
     find_node,
     get_widget,
@@ -144,6 +149,25 @@ def catalog(extras):
     return info
 
 
+def saved_graph(canvas):
+    nodes = {node["id"]: node for node in canvas["nodes"]}
+    graph = {
+        str(key): {
+            "class_type": node["type"],
+            "inputs": {
+                name: get_widget(node, name)
+                for name in WIDGETS.get(node["type"], ())
+                if name != "control_after_generate"
+            },
+        }
+        for key, node in nodes.items()
+    }
+    for _, source, output, target, slot, *_ in canvas["links"]:
+        name = nodes[target]["inputs"][slot]["name"]
+        graph[str(target)]["inputs"][name] = [str(source), output]
+    return graph
+
+
 class DesktopTest(unittest.TestCase):
     def setUp(self):
         stack = self.stack = ExitStack()
@@ -157,6 +181,7 @@ class DesktopTest(unittest.TestCase):
         self.input = self.base / "input"
         self.output = self.root / "Actual output"
         self.input.mkdir(parents=True)
+        (self.base / "user").mkdir()
         self.output.mkdir()
         self.env = self.host / ".env"
         self.catalog_file = self.root / "object_info.json"
@@ -243,7 +268,9 @@ class DesktopTest(unittest.TestCase):
         else:
             source = self.root / "ComfyUI.app/Contents/Resources/ComfyUI"
         source.mkdir(parents=True)
-        if not modern:
+        if modern:
+            (source / "user").mkdir()
+        else:
             source.with_name("app.asar").touch()
         (source / "main.py").write_text(SERVER)
         (source / "comfyui_version.py").write_text('__version__ = "0.19.0"\n')
@@ -251,7 +278,14 @@ class DesktopTest(unittest.TestCase):
 
     @contextmanager
     def server(
-        self, source, *, extras=False, report_folder=None, modern=False, redirect=False
+        self,
+        source,
+        *,
+        extras=False,
+        report_folder=None,
+        modern=False,
+        redirect=False,
+        folder_args=(),
     ):
         self.catalog_file.write_text(json.dumps(catalog(extras)))
         cwd = source.parent if modern else source
@@ -269,6 +303,7 @@ class DesktopTest(unittest.TestCase):
             cmd.extend(("--input-directory", str(self.input)))
         else:
             cmd.extend(("--base-directory", str(self.base)))
+        cmd.extend(folder_args)
         if redirect:
             cmd = [
                 sys.executable,
@@ -312,7 +347,21 @@ class DesktopTest(unittest.TestCase):
                 self.fail("Desktop listener did not appear")
             return choice(screen) if callable(choice) else choice
 
-        with patch.object(comfy_screen, "run_page", side_effect=page):
+        with ExitStack() as stack:
+
+            def tracked_thread(*args, **kwargs):
+                worker = threading.Thread(*args, **kwargs)
+                stack.callback(worker.join)
+                return worker
+
+            stack.enter_context(
+                patch.object(comfy_screen, "run_page", side_effect=page)
+            )
+            stack.enter_context(
+                patch.object(
+                    comfy_screen, "threading", Namespace(Thread=tracked_thread)
+                )
+            )
             result = comfy_screen.choose_comfy(
                 self.host,
                 state.COMFY_DIR,
@@ -329,13 +378,21 @@ class DesktopTest(unittest.TestCase):
             )
         return result, notes
 
-    def configure(self, source):
+    def configure(self, source, *, base=None):
+        base = base or self.base
         values = {
             "COMFYUI_DIR": str(source),
             "COMFYUI_PORT": self.port,
             desktop.SETTING: "1",
             desktop.FOLDER_SETTING: json.dumps(
-                [str(source), self.port, str(self.input), str(self.output)]
+                [
+                    str(source),
+                    self.port,
+                    str(self.input),
+                    str(self.output),
+                    str(base),
+                    str(base / "user"),
+                ]
             ),
         }
         setup_host.write_env(self.env, None, values)
@@ -356,6 +413,7 @@ class DesktopTest(unittest.TestCase):
         for modern in (False, True):
             with self.subTest(modern=modern):
                 source = self.layout(modern=modern)
+                base = source if modern else self.base
                 with self.server(source, modern=modern, redirect=modern):
                     found = []
                     running_workspaces(time.monotonic() + 2, found)
@@ -374,6 +432,8 @@ class DesktopTest(unittest.TestCase):
                                     self.port,
                                     str(self.input),
                                     str(self.output),
+                                    str(base),
+                                    str(base / "user"),
                                 ]
                             ),
                         },
@@ -421,6 +481,70 @@ class DesktopTest(unittest.TestCase):
         with self.assertRaisesRegex(desktop.DesktopError, desktop.OPEN_DESKTOP):
             setup_host.setup(self.setup_args(source), self.host)
 
+    def test_windows_packaged_desktop_listener_selection(self):
+        source = self.root / "Windows Desktop/resources/ComfyUI"
+        source.mkdir(parents=True)
+        (source / "main.py").write_text(SERVER)
+        source.with_name("app.asar").touch()
+        (source.parents[1] / "ComfyUI.exe").touch()
+        with (
+            patch.object(desktop.platform, "system", return_value="Windows"),
+            self.server(source),
+        ):
+            (_, updates), _ = self.menu(["running", "yes"])
+            self.assertTrue(folders.apply_setup_config(updates, None))
+            instance = folders.verify_desktop()
+            self.assertEqual(instance.selection.workspace, source)
+            self.assertEqual(instance.selection.port, self.port)
+            self.assertEqual(instance.selection.base, self.base)
+            self.assertEqual(instance.selection.user, self.base / "user")
+            self.assertEqual(instance.folders, (self.input, self.output))
+
+    def test_desktop_confirmation_displays_paths_before_back_or_failed_save(self):
+        source = self.layout()
+
+        def inspect(page, decision):
+            self.assertFalse(self.env.exists())
+            lines = page.small_confirmation(120, 30)
+            for path in (
+                self.base,
+                self.base / "user",
+                self.input,
+                self.output,
+            ):
+                self.assertIn(str(path), lines)
+            self.assertIn(f"{source} ({self.port})", lines)
+            for key in (
+                "host_comfy_desktop_base",
+                "host_comfy_desktop_user",
+                "host_comfy_desktop_input",
+                "host_comfy_output",
+            ):
+                self.assertIn(translate("en", key), lines)
+            return decision
+
+        def remove_user(page):
+            inspect(page, "yes")
+            (self.base / "user").rmdir()
+            return "yes"
+
+        with self.server(source):
+            result, _ = self.menu(["running", lambda page: inspect(page, False), False])
+            self.assertFalse(result)
+            with patch.object(comfy_screen, "write_env", side_effect=OSError):
+                result, _ = self.menu(
+                    ["running", lambda page: inspect(page, "yes"), False]
+                )
+            self.assertFalse(result)
+            self.assertFalse(self.env.exists())
+            result, pages = self.menu(["running", remove_user, False])
+            self.assertFalse(result)
+            self.assertFalse(self.env.exists())
+            self.assertIn(
+                translate("en", desktop.OPEN_DESKTOP),
+                " ".join(pages[-1].plain.split()),
+            )
+
     def test_macos_package_identity_and_exact_user_data(self):
         with (
             patch.object(desktop.Path, "home", return_value=self.root),
@@ -434,6 +558,7 @@ class DesktopTest(unittest.TestCase):
             wrapper = self.root / "Imported workspace"
             source = wrapper / "ComfyUI"
             source.mkdir(parents=True)
+            (source / "user").mkdir()
             (source / "main.py").write_text(SERVER)
             adopted = self.root / "Adopted base"
             adopted.mkdir()
@@ -591,6 +716,128 @@ class DesktopTest(unittest.TestCase):
                 setup_host.setup(self.setup_args(source), self.host, preview=True)
             self.assertFalse(state.COMFY_FOLDERS.exists())
 
+    def test_restarted_listener_requires_reselection_for_either_root(self):
+        source = self.layout(modern=True)
+        other_base = self.root / "Other Desktop data"
+        other_user = self.root / "Other Desktop user"
+        other_base.mkdir()
+        other_user.mkdir()
+        registry = self.registration.read_bytes(), self.installs.read_bytes()
+
+        def launch(base, user):
+            return self.server(
+                source,
+                modern=True,
+                folder_args=("--base-dir", str(base), f"--user-directory={user}"),
+            )
+
+        user = self.base / "user"
+        for base_change in (True, False):
+            with self.subTest(base_change=base_change):
+                with launch(self.base, user):
+                    (_, updates), _ = self.menu(["running", "yes"])
+                    self.assertTrue(folders.apply_setup_config(updates, None))
+                original = self.env.read_bytes()
+                approved = os.environ[desktop.FOLDER_SETTING]
+
+                base, profile = (
+                    (other_base, user) if base_change else (self.base, other_user)
+                )
+                with launch(base, profile):
+                    instance = desktop.running_desktop(source, self.port)
+                    self.assertEqual(instance.folders, (self.input, self.output))
+                    self.assertEqual(
+                        (instance.selection.base, instance.selection.user),
+                        (base, profile),
+                    )
+                    for verify in (process.ensure_comfy, process.check_comfy_workspace):
+                        with self.assertRaisesRegex(
+                            ComfyError, f"^{desktop.OPEN_DESKTOP}$"
+                        ):
+                            verify()
+                    with self.assertRaisesRegex(
+                        desktop.DesktopError, f"^{desktop.OPEN_DESKTOP}$"
+                    ):
+                        setup_host.setup(
+                            self.setup_args(source), self.host, preview=True
+                        )
+
+                    with patch.object(comfy_screen, "write_env", side_effect=OSError):
+                        result, _ = self.menu(["running", "yes", False])
+                    self.assertFalse(result)
+                    self.assertEqual(self.env.read_bytes(), original)
+                    self.assertEqual(os.environ[desktop.FOLDER_SETTING], approved)
+                    self.assertEqual(
+                        (state.INPUT, state.OUTPUT), (self.input, self.output)
+                    )
+
+                    (_, updates), _ = self.menu(["running", "yes"])
+                    self.assertTrue(folders.apply_setup_config(updates, None))
+                    self.assertEqual(
+                        folders.verify_desktop().selection, instance.selection
+                    )
+                    process.check_comfy_workspace()
+                    setup_host.setup(self.setup_args(source), self.host, preview=True)
+        self.assertEqual(
+            (self.registration.read_bytes(), self.installs.read_bytes()), registry
+        )
+
+    def test_equivalent_roots_and_catalog_change_keep_selection(self):
+        source = self.layout(modern=True)
+        with self.server(source, modern=True):
+            (_, updates), _ = self.menu(["running", "yes"])
+            self.assertTrue(folders.apply_setup_config(updates, None))
+            initial = folders.verify_desktop()
+            initial_catalog = initial.catalog()
+            self.assertEqual(initial.selection.base, source)
+            self.assertEqual(initial.selection.user, source / "user")
+
+        with self.server(
+            source,
+            modern=True,
+            folder_args=(
+                f"--base-directory={source}/../{source.name}",
+                "--user-dir",
+                str(source / "user/../user"),
+            ),
+        ):
+            process.ensure_comfy()
+            restarted = folders.verify_desktop()
+            self.assertNotEqual(restarted.process, initial.process)
+            self.assertEqual(restarted.selection, initial.selection)
+            self.assertEqual(restarted.catalog(), initial_catalog)
+            setup_host.recheck_desktop_setup(initial, initial_catalog)
+
+            updated_catalog = catalog(False)
+            updated_catalog["CheckpointLoaderSimple"] = model_node(
+                "ckpt_name", "different.safetensors"
+            )
+            self.catalog_file.write_text(json.dumps(updated_catalog))
+            process.check_comfy_workspace()
+            self.assertEqual(folders.verify_desktop().catalog(), updated_catalog)
+            setup_host.setup(self.setup_args(source), self.host, preview=True)
+
+    def test_invalid_desktop_roots_are_unverified(self):
+        source = self.layout(modern=True)
+        self.configure(source, base=source)
+        original = self.env.read_bytes()
+        for args in (
+            ("--base-directory", "relative"),
+            ("--base-directory", str(self.root / "Missing base")),
+            ("--user-directory", "relative"),
+            ("--user-directory", str(source / "main.py")),
+            (f"--user-dir={self.root / 'Missing user'}",),
+            ("--user-directory", ""),
+            ("--user-directory",),
+        ):
+            with (
+                self.subTest(args=args),
+                self.server(source, modern=True, folder_args=args),
+            ):
+                with self.assertRaisesRegex(ComfyError, f"^{desktop.OPEN_DESKTOP}$"):
+                    folders.verify_desktop()
+                self.assertEqual(self.env.read_bytes(), original)
+
     def test_missing_upscaler_only_blocks_jobs_that_use_it(self):
         source = self.layout()
         with self.server(source, extras=True):
@@ -678,7 +925,7 @@ class DesktopTest(unittest.TestCase):
             Offers.show_offer(offers, start, plan)
             offers.show_choice.assert_called_once_with("fixture", 0)
 
-    def render_basic(self, workflow):
+    def render_basic(self, workflow, *, submitted=None):
         shim = self.host / "fixture-cli.py"
         shim.write_text(CLI_CLIENT)
         popen = subprocess.Popen
@@ -689,6 +936,10 @@ class DesktopTest(unittest.TestCase):
             )
             self.assertEqual(argv[argv.index("--port") + 1], self.port)
             self.assertEqual(kwargs["cwd"], self.host)
+            if submitted is not None:
+                submitted.append(
+                    json.loads(Path(argv[argv.index("--workflow") + 1]).read_bytes())
+                )
             return popen([sys.executable, shim, *argv[3:]], **kwargs)
 
         progress = Mock(on_workflow=None)
@@ -703,6 +954,148 @@ class DesktopTest(unittest.TestCase):
                 jobs.fetch_render_image(image, progress), b"fake generated image"
             )
             cli.assert_called_once()
+
+    def test_saved_api_callback_preserves_ordinary_render_and_selected_upscaler(self):
+        source = self.layout()
+        path = self.output / "saved.png"
+        submitted = []
+        group = Mock(tr=lambda key, **values: translate("en", key, **values))
+        group.topic_sessions.sessions = {}
+        group.image_file.return_value = path
+        group.upscale_selection.return_value = (None, None)
+        group.handle_image.side_effect = lambda *args: chat_jobs.Jobs.handle_image(
+            group, *args
+        )
+        group.queue_render.side_effect = (
+            lambda reply, workflow, **kwargs: self.render_basic(
+                workflow, submitted=submitted
+            )
+        )
+
+        def press(graph, action="again"):
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text("prompt", json.dumps(graph))
+            Image.new("RGB", (8, 8)).save(path, pnginfo=metadata)
+            saved_png = path.read_bytes()
+            data = f"{action}:{path.name}"
+            try:
+                with patch.object(messages, "telegram_request"):
+                    messages.Messages.handle_callback(
+                        group,
+                        {
+                            "id": "fixture-callback",
+                            "from": {"id": 12},
+                            "data": data,
+                            "message": {
+                                "message_id": 1,
+                                "chat": {"id": -123},
+                                "reply_markup": {
+                                    "inline_keyboard": [[{"callback_data": data}]]
+                                },
+                            },
+                        },
+                    )
+            finally:
+                self.assertEqual(path.read_bytes(), saved_png)
+                self.assertEqual(state.WORKFLOW.read_bytes(), original)
+
+        with self.server(source, extras=True):
+            self.configure(source)
+            setup_host.setup(self.setup_args(source), self.host)
+            original = state.WORKFLOW.read_bytes()
+            direct = models.load_workflow()
+            set_widget(hires_node(direct, HIRES_SWITCH), "switch", True)
+            (loader,) = upscale_loaders(direct)
+            set_widget(loader, "model_name", "selected.pth")
+            with self.assertRaisesRegex(ComfyError, "^setup_desktop_option$"):
+                self.render_basic(direct, submitted=submitted)
+            self.assertEqual(submitted, [])
+            self.assertEqual(get_widget(loader, "model_name"), "selected.pth")
+            set_widget(loader, "model_name", UPSCALER_PLACEHOLDER)
+            models.use_available_models(direct, Mock(tr=lambda key, **values: key))
+            self.assertEqual(get_widget(loader, "model_name"), "synthetic-upscaler.pth")
+
+            ordinary = saved_graph(models.load_workflow())
+            ordinary["101"]["inputs"]["model_name"] = "selected.pth"
+            ordinary["200"] = {
+                "class_type": "SaveImage",
+                "inputs": {"images": ["8", 0]},
+            }
+            enabled = deepcopy(ordinary)
+            enabled[str(HIRES_SWITCH)]["inputs"]["switch"] = True
+            shared = deepcopy(ordinary)
+            shared["201"] = {
+                "class_type": "PreviewImage",
+                "inputs": {"images": ["107", 0]},
+            }
+            unverifiable = deepcopy(ordinary)
+            unverifiable[str(HIRES_SWITCH)]["inputs"]["switch"] = 0
+
+            press(enabled)
+            self.assertEqual(
+                submitted.pop()["101"]["inputs"]["model_name"], "synthetic-upscaler.pth"
+            )
+
+            group.upscale_selection.return_value = ("selected.pth", None)
+            press(ordinary)
+            [render] = submitted
+            self.assertEqual(render["11"]["inputs"]["image"], ["8", 0])
+            self.assertEqual(render["200"], ordinary["200"])
+            self.assertEqual(render["8"], ordinary["8"])
+            self.assertFalse(set(map(str, range(101, 109))) & render.keys())
+
+            for graph in (enabled, shared, unverifiable):
+                with self.assertRaisesRegex(ComfyError, "^setup_desktop_option$"):
+                    press(graph)
+                self.assertEqual(len(submitted), 1)
+
+            with self.assertRaisesRegex(ComfyError, "^setup_desktop_option$"):
+                press(ordinary, action="hires")
+            self.assertEqual(len(submitted), 1)
+
+            available = catalog(True)
+            available["UpscaleModelLoader"] = model_node(
+                "model_name", "synthetic-upscaler.pth", "selected.pth"
+            )
+            self.catalog_file.write_text(json.dumps(available))
+            press(enabled)
+            self.assertEqual(
+                submitted[-1]["101"]["inputs"]["model_name"], "selected.pth"
+            )
+            self.assertIs(submitted[-1][str(HIRES_SWITCH)]["inputs"]["switch"], True)
+
+            independent = deepcopy(ordinary)
+            independent["101"]["inputs"]["model_name"] = "missing-optional.pth"
+            independent.update(
+                {
+                    "201": {
+                        "class_type": "PreviewImage",
+                        "inputs": {"images": ["202", 0]},
+                    },
+                    "202": {
+                        "class_type": "ImageUpscaleWithModel",
+                        "inputs": {"image": ["8", 0], "upscale_model": ["203", 0]},
+                    },
+                    "203": {
+                        "class_type": "UpscaleModelLoader",
+                        "inputs": {"model_name": "selected.pth"},
+                    },
+                    "204": {
+                        "class_type": "UpscaleModelLoader",
+                        "inputs": {"model_name": "unused-missing.pth"},
+                    },
+                }
+            )
+            group.upscale_selection.return_value = ("missing-optional.pth", None)
+            press(independent)
+            self.assertNotIn("101", submitted[-1])
+            for key in ("201", "202", "203", "204"):
+                self.assertEqual(submitted[-1][key], independent[key])
+
+            independent["203"]["inputs"]["model_name"] = "missing-required.pth"
+            with self.assertRaisesRegex(ComfyError, "^setup_desktop_option$"):
+                press(independent)
+            self.assertEqual(len(submitted), 3)
 
     def test_setup_and_first_basic_render_with_missing_extras(self):
         source = self.layout()
@@ -750,13 +1143,13 @@ class DesktopTest(unittest.TestCase):
             self.assertEqual(
                 managed, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
             )
-            self.assertEqual(list(self.base.iterdir()), [self.input])
+            self.assertEqual(set(self.base.iterdir()), {self.input, self.base / "user"})
             self.assertEqual(list(self.input.iterdir()), [])
 
     def test_existing_options_and_workflow_repair_only_write_telechant(self):
         source = self.layout(modern=True)
         with self.server(source, modern=True, extras=True):
-            self.configure(source)
+            self.configure(source, base=source)
             args = self.setup_args(source)
             saved = self.env.read_bytes()
             result = setup_host.setup(args, self.host)

@@ -13,7 +13,8 @@ import psutil
 
 from app.comfy import comfy_launch
 from app.comfy.comfy_launch import (
-    comfy_folders,
+    input_output_folders,
+    launch_folders,
     listens_locally,
     local_json,
     local_work_count,
@@ -22,6 +23,7 @@ from app.comfy.comfy_launch import (
 )
 from app.storage.files import SetupError
 from app.workflow.canvas import HIRES_SWITCH, hires_node
+from app.workflow.tune_graph import reference
 from app.workflow.workflow_defaults import get_widget, omit_example_hires
 
 SETTING = "COMFYUI_DESKTOP"
@@ -165,41 +167,82 @@ def packaged_mac_app(path):
         return False
 
 
-def selection_folders(value, workspace, port):
-    """Decode the approved folder pair for this exact workspace and port."""
+@dataclass(frozen=True)
+class DesktopSelection:
+    workspace: Path
+    port: str
+    base: Path
+    user: Path
+    input: Path
+    output: Path
+
+    @property
+    def folders(self):
+        return self.input, self.output
+
+    def encode(self):
+        return json.dumps(
+            [
+                str(self.workspace),
+                self.port,
+                str(self.input),
+                str(self.output),
+                str(self.base),
+                str(self.user),
+            ]
+        )
+
+    def connect(self):
+        instance = running_desktop(self.workspace, self.port)
+        if instance.selection != self:
+            raise DesktopError()
+        return instance
+
+
+def read_selection(value, workspace, port):
+    """Decode the approved Desktop selection for this exact workspace and port."""
     try:
         selection = json.loads(value)
         if not isinstance(selection, list):
             return None
-        source, selected_port, input_dir, output_dir = selection
+        source, selected_port, input_dir, output_dir, base, user = selection
         if (
-            Path(source) == workspace
-            and selected_port == str(port)
+            selected_port == str(port)
             and all(
                 isinstance(path, str) and "\0" not in path and Path(path).is_absolute()
-                for path in (input_dir, output_dir)
+                for path in (source, input_dir, output_dir, base, user)
             )
+            and Path(source) == workspace
         ):
-            return Path(input_dir), Path(output_dir)
+            return DesktopSelection(
+                workspace,
+                selected_port,
+                Path(base),
+                Path(user),
+                Path(input_dir),
+                Path(output_dir),
+            )
     except (TypeError, ValueError, RecursionError):
         pass
     return None
 
 
+def selection_folders(value, workspace, port):
+    approved = read_selection(value, workspace, port)
+    return approved.folders if approved is not None else None
+
+
 def selected_desktop(workspace, port, value):
-    approved = selection_folders(value, workspace, port)
+    approved = read_selection(value, workspace, port)
     if approved is None:
         raise DesktopError()
-    instance = running_desktop(workspace, port)
-    if instance.folders != approved:
-        raise DesktopError()
-    return instance
+    return approved.connect()
 
 
 def without_inactive_hires(workflow):
-    """Return the ordinary canvas when its recognized Hires switch is off."""
+    """Return the ordinary workflow when its recognized Hires switch is off."""
     if "nodes" not in workflow:
-        return workflow
+        return without_inactive_api_hires(workflow)
     try:
         switch = hires_node(workflow, HIRES_SWITCH)
         if (
@@ -218,6 +261,70 @@ def without_inactive_hires(workflow):
     except (AttributeError, LookupError, TypeError, ValueError):
         pass
     return workflow
+
+
+def without_inactive_api_hires(graph):
+    """Bypass the shipped switch and keep Hires nodes used elsewhere."""
+    switch = str(HIRES_SWITCH)
+    chain = {
+        "101": ("UpscaleModelLoader", {}),
+        "102": ("ImageUpscaleWithModel", {"upscale_model": "101"}),
+        "103": ("ImageScale", {"image": "102"}),
+        "104": ("VAEEncode", {"pixels": "103"}),
+        "105": ("KSampler", {"latent_image": "104"}),
+        "106": ("VAEDecode", {"samples": "105"}),
+        "107": ("ImageUpscaleWithModel", {"image": "106", "upscale_model": "101"}),
+    }
+
+    def upstream(nodes, pending):
+        kept = set()
+        while pending:
+            key = pending.pop()
+            if key in kept:
+                continue
+            kept.add(key)
+            for value in nodes[key]["inputs"].values():
+                if (parent := reference(value)) is not None:
+                    pending.append(parent)
+        return kept
+
+    try:
+        inputs = graph[switch]["inputs"]
+        ordinary = inputs["on_false"]
+        source = reference(ordinary)
+        if (
+            graph[switch]["class_type"] != "ComfySwitchNode"
+            or inputs["switch"] is not False
+            or inputs["on_true"] != ["107", 0]
+            or ordinary[1] != 0
+            or source in chain
+            or graph[source]["class_type"] != "VAEDecode"
+            or graph[reference(graph[source]["inputs"]["samples"])]["class_type"]
+            != "KSampler"
+            or switch in upstream(graph, [source, "107"])
+        ):
+            return graph
+        for key, (kind, links) in chain.items():
+            if graph[key]["class_type"] != kind or any(
+                graph[key]["inputs"].get(name) != [parent, 0]
+                for name, parent in links.items()
+            ):
+                return graph
+
+        plain = deepcopy(graph)
+        del plain[switch]
+        for node in plain.values():
+            for name, value in node["inputs"].items():
+                if reference(value) == switch:
+                    if value[1] != 0:
+                        return graph
+                    node["inputs"][name] = ordinary.copy()
+
+        # Walk from every retained node, including custom outputs.
+        kept = upstream(plain, list(plain.keys() - chain.keys()))
+        return {key: node for key, node in plain.items() if key in kept}
+    except (AttributeError, LookupError, TypeError):
+        return graph
 
 
 def node_options(catalog, node, field):
@@ -251,18 +358,21 @@ def tagger_available(catalog):
 @dataclass(frozen=True)
 class DesktopInstance:
     process: psutil.Process
-    workspace: Path
-    port: str
-    folders: tuple[Path, Path]
+    selection: DesktopSelection
+
+    @property
+    def folders(self):
+        return self.selection.folders
 
     def verify(self):
         try:
             if (
                 self.process.is_running()
                 and self.process.username() == psutil.Process().username()
-                and same_workspace(self.workspace, process_main(self.process)) is True
+                and same_workspace(self.selection.workspace, process_main(self.process))
+                is True
                 and any(
-                    listens_locally(connection, int(self.port))
+                    listens_locally(connection, int(self.selection.port))
                     for connection in self.process.net_connections(kind="tcp")
                 )
             ):
@@ -273,7 +383,7 @@ class DesktopInstance:
 
     def catalog(self):
         self.verify()
-        info = local_json(self.port, "/object_info", 2)
+        info = local_json(self.selection.port, "/object_info", 2)
         self.verify()
         if not isinstance(info, dict) or not info:
             raise DesktopError()
@@ -283,6 +393,7 @@ class DesktopInstance:
 def running_desktop(workspace, port):
     """Confirm the same-user listener, its script and the API's effective folders."""
     try:
+        workspace = workspace.resolve(strict=True)
         process = comfy_launch.listener_process(int(port))
         script = process_main(process) if process is not None else None
         if script is not None and same_workspace(workspace, script) is False:
@@ -303,15 +414,23 @@ def running_desktop(workspace, port):
             reported = Path(process.cwd()) / reported
         if same_workspace(workspace, reported) is not True:
             raise DesktopError()
-        folders = comfy_folders(workspace, args[1:], strict=True)
+        start, base, chosen = launch_folders(workspace, args[1:], desktop=True)
+        base = Path(os.path.abspath(base)).resolve(strict=True)
+        user = Path(os.path.abspath(chosen.user_directory or base / "user")).resolve(
+            strict=True
+        )
+        folders = input_output_folders(start, base, chosen)
         resources = bundled_resources(workspace)
+        if not all(root.is_dir() and os.access(root, os.R_OK) for root in (base, user)):
+            raise DesktopError()
         if any(
-            (resources is not None and folder.is_relative_to(resources))
-            or not folder.is_dir()
+            not folder.is_dir()
+            or (resources is not None and folder.is_relative_to(resources))
             for folder in folders
         ):
             raise DesktopError()
-        instance = DesktopInstance(process, workspace, str(port), folders)
+        selection = DesktopSelection(workspace, str(port), base, user, *folders)
+        instance = DesktopInstance(process, selection)
         instance.verify()
         return instance
     except (

@@ -30,9 +30,10 @@ def load_workflow(path=None):
     return json.loads((path or state.WORKFLOW).read_text(encoding="utf-8"))
 
 
-def used_nodes(graph, name):
-    """Return the nodes of one kind that lead to a saved image."""
-    pending, seen = graph_nodes(graph, "SaveImage"), set()
+def used_nodes(graph, name, outputs=("SaveImage",)):
+    """Return the nodes of one kind that feed the requested output types."""
+    pending = [key for kind in outputs for key in graph_nodes(graph, kind)]
+    seen = set()
     while pending:
         key = pending.pop()
         if key in seen or key not in graph:
@@ -87,13 +88,26 @@ def use_available_models(workflow, progress):
             for node in used_nodes(workflow, "CheckpointLoaderSimple")
         ]
     checkpoints = online_checkpoints() if names else None
-    models = upscale_names(workflow)
+    desktop = state.desktop_mode()
+
+    def required_upscalers():
+        required = set(upscale_names(workflow))
+        if desktop and not canvas:
+            required.update(
+                node["inputs"]["model_name"]
+                for node in used_nodes(
+                    workflow, "UpscaleModelLoader", ("PreviewImage",)
+                )
+            )
+        return required
+
+    models = required_upscalers()
     upscalers = online_upscalers() if models else None
     progress.check()  # A press on Cancel comes before any problem with a model.
     missing = [
         name for name in names if checkpoints is not None and name not in checkpoints
     ]
-    if missing and state.desktop_mode() and not checkpoints:
+    if missing and desktop and not checkpoints:
         raise ComfyError("setup_desktop_models")
     if missing and tuned:
         raise ComfyError("source_model_missing", model=short_name(str(missing[0])))
@@ -111,26 +125,37 @@ def use_available_models(workflow, progress):
         set_widget(loaders[0], "ckpt_name", checkpoint)
         note("model_replaced", missing[0], checkpoint)
     if upscalers is not None:
-        if state.desktop_mode() and set(models).difference(upscalers):
+        retained = set()
+        if desktop and set(upscale_names(workflow)).difference(upscalers):
             plain = without_inactive_hires(workflow)
             if plain is not workflow:
+                if not canvas:
+                    # A consumer outside the optional branch can keep its loader.
+                    retained.update(
+                        name
+                        for key, name in upscale_assignments(workflow).items()
+                        if key in plain
+                    )
+                workflow.clear()
                 workflow.update(plain)
         if not tuned:
             for node in upscale_loaders(workflow, include_custom_outputs=True):
                 chosen = get_widget(node, "model_name")
                 if chosen in upscalers:
                     continue
+                if desktop and chosen != UPSCALER_PLACEHOLDER:
+                    continue
                 default = host_upscalers.get(node["id"])
                 if default not in upscalers:
-                    if state.desktop_mode():
+                    if desktop:
                         raise ComfyError(
                             "setup_desktop_option", option=progress.tr("setup_upscaler")
                         )
                     raise ComfyError("host_upscaler_missing", model=short_name(chosen))
                 set_widget(node, "model_name", default)
                 note("upscaler_replaced", chosen, default)
-        if not set(upscale_names(workflow)).issubset(upscalers):
-            if state.desktop_mode():
+        if not (required_upscalers() | retained).issubset(upscalers):
+            if desktop:
                 raise ComfyError(
                     "setup_desktop_option", option=progress.tr("setup_upscaler")
                 )
