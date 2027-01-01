@@ -79,6 +79,9 @@ def handle_update(
                 )
                 return
         group.bot_id = bot_id
+        if command == "/jobs":
+            group.show_jobs(message)
+            return False
         thread_id = message.get("message_thread_id")
         if group.is_unresolved_topic(thread_id):
             if command == "/topic_settings":
@@ -160,7 +163,8 @@ def handle_update(
                 host_setup.handle_gpu_settings(group, query)
                 return False
             if (
-                action in ("cancel", "cover")
+                action == "cancel"
+                or action == "cover"
                 and not message.get("photo")
                 and message["message_id"] in group.running
             ):

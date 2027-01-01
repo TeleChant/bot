@@ -9,15 +9,17 @@ import stat
 import time
 from copy import deepcopy
 from functools import partial
-from http.client import HTTPException
+from io import BytesIO
 from pathlib import Path
 from threading import RLock
 from urllib.error import HTTPError
 from uuid import uuid4
 
+from PIL import Image
+
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.progress import Progress
-from app.comfy import api as comfy_api, state
+from app.comfy import state
 from app.comfy.api import ComfyError
 from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
@@ -131,9 +133,11 @@ def remove(path, *, warn=True):
     try:
         if not is_link(path.parent):
             path.unlink(missing_ok=True)
+            return True
     except OSError:
         if warn:
             logging.warning("Could not remove a saved job")
+    return False
 
 
 def numbered_path(name):
@@ -186,8 +190,9 @@ class SavedJob:
     # A signal can come at any time, so this is not an Event, which has a lock.
     leaving = False
 
-    def __init__(self, path, data):
+    def __init__(self, path, data, *, persisted=True):
         self.path, self.data = path, data
+        self.queued_on_disk = persisted and data["stage"] == "queued"
         self.lock = RLock()
         self.done = False
         self.counted_interruption = False
@@ -228,6 +233,7 @@ class SavedJob:
                         if probe not in WINDOWS_LOCK_ERRORS:
                             raise
                     else:
+                        self.queued_on_disk = self.data["stage"] == "queued"
                         self.unsaved_changes = False
                         return
             except (OSError, TypeError, ValueError):
@@ -235,7 +241,8 @@ class SavedJob:
                     return
                 self.done = True
                 logging.warning("Could not save a job for restart")
-                remove(self.path, warn=False)
+                if remove(self.path, warn=False):
+                    self.queued_on_disk = False
             else:
                 logging.warning(
                     "Could not save a job for restart while its file was locked"
@@ -246,7 +253,8 @@ class SavedJob:
             return
         with self.lock:
             self.done = True
-            remove(self.path)
+            if remove(self.path):
+                self.queued_on_disk = False
 
     def cover(self, message_id, covered):
         """Keep the choice for a sent photo, because its edit can still wait."""
@@ -259,6 +267,17 @@ class SavedJob:
             self.save(stage=stage, interruptions=interruptions)
             if self.data["interruptions"] == interruptions:
                 self.counted_interruption = not self.done
+
+    def checkpoint_submission(self):
+        with self.lock:
+            interruptions = self.data["interruptions"]
+            self.begin_attempt()
+            if self.queued_on_disk:
+                # A later save (such as a cover change) must leave this job queued.
+                self.data.update(stage="queued", interruptions=interruptions)
+                self.counted_interruption = False
+                return False
+            return not self.leaving
 
     def undo_interruption(self):
         """Best effort during a forced terminal exit."""
@@ -290,7 +309,17 @@ class SavedJob:
                 receipt=receipt,
                 stage="rendered",
                 interruptions=0,
-                prompt_id=None,
+                prompt_id=(
+                    self.data["prompt_id"]
+                    if result.unavailable
+                    or any(
+                        image.path is None
+                        and image.message_id is None
+                        and image.uncertain_attempts < 2
+                        for image in result.images
+                    )
+                    else None
+                ),
                 result={
                     **{key: getattr(result, key) for key in RESULT_FIELDS},
                     "images": [saved_image(image) for image in result.images],
@@ -356,6 +385,7 @@ class SavedJobs:
                 interruptions=0,
                 fixed_models=False,
             ),
+            persisted=False,
         )
         record.save()
         return record
@@ -493,12 +523,12 @@ def valid_photo(photo):
 
 
 def reusable(result):
-    if result.unavailable:
+    if result is None or result.unavailable or len(result.images) != result.total:
         return False
     for image in result.images:
         if image.message_id is not None or image.uncertain_attempts == 2:
             continue
-        if image.path is None:
+        if image.path is None or image.digest is None:
             return False
         try:
             place = split_output(image.path)
@@ -510,10 +540,21 @@ def reusable(result):
             if path is None or not path.is_file():
                 return False
             image.path = str(path)
-            image.read()
-        except (ComfyError, OSError):
+            check_image(image)
+        except (
+            ComfyError,
+            OSError,
+            SyntaxError,
+            ValueError,
+            Image.DecompressionBombError,
+        ):
             return False
     return True
+
+
+def check_image(image):
+    with Image.open(BytesIO(image.read())) as picture:
+        picture.load()
 
 
 def preserve_receipts(result, previous):
@@ -540,25 +581,6 @@ def preserve_receipts(result, previous):
                     )
                 )
     result.total = max(result.total, len(result.images))
-
-
-def stop_previous_prompt(prompt_id, progress=None):
-    try:
-        queue = comfy_api.request_json(
-            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/queue", timeout=5
-        )
-        running, pending = (
-            any(item[1] == prompt_id for item in queue[key])
-            for key in ("queue_running", "queue_pending")
-        )
-    except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError):
-        return
-    if progress is not None:
-        progress.check()
-    if pending:
-        comfy_api.post_comfy("queue", {"delete": [prompt_id]})
-    if running or pending:
-        comfy_api.post_comfy("interrupt", {"prompt_id": prompt_id})
 
 
 def restore_job(saved, group, request, bot_id, membership, fallback):
@@ -609,6 +631,11 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
 
     if group is None:
         return reject("saved_job_group")
+    if any(
+        progress.saved is not None and progress.saved.path == saved.path
+        for _, progress in group.running.values()
+    ):
+        return
     if time.time() - data["queued_at"] >= MAX_AGE:
         return reject("saved_job_expired")
     if data["interruptions"] >= 2:

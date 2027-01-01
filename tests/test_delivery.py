@@ -330,6 +330,7 @@ class DeliveryTest(unittest.TestCase):
                     "from": {"id": 7},
                     "message": {
                         "message_id": progress.message_id,
+                        "message_thread_id": progress.thread_id,
                         "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
                     },
                 },

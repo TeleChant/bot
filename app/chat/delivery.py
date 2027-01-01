@@ -187,7 +187,7 @@ class Delivery:
             if self.ending or self.stop_requested():
                 future.cancel()
                 return False
-            if not future.set_running_or_notify_cancel():
+            if not future.running() and not future.set_running_or_notify_cancel():
                 return False
             self.rendering = future
             self.render_progress = progress
@@ -435,6 +435,6 @@ class Delivery:
                 self.deadline = None
         with self.changed:
             self.pending.remove(job)
-        if progress.saved is not None:
+        if progress.saved is not None and not progress.needs_recovery:
             progress.saved.remove()
         job.complete()

@@ -601,6 +601,9 @@ def _poll_bot(
         ThreadPoolExecutor(4, thread_name_prefix="telegram-file")
     )
     renderer = workers.enter_context(ThreadPoolExecutor(1))
+    recovery = workers.enter_context(
+        ThreadPoolExecutor(4, thread_name_prefix="job-recovery")
+    )
     command_updates = SimpleQueue()
     shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
 
@@ -618,6 +621,7 @@ def _poll_bot(
         )
         group.update_member_tag = access.tag
         group.saved_jobs = saved_jobs
+        group.recovery = recovery
         return group
 
     enabled_before = has_enabled_groups(state.ROOMS_FILE)
@@ -816,6 +820,7 @@ def _poll_bot(
         if host_setup.job is not None and host_setup.job[1]:
             abort_installers()
         delivery.end_polling(keep_current=True, offline=telegram_offline)
+        recovery.shutdown(wait=False)
         renderer.shutdown(wait=False, cancel_futures=True)
         logging.info("Shutting down with %s jobs remaining", screen_counts("stop")[1])
         command_updates.put(None)

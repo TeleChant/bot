@@ -3,6 +3,8 @@
 import json
 import logging
 from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from app.comfy import state
@@ -31,8 +33,41 @@ def post_comfy(path, fields):
     )
     try:
         urlopen(request, timeout=10).close()
-    except OSError as error:
+    except (HTTPException, OSError) as error:
         logging.warning("ComfyUI /%s request failed (%s)", path, type(error).__name__)
+
+
+def comfy_json(path, *, timeout=5):
+    return request_json(
+        f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/{path}", timeout=timeout
+    )
+
+
+def job_path_id(prompt_id):
+    """Encode a single engine job ID for a route component."""
+    if not prompt_id or prompt_id in (".", ".."):
+        raise ValueError("Invalid engine job ID")
+    return quote(prompt_id, safe="")
+
+
+def cancel_job(prompt_id):
+    """Cancel by ID on the Job API. Older engines can only delete queued IDs."""
+    try:
+        path = job_path_id(prompt_id)
+        request = Request(
+            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/api/jobs/{path}/cancel",
+            b"{}",
+            {"Content-Type": "application/json"},
+        )
+        urlopen(request, timeout=5).close()
+        return
+    except HTTPError as error:
+        with error:
+            if error.code not in (404, 405, 501):
+                return
+    except (HTTPException, OSError, ValueError):
+        return
+    post_comfy("queue", {"delete": [prompt_id]})
 
 
 def tagger_loaded():

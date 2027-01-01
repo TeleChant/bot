@@ -230,7 +230,14 @@ class Session:
         return job
 
     def poll(
-        self, dispatch=None, *, real_signals=False, real_cli=False, transport=None
+        self,
+        dispatch=None,
+        *,
+        real_signals=False,
+        real_cli=False,
+        transport=None,
+        api="https://telegram.test",
+        engine_http=False,
     ):
         status = Status()
         delivery = self.delivery = Delivery(polling=True)
@@ -270,22 +277,25 @@ class Session:
                 patch.multiple(
                     bot_jobs,
                     render=comfy_jobs.render if real_cli else self.render,
-                    fetch_render_image=self.fetch,
+                    fetch_render_image=(
+                        comfy_jobs.fetch_render_image if engine_http else self.fetch
+                    ),
                     start_comfy=lambda *_: None,
                     download=lambda *_: b"fixture",
                     describe=lambda *args: self.tagged(args),
                 )
             )
-            stack.enter_context(
-                patch.multiple(
-                    comfy_api,
-                    request_json=lambda *_a, **_kw: {
-                        "queue_running": [[0, "prompt-3"], [1, "foreign-prompt"]],
-                        "queue_pending": [],
-                    },
-                    post_comfy=lambda *args: self.interrupts.append(args),
+            if not engine_http:
+                stack.enter_context(
+                    patch.multiple(
+                        comfy_api,
+                        request_json=lambda *_a, **_kw: {
+                            "queue_running": [],
+                            "queue_pending": [],
+                        },
+                        post_comfy=lambda *args: self.interrupts.append(args),
+                    )
                 )
-            )
             if dispatch:
                 stack.enter_context(patch.object(main, "handle_update", dispatch))
             if not real_signals:
@@ -293,7 +303,9 @@ class Session:
                 stack.enter_context(
                     patch.object(main.signal, "signal", handlers.__setitem__)
                 )
-                self.stop = lambda: handlers[signal.SIGTERM](signal.SIGTERM, object())
+                self.stop = lambda: handlers[signal.SIGTERM](
+                    signal.SIGTERM, None if engine_http else object()
+                )
             stack.enter_context(run_log(self.root / "bot.log"))
             logger = logging.getLogger()
             file = PrivateFile(self.root / "bot.log")
@@ -318,7 +330,7 @@ class Session:
                 with ExitStack() as workers:
                     try:
                         main.poll_bot(
-                            "https://telegram.test",
+                            api,
                             self.idle,
                             workers,
                             screen=screen,
@@ -588,7 +600,7 @@ def update_worker(root, mode):
                         return {"result": cover_update(offset)}
                 elif not offset:
                     if mode == "cancel":
-                        return {"result": [callback(81, "cancel:", 161)]}
+                        return {"result": [callback(81, "cancel:", 161, thread=11)]}
                     if mode == "refresh":
                         return {"result": [{"update_id": 80}]}
                     return {
@@ -1271,8 +1283,9 @@ class SavedJobsTest(unittest.TestCase):
                 )
                 self.assertEqual(records[0].data["interruptions"], 0)
                 session.poll()
-                self.assertEqual(session.renders, [61])
-                self.assertEqual(session.receipts, [(61, 0, GROUP, 11, False)])
+                self.assertEqual(session.renders, [])
+                self.assertEqual(session.receipts, [])
+                self.assertTrue(records[0].path.exists())
 
     def test_real_sigterm_and_sigkill_resume_all_four_states(self):
         if os.name == "nt":
@@ -1337,29 +1350,22 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertEqual(records[2].data["interruptions"], int(mode == "kill"))
                 self.assertEqual(records[2].data["argument"]["1"]["inputs"]["seed"], 3)
                 session.poll()
-                self.assertEqual(
-                    session.renders, [4] if mode == "terminate" else [3, 4]
-                )
-                self.assertEqual(
-                    session.interrupts,
-                    (
-                        [
-                            ("interrupt", {"prompt_id": "prompt-3"}),
-                        ]
-                        if mode != "terminate"
-                        else []
-                    ),
-                )
+                self.assertEqual(session.renders, [4])
+                self.assertEqual(session.interrupts, [])
                 self.assertEqual(
                     [item[:2] for item in session.receipts],
                     [
                         (1, 1),
                         (2, 0),
-                        (3, 0),
+                        *([(3, 0)] if mode == "terminate" else []),
                         (4, 0),
                     ],
                 )
-                self.assertEqual(list(session.store.folder.iterdir()), [])
+                remaining = list(session.store.read())
+                self.assertEqual(
+                    [item.data["prompt_id"] for item in remaining],
+                    [] if mode == "terminate" else ["prompt-3"],
+                )
                 for filename in ("terminal.log", "bot.log", "status.local"):
                     self.assertNotIn(SECRET, (root / filename).read_text())
 
@@ -1643,6 +1649,7 @@ class SavedJobsTest(unittest.TestCase):
                     "from": {"id": 7},
                     "message": {
                         "message_id": progress,
+                        "message_thread_id": 11,
                         "chat": {
                             "id": GROUP,
                             "type": "supergroup",
@@ -1739,9 +1746,15 @@ class SavedJobsTest(unittest.TestCase):
         corrupt = session.seed(33)
         corrupt.path.write_text(SECRET)
         session.poll()
-        self.assertEqual(session.renders, [31, 32])
+        self.assertEqual(session.renders, [])
         self.assertEqual(changed.read_bytes(), before)
-        self.assertEqual(list(session.store.folder.iterdir()), [])
+        self.assertEqual(
+            [
+                job.data["reply"]["reply_parameters"]["message_id"]
+                for job in session.store.read()
+            ],
+            [31, 32],
+        )
 
         fresh = self.session()
         seen = False

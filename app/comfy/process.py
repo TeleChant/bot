@@ -108,9 +108,10 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     try:
         with process:
             timer.start()
-            if progress:
-                progress.process = process
             try:
+                if progress:
+                    progress.process = process
+                    progress.check()
                 for line in process.stdout:
                     last = line
                     if progress:

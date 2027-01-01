@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -24,6 +25,7 @@ from app.comfy import jobs as comfy_jobs
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.messaging import telegram_api
+from app.messaging.limits import TELEGRAM_TEXT_LIMIT
 from app.workflow import canvas as workflow_canvas
 from app.workflow import workflow_defaults
 
@@ -171,6 +173,58 @@ class CancelTest(unittest.TestCase):
         self.assertIsNone(self.press(progress, ADMIN))
         self.assertTrue(future.cancelled())
 
+    def test_job_list_paginates_localized_status_and_keeps_fallback_ids(self):
+        group = self.groups[GROUP]
+        job, progress = self.submit(**{"from": {"id": ALICE}})
+        job.set_running_or_notify_cancel()
+        self.assertRegex(progress.job_id, r"^[0-9a-f]{32}$")
+        for index in range(1, 121):
+            group.running[-index] = Future(), SimpleNamespace(
+                thread_id=TOPIC,
+                job_id=f"{index:032x}",
+                cancelled=False,
+                cancel_wanted=False,
+                needs_recovery=index == 1,
+                observing=False,
+            )
+        group.running[-121] = Future(), SimpleNamespace(
+            thread_id=TOPIC + 1,
+            job_id="other-topic",
+            cancelled=False,
+            cancel_wanted=False,
+            needs_recovery=False,
+            observing=False,
+        )
+        message = {
+            "message_id": 5,
+            "message_thread_id": TOPIC,
+            "chat": {"id": GROUP, "type": "supergroup", "is_forum": True},
+            "text": "/jobs",
+            "from": {"id": BOB},
+        }
+        for language in ("en", "ja", "zh-Hans", "zh-Hant"):
+            group.language = language
+            start = len(self.calls)
+            updates.handle_update(
+                {"message": message}, self.groups, None, API, "TestBot", 42
+            )
+            pages = [(method, fields) for method, fields in self.calls[start:]]
+            self.assertGreater(len(pages), 1)
+            lines = []
+            for method, fields in pages:
+                self.assertEqual(method, "sendMessage")
+                self.assertEqual(
+                    (fields["chat_id"], fields["message_thread_id"]), (GROUP, TOPIC)
+                )
+                self.assertLessEqual(len(fields["text"]), TELEGRAM_TEXT_LIMIT)
+                lines.extend(fields["text"].splitlines())
+            self.assertEqual(len(lines), 121)
+            self.assertIn(
+                f"{progress.job_id} · {group.tr('job_status_running')}", lines
+            )
+            self.assertIn(f"{1:032x} · {group.tr('job_status_recovery')}", lines)
+            self.assertIn(f"{120:032x} · {group.tr('job_status_pending')}", lines)
+
     def test_running_cancellation_interrupts_only_its_render_and_reports_it(self):
         _, progress = self.submit(**{"from": {"id": ALICE}})
         process = Mock()
@@ -181,7 +235,7 @@ class CancelTest(unittest.TestCase):
             progress.check()
             self.fail("The cancelled render kept running")
 
-        def post_comfy(*args):
+        def cancel_job(_prompt_id):
             progress.prompt_id = progress.process = None
 
         with (
@@ -189,16 +243,10 @@ class CancelTest(unittest.TestCase):
             patch.object(
                 chat_photos, "upload", side_effect=AssertionError("unexpected upload")
             ),
-            patch.object(chat_progress, "post_comfy", side_effect=post_comfy) as post,
+            patch.object(chat_progress, "cancel_job", side_effect=cancel_job) as cancel,
         ):
             self.run_job()
-        self.assertEqual(
-            [call.args for call in post.call_args_list],
-            [
-                ("queue", {"delete": ["job"]}),
-                ("interrupt", {"prompt_id": "job"}),
-            ],
-        )
+        cancel.assert_called_once_with("job")
         process.terminate.assert_called_once()
         method, fields = self.calls[-1]
         self.assertEqual(method, "editMessageText")
@@ -229,7 +277,7 @@ class CancelTest(unittest.TestCase):
 
         return patch.object(comfy_jobs, "urlopen", side_effect=view)
 
-    def test_prompt_queues_and_uploads_in_its_topic_despite_late_cancel(self):
+    def test_late_cancel_stops_additional_uploads_in_the_job_topic(self):
         group = self.groups[GROUP]
         _, progress = self.submit(**{"from": {"id": ALICE}})
         self.submit(**{"from": {"id": BOB}})
@@ -271,7 +319,7 @@ class CancelTest(unittest.TestCase):
                 )
                 for photo in sent
             ],
-            [(GROUP, TOPIC, {"message_id": 5})] * 2,
+            [(GROUP, TOPIC, {"message_id": 5})],
         )
         for photo in sent:
             actions = {

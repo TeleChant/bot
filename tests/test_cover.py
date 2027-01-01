@@ -312,7 +312,12 @@ class CoverTest(unittest.TestCase):
                     for _ in range(changes):
                         self.assertIsNone(self.press(progress))
                         self.drain()
-                    self.assertIn("cancel:", self.buttons(self.messages[progress]))
+                    self.assertTrue(
+                        any(
+                            value.startswith("cancel:")
+                            for value in self.buttons(self.messages[progress])
+                        )
+                    )
                     self.render_gate.set()
                     job.result(5)
                     self.assertEqual(self.covered(), [start ^ (changes == 1)])
@@ -414,8 +419,8 @@ class CoverTest(unittest.TestCase):
         self.send_gate.clear()
         job, progress = self.submit()
         self.assertTrue(self.sending.wait(5))
-        _, running = self.groups[GROUP].running[progress]
-        self.groups[GROUP].cancel(progress)
+        future, running = self.groups[GROUP].running[progress]
+        self.groups[GROUP].cancel(future, running)
         self.assertFalse(running.cancelled)
         with running.message_lock:
             self.press(progress)

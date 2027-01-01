@@ -88,6 +88,8 @@ Create a topic and send a description such as `a cat sitting by the window`. You
 
 Send `/settings` in General to change the language, model, and other settings. To change just one topic, send `/topic_settings` in that topic.
 
+Send `/jobs` in a topic to see its pending, running, and recovery-needed jobs. Each job has an opaque ID. The submitter or a group admin can cancel from the job’s progress message.
+
 ### Custom workflows
 
 For new images from Telegram prompts, start from the built-in TeleChant workflow. Save changes as an editable ComfyUI workflow JSON and use it as `data/workflow.local.json`.

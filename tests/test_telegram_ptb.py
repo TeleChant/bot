@@ -655,7 +655,7 @@ class PtbTransportTest(unittest.TestCase):
                 return httpx.Response(429, json={"parameters": {"retry_after": 60}})
             self.assertEqual(
                 [item["command"] for item in json.loads(fields["commands"][0])],
-                ["start", "topic_settings", "help"],
+                ["start", "topic_settings", "jobs", "help"],
             )
             return response(True)
 
