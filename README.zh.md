@@ -88,6 +88,16 @@ telechant
 
 在 General 傳 `/settings`，可以調整語言、模型與其他設定。只想改一個話題時，在那個話題傳 `/topic_settings`。
 
+### 自訂工作流
+
+要從 Telegram 傳送新提示詞生圖，請以 TeleChant 內建工作流為起點。修改後儲存為可編輯的 ComfyUI 工作流 JSON，並用它替換 `data/workflow.local.json`。
+
+- 保留一個主要的 `KSampler`，將 `positive` 與 `negative` 輸入各自直接接到不同的 `CLIPTextEncode` 節點。
+- 保留各一個主要的 `CheckpointLoaderSimple`、`EmptyLatentImage` 與 `ImageScale`，供模型和尺寸設定使用。內建直出高清分支可以保留第二個 `KSampler`。
+- 目前不支援 Flux 與 SD3 工作流結構。如果工作流的結構讓 TeleChant 無法套用提示詞或設定，Bot 會在同一則 Telegram 回覆列出問題與節點。
+
+[生圖與圖片](docs/images.zh.md#自訂工作流)
+
 ## 誰能使用
 
 - 沒有設成私有時，群組成員都能使用你的電腦生圖，請只加入信任的群組。

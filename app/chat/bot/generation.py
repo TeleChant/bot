@@ -122,7 +122,9 @@ class Generation:
         )
 
     def generation_workflow(self, thread_id=None):
-        workflow = load_workflow()
+        return self.apply_generation_settings(load_workflow(), thread_id)
+
+    def apply_generation_settings(self, workflow, thread_id):
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
         model, _ = self.upscale_selection(thread_id)

@@ -36,14 +36,22 @@ SHIPPED_NODES = {
 }
 
 
-def find_node(workflow, name):
-    nodes = [
+class WorkflowStructureError(ValueError):
+    """A node or connection required to edit the generation canvas is unavailable."""
+
+
+def main_nodes(workflow, name):
+    return [
         node
         for node in workflow["nodes"]
         if node["type"] == name and node["id"] not in HIRES_NODES
     ]
+
+
+def find_node(workflow, name):
+    nodes = main_nodes(workflow, name)
     if len(nodes) != 1:
-        raise ValueError(f"工作流應該只有一個 {name} 節點")
+        raise WorkflowStructureError(f"工作流應該只有一個 {name} 節點")
     return nodes[0]
 
 
