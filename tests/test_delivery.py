@@ -56,7 +56,8 @@ class DeliveryTest(unittest.TestCase):
         self.status = Status()
         for module in (bot_jobs, delivery, progress):
             stack.enter_context(patch.object(module, "status", self.status))
-        for module in (bot_jobs, jobs, tagger):
+        self.start_render = stack.enter_context(patch.object(bot_jobs, "start_comfy"))
+        for module in (jobs, tagger):
             stack.enter_context(patch.object(module, "start_comfy"))
         stack.enter_context(patch.object(jobs, "comfy", side_effect=self.render))
         stack.enter_context(patch.object(jobs, "urlopen", side_effect=self.view))
@@ -164,6 +165,8 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.idle.pending_render(), 0)
         self.assertEqual(self.idle.pending(), 2)
         self.assertFalse(a.done())
+        self.assertFalse(first.is_owner(7))
+        self.assertEqual(self.start_render.call_count, 2)
         self.assertEqual(self.post.call_count, 2)
         self.assertTrue(
             all(

@@ -141,7 +141,7 @@ telechant install
 - 起動時は、まず ComfyUI フォルダー内の `.venv` または `venv` を探し、次に有効になっている ComfyUI の環境を探します。Windows Portable では組み込み Python が対応する GPU を確認し、その Python で起動します。
 - 画像の入力・出力フォルダーには、実行中の ComfyUI が返した場所を使い、終了後もその場所を引き継ぎます。初めて場所が返るまでは起動オプションから判断します。ComfyUI を手動で起動してフォルダーを指定する場合は、絶対パスを使ってください。
 
-**起動プロファイル** — グループの所有者と管理者は、`/start` の「ComfyUI 起動プロファイル」で「自動」、Apple Silicon なら「Mac」、Linux や Windows なら「AMD」または「NVIDIA」を選び、「🔌 起動」を押します。設定は全グループ共通で、手動起動と自動起動の両方に適用されます。
+**起動プロファイル** — Telegram グループの作成者と管理者は、`/start` の「ComfyUI 起動プロファイル」で「自動」、Apple Silicon なら「Mac」、Linux や Windows なら「AMD」または「NVIDIA」を選べます。設定は全グループ共通で、手動起動と自動起動の両方に適用されます。「🔌 起動」を押せるのは登録済みの TeleChant Bot オーナーだけです。
 
 **ComfyUI の停止** — 「⏻ 停止」ボタンとアイドル時の自動停止が対象とするのは、TeleChant が起動し、記録が残っている ComfyUI だけです。
 

@@ -4,12 +4,16 @@
 
 ## Who can do what
 
-| | Group members | Group owners and admins | Bot owner |
+Telegram group administration and TeleChant Bot ownership are independent roles. The same account can hold both.
+
+| Action | Group members | Telegram group creators and admins | TeleChant Bot owner |
 |---|---|---|---|
-| Generate images and view settings | Yes | Yes | Yes |
-| Cancel jobs | Their own | Any in the group | Depends on their role in the group |
-| Change group settings or manually start and stop ComfyUI | Requests are ignored | Yes | Depends on their role in the group |
-| Install on the host, choose the terminal character, and manage all groups | No | No | Yes |
+| Generate images and view settings | Yes | Yes | According to their role in the group |
+| Cancel jobs | Their own | Any in the group | According to their role in the group |
+| Change group settings | No | Yes, in their group | Requires creator or admin in that group |
+| Manually start or stop ComfyUI | Requires registered Bot ownership | Requires registered Bot ownership | Yes, including as a group member |
+| Install ComfyUI through a group | Requires both roles on the same account | Also requires registered Bot ownership on the same account | Also requires creator or admin in that group on the same account |
+| Edit shared required prompts across groups, set who can add the Bot to groups, or choose the terminal character | Requires registered Bot ownership | Requires registered Bot ownership | Yes |
 
 - A job created with an image button belongs to the person who pressed it.
 - Editable group settings include image generation, negative prompts, and image tag thresholds.

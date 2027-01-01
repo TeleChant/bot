@@ -141,7 +141,7 @@ telechant install
 - 啟動時先找 ComfyUI 資料夾裡的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。Windows Portable 會檢查內建 Python 支援的顯示卡，並用它啟動。
 - 圖片的輸入與輸出資料夾，使用執行中 ComfyUI 回報的位置，關閉後沿用。第一次回報前依啟動參數判斷。手動啟動 ComfyUI 並指定這些資料夾時，請用絕對路徑。
 
-**啟動方案**：群組擁有者與管理員從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA，再按**啟動**。所有群組共用這項設定，手動啟動與自動啟動都會採用。
+**啟動方案**：Telegram 群組建立者與管理員可從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA。所有群組共用這項設定，手動啟動與自動啟動都會採用。只有已登記的 TeleChant Bot 主人可以按 **🔌 啟動**。
 
 **關閉**：「停止」按鈕和閒置自動關閉，只會停止由 TeleChant 啟動且有紀錄的 ComfyUI。
 

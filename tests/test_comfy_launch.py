@@ -16,9 +16,12 @@ from tests.bot_files import bot_files
 from tests.fake_telegram import FakeTransport
 from app.chat import updates
 from app.chat.bot import Bot
+from app.chat.panels import STATUS
 from app.comfy import comfy_launch, state
+from app.comfy.idle import IdleTimer
 from app.comfy import process as comfy_process
 from app.messaging import telegram_api
+from app.setup.owner import OwnerRegistration
 
 
 class LaunchTest(unittest.TestCase):
@@ -175,7 +178,7 @@ class LaunchTest(unittest.TestCase):
                     system in {"Windows", "Linux"} and not external,
                 )
 
-    def test_start_and_profile_callbacks_share_up_permissions_and_scope(self):
+    def test_started_profile_requires_group_admin_and_power_requires_bot_owner(self):
         api = "https://telegram.test"
         chat = -1000000000100
         rooms = self.root / "rooms.json"
@@ -212,7 +215,7 @@ class LaunchTest(unittest.TestCase):
             patch.object(platform, "system", return_value="Linux"),
             patch.object(Bot, "handle_power") as power,
         ):
-            group = Bot(api, chat, None, None, SimpleQueue())
+            group = Bot(api, chat, None, None, SimpleQueue(), is_owner=lambda u: u == 2)
             group.initialized = True
 
             def dispatch(**update):
@@ -269,9 +272,158 @@ class LaunchTest(unittest.TestCase):
             self.assertFalse(self.profile.exists())
             click(f"started:launch:{chat:x}:nvidia", 1)
             self.assertEqual(comfy_launch.load_profile(self.profile), "nvidia")
-            click("started:power:on", 2)
-            power.assert_not_called()
             click("started:power:on", 1)
+            power.assert_not_called()
+            click("started:power:on", 2)
             power.assert_called_once_with("on")
             click(f"started:launch:{chat:x}:auto", 1)
             self.assertEqual(comfy_launch.load_profile(self.profile), "auto")
+
+    def test_manual_power_callbacks_require_a_registered_owner(self):
+        api = "https://telegram.test"
+        chat, thread, owner = -1000000000100, 42, 1
+        owner_file = self.root / "owner.local.json"
+        roles = {owner: "member", 2: "administrator", 3: "creator", 4: "member"}
+        answers = []
+
+        def network(url, fields, **kwargs):
+            method = url.rsplit("/", 1)[-1]
+            if method == "getChatMember":
+                return {"result": {"status": roles[fields["user_id"]]}}
+            self.assertEqual(method, "answerCallbackQuery")
+            self.assertFalse(group.status_lock._is_owned())
+            answers.append(fields)
+            return {"result": True}
+
+        denials = {
+            "en": "Only the Bot owner can start or stop ComfyUI.",
+            "zh-Hant": "只有 Bot 主人可以啟動或停止 ComfyUI。",
+            "zh-Hans": "只有 Bot 主人可以启动或停止 ComfyUI。",
+            "ja": "ComfyUI を起動・停止できるのは Bot のオーナーだけです。",
+        }
+        with (
+            patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
+            patch.object(state, "COMFY_PROFILE", self.profile),
+            patch.object(telegram_api, "_active_transport", FakeTransport(network)),
+            patch("app.chat.bot.panels.comfy_queue", return_value=None),
+            patch.object(Bot, "handle_power") as power,
+        ):
+            absent = OwnerRegistration(api, telegram_api.request, owner_file)
+            owner_file.write_text('{"owner_id": 1}', encoding="utf-8")
+            registered = OwnerRegistration(api, telegram_api.request, owner_file)
+            group = Bot(
+                api,
+                chat,
+                IdleTimer(10),
+                None,
+                SimpleQueue(),
+                is_owner=registered.is_owner,
+            )
+            group.initialized = True
+            group.rooms[STATUS] = {"thread": thread, "panel": 100}
+            group.panel_messages[(thread, "status")] = (100,)
+            group.panel_messages[(thread, "started")] = (102,)
+            _, status = group.status_view()
+            _, launch = group.launch_view()
+            _, started = group.launch_view(prefix="started:")
+
+            def press(message_id, keyboard, data, actor, expected=None, notice=None):
+                answers.clear()
+                power.reset_mock()
+                updates.handle_update(
+                    {
+                        "callback_query": {
+                            "id": "press",
+                            "data": data,
+                            **actor,
+                            "message": {
+                                "chat": {
+                                    "id": chat,
+                                    "type": "supergroup",
+                                    "is_forum": True,
+                                },
+                                "message_thread_id": thread,
+                                "message_id": message_id,
+                                "from": {"id": owner},
+                                "reply_markup": {"inline_keyboard": keyboard},
+                            },
+                        }
+                    },
+                    {chat: group},
+                    None,
+                    api,
+                    "TestBot",
+                    99,
+                )
+                answer = {"callback_query_id": "press"}
+                if notice is not None:
+                    answer["text"] = notice
+                self.assertEqual(answers, [answer])
+                if expected is None:
+                    power.assert_not_called()
+                else:
+                    power.assert_called_once_with(expected)
+
+            owner_actor = {"from": {"id": owner}}
+            invalid_actors = (
+                {},
+                {"from": None},
+                {"from": "invalid"},
+                {"from": {}},
+                {"from": {"id": True}},
+                {"from": {"id": 1.0}},
+                {"from": {"id": "1"}},
+                {"from": {"id": owner, "is_bot": True}},
+            )
+            for message_id, keyboard, actions in (
+                (100, status, ("power:on", "power:off")),
+                (104, status, ("power:on", "power:off")),
+                (101, launch, ("power:on",)),
+                (102, started, ("started:power:on",)),
+            ):
+                if message_id == 104:
+                    group.panel_messages.pop((thread, "status"))
+                    group.rooms[STATUS]["panel"] = message_id
+                for data in actions:
+                    with self.subTest(data=data, message_id=message_id):
+                        group.is_owner = registered.is_owner
+                        press(
+                            message_id,
+                            keyboard,
+                            data,
+                            owner_actor,
+                            data.rsplit(":", 1)[-1],
+                        )
+                        for actor in (
+                            *(
+                                {"from": {"id": user}}
+                                for user in roles
+                                if user != owner
+                            ),
+                            *invalid_actors,
+                        ):
+                            with self.subTest(actor=actor):
+                                press(
+                                    message_id,
+                                    keyboard,
+                                    data,
+                                    actor,
+                                    notice=denials[group.language],
+                                )
+                        group.is_owner = absent.is_owner
+                        for language, denial in denials.items():
+                            group.language = language
+                            press(
+                                message_id, keyboard, data, owner_actor, notice=denial
+                            )
+
+            press(104, status, "power:refresh", {"from": {"id": 4}}, "refresh")
+            group.is_owner = registered.is_owner
+            for message_id, keyboard, data in (
+                (103, status, "power:on"),
+                (103, started, "started:power:on"),
+                (100, status, "started:power:on"),
+            ):
+                press(message_id, keyboard, data, owner_actor)
+            group.topic_sessions.sessions[thread] = Mock(source_image=None)
+            press(104, status, "power:on", owner_actor)

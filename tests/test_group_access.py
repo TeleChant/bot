@@ -386,6 +386,78 @@ class GroupAccessTest(unittest.TestCase):
         self.run_general(lambda: self.start_group(GROUP - 2, 3))
         self.assertEqual(self.general_sends(), [question])
 
+    def test_poll_uses_owner_registration_for_an_existing_groups_power_button(self):
+        panel_id, thread = 100, 8
+        state.ROOMS_FILE.with_name(f"rooms.{GROUP}.json").write_text(
+            json.dumps(
+                {
+                    "chat_id": GROUP,
+                    "rooms": {STATUS: {"thread": thread, "panel": panel_id}},
+                    "initialized": True,
+                    "language": "en",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def press(update_id, actor):
+            return [
+                {
+                    "update_id": update_id,
+                    "callback_query": {
+                        "id": "power",
+                        "data": "power:off",
+                        **actor,
+                        "message": {
+                            "chat": {
+                                "id": GROUP,
+                                "type": "supergroup",
+                                "is_forum": True,
+                            },
+                            "message_id": panel_id,
+                            "message_thread_id": thread,
+                            "reply_markup": {
+                                "inline_keyboard": [[{"callback_data": "power:off"}]]
+                            },
+                        },
+                    },
+                }
+            ]
+
+        def network(url, fields, **kwargs):
+            if url.endswith("/getChatMember") and fields["user_id"] == OWNER:
+                return {"result": {"status": "member"}}
+            return self.telegram(url, fields, **kwargs)
+
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                if registered:
+                    self.general_setup()
+                self.calls.clear()
+                with (
+                    patch.object(
+                        telegram_api, "_active_transport", FakeTransport(network)
+                    ),
+                    patch.object(Bot, "handle_power", autospec=True) as power,
+                ):
+                    self.run_general(
+                        lambda: press(1, {"from": {"id": OWNER}}),
+                        lambda: press(2, {"from": "invalid"}),
+                    )
+                denial = translate("en", "power_owner_only")
+                expected = {"callback_query_id": "power"}
+                if registered:
+                    [call] = power.call_args_list
+                    group, action = call.args
+                    self.assertEqual((group.chat_id, action), (GROUP, "off"))
+                else:
+                    power.assert_not_called()
+                    expected["text"] = denial
+                self.assertEqual(
+                    self.fields("answerCallbackQuery"),
+                    [expected, {"callback_query_id": "power", "text": denial}],
+                )
+
     def test_existing_hosts_never_get_general_question(self):
         for legacy, choice in ((False, False), (False, True), (True, True)):
             with self.subTest(legacy=legacy, choice=choice):
