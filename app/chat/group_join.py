@@ -150,11 +150,17 @@ class MembershipReceipts:
         self.save()
 
     def remember_pair(self, chat_id, notice):
-        key = (chat_id, notice.partner_id)
+        key = (chat_id, notice.update_id)
         self.pairs.pop(key, None)
         self.pairs[key] = notice
         if len(self.pairs) > MAX_JOIN_PAIRS:
             del self.pairs[next(iter(self.pairs))]
+
+    def has_partner(self, chat_id, update_id):
+        return any(
+            group == chat_id and notice.partner_id == update_id
+            for (group, _), notice in self.pairs.items()
+        )
 
     def acknowledge(self, offset):
         if not offset:
@@ -170,7 +176,11 @@ class MembershipReceipts:
         ]
         for item in expired:
             self.pending.pop(item).updates.discard(item)
-        consumed = [key for key in self.pairs if key[1] is not None and key[1] < offset]
+        consumed = [
+            key
+            for key, notice in self.pairs.items()
+            if notice.partner_id is not None and notice.partner_id < offset
+        ]
         for key in consumed:
             del self.pairs[key]
         if expired or consumed or remaining != self.notices:
@@ -549,13 +559,8 @@ class GroupJoin:
     def send_intent(self, intent, actor, *, replay=False):
         notice = intent.notice
         status, missing = notice.signature
-        partner_id = next(
-            (item for item in intent.updates if item != notice.update_id), None
-        )
-        key = (intent.chat_id, partner_id)
+        key = (intent.chat_id, notice.update_id)
         pair = self.membership.pairs.get(key)
-        if pair is not None and pair.update_id != notice.update_id:
-            pair = None
         if replay and pair is not None and pair.outcome is NoticeDelivery.NOT_SENT:
             self.membership.pairs[key] = replace(pair, outcome=NoticeDelivery.UNKNOWN)
             self.membership.save()
@@ -593,43 +598,39 @@ class GroupJoin:
         return True
 
     def use_pair(self, update_id, chat_id, notice):
-        self.membership.pairs.pop((chat_id, None))
-        if positive_id(update_id):
-            self.membership.seen.add(update_id)
-            if notice.outcome is NoticeDelivery.DELIVERED:
-                self.membership.notices.add(update_id)
-            else:
-                # Keep the suppression until ACK and share confirmed delivery
-                # if the original update later replays successfully.
-                if (
-                    intent := self.membership.pending.get(notice.update_id)
-                ) is not None:
-                    intent.paired = True
-                    intent.updates.add(update_id)
-                    self.membership.pending[update_id] = intent
-                self.membership.remember_pair(
-                    chat_id, replace(notice, partner_id=update_id)
-                )
+        del self.membership.pairs[chat_id, notice.update_id]
+        self.membership.seen.add(update_id)
+        if notice.outcome is NoticeDelivery.DELIVERED:
+            self.membership.notices.add(update_id)
+        else:
+            # Keep the suppression until ACK and share confirmed delivery
+            # if the original update later replays successfully.
+            if (intent := self.membership.pending.get(notice.update_id)) is not None:
+                intent.paired = True
+                intent.updates.add(update_id)
+                self.membership.pending[update_id] = intent
+            self.membership.remember_pair(
+                chat_id, replace(notice, partner_id=update_id)
+            )
         self.membership.save()
 
     def pair_same_event(self, update_id, chat_id, source, date, actor):
         # A membership update can arrive after its setup link with an earlier date.
         # In that order, keep the link's decision even if permissions have changed.
-        previous = self.membership.pairs.get((chat_id, None))
-        if (
-            positive_id(update_id)
-            and positive_id(date)
-            and previous is not None
-            and previous.source != source
-            and positive_id(previous.date)
-            and (
-                previous.date == date
-                or (
-                    source == "manual"
-                    and 0 < previous.date - date <= JOIN_NOTICE_WINDOW
-                )
-            )
-            and previous.actor_id == actor["id"]
+        if not positive_id(update_id) or not positive_id(date):
+            return False
+        window = JOIN_NOTICE_WINDOW if source == "manual" else 0
+        candidates = (
+            notice
+            for (group, _), notice in self.membership.pairs.items()
+            if group == chat_id
+            and notice.partner_id is None
+            and notice.source != source
+            and notice.actor_id == actor["id"]
+            and 0 <= notice.date - date <= window
+        )
+        if previous := min(
+            candidates, key=lambda notice: (notice.date, notice.update_id), default=None
         ):
             self.use_pair(update_id, chat_id, previous)
             return True
@@ -641,11 +642,9 @@ class GroupJoin:
             self.membership.seen.add(update_id)
         signature = (result.status, result.missing)
         chat_id = result.chat_id
-        key = (chat_id, None)
-        self.membership.pairs.pop(key, None)
         notice = JoinNotice(signature, source, date, actor["id"], update_id)
         eligible = result.joined or result.status == "retry" or source == "manual"
-        if eligible:
+        if eligible and notice.persistable:
             self.membership.remember_pair(chat_id, notice)
         if exact_update:
             intent = NoticeIntent(chat_id, notice, {update_id})
@@ -653,13 +652,17 @@ class GroupJoin:
             self.membership.save()
             self.send_intent(intent, actor)
         else:
-            outcome = self.group_result(actor, result, manual=source == "manual")
-            if eligible:
-                self.membership.pairs[key] = replace(notice, outcome=outcome)
-            self.membership.save()
+            self.group_result(actor, result, manual=source == "manual")
 
     def clear_notice(self, chat_id):
-        if self.membership.pairs.pop((chat_id, None), None) is not None:
+        outstanding = [
+            key
+            for key, notice in self.membership.pairs.items()
+            if key[0] == chat_id and notice.partner_id is None
+        ]
+        for key in outstanding:
+            del self.membership.pairs[key]
+        if outstanding:
             self.membership.save()
 
     def start_from_group(self, update_id, chat_id, actor, date):
@@ -678,7 +681,7 @@ class GroupJoin:
         if positive_id(update_id):
             if self.replay_intent(update_id, actor):
                 return True
-            if (chat_id, update_id) in self.membership.pairs:
+            if self.membership.has_partner(chat_id, update_id):
                 self.membership.seen.add(update_id)
                 return True
         if self.pair_same_event(update_id, chat_id, "link", date, actor):
@@ -688,7 +691,7 @@ class GroupJoin:
             date = None
         self.note_join(result, actor, "link")
         result = self.start(result, actor)
-        if result.status == "started":
+        if result.status == "started" and self.active(result.chat_id):
             self.clear_notice(result.chat_id)
         if result.status == "unmanageable":
             return False
@@ -724,18 +727,20 @@ class GroupJoin:
         if human(actor) and self.replay_intent(update_id, actor):
             self.live_joins.add(chat_id)
             return
-        if chat_id in self.live_joins:
-            return
+        already_joined = chat_id in self.live_joins
         self.live_joins.add(chat_id)
         if (
             update_id in self.membership.notices
-            or (chat_id, update_id) in self.membership.pairs
+            or self.membership.has_partner(chat_id, update_id)
             or not human(actor)
-            or self.setup.pending(chat_id)
         ):
             return
-        if self.pair_same_event(
-            update_id, chat_id, "manual", change.get("date"), actor
+        if (
+            self.pair_same_event(
+                update_id, chat_id, "manual", change.get("date"), actor
+            )
+            or already_joined
+            or self.setup.pending(chat_id)
         ):
             return
         result = self.assess(chat_id, actor, require_membership=True)
@@ -748,7 +753,7 @@ class GroupJoin:
         self.note_join(result, actor, "manual")
         date = change.get("date") if result.chat_id == chat_id else None
         result = self.start(result, actor)
-        if result.status == "started":
+        if result.status == "started" and self.active(result.chat_id):
             self.clear_notice(result.chat_id)
         elif result.status in ("missing", "busy", "retry"):
             self.join_notice(update_id, actor, result, "manual", date)

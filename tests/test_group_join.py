@@ -18,6 +18,7 @@ from app.chat.bot.rooms import group_rooms_file
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
     JOIN_NOTICE_WINDOW,
+    MAX_JOIN_PAIRS,
     PICK_GROUP,
     RECHECK_GROUP,
     GroupJoin,
@@ -1056,6 +1057,161 @@ class GroupJoinTest(SetupCase):
                 self.tick_after_job()
                 self.assert_activated()
 
+    def test_new_link_preserves_the_original_pair(self):
+        other = {"id": 8}
+        self.admins.add((CHAT, other["id"]))
+        for link_first in (False, True):
+            for actor in (OWNER, other):
+                for followup in ("missing", "retry", "started"):
+                    for restart in (False, True):
+                        with self.subTest(
+                            link_first=link_first,
+                            actor=actor["id"],
+                            followup=followup,
+                            restart=restart,
+                        ):
+                            self.check_new_link_before_pair(
+                                link_first, actor, followup, restart
+                            )
+
+    def check_new_link_before_pair(self, link_first, actor, followup, restart):
+        self.reset_pair_case()
+        self.member = dict(RIGHTS, can_delete_messages=False)
+        original, partner = self.same_add_updates(link_first)
+        partner["update_id"] = 913
+        if link_first:
+            partner["my_chat_member"]["date"] -= 1
+        self.recheck_unresolved_pair(original, link_first=link_first)
+        old_pair = self.assert_pair_record(link_first, "delivered")
+
+        self.member = dict(RIGHTS, can_manage_topics=followup != "missing")
+        fresh = self.message_update(
+            912, text="/start@qa_bot setup", date=1798840801, **{"from": actor}
+        )
+        lookups = len(self.methods("getChat"))
+        if followup == "retry":
+            self.fail_progress["getChat"] = TimeoutError()
+            with self.assertLogs(level="WARNING"):
+                self.dispatch(fresh)
+        else:
+            self.dispatch(fresh)
+        self.assertEqual(len(self.methods("getChat")), lookups + 1)
+
+        job = self.route.job
+        pairs = self.receipt_data()["pairs"]
+        if followup == "started":
+            self.assertIsNotNone(job)
+            self.assertEqual(job[0].owner, actor["id"])
+            self.assertFalse(self.join.active(CHAT))
+            self.assertEqual(pairs, [old_pair])
+        else:
+            self.assertIsNone(job)
+            self.assertEqual(len(self.texts()), 2)
+            self.assertEqual(pairs[0], old_pair)
+            self.assertEqual(pairs[1]["update_id"], 912)
+            self.assertEqual(pairs[1]["signature"][0], followup)
+
+        if restart:
+            if job is not None:
+                # Stop before the completed host check can apply activation.
+                job[2].result(timeout=3)
+                self.route.job = job = None
+                self.groups.clear()
+            self.join.membership.acknowledge(913)
+            self.restart_join()
+
+        self.clock += 10  # A transient lookup failure no longer blocks assessment.
+        self.member = RIGHTS.copy()
+        calls = self.calls.copy()
+        self.dispatch(partner)
+        self.dispatch(partner)
+        self.assertEqual(self.calls, calls)
+        self.assertIs(self.route.job, job)
+        self.assertFalse(self.topics)
+        self.assertIn(913, self.receipt_data()["notices"])
+        self.assertEqual(self.receipt_data()["pairs"], pairs[1:])
+
+        if job is None:
+            self.dispatch(
+                self.message_update(
+                    914, text="/start@qa_bot setup", date=1798840802, **{"from": actor}
+                )
+            )
+        self.assertIsNotNone(self.route.job)
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_unrelated_membership_start_preserves_an_older_link_pair(self):
+        self.member["can_delete_messages"] = False
+        link, partner = self.same_add_updates(link_first=True)
+        partner["update_id"] = 913
+        self.dispatch(link)
+        pair = self.assert_pair_record(True, "delivered")
+
+        self.member = RIGHTS.copy()
+        self.dispatch(self.membership(912, actor={"id": 8}, date=1798840801))
+        job = self.route.job
+        self.assertIsNotNone(job)
+        self.assertFalse(self.join.active(CHAT))
+        self.assertEqual(self.receipt_data()["pairs"], [pair])
+
+        calls = self.calls.copy()
+        self.dispatch(partner)
+        self.assertEqual(self.calls, calls)
+        self.assertIs(self.route.job, job)
+        self.assertEqual(self.receipt_data(), {"notices": [909, 913], "pairs": []})
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_pair_selects_exact_then_nearest_time_with_stable_update_order(self):
+        date = 1798840800
+        for exact, expected in ((True, 913), (False, 910)):
+            for restart in (False, True):
+                with self.subTest(exact=exact, restart=restart):
+                    self.reset_pair_case()
+                    links = [(909, 30), (911, 1), (910, 1)]
+                    if exact:
+                        links.append((913, 0))
+                    for update_id, gap in links:
+                        self.dispatch(
+                            self.message_update(
+                                update_id, text="/start@qa_bot setup", date=date + gap
+                            )
+                        )
+                    self.assertEqual(len(self.texts()), len(links))
+                    if restart:
+                        self.join.membership.acknowledge(914)
+                        self.restart_join()
+
+                    self.member = RIGHTS.copy()
+                    calls = self.calls.copy()
+                    self.dispatch(self.membership(914, date=date))
+                    self.assertEqual(self.calls, calls)
+                    self.assertIsNone(self.route.job)
+                    self.assertIn(914, self.receipt_data()["notices"])
+                    self.assertEqual(
+                        [pair["update_id"] for pair in self.receipt_data()["pairs"]],
+                        [update_id for update_id, _ in links if update_id != expected],
+                    )
+
+    def test_pair_history_remains_bounded_for_one_group(self):
+        self.member["can_delete_messages"] = False
+        date = 1798840800
+        for index in range(MAX_JOIN_PAIRS + 1):
+            self.dispatch(
+                self.message_update(909 + index, text="/start@qa_bot setup", date=date)
+            )
+        partner_id = 910 + MAX_JOIN_PAIRS
+        self.join.membership.acknowledge(partner_id)
+        self.restart_join()
+        calls = self.calls.copy()
+        self.dispatch(self.membership(partner_id, date=date))
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(
+            [pair["update_id"] for pair in self.receipt_data()["pairs"]],
+            list(range(911, partner_id)),
+        )
+
     def test_recheck_of_initialized_group_clears_pair_even_if_the_edit_fails(self):
         self.member["can_delete_messages"] = False
         original, partner = self.same_add_updates(link_first=True)
@@ -1377,8 +1533,12 @@ class GroupJoinTest(SetupCase):
                     if paired:
                         self.assert_pair_record(link_first, "not_sent", partner_id=910)
                     else:
-                        self.assertEqual(data["pairs"][0]["date"], payload["date"])
-                        self.assertEqual(data["pairs"][0]["outcome"], "delivered")
+                        original_pair, fresh_pair = data["pairs"]
+                        self.assertEqual(original_pair["update_id"], 909)
+                        self.assertEqual(original_pair["outcome"], "not_sent")
+                        self.assertEqual(fresh_pair["update_id"], 910)
+                        self.assertEqual(fresh_pair["date"], payload["date"])
+                        self.assertEqual(fresh_pair["outcome"], "delivered")
 
                     self.member["can_delete_messages"] = True
                     self.dispatch(
