@@ -458,6 +458,10 @@ class JobsTopicTest(unittest.TestCase):
                 "artist's sketch",
                 r'''"C:\Fixture\O'Brien, studio; notes.png"''',
             ),
+            ("'90s portrait", '''"/tmp/O'Brien, studio; notes.png"'''),
+            ("'90s portrait", '''"relative/O'Brien, studio; notes.png"'''),
+            ("portrait", "「relative/Fixture, studio; notes.png」"),
+            ("portrait", "“/tmp/Fixture's, studio; notes.png”"),
         ]
         prompts = [
             f"{i} {prose}, {path}, red / blue clouds"
@@ -950,12 +954,14 @@ class JobsTopicTest(unittest.TestCase):
         self.assertEqual(display_text("red / blue"), "red / blue")
         self.assertLessEqual(len(display_text("🌱" * 5000).encode("utf-16-le")), 2800)
 
-    def test_single_quote_distinguishes_possessives_and_paths(self):
+    def test_quoted_paths_and_plain_text(self):
         for raw, expected in (
             (
                 "A cat's portrait and the dogs' toys",
                 "A cat's portrait and the dogs' toys",
             ),
+            ("'90s portrait and 紅 / 藍", "'90s portrait and 紅 / 藍"),
+            ("“紅 / 藍”, 「portrait, clouds」", "“紅 / 藍”, 「portrait, clouds」"),
             (
                 """A cat's portrait, 'relative/My "Photo", studio; notes.png', clouds""",
                 "A cat's portrait, …, clouds",
@@ -967,6 +973,33 @@ class JobsTopicTest(unittest.TestCase):
             ("portrait'/tmp/hidden photo.png'clouds", "portrait…clouds"),
             ("portrait'folder/hidden photo.png'clouds", "portrait…clouds"),
             ("""portrait"fixture models/hidden photo.png"clouds""", "portrait…clouds"),
+            (
+                """portrait, 'folder "label"/image with space.png', clouds""",
+                "portrait, …, clouds",
+            ),
+            (
+                """portrait, 'folder 「label」/image with space.png', clouds""",
+                "portrait, …, clouds",
+            ),
         ):
             with self.subTest(raw=raw):
                 self.assertEqual(display_text(raw), expected)
+
+        for prose, path in (
+            ("'90s portrait", '''"/tmp/O'Brien, studio; notes.png"'''),
+            ("'90s portrait", '''"relative/O'Brien, studio; notes.png"'''),
+            ("'90s portrait", r'''"C:\Fixture\O'Brien, studio; notes.png"'''),
+            ("'90s portrait", r'''"\\Fixture\share\O'Brien, studio; notes.png"'''),
+            ("portrait", "“relative/O'Brien, studio; notes.png”"),
+            ("‘90s portrait", "“relative/O’Brien, studio; notes.png”"),
+            ("portrait", """‘relative/Fixture "notes"; studio.png’"""),
+            ("portrait", "「relative/Fixture, studio; notes.png」"),
+            ("portrait", "『relative/Fixture’s, studio; notes.png』"),
+            ("portrait", "«C:/Fixture's, studio; notes.png»"),
+            ("portrait", "＂/tmp/Fixture's, studio; notes.png＂"),
+            ("portrait", "＇relative/Fixture, studio; notes.png＇"),
+        ):
+            with self.subTest(prose=prose, path=path):
+                self.assertEqual(
+                    display_text(f"{prose}, {path}, clouds"), f"{prose}, …, clouds"
+                )

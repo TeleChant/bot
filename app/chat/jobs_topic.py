@@ -18,16 +18,45 @@ from app.storage.files import write_json
 
 # Treat ambiguous path-like text conservatively. Quoted paths can include spaces.
 PATH_START = r"(?:file:/{1,3}|[a-z]:[/\\]|\\\\|//|~[/\\]|\.{1,2}[/\\]|/|\\)"
-# After a word, a single quote needs an immediate path prefix or relative
-# component. Searching farther ahead can pair a possessive with a later path.
-SINGLE_QUOTE_BOUNDARY = (
-    rf"""(?:(?<!\w)|(?='(?:{PATH_START}|[^\s'",;<>/\\]+[/\\](?=[^'\s]))))"""
+SINGLE_QUOTES = ("'", "‘", "＇")
+QUOTE_PAIRS = (
+    ("'", "'"),
+    ('"', '"'),
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+    ("«", "»"),
+    ("＂", "＂"),
+    ("＇", "＇"),
 )
+QUOTE_OPENERS = "".join(opening for opening, _ in QUOTE_PAIRS)
+
+
+def quoted_path(opening, closing):
+    # A relative path must reach its first separator outside any nested quotes.
+    # Otherwise an apostrophe in prose can borrow the slash from a later path.
+    component = [rf"[^{QUOTE_OPENERS}{closing}\n/\\]"]
+    for inner_opening, inner_closing in QUOTE_PAIRS:
+        if inner_opening == opening:
+            continue
+        boundary = r"(?<!\w)" if inner_opening in SINGLE_QUOTES else ""
+        component.append(
+            rf"{boundary}{inner_opening}[^{inner_closing}{closing}\n/\\]*{inner_closing}"
+        )
+        if boundary:
+            component.append(rf"(?<=\w){inner_opening}")
+    relative = rf"(?:{'|'.join(component)})+(?<!\s)[/\\](?=[^{closing}\s])"
+    # A single quote after a word can also be a possessive.
+    boundary = ""
+    if opening in SINGLE_QUOTES:
+        immediate = rf"""[^\s{QUOTE_OPENERS}{closing},;<>/\\]+[/\\](?=[^{closing}\s])"""
+        boundary = rf"(?:(?<!\w)|(?={opening}(?:{PATH_START}|{immediate})))"
+    return rf"{boundary}{opening}(?:{PATH_START}|{relative})[^{closing}\n]*{closing}"
+
+
 QUOTED_PATH = "|".join(
-    rf"{boundary}{quote}"
-    rf"(?:{PATH_START}|[^{quote}\n/\\]*[^{quote}\s/\\][/\\](?=[^{quote}\s]))"
-    rf"[^{quote}\n]*{quote}"
-    for quote, boundary in (("'", SINGLE_QUOTE_BOUNDARY), ('"', ""))
+    quoted_path(opening, closing) for opening, closing in QUOTE_PAIRS
 )
 PATH = re.compile(
     r"""(</(?:b|i|u|s|a|code|pre|span|strong|em|blockquote)>)"""
