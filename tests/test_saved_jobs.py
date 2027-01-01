@@ -826,8 +826,9 @@ class SavedJobSavingTest(unittest.TestCase):
         restored.undo_interruption()
         self.assertEqual(self.job.path.read_bytes(), before)
 
-    def test_windows_access_denied_keeps_existing_failure_behavior(self):
+    def test_windows_access_denied_preserves_running_without_retry(self):
         self.job.begin_attempt()
+        before = self.job.path.read_bytes()
         with (
             patch.object(saved_jobs, "WINDOWS", True),
             patch.object(saved_jobs, "windows_delete_probe", return_value=5) as probe,
@@ -839,8 +840,9 @@ class SavedJobSavingTest(unittest.TestCase):
         replace.assert_called_once()
         probe.assert_called_once_with(self.job.path)
         sleep.assert_not_called()
-        self.assertTrue(self.job.done)
-        self.assertEqual(list(self.store.folder.iterdir()), [])
+        self.assertFalse(self.job.done)
+        self.assertEqual(self.job.path.read_bytes(), before)
+        self.assertIsNone(self.read_saved_data()["prompt_id"])
 
     @staticmethod
     def deny_replace(target):
@@ -996,7 +998,7 @@ class SavedJobSavingTest(unittest.TestCase):
                 self.job.save(prompt_id="fixture-prompt")
             probe.assert_not_called()
             sleep.assert_not_called()
-            self.assertTrue(self.job.done)
+            self.assertFalse(self.job.done)
             self.assertEqual(path.read_bytes(), before)
         finally:
             path.chmod(stat.S_IWRITE)
@@ -1362,6 +1364,98 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertEqual(acknowledged, [911])
                 self.assertFalse(saved.path.exists())
 
+    def test_replayed_original_is_confirmed_before_cancellation(self):
+        for clean_stop in (False, True):
+            with self.subTest(clean_stop=clean_stop):
+                session = self.session()
+                session.settings(OTHER)
+                saved = session.rendered(1, update_id=910)
+                job_id = saved.path.stem.partition("-")[2]
+                cancellation = callback(911, f"cancel:{job_id}", 101, thread=11)
+                updates = [
+                    {"update_id": 909},
+                    {"update_id": 910},
+                    cancellation,
+                    {"update_id": 912},
+                ]
+                confirmed = 0
+                offsets, dispatched, final_offsets = [], [], []
+                standard = main.handle_update
+
+                def dispatch(update, groups, *args):
+                    update_id = update["update_id"]
+                    dispatched.append(update_id)
+                    if update_id == 911:
+                        self.assertEqual(confirmed, 911)
+                        return standard(update, groups, *args)
+                    group = groups[GROUP if update_id == 910 else OTHER]
+                    number = {909: 81, 910: 1, 912: 82}[update_id]
+                    group.queue_job(
+                        reply(number, group.chat_id),
+                        group.render_and_reply,
+                        workflow(number),
+                    )
+                    return True
+
+                def telegram_queue(offset):
+                    nonlocal confirmed
+                    confirmed = max(confirmed, offset)
+                    return [u for u in updates if u["update_id"] >= confirmed]
+
+                def poll(fields):
+                    offset = fields["offset"]
+                    offsets.append(offset)
+                    if offset == 911:
+                        self.assertTrue(session.delivery.restoring)
+                        self.assertTrue(saved.path.exists())
+                        self.assertEqual(dispatched, [909])
+                        self.assertEqual(session.receipts, [])
+                        self.assertEqual(fields["timeout"], 0)
+                        if offsets.count(911) == 1:
+                            if clean_stop:
+                                session.stop()
+                                raise main.StopPolling
+                            raise error(503, "fixture confirmation failed")
+                        self.assertTrue(session.delivery.waiting_for_poll)
+                    if offset == 913:
+                        self.assertFalse(saved.path.exists())
+                        wait_for(lambda: not session.idle.pending())
+                        raise main.StopPolling
+                    return telegram_queue(offset)
+
+                request = session.request
+
+                def track_final_ack(api, method, fields, *args, **kwargs):
+                    if method == "getUpdates" and fields.get("limit"):
+                        offset = fields["offset"]
+                        final_offsets.append(offset)
+                        self.assertEqual(offset, 911)
+                        self.assertTrue(saved.path.exists())
+                        return {"result": telegram_queue(offset)[: fields["limit"]]}
+                    return request(api, method, fields, *args, **kwargs)
+
+                session.request = track_final_ack
+                session.on_poll = poll
+                session.poll(dispatch)
+                if clean_stop:
+                    self.assertEqual(offsets, [0, 911])
+                    self.assertEqual(final_offsets, [911])
+                    self.assertTrue(saved.path.exists())
+                    session.poll(dispatch)
+                    self.assertEqual(offsets, [0, 911, 0, 913])
+                else:
+                    self.assertEqual(offsets, [0, 911, 911, 913])
+                    self.assertEqual(final_offsets, [])
+
+                self.assertEqual(confirmed, 911)
+                self.assertEqual(dispatched, [909, 911, 912])
+                self.assertFalse(saved.path.exists())
+                self.assertEqual(session.renders, [81, 82])
+                self.assertEqual(
+                    session.receipts,
+                    [(81, 0, OTHER, 11, False), (82, 0, OTHER, 11, False)],
+                )
+
     def test_rendered_update_replays_without_a_new_submission(self):
         cases = (
             # Confirmed images, last output, replay uploads, needs recovery.
@@ -1441,10 +1535,10 @@ class SavedJobsTest(unittest.TestCase):
                     if not fields["offset"]:
                         return [update]
                     self.assertEqual(fields["offset"], 911)
-                    wait_for(lambda: not session.idle.pending())
                     if not acknowledged:
                         acknowledged.append(fields["offset"])
                         return []
+                    wait_for(lambda: not session.idle.pending())
                     raise main.StopPolling
 
                 session.on_poll = replay
@@ -1476,6 +1570,78 @@ class SavedJobsTest(unittest.TestCase):
                     needs_recovery,
                 )
 
+    def test_denied_second_receipt_replays_only_the_unrecorded_image(self):
+        session = self.session()
+        update = {"update_id": 940}
+        dispatched, denied = [], []
+        replace = Path.replace
+
+        def dispatch(item, groups, *_):
+            dispatched.append(item["update_id"])
+            group = groups[GROUP]
+            group.queue_image_reply(reply(1), workflow(1), group.render_and_reply)
+            return True
+
+        def stop_before_ack(fields):
+            if not fields["offset"]:
+                return [update]
+            self.assertEqual(fields["offset"], 941)
+            wait_for(lambda: not session.idle.pending())
+            raise main.StopPolling
+
+        def deny_second_receipt(temp, target):
+            if target.parent == session.store.folder:
+                result = json.loads(temp.read_bytes())["result"]
+                if result and all(
+                    image["message_id"] is not None for image in result["images"]
+                ):
+                    denied.append(target.read_bytes())
+                    raise PermissionError(errno.EACCES, "fixture denial")
+            return replace(temp, target)
+
+        session.on_poll = stop_before_ack
+        with patch.object(
+            Path, "replace", autospec=True, side_effect=deny_second_receipt
+        ):
+            session.poll(dispatch)
+        (saved,) = session.store.read()
+        self.assertEqual(denied, [saved.path.read_bytes()])
+        first, second = saved.result().images
+        self.assertIsNotNone(first.message_id)
+        self.assertIsNone(second.message_id)
+        self.assertEqual([receipt[1] for receipt in session.receipts], [0, 1])
+
+        acknowledged = False
+        restored_records = []
+        remove = saved_jobs.SavedJob.remove
+
+        def replay(fields):
+            nonlocal acknowledged
+            if not fields["offset"]:
+                return [update]
+            self.assertEqual(fields["offset"], 941)
+            if not acknowledged:
+                self.assertTrue(saved.path.exists())
+                acknowledged = True
+                return []
+            return session.finish(fields)
+
+        def record_before_remove(record):
+            if record.path == saved.path:
+                restored_records.extend(session.store.read())
+            return remove(record)
+
+        session.on_poll = replay
+        with patch.object(saved_jobs.SavedJob, "remove", record_before_remove):
+            session.poll(dispatch)
+        (restored,) = restored_records
+        self.assertEqual(restored.result().images[0].message_id, first.message_id)
+        self.assertTrue(restored.confirmed_delivery())
+        self.assertFalse(saved.path.exists())
+        self.assertEqual(dispatched, [940])
+        self.assertEqual(session.renders, [1])
+        self.assertEqual([receipt[1] for receipt in session.receipts], [0, 1, 1])
+
     def test_completed_zero_receipt_record_expires_without_acknowledgement(self):
         session = self.session()
         now = time.time()
@@ -1489,30 +1655,92 @@ class SavedJobsTest(unittest.TestCase):
             session.store.expire_completed()
         self.assertFalse(saved.path.exists())
 
-    def test_completion_uses_the_last_successful_rendered_checkpoint(self):
-        for rendered in (False, True):
-            with self.subTest(rendered=rendered):
+    def test_denied_optional_write_preserves_each_durable_checkpoint(self):
+        cases = (
+            ("queued", None, None),
+            ("running", None, None),
+            ("running", "fixture-prompt", None),
+            ("rendered", None, 0),
+            ("rendered", None, 1),
+            ("rendered", None, 2),
+        )
+        for stage, prompt_id, receipts in cases:
+            with self.subTest(stage=stage, prompt_id=prompt_id, receipts=receipts):
                 session = self.session()
-                saved = session.seed(81, kind="tags", update_id=910, stage="running")
-                result = PreparedReply(text="fixture")
-                if rendered:
-                    saved.rendered(result)
+                saved = session.seed(1, stage=stage, prompt_id=prompt_id)
+                if receipts is not None:
+                    saved.rendered(
+                        PreparedReply(
+                            total=2,
+                            images=[
+                                PreparedImage(
+                                    None,
+                                    ("3", index, 2),
+                                    message_id=(
+                                        777 + index if index < receipts else None
+                                    ),
+                                )
+                                for index in range(2)
+                            ],
+                        )
+                    )
                 before = saved.path.read_bytes()
-                error = PermissionError("fixture sharing violation")
-                error.winerror = 32
+                with (
+                    patch.object(
+                        Path,
+                        "replace",
+                        side_effect=PermissionError(errno.EACCES, "fixture denial"),
+                    ) as replace,
+                    patch.object(saved_jobs.time, "sleep") as sleep,
+                    self.assertLogs(level="WARNING"),
+                ):
+                    saved.cover(777, True)
+                replace.assert_called_once_with(saved.path)
+                sleep.assert_not_called()
+                self.assertFalse(saved.done)
+                self.assertEqual(saved.path.read_bytes(), before)
+                (restored,) = session.store.read()
+                self.assertEqual(restored.data["stage"], stage)
+                self.assertEqual(restored.data["prompt_id"], prompt_id)
+                if receipts is not None:
+                    self.assertEqual(restored.result().sent_count, receipts)
+
+    def test_completion_uses_the_last_successful_checkpoint(self):
+        for stage in (None, "running", "rendered"):
+            with self.subTest(stage=stage):
+                session = self.session()
+                session.store.update_id = 910
+                result = PreparedReply(text="fixture")
+                denied = PermissionError(errno.EACCES, "fixture denial")
+                if stage is None:
+                    with (
+                        patch.object(Path, "replace", side_effect=denied),
+                        self.assertLogs(level="WARNING"),
+                    ):
+                        saved = session.seed(81, kind="tags")
+                else:
+                    saved = session.seed(81, kind="tags", stage="running")
+                    if stage == "rendered":
+                        saved.rendered(result)
+                if stage is None:
+                    self.assertTrue(saved.checkpoint_submission(["fixture", 0.45]))
+                    saved.rendered(result)
+                    saved.complete()
+                    self.assertFalse(saved.path.exists())
+                    continue
+                before = saved.path.read_bytes()
                 result.message_id = 777
                 with (
-                    patch.object(Path, "replace", side_effect=error),
-                    patch.object(saved_jobs, "SAVE_ATTEMPT_DELAYS", (0,)),
+                    patch.object(Path, "replace", side_effect=denied),
                     self.assertLogs(level="WARNING"),
                 ):
                     saved.rendered(result, receipt=True)
                 self.assertEqual(saved.result().message_id, 777)
-                self.assertEqual(saved.path.read_bytes(), before)
                 saved.complete()
-                self.assertEqual(saved.path.exists(), rendered)
-                if rendered:
-                    self.assertEqual(saved.path.read_bytes(), before)
+                session.store.acknowledge(910)
+                self.assertEqual(saved.path.read_bytes(), before)
+                (restored,) = session.store.read()
+                self.assertEqual(restored.data["stage"], stage)
                 session.store.acknowledge(911)
                 self.assertFalse(saved.path.exists())
 

@@ -1,5 +1,6 @@
 """Exercise job recovery through real HTTP transports on isolated loopback servers."""
 
+import errno
 import json
 import tempfile
 import threading
@@ -633,6 +634,69 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertEqual(session.renders, [78])
         self.assertEqual(self.accepted, [(78, GROUP, 11)])
         self.assertEqual(list(session.store.read()), [])
+
+    def test_failed_rendered_checkpoint_replays_from_running_evidence(self):
+        session = self.session
+        update = {"update_id": 940}
+        dispatched = []
+        snapshots = {}
+        replace = Path.replace
+
+        def dispatch(item, groups, *_):
+            dispatched.append(item["update_id"])
+            group = groups[GROUP]
+            for number in (78, 79):
+                group.queue_job(reply(number), group.render_and_reply, workflow(number))
+            return True
+
+        def stop_before_ack(fields):
+            if not fields["offset"]:
+                return [update]
+            wait_for(lambda: not session.idle.pending())
+            raise main.StopPolling
+
+        def deny_checkpoints(temp, target):
+            if target.parent == session.store.folder:
+                data = json.loads(temp.read_bytes())
+                if data["stage"] == "rendered":
+                    snapshots.setdefault(target, target.read_bytes())
+                    raise PermissionError(errno.EACCES, "fixture rendered denial")
+                if data["prompt_id"] == "prompt-79":
+                    raise PermissionError(errno.EACCES, "fixture prompt ID denial")
+            return replace(temp, target)
+
+        session.on_poll = stop_before_ack
+        with patch.object(Path, "replace", autospec=True, side_effect=deny_checkpoints):
+            session.poll(dispatch)
+        self.assertEqual(session.renders, [78, 79])
+        self.assertEqual([receipt[0] for receipt in session.receipts], [78, 79])
+        records = list(session.store.read())
+        self.assertEqual(
+            [(record.data["stage"], record.data["prompt_id"]) for record in records],
+            [("running", "prompt-78"), ("running", None)],
+        )
+
+        session.on_poll = lambda fields: (
+            [update] if not fields["offset"] else session.finish(fields)
+        )
+        self.poll(dispatch)
+
+        self.assertEqual(dispatched, [940])
+        self.assertEqual(session.renders, [78, 79])
+        self.assertEqual(self.accepted, [])
+        self.assertEqual(
+            [call for call in self.engine_calls if call[1].startswith("/history/")],
+            [("GET", "/history/prompt-78", None)] * 2,
+        )
+        self.assertFalse(any(method == "POST" for method, _, _ in self.engine_calls))
+        pending = {
+            message["message_id"]
+            for message in self.messages("editMessageText")
+            if message["text"] == translate("en", "job_needs_recovery")
+        }
+        for record in records:
+            self.assertEqual(record.path.read_bytes(), snapshots[record.path])
+            self.assertIn(record.data["progress_id"], pending)
 
     def test_pending_history_files_and_unknown_work_across_reconnect_and_restart(self):
         session = self.session

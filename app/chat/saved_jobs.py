@@ -129,14 +129,13 @@ def windows_replace_denial_probe(error, path):
         return None
 
 
-def remove(path, *, warn=True):
+def remove(path):
     try:
         if not is_link(path.parent):
             path.unlink(missing_ok=True)
             return True
     except OSError:
-        if warn:
-            logging.warning("Could not remove a saved job")
+        logging.warning("Could not remove a saved job")
     return False
 
 
@@ -193,12 +192,11 @@ class SavedJob:
     def __init__(self, path, data, *, persisted=True, store=None):
         self.path, self.data = path, data
         self.store = store
-        self.queued_on_disk = persisted and data["stage"] == "queued"
+        self.persisted_stage = data["stage"] if persisted else None
         self.lock = RLock()
         self.done = False
         self.counted_interruption = False
         self.unsaved_changes = False
-        self.rendered_on_disk = persisted and data["stage"] == "rendered"
 
     def save(self, *, receipt=False, **changes):
         """Save a job, allowing a confirmed delivery one attempt during forced exit."""
@@ -235,20 +233,15 @@ class SavedJob:
                         if probe not in WINDOWS_LOCK_ERRORS:
                             raise
                     else:
-                        self.queued_on_disk = self.data["stage"] == "queued"
+                        self.persisted_stage = self.data["stage"]
                         self.unsaved_changes = False
-                        self.rendered_on_disk = self.data["stage"] == "rendered"
                         return
             except (OSError, TypeError, ValueError):
                 if SavedJob.leaving and receipt:
                     return
                 logging.warning("Could not save a job for restart")
-                if self.queued_on_disk:
-                    return
-                self.done = True
-                if remove(self.path, warn=False):
-                    self.queued_on_disk = False
-                    self.rendered_on_disk = False
+                if self.persisted_stage is None:
+                    self.done = True
             else:
                 logging.warning(
                     "Could not save a job for restart while its file was locked"
@@ -260,8 +253,7 @@ class SavedJob:
         with self.lock:
             self.done = True
             if remove(self.path):
-                self.queued_on_disk = False
-                self.rendered_on_disk = False
+                self.persisted_stage = None
 
     def confirmed_delivery(self):
         if self.data["stage"] != "rendered":
@@ -306,7 +298,7 @@ class SavedJob:
                 else {}
             )
             self.begin_attempt(**changes)
-            if self.queued_on_disk:
+            if self.persisted_stage == "queued":
                 # A later save (such as a cover change) must leave this job queued.
                 self.data.update(before)
                 self.counted_interruption = False
@@ -392,7 +384,8 @@ class SavedJobs:
         self.awaiting_ack = {}
 
     def complete(self, record):
-        # Keep the durable result while Telegram can still replay the update.
+        # Keep the last checkpoint while Telegram can still replay the update.
+        # A failed rendered write leaves the running checkpoint as recovery evidence.
         with self.lock, record.lock:
             if record.done or SavedJob.leaving:
                 return
@@ -401,7 +394,11 @@ class SavedJobs:
                 update_id is not None
                 and update_id >= self.acknowledged_offset
                 and time.time() - record.data["queued_at"] < MAX_AGE
-                and record.rendered_on_disk
+                and (
+                    record.persisted_stage == "rendered"
+                    or record.persisted_stage == "running"
+                    and record.data["stage"] == "rendered"
+                )
             ):
                 record.done = True
                 self.awaiting_ack[record.path] = record

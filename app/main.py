@@ -1032,13 +1032,16 @@ def _poll_bot(
             except StopPolling:
                 break
             continue
+        confirm_replay = False
         for update in updates:
             if stopping.is_set():
                 break
             update_id = update["update_id"]
             if update_id in recovered_updates:
+                # Confirm the original before a later cancellation can remove it.
                 offset = update_id + 1
-                continue
+                confirm_replay = True
+                break
             saved_jobs.update_id = update_id
             try:
                 with private_prompts.access_animation.observe(update):
@@ -1078,6 +1081,9 @@ def _poll_bot(
             finally:
                 saved_jobs.update_id = None
             offset = update_id + 1
+        if confirm_replay:
+            # Keep delivery held while Telegram confirms the processed prefix.
+            continue
         # Telegram defaults to a maximum of 100 updates per call.
         if len(updates) < 100 and not stopping.is_set():
             # Final progress edits use the polling thread so replies can keep sending.
