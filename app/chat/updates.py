@@ -156,6 +156,9 @@ def handle_update(
                 return
             group.bot_id = bot_id
             action = query.get("data", "").partition(":")[0]
+            if action == "launch-gpu" and host_setup is not None:
+                host_setup.handle_gpu_settings(group, query)
+                return False
             if (
                 action in ("cancel", "cover")
                 and not message.get("photo")
@@ -178,5 +181,7 @@ def handle_update(
                 "data", ""
             ).startswith(("t:", "cover:")):
                 return
+            if action in ("launch", "started") and host_setup is not None:
+                host_setup.leave_gpu_settings(group, query)
             group.handle_callback(query)
             return True

@@ -46,7 +46,7 @@ class World:
             return {"pid": 12, "settings": "saved"}
         return None
 
-    def select_launch(self, *args):
+    def select_launch(self, *args, **kwargs):
         self.slow("probe")
         if self.launch_error:
             raise LaunchError(self.launch_error)
@@ -61,7 +61,7 @@ class World:
         self.state = "off"
         return True
 
-    def ensure_comfy(self):
+    def ensure_comfy(self, plan=None):
         self.slow("start")
         self.starts += 1
         if self.start_error:
@@ -345,7 +345,7 @@ class EngineTest(unittest.TestCase):
 
     def test_only_a_successful_start_is_recorded(self):
         folder = Path("/venv")
-        launch = SimpleNamespace(environment=folder, args=())
+        launch = SimpleNamespace(environment=folder, args=(), gpu_environment={})
         for envelope, recorded in (
             ({"ok": True, "data": {"pid": 11}}, True),
             ({"ok": False, "error": {"code": "port_in_use"}}, False),

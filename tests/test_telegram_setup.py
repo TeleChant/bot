@@ -18,11 +18,12 @@ from app.chat import updates
 from app.chat.bot import Bot
 from app.chat.bot.rooms import Rooms, group_rooms_file
 from app.comfy import state
-from app.host.live import width
+from app.host.live import shorten, width
 from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.setup.assets import AssetVerificationError
-from app.setup.engine import EnvironmentsError
+from app.setup import gpu_selection, gpus
+from app.setup.engine import EnvironmentsError, GPUChoiceRequired, GPUUnavailable
 from app.setup.install_progress import Installation, InstallProgress
 from app.setup.repair import RepairChangedError, RestoreError, WorkflowAccessError
 from app.setup.setup_host import OptionPlan, SetupPlan
@@ -80,6 +81,8 @@ class SetupCase(unittest.TestCase):
         self.ready_plan = plan(upscaler=INSTALLED, tagger=INSTALLED)
 
         for patcher in (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(state, "COMFY_ARGS", ()),
             patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
             patch.object(
                 state, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"
@@ -229,6 +232,689 @@ class SetupCase(unittest.TestCase):
 
 
 class TelegramSetupTest(SetupCase):
+    def test_gpu_offer_retries_and_checks_owner_expiry_and_inventory(self):
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        )
+        result = gpus.GPUResult(
+            (card, gpus.GPU("amd", "Radeon"), gpus.GPU("nvidia", "RTX 4090"))
+        )
+        failed = gpus.GPUResult(reason="timeout")
+        with (
+            patch.object(
+                self.route,
+                "run_setup",
+                side_effect=[
+                    GPUUnavailable(failed, "timeout"),
+                    GPUChoiceRequired(result),
+                    GPUChoiceRequired(result),
+                    (self.plan, None),
+                ],
+            ) as run,
+            patch.object(
+                gpus,
+                "query_gpus",
+                side_effect=[gpus.GPUResult(result.cards[1:]), result],
+            ),
+        ):
+            self.start()
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            timed_out = "host-setup:" + next(iter(self.route.offers))
+            shown = self.methods("editMessageText")[-1]
+            self.assertIn("30 seconds", shown["text"])
+            self.assertIn(translations.translate("en", "gpu_retry_hint"), shown["text"])
+            self.confirm(timed_out, action="r")
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            prefix = "host-setup:" + next(iter(self.route.offers))
+            shown = self.methods("editMessageText")[-1]
+            self.assertEqual(len(shown["reply_markup"]["inline_keyboard"]), 4)
+            self.assertNotIn(card.id, str(shown))
+            self.confirm(prefix, user=8, action="g0")
+            self.assertIsNone(self.route.job)
+            self.confirm(prefix, action="g2")
+            self.route.job[2].exception(timeout=3)
+            self.route.tick()
+            refreshed = "host-setup:" + next(iter(self.route.offers))
+            self.confirm(prefix, action="g0")
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                translations.translate("en", "setup_expired"),
+            )
+            self.confirm(refreshed, action="g1")
+            self.tick_after_job()
+            self.assertEqual(run.call_args.args[0].gpu_card, result.cards[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+
+    def test_gpu_launch_panel_denies_admin_and_keeps_choice_on_backend_mismatch(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        group.record_panel(None, "started", (123,))
+        card = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((card, gpus.GPU("nvidia", "RTX 3060")))
+        entry = "launch-gpu:-65:open"
+
+        def press(data, user):
+            prefix, _, action = data.rpartition(":")
+            self.confirm(
+                prefix,
+                user=user,
+                panel=123,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "reply_markup": {"inline_keyboard": [[{"callback_data": data}]]},
+                },
+            )
+
+        def finish():
+            pending = self.route.gpu_pending[(-101, 123)]
+            pending[2].result(timeout=3)
+            self.route.tick()
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(gpus, "query_gpus", return_value=result) as scan,
+            patch.object(
+                gpu_selection, "installed_backend", return_value="nvidia"
+            ) as backend,
+            patch.object(group, "edit") as edit,
+            patch.object(self.route, "show_offer"),
+        ):
+            press(entry, 8)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("group_access_general_owner"),
+            )
+            scan.assert_not_called()
+            start = StartRequest(group, {}, {}, 7, optional=True)
+            self.route.job = (start, True, Future())
+            press(entry, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("setup_installing"),
+            )
+            edit.assert_not_called()
+            scan.assert_not_called()
+            self.assertFalse(self.route.gpu_pending)
+            start.repairing = True
+            press(entry, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("repair_running"),
+            )
+            edit.assert_not_called()
+            self.assertFalse(self.route.gpu_pending)
+            start.repairing = False
+            check = Future()
+            self.route.job = (start, False, check)
+            press(entry, 7)
+            press(entry, 7)
+            edit.assert_called_once_with(123, group.tr("gpu_checking"), [])
+            self.assertIsNone(self.route.gpu_pending[(-101, 123)][2])
+            self.route.tick()
+            scan.assert_not_called()
+            check.set_result((plan(), None))
+            self.route.tick()
+            finish()
+            scan.assert_called_once()
+            select = edit.call_args.args[2][0][0]["callback_data"]
+            press(select, 7)
+            finish()
+            self.assertIn(group.tr("gpu_reinstall"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+            press(select, 7)
+            self.assertEqual(
+                self.methods("answerCallbackQuery")[-1]["text"],
+                group.tr("setup_expired"),
+            )
+            backend.return_value = "amd"
+            press(edit.call_args.args[2][0][0]["callback_data"], 7)
+            finish()
+            self.assertIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            self.assertTrue(gpus.read_choice(self.root / "data").matches(card))
+            with patch.object(gpus, "write_json", side_effect=PermissionError):
+                press(edit.call_args.args[2][0][0]["callback_data"], 7)
+                finish()
+            self.assertIn(group.tr("gpu_save_failed"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            backend.return_value = "nvidia"
+            press(edit.call_args.args[2][1][0]["callback_data"], 7)
+            finish()
+            self.assertIn(group.tr("gpu_no_id"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_saved"), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
+            self.assertIsNone(gpus.read_choice(self.root / "data"))
+
+            gpus.remember_choice(self.route.gpu_data, result, card)
+            (self.root / ".env").write_text("COMFY_LAUNCH_ARGS=--default-device=0\n")
+            press(entry, 7)
+            finish()
+            self.assertIn(group.tr("gpu_overridden"), edit.call_args.args[1])
+            self.assertIn(card.label(group.language), edit.call_args.args[1])
+            self.assertNotIn(group.tr("gpu_next"), edit.call_args.args[1])
+            self.assertEqual(
+                [
+                    entry["callback_data"].rsplit(":", 1)[-1]
+                    for row in edit.call_args.args[2]
+                    for entry in row
+                ],
+                ["r", "menu"],
+            )
+            self.assertTrue(gpus.read_choice(self.route.gpu_data).matches(card))
+
+            start = StartRequest(group, {}, {}, 7)
+            plan_with_override = replace(self.plan, gpu_overridden=True)
+            with (
+                patch.object(
+                    self.route, "run_setup", return_value=(plan_with_override, None)
+                ),
+                patch.object(self.route, "show") as show,
+            ):
+                plan_result, _ = self.route.confirm_install_gpu(start, result, 1)
+                self.route.show_choice(self.route.offer(start, plan_result), 0)
+            self.assertEqual(start.gpu_card, result.cards[1])
+            self.assertTrue(gpus.read_choice(self.route.gpu_data).matches(card))
+            self.assertIn(group.tr("gpu_overridden"), show.call_args.kwargs["text"])
+
+    def test_waiting_gpu_choice_is_discarded_when_panel_or_host_state_changes(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        group.bot_id = 42
+        card = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((card, gpus.GPU("nvidia", "RTX 3060")))
+        start = StartRequest(group, {}, {}, 7)
+        query = {
+            "id": "click",
+            "data": "launch-gpu:offer:g0",
+            "from": {"id": 7},
+            "message": {
+                "date": 1,
+                "chat": {"id": -101},
+                "message_id": 123,
+                "from": {"id": 42},
+                "reply_markup": {
+                    "inline_keyboard": [[{"callback_data": "launch-gpu:offer:g0"}]]
+                },
+            },
+        }
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(
+                state, "COMFY_PROFILE", self.root / "launch-profile.local.json"
+            ),
+            patch.object(gpus, "query_gpus") as scan,
+            patch.object(gpus, "remember_choice") as save,
+            patch.object(group, "edit") as edit,
+        ):
+            for change, notice in (
+                ("replaced", None),
+                ("installing", "setup_installing"),
+                ("owner", "group_access_general_owner"),
+            ):
+                with self.subTest(change=change):
+                    group.record_panel(None, "started", (123,))
+                    self.route.gpu_settings["offer"] = (
+                        (-101, 123),
+                        7,
+                        self.clock + 30,
+                        result,
+                    )
+                    self.route.job = (start, False, Future())
+                    self.route.handle_gpu_settings(group, query)
+                    edit.assert_called_once_with(123, group.tr("gpu_checking"), [])
+                    edit.reset_mock()
+
+                    self.route.job = (
+                        (start, True, Future()) if change == "installing" else None
+                    )
+                    if change == "replaced":
+                        group.record_panel(None, "started", (124,))
+                    with patch.object(
+                        self.route, "is_owner", return_value=change != "owner"
+                    ):
+                        self.route.tick_gpu_settings(
+                            self.clock, self.route.gpu_settings_blocker()
+                        )
+
+                    self.assertFalse(self.route.gpu_pending)
+                    scan.assert_not_called()
+                    save.assert_not_called()
+                    if notice:
+                        edit.assert_called_once()
+                        self.assertIn(group.tr(notice), edit.call_args.args[1])
+                        self.assertEqual(
+                            edit.call_args.args[2],
+                            group.launch_view(notice, prefix="started:")[1],
+                        )
+                    else:
+                        edit.assert_not_called()
+                    edit.reset_mock()
+
+    def test_initial_language_panel_is_not_replaced_by_start(self):
+        group = self.create_group(-101)
+        group.initialized = group.start_panel_pending = True
+        group.save_rooms()
+        original = json.loads(group.rooms_file.read_text(encoding="utf-8"))
+        self.calls.clear()
+        message = {
+            "chat": {"id": group.chat_id},
+            "from": {"id": 7},
+            "text": "/start",
+            "message_id": 12,
+            "message_thread_id": 29,
+        }
+
+        group.handle_message(message, "/start")
+        heading, language_keys = group.language_view()
+        self.assertEqual(
+            self.methods("sendMessage"),
+            [
+                {
+                    "chat_id": group.chat_id,
+                    "message_thread_id": 29,
+                    "reply_parameters": {
+                        "message_id": 12,
+                        "allow_sending_without_reply": True,
+                    },
+                    "text": heading,
+                    "reply_markup": {
+                        "inline_keyboard": [*language_keys, [group.launch_entry()]]
+                    },
+                }
+            ],
+        )
+        self.assertEqual(group.panel_messages, {})
+        original["start_panel_pending"] = False
+        self.assertEqual(
+            json.loads(group.rooms_file.read_text(encoding="utf-8")), original
+        )
+        initial_id = 1000 + len(self.calls)
+        initial = {**message, "message_id": initial_id}
+        with self.subTest("GPU eligibility"):
+            self.assertTrue(group.accepts_gpu_panel(initial))
+            self.assertFalse(
+                self.create_group(group.chat_id).accepts_gpu_panel(initial)
+            )
+
+        group.handle_message({**message, "message_id": 13}, "/start")
+        self.assertEqual(
+            self.methods("sendMessage")[1:],
+            [
+                {
+                    "chat_id": group.chat_id,
+                    "message_thread_id": 29,
+                    "text": group.tr("already_started"),
+                    "reply_markup": {
+                        "inline_keyboard": [[group.launch_entry("started:")]]
+                    },
+                }
+            ],
+        )
+        started = group.current_panel(29, "started")
+        self.assertEqual(group.panel_messages, {(29, "started"): (started,)})
+        original["panel_messages"] = [[29, "started", [started]]]
+        self.assertEqual(
+            json.loads(group.rooms_file.read_text(encoding="utf-8")), original
+        )
+        self.assertEqual(
+            self.methods("deleteMessages"),
+            [{"chat_id": group.chat_id, "message_ids": [13]}],
+        )
+        self.assertFalse(self.methods("deleteMessage"))
+        self.assertFalse(self.methods("editMessageReplyMarkup"))
+        self.assertFalse(group.accepts_gpu_panel(initial))
+        self.assertTrue(group.accepts_gpu_panel({**message, "message_id": started}))
+
+    def test_gpu_buttons_follow_current_panels_across_topics_and_reload(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        result = gpus.GPUResult(
+            (
+                gpus.GPU("amd", "Radeon", id="GPU-0102030405060708"),
+                gpus.GPU("nvidia", "RTX 3060"),
+            )
+        )
+        open_button = "launch-gpu:-65:open"
+
+        def press(data, message_id, topic, keyboard=None):
+            prefix, _, action = data.rpartition(":")
+            self.confirm(
+                prefix,
+                panel=message_id,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "message_thread_id": topic,
+                    "reply_markup": {
+                        "inline_keyboard": keyboard or [[{"callback_data": data}]]
+                    },
+                },
+            )
+            return self.methods("answerCallbackQuery")[-1].get("text")
+
+        def finish(message_id, prefix="started:"):
+            self.route.gpu_pending[(-101, message_id)][2].result(timeout=3)
+            self.route.tick()
+            shown = self.methods("editMessageText")[-1]
+            buttons = self.buttons(shown)
+            self.assertEqual(buttons[-1], group.launch_entry(prefix))
+            return buttons[0]["callback_data"]
+
+        def start_panel(topic):
+            self.start(thread=topic)
+            return group.current_panel(topic, "started")
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(self.route, "offer_options"),
+            patch.object(updates, "comfy_configured", return_value=True),
+            patch.object(gpus, "query_gpus", return_value=result) as scan,
+            patch.object(gpu_selection, "installed_backend", return_value="amd"),
+            patch.object(gpus, "remember_choice") as save,
+        ):
+            group.initial_gpu_panel = (29, 123)
+            self.assertIsNone(press(open_button, 123, 29))
+            finish(123, "")
+            scan.reset_mock()
+            first = start_panel(29)
+            self.assertIsNone(press(open_button, first, 29))
+            pick = finish(first)
+            second = start_panel(29)
+            self.assertNotEqual(first, second)
+            expired = group.tr("setup_expired")
+            self.assertEqual(press(open_button, first, 29), expired)
+            self.assertEqual(press(pick, first, 29), expired)
+            self.assertEqual(press(open_button, first, 30), expired)
+            scan.assert_called_once()
+            save.assert_not_called()
+
+            self.assertIsNone(press(open_button, second, 29))
+            pick = finish(second)
+            third = start_panel(30)
+            self.assertEqual(press(open_button, second, 29), expired)
+            self.assertEqual(press(pick, second, 29), expired)
+            self.assertEqual(scan.call_count, 2)
+            save.assert_not_called()
+
+            # The live records for different kinds survive the Bot reloading its rooms.
+            group.record_panel(31, "status", (third + 1,))
+            group.record_panel(32, "settings", (third + 2,))
+            self.groups[-101] = self.create_group(-101)
+            for message_id, topic in ((third, 30), (third + 1, 31), (third + 2, 32)):
+                self.assertIsNone(press(open_button, message_id, topic))
+                prefix = "started:" if message_id == third else ""
+                pick = finish(message_id, prefix)
+                keyboard = self.methods("editMessageText")[-1]["reply_markup"][
+                    "inline_keyboard"
+                ]
+                back = group.launch_entry(prefix)["callback_data"]
+                retry = pick.rsplit(":", 1)[0] + ":r"
+                before = scan.call_count
+                saved_before = save.call_count
+                press(back, message_id, topic, keyboard)
+                self.assertEqual(press(pick, message_id, topic, keyboard), expired)
+                self.assertEqual(press(retry, message_id, topic, keyboard), expired)
+                self.assertEqual(scan.call_count, before)
+                self.assertEqual(save.call_count, saved_before)
+                self.assertFalse(self.route.gpu_pending)
+
+                self.assertIsNone(press(open_button, message_id, topic))
+                pick = finish(message_id, prefix)
+                self.assertIsNone(press(pick, message_id, topic))
+                finish(message_id, prefix)
+            self.assertEqual(save.call_count, 3)
+
+    def test_install_gpu_without_id_does_not_stop_setup_when_clear_fails(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        old = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        new = gpus.GPU("nvidia", "RTX 3060")
+        result = gpus.GPUResult((old, new))
+        gpus.remember_choice(self.route.gpu_data, result, old)
+        with (
+            patch.object(gpus, "query_gpus", return_value=result),
+            patch.object(
+                self.route,
+                "run_setup",
+                return_value=(replace(self.plan, gpu=new), None),
+            ),
+            patch.object(self.route, "show") as show,
+        ):
+            self.route.confirm_install_gpu(start, result, 1)
+            self.assertIsNone(gpus.read_choice(self.route.gpu_data))
+            with patch.object(gpus, "remember_choice", side_effect=PermissionError):
+                plan, _ = self.route.confirm_install_gpu(start, result, 1)
+            self.route.show_choice(self.route.offer(start, plan), 0)
+            self.assertEqual(start.gpu_card, new)
+            self.assertIn(group.tr("gpu_no_id"), show.call_args.kwargs["text"])
+            self.assertIn(group.tr("gpu_clear_failed"), show.call_args.kwargs["text"])
+
+    def test_gpu_return_revokes_buttons_when_telegram_cannot_confirm_admin(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        group.record_panel(29, "settings", (123,))
+        back = group.launch_entry()
+        result = gpus.GPUResult(
+            (gpus.GPU("nvidia", "RTX 3060"), gpus.GPU("amd", "Radeon"))
+        )
+        self.route.gpu_settings["offer"] = ((-101, 123), 7, self.clock + 30, result)
+        keyboard = [
+            [{"callback_data": "launch-gpu:offer:g0"}],
+            [{"callback_data": "launch-gpu:offer:r"}],
+            [back],
+        ]
+
+        def press(prefix, action):
+            self.confirm(
+                prefix,
+                panel=123,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "message_thread_id": 29,
+                    "reply_markup": {"inline_keyboard": keyboard},
+                },
+            )
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(gpus, "query_gpus") as scan,
+            patch.object(gpus, "remember_choice") as save,
+        ):
+            with patch.object(group, "admin_status", return_value=False):
+                press("launch:-65", "menu")
+            self.assertIn("offer", self.route.gpu_settings)
+            with patch("app.chat.bot.rooms.telegram_request", side_effect=TimeoutError):
+                press("launch:-65", "menu")
+            self.assertNotIn("offer", self.route.gpu_settings)
+            for action in ("g0", "r"):
+                press("launch-gpu:offer", action)
+                self.assertEqual(
+                    self.methods("answerCallbackQuery")[-1]["text"],
+                    group.tr("setup_expired"),
+                )
+            scan.assert_not_called()
+            save.assert_not_called()
+
+    def test_install_options_list_other_cards_below_the_automatic_choice(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        nvidia = gpus.GPU("nvidia", "RTX 3060", 12 * GIB)
+        amd = gpus.GPU("amd", "AMD Radeon(TM) 780M", reason="amd_windows")
+        long_name = gpus.GPU("intel", "UHD " + "Long " * 20, reason="intel")
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        private = gpus.GPU("nvidia", f"private/path/{identifier}", reason="driver")
+        single = replace(self.plan, gpu=nvidia)
+        mixed = replace(single, gpu_unavailable=(amd, long_name, private))
+
+        with patch.object(self.route, "show") as show:
+            for language in translations.LANGUAGES:
+                with self.subTest(language=language):
+                    group.language = language
+                    self.route.show_choice(self.route.offer(start, mixed), 0)
+                    text = show.call_args.kwargs["text"]
+                    lines = text.splitlines()
+                    selected = "• " + group.tr("gpu_line", name=nvidia.label(language))
+                    first = lines.index(selected) + 1
+                    expected = [
+                        group.tr(
+                            "gpu_detected_unavailable",
+                            name=label,
+                            reason=group.tr("gpu_" + card.reason),
+                        )
+                        for card, label in (
+                            (amd, "AMD Radeon 780M"),
+                            (long_name, long_name.label(language, columns=60)),
+                            (private, "NVIDIA"),
+                        )
+                    ]
+                    self.assertEqual(lines[first : first + 3], expected)
+                    self.assertNotIn("private/path", text)
+                    self.assertNotIn(identifier, text)
+
+                    for inventory in (
+                        None,
+                        gpus.GPUResult((nvidia, gpus.GPU("nvidia", "RTX 4090"), amd)),
+                    ):
+                        start.gpu_inventory = inventory
+                        self.route.show_choice(self.route.offer(start, single), 0)
+                        text = show.call_args.kwargs["text"]
+                        self.assertIn(selected, text)
+                        self.assertTrue(all(line not in text for line in expected))
+                    start.gpu_inventory = None
+
+    def test_windows_gpu_names_and_install_confirmation(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        model = "AMD Radeon RX 6800/6800 XT"
+        series = "Radeon RX550/550 Series"
+        chipset = "Intel G33/G31 Express Chipset Family"
+        wddm = " (Microsoft Corporation - WDDM 1.0)"
+        cases = (
+            # PCI vendor, WMI name, expected cleaned name.
+            ("1002", model, model),
+            ("1002", f"{model}/6900 XT", f"{model}/6900 XT"),
+            (
+                "1002",
+                "AMD Radeon RX 6600/6600 XT/6600M",
+                "AMD Radeon RX 6600/6600 XT/6600M",
+            ),
+            ("1002", f"{model} / 6900 XT", f"{model} / 6900 XT"),
+            (
+                "1002",
+                "Radeon RX 7900XT /RX 7900 XTX/ 7900 GRE",
+                "Radeon RX 7900XT /RX 7900 XTX/ 7900 GRE",
+            ),
+            ("1002", "AMD Radeon RX 6850M XT/6800 S", "AMD Radeon RX 6850M XT/6800 S"),
+            ("1002", series, series),
+            ("1002", "AMD Radeon RX560 / 560 Series", "AMD Radeon RX560 / 560 Series"),
+            ("8086", "Arc A770/A750", "Arc A770/A750"),
+            ("8086", "Intel(R) G33/G31 Express Chipset Family", chipset),
+            ("8086", "Intel(R) G33/G31 Express Chipset Family" + wddm, chipset + wddm),
+            (
+                "8086",
+                "Intel G45/G43 Express Chipset Family",
+                "Intel G45/G43 Express Chipset Family",
+            ),
+            ("1002", "AMD Radeon(TM) 780M", "AMD Radeon 780M"),
+            ("8086", "Iris Xe Graphics", "Iris Xe Graphics"),
+            ("8086", r"Intel drivers\cache", "Intel"),
+            ("8086", "Intel drivers/cache/item", "Intel"),
+            ("8086", "Intel drivers/shader cache/item", "Intel"),
+            ("8086", "Intel drivers/local driver data/shader cache/item", "Intel"),
+            ("1002", "synthetic/shader cache/item", "AMD"),
+            ("1002", "synthetic/cache", "AMD"),
+            ("1002", f"{model}/synthetic/cache", "AMD"),
+            ("1002", f"{model} synthetic/cache", "AMD"),
+            ("1002", f"synthetic/shader cache/{model}", "AMD"),
+            ("1002", f"{model} /synthetic", "AMD"),
+            ("1002", f"{model} extra", "AMD"),
+            ("1002", f"{series}/synthetic/cache", "AMD"),
+            ("1002", "Radeon RX550/cache Series", "AMD"),
+            ("1002", "Radeon RX550/550 extra Series", "AMD"),
+            ("8086", f"{chipset} extra", "Intel"),
+            ("8086", f"{chipset} (synthetic - WDDM 1.0)", "Intel"),
+            ("8086", f"{chipset} (Microsoft Corporation - WDDM 1/0)", "Intel"),
+            ("8086", f"{chipset}{wddm}/synthetic/cache", "Intel"),
+            ("8086", f"{chipset}{wddm} extra", "Intel"),
+            ("8086", "Arc A770/A750" + wddm, "Intel"),
+            ("8086", series, "Intel"),
+            ("1002", "Arc A770/A750", "AMD"),
+            ("10de", chipset + wddm, "NVIDIA"),
+            ("1002", f"{model} 123456:synthetic_fixture_token", "AMD"),
+            ("1002", f"{model} GPU-0102030405060708", "AMD"),
+            ("1002", "Radeon RX 6800 GPU-0102030405060708", "AMD"),
+            ("10de", "RTX 3060 GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5", "NVIDIA"),
+            ("8086", "Iris Xe Graphics 123456:synthetic_fixture_token", "Intel"),
+        )
+        rows = [
+            {
+                "PNPDeviceID": rf"PCI\VEN_{pci}&DEV_1234",
+                "Name": name,
+                "Memory": 16 * GIB,
+            }
+            for pci, name, _ in cases
+        ]
+        with (
+            patch.object(gpus, "program", return_value="powershell.exe"),
+            patch.object(gpus, "run_query") as query,
+        ):
+            query.return_value.returncode = 0
+            query.return_value.stdout = json.dumps(rows).encode()
+            cards = gpus.windows_cards().cards
+
+        self.assertEqual(len(cards), len(cases))
+        for card, (_, raw, expected) in zip(cards, cases):
+            with self.subTest(wmi_name=raw):
+                self.assertEqual(card.name, expected)
+                self.assertEqual(card.memory, 16 * GIB)
+
+        selected = gpus.GPU("nvidia", "RTX 3060")
+        offer = replace(
+            self.plan,
+            gpu=selected,
+            # Feed the original names to exercise confirmation's sanitization too.
+            gpu_unavailable=tuple(
+                replace(card, name=raw) for card, (_, raw, _) in zip(cards, cases)
+            ),
+        )
+
+        with patch.object(self.route, "show") as show:
+            for language in translations.LANGUAGES:
+                with self.subTest(language=language):
+                    group.language = language
+                    self.route.show_choice(self.route.offer(start, offer), 0)
+                    text = show.call_args.kwargs["text"]
+                    expected_lines = []
+                    suffix = group.tr("gpu_memory", name="", gb=16)
+                    for card, (_, _, name) in zip(cards, cases):
+                        vendor = gpus.LABELS[card.vendor]
+                        if name != vendor and not name.startswith(vendor + " "):
+                            name = f"{vendor} {name}"
+                        expected_lines.append(
+                            group.tr(
+                                "gpu_detected_unavailable",
+                                name=shorten(name, 60 - width(suffix)) + suffix,
+                                reason=group.tr("gpu_" + card.reason),
+                            )
+                        )
+                    lines = text.splitlines()
+                    selected_line = "• " + group.tr(
+                        "gpu_line", name=selected.label(language)
+                    )
+                    first = lines.index(selected_line) + 1
+                    self.assertEqual(lines[first : first + len(cases)], expected_lines)
+
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
@@ -835,7 +1521,7 @@ class TelegramSetupTest(SetupCase):
         original = self.methods("editMessageText")[-1]
         tr = start.group.tr
         self.assertEqual(
-            original["text"], f"{tr('install_complete')}\n{tr('setup_try_again')}"
+            original["text"], f"{tr('install_complete')}\n{tr('setup_try_start_again')}"
         )
         self.assertNotIn(-101, self.groups)
         self.assert_replayed_result(original)

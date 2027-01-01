@@ -3,18 +3,20 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import platform
 import shlex
 import subprocess
 import time
 from configparser import ConfigParser, Error as ConfigParserError
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 import psutil  # Installed by comfy-cli.
 
+from app.setup import gpus
 from app.storage.files import write_file, write_json
 
 DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
@@ -38,8 +40,13 @@ import torch
 import torchvision
 import tqdm
 
+build = "--build" in sys.argv
 backend = None
-if torch.backends.mps.is_available():
+if build and torch.version.hip:
+    backend = "amd"
+elif build and torch.version.cuda:
+    backend = "nvidia"
+elif torch.backends.mps.is_available():
     backend = "mac"
 elif torch.cuda.is_available():
     backend = "amd" if torch.version.hip else "nvidia"
@@ -47,6 +54,8 @@ if "--directml" in sys.argv:
     import torch_directml
     if torch_directml.device_count():
         backend = "directml"
+if build and backend is None:
+    backend = "cpu"
 print(json.dumps(backend))
 """
 
@@ -266,6 +275,8 @@ class LaunchPlan:
     environment: Path | None
     portable: bool
     args: tuple[str, ...]
+    gpu_environment: dict[str, str] = field(default_factory=dict)
+    gpu_notice: str | None = None
 
     def direct_command(self):
         root = self.workspace.parent if self.portable else self.workspace
@@ -499,12 +510,14 @@ def python_output_environment(env):
     return env
 
 
-def probe_backend(python, workspace, args, env):
+def probe_backend(python, workspace, args, env, *, build=False):
     flags = (
         ["--directml"]
         if any(arg.split("=", 1)[0] == "--directml" for arg in args)
         else []
     )
+    if build:
+        flags.append("--build")
     try:
         result = subprocess.run(
             [str(python), "-s", "-c", PROBE, *flags],
@@ -517,6 +530,56 @@ def probe_backend(python, workspace, args, env):
         return json.loads(result.stdout.splitlines()[-1])
     except (OSError, subprocess.SubprocessError, IndexError, ValueError):
         raise LaunchError("launch_dependencies") from None
+
+
+def saved_gpu_visibility(data, args, env, system):
+    if data is None or gpus.device_override(args, env, system)[0]:
+        return {}, None
+    choice = gpus.read_choice(data, invalid=gpus.INVALID_CHOICE)
+    if choice is gpus.INVALID_CHOICE:
+        return {}, "gpu_choice_invalid"
+    if choice is None:
+        return {}, None
+    if system not in {"Windows", "Linux"} or (
+        system == "Windows" and choice.vendor == "amd"
+    ):
+        return {}, gpu_notice("gpu_backend_mismatch")
+    result = gpus.query_gpus(system, vendor=choice.vendor)
+    if result.reason is None and not any(
+        choice.matches(card) for card in result.usable
+    ):
+        return {}, gpu_notice("gpu_missing")
+    return {gpus.VISIBILITY[choice.vendor]: choice.id}, None
+
+
+def gpu_notice(reason):
+    from app.translations import translate
+
+    logging.warning("%s", translate("en", reason))
+    return reason
+
+
+def validate_gpu_visibility(python, cwd, args, env, visibility):
+    """Check the selected device in the same environment that will start ComfyUI."""
+    expected = "nvidia" if gpus.VISIBILITY["nvidia"] in visibility else "amd"
+    try:
+        backend = probe_backend(python, cwd, args, env | visibility)
+    except LaunchError:
+        backend = None
+    if backend == expected:
+        return backend, visibility, None
+    return None, {}, gpu_notice("gpu_backend_mismatch")
+
+
+def probe_launch_backend(python, cwd, args, env, data, system):
+    visibility, notice = saved_gpu_visibility(data, args, env, system)
+    if visibility:
+        backend, visibility, notice = validate_gpu_visibility(
+            python, cwd, args, env, visibility
+        )
+        if visibility:
+            return backend, visibility, notice
+    return probe_backend(python, cwd, args, env), visibility, notice
 
 
 def plan_launch(workspace, args, port, *, system=None, env=None):
@@ -593,6 +656,7 @@ def select_launch(
     system=None,
     machine=None,
     env=None,
+    data=None,
 ):
     system = system or platform.system()
     machine = machine or platform.machine()
@@ -601,8 +665,14 @@ def select_launch(
     if profile not in profiles:
         raise LaunchError("launch_profile_mismatch")
     plan = plan_launch(workspace, args, port, system=system, env=env)
-    backend = probe_backend(
-        plan.python, workspace, args, launch_environment(env, plan.environment)
+    # Keep the original probe environment for installations without a choice.
+    backend, visibility, notice = probe_launch_backend(
+        plan.python,
+        workspace,
+        args,
+        launch_environment(env, plan.environment),
+        data,
+        system,
     )
     if "--cpu" in args or (system == "Windows" and backend == "directml"):
         if profile != "auto":
@@ -611,4 +681,4 @@ def select_launch(
         raise LaunchError("launch_backend")
     elif profile != "auto" and profile != backend:
         raise LaunchError("launch_profile_mismatch")
-    return plan
+    return replace(plan, gpu_environment=visibility, gpu_notice=notice)

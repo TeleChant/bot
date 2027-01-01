@@ -222,6 +222,7 @@ def select_host_comfy(
         actor=actor,
         launch_args=state.COMFY_ARGS,
         has_token=has_token,
+        data=state.DATA,
     )
     if selection is not False and selection[1]:
         apply_setup_config(selection[1], None)

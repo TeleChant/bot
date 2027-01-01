@@ -149,6 +149,32 @@ class LaunchTest(unittest.TestCase):
                 self.assertEqual(os.environ.get("PYTHONIOENCODING"), requested)
                 self.assertIn(str(script), log.read_text(encoding="utf-8"))
 
+    def test_launch_gpu_entry_is_only_available_on_local_windows_and_linux(self):
+        for system, external in (
+            ("Darwin", False),
+            ("Windows", True),
+            ("Linux", True),
+            ("Windows", False),
+            ("Linux", False),
+        ):
+            with (
+                self.subTest(system=system, external=external),
+                patch.object(platform, "system", return_value=system),
+                patch.object(state, "EXTERNAL_COMFY", external),
+                patch.object(state, "ROOMS_FILE", self.root / "rooms.json"),
+                patch.object(state, "COMFY_PROFILE", self.profile),
+            ):
+                group = Bot("api", -10, None, None, SimpleQueue())
+                _, keyboard = group.launch_view()
+                self.assertEqual(
+                    any(
+                        entry["callback_data"].startswith("launch-gpu:")
+                        for row in keyboard
+                        for entry in row
+                    ),
+                    system in {"Windows", "Linux"} and not external,
+                )
+
     def test_start_and_profile_callbacks_share_up_permissions_and_scope(self):
         api = "https://telegram.test"
         chat = -1000000000100
@@ -226,6 +252,7 @@ class LaunchTest(unittest.TestCase):
                     f"started:launch:{chat:x}:auto",
                     f"started:launch:{chat:x}:amd",
                     f"started:launch:{chat:x}:nvidia",
+                    f"launch-gpu:{chat:x}:open",
                     "started:power:on",
                 },
             )

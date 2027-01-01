@@ -36,6 +36,8 @@ class Messages:
                 "reply_markup": {"inline_keyboard": keyboard},
             },
         )["result"]
+        thread = sent.get("message_thread_id", reply.get("message_thread_id"))
+        self.initial_gpu_panel = (thread, sent["message_id"])
         if self.room_of(message) == SETTINGS:
             self.remember(sent["message_id"])
         try:

@@ -1,10 +1,12 @@
 """Show and handle Telegram installation offers."""
 
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 from app.messaging.telegram_api import button, fit_button_rows
 from app.messaging.topic_sessions import positive_id
+from app.setup import gpus
 from app.setup.setup_host import TaggerWorkflowError
 from app.setup.space import GIB, SpaceError
 from app.setup.telegram_setup.host_run import failure_reason
@@ -45,6 +47,35 @@ class Offers:
         lines = [tr("setup_select")]
         if plan.base:
             lines += ["", tr("setup_select_base")]
+            if plan.gpu_overridden:
+                lines.append(tr("gpu_overridden"))
+            if plan.gpu:
+                lines.append(
+                    "• "
+                    + tr("gpu_line", name=plan.gpu.label(offer.start.group.language))
+                )
+                language = offer.start.group.language
+                for card in plan.gpu_unavailable:
+                    label = replace(card, name=gpus.clean_name(card.name, card.vendor))
+                    lines.append(
+                        tr(
+                            "gpu_detected_unavailable",
+                            name=label.label(language, columns=60),
+                            reason=tr("gpu_" + card.reason),
+                        )
+                    )
+                if plan.gpu.id is None and offer.start.gpu_inventory is not None:
+                    lines.append(tr("gpu_no_id"))
+                if offer.start.gpu_save_failed:
+                    lines.append(
+                        tr(
+                            "gpu_clear_failed"
+                            if plan.gpu.id is None
+                            else "gpu_save_failed"
+                        )
+                    )
+            if plan.gpu_incomplete:
+                lines.append(tr("gpu_partial"))
             base = plan.base
             if plan.engine is not None:
                 version, backend, disk = plan.engine
@@ -169,12 +200,17 @@ class Offers:
             return tr("setup_installing"), None
         if time.monotonic() >= offer.deadline:
             return tr("setup_expired"), None
-        kind, choice = action[:1], action[1:]
-        index = int(choice) if choice.isdecimal() and choice.isascii() else 0
+        kind, number = action[:1], action[1:]
+        valid_index = number.isascii() and number.isdecimal() and len(number) <= 6
+        index = int(number) if valid_index else 0
         choice = index if index < 4 else 0
         if kind == "x":
             self.discard_offer(start)
             return None, lambda: self.show(start)
+        if offer.gpus is not None:
+            return self.press_install_gpu(
+                token, offer, kind, index if valid_index else -1
+            )
         if offer.repair is not None:
             return self.press_repair(token, offer, kind, index)
         if kind == "s" and offer.plan is not None:
@@ -206,6 +242,7 @@ class Offers:
             return tr("setup_expired"), None  # No message has such a button.
         start.choice, start.note = choice, ""
         self.remember_install(start)
+        start.repairing = False
         self.job = (
             start,
             True,

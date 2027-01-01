@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -33,12 +35,14 @@ from app.host.live import (
     Timed,
     clusters,
     say,
+    shorten,
     terminal_size,
     width,
 )
 from app.host.live import wrapped as wrap_lines
 from app.setup.engine import install_marker
-from app.setup import portable_git
+from app.setup import gpu_selection, gpus, portable_git
+from app.storage.data_files import data_folder
 from app.setup.folder_picker import picked_path, picker_command
 from app.setup.setting_files import EnvCaseError, write_env
 from app.setup.token_screen import (
@@ -209,6 +213,9 @@ class Confirmation:
     models: str
     output: Path | None
     notes: list
+    gpu: Callable[[int], str] | None = None
+    unavailable: tuple[Callable[[int], str], ...] = ()
+    gpu_note: str = ""
 
 
 class Page(MenuSelection):
@@ -227,12 +234,17 @@ class Page(MenuSelection):
         checking=False,
         checked_path=None,
         prompt=None,
+        gpu_page=False,
+        space_before_notes=False,
+        pending=None,
     ):
         self.selection = (), 0
         super().__init__()
         self.title, self.options, self.tr = tr(title), options, tr
         self.current, self.notes, self.confirmation = current, notes, confirmation
         self.prompt = prompt
+        self.gpu_page, self.pending = gpu_page, pending
+        self.space_before_notes = space_before_notes
         self.checking, self.checked_path = checking, checked_path
         self.entry = Entry() if entry else None
         if self.entry is not None:
@@ -274,7 +286,7 @@ class Page(MenuSelection):
     def key_pairs(self, count):
         back = ("Esc", self.tr("host_setup_back"))
         if self.checking:
-            return ()
+            return (back,) if self.pending is not None else ()
         if self.entry is not None:
             return ("Enter", self.tr("host_setup_check")), back
         if self.confirmation is not None:
@@ -314,13 +326,24 @@ class Page(MenuSelection):
             return None
         version = self.tr("host_comfy_version", version=confirm.version)
         facts = []
-        for item in (version, confirm.models, *confirm.notes):
+        if confirm.gpu is not None:
+            gpu_lines = [confirm.gpu(columns)]
+            if confirm.gpu_note:
+                gpu_lines.extend(wrapped(confirm.gpu_note, columns))
+            if len(gpu_lines) > room:
+                return None
+            facts.extend(gpu_lines)
+            room -= len(gpu_lines)
+        items = (version, confirm.models, *confirm.notes)
+        for item in items:
             lines = list(wrapped(item, columns))
             if len(lines) <= room:
                 facts += lines
                 room -= len(lines)
         end = list(wrapped(self.tr("host_comfy_writes"), columns))
-        return [*place, *facts, *output, *(end if len(end) <= room else ())]
+        end = end if len(end) <= room else []
+        unavailable = [line(columns) for line in confirm.unavailable[: room - len(end)]]
+        return [*place, *facts, *output, *end, *unavailable]
 
     def text_frame(self, columns, rows, *, plain=False):
         # Plain output leaves the last row and column free.
@@ -343,7 +366,7 @@ class Page(MenuSelection):
         footer = list(wrapped(keys, columns)) if keys else []
         title = list(wrapped(self.title, columns))
         room = max(0, rows - len(title) - len(footer))
-        marked = None
+        marked = gap = None
         enlarge = list(wrapped(self.tr("host_setup_enlarge"), columns))
         if self.confirmation:
             body = self.small_confirmation(columns, room)
@@ -371,7 +394,9 @@ class Page(MenuSelection):
                     *((self.prompt,) if self.prompt else ()),
                     *self.notes,
                 )
-                for line in wrapped(detail, columns)
+                for line in (
+                    [detail(columns)] if callable(detail) else wrapped(detail, columns)
+                )
             ]
             options = []
             for index, (choice, label) in enumerate(shown):
@@ -385,12 +410,27 @@ class Page(MenuSelection):
                     )
                     path_room = available - width(lead)
                     label = lead + location(*choice, max(1, path_room), single=True)[-1]
-                options.append(prefix + layout.tail(label, available))
+                if callable(label):
+                    label = label(available)
+                options.append(
+                    prefix
+                    + (
+                        shorten(label, available)
+                        if self.gpu_page
+                        else layout.tail(label, available)
+                    )
+                )
             # In a small terminal keep both the diagnostic and the selected row.
+            spaced = self.gpu_page and details and room >= 3
+            if spaced:
+                details.insert(0, "")
             hidden = len(details) > max(0, room - 1)
             details = details[: max(0, room - 1)]
             visible = layout.visible_options(count, selected, room - len(details))
-            body = [*details, *(options[i] for i in visible)]
+            choices = [options[i] for i in visible]
+            if spaced and choices:
+                gap = len(title) + len(choices)
+            body = [*choices, *details] if self.gpu_page else [*details, *choices]
             if shown and selected not in visible:
                 marked = False
             elif shown and len(visible) < count:
@@ -404,7 +444,11 @@ class Page(MenuSelection):
             self.plain_presented = marked
         else:
             self.presented = marked
-        return layout.compact_page(lines, columns, rows)
+        frame = layout.compact_page(lines, columns, rows)
+        if gap is not None:
+            frame.insert(gap, "")
+            frame.pop()
+        return frame
 
     @property
     def plain(self):
@@ -433,6 +477,31 @@ class Page(MenuSelection):
         confirm = self.confirmation
         place = full_path(confirm.workspace, 42)
         output = full_path(confirm.output, 42) if confirm.output is not None else []
+        if confirm.gpu is not None:
+            info = (
+                self.tr("host_comfy_port") + "  " + str(confirm.port),
+                self.tr("host_comfy_version", version=confirm.version),
+                confirm.models,
+            )
+            notes = (self.tr("host_comfy_writes"), *confirm.notes)
+            lines = [
+                *place,
+                *(line for detail in info for line in wrapped(detail, 42)),
+                confirm.gpu(42),
+                *(wrapped(confirm.gpu_note, 42) if confirm.gpu_note else ()),
+                *(
+                    [*wrapped(self.tr("host_comfy_output"), 42), *output]
+                    if output
+                    else []
+                ),
+                *(line for note in notes for line in wrapped(note, 42)),
+            ]
+            if len(lines) > 15 or any(width(line) > 42 for line in (*place, *output)):
+                return None
+            lines.extend(line(42) for line in confirm.unavailable[: 15 - len(lines)])
+            return [
+                (36, row, line, layout.SECONDARY) for row, line in enumerate(lines, 6)
+            ]
         port = (36, self.tr("host_comfy_port") + "  " + str(confirm.port))
         version = layout.tail(confirm.version, 11)
         version = (56, self.tr("host_comfy_version", version=version))
@@ -511,16 +580,20 @@ class Page(MenuSelection):
         else:
             runs.append((36, 4, self.title, layout.ACCENT))
             row = 6
-            for detail, shade in [
+            details = [
                 *((line, layout.SECONDARY) for line in self.current_lines(42)),
                 *(((self.prompt, layout.SECONDARY),) if self.prompt else ()),
                 *((line, layout.ERROR) for line in self.notes),
-            ]:
+            ]
+            for detail, shade in details if not self.gpu_page else ():
                 for line in wrapped(detail, 42):
                     runs.append((36, row, line, shade))
                     row += 1
             start = max(7, row + (row > 6))
-            visible = layout.visible_options(len(shown), selected, (22 - start) // 2)
+            capacity = (22 - start) // 2
+            if self.gpu_page and details:
+                capacity = min(capacity, 4)
+            visible = layout.visible_options(len(shown), selected, capacity)
             for row, index in enumerate(visible):
                 choice, label = shown[index]
                 y = start + 2 * row
@@ -529,7 +602,27 @@ class Page(MenuSelection):
                     room = 37 - extra
                     label, description = location(*choice, room, single=True)[-1], label
                     runs.append((42 + extra, y + 1, description, layout.SECONDARY))
-                layout.option(pixels, runs, y, index + 1, label, index == selected)
+                if callable(label):
+                    label = label(36)
+                layout.option(
+                    pixels,
+                    runs,
+                    y,
+                    index + 1,
+                    shorten(label, 36) if self.gpu_page else label,
+                    index == selected,
+                )
+            if self.gpu_page:
+                notes = (
+                    line
+                    for detail, _ in details
+                    for line in (
+                        [detail(42)] if callable(detail) else wrapped(detail, 42)
+                    )
+                )
+                notes_start = start + 2 * len(visible) + self.space_before_notes
+                for y, line in zip(range(notes_start, 22), notes):
+                    runs.append((36, y, line, layout.SECONDARY))
             if shown and len(visible) < len(shown):
                 self.presented = shown[selected][0] if visible else False
             layout.hints(runs, 36, 22, pairs)
@@ -539,6 +632,10 @@ class Page(MenuSelection):
         return self.portrait.draw(state, seconds, 6, end, pixels, runs)
 
     def handle(self, keys, live, drop):
+        if self.pending is not None:
+            if ESC in keys:
+                return ""
+            return self.pending.result() if self.pending.done() else None
         can_choose = layout.can_choose(live)
         if self.entry is not None:
             if not can_choose:
@@ -714,6 +811,83 @@ def download_git(package, destination, read, tr):
     return ""
 
 
+def check_gpus(tr, keys, actor, query):
+    result = Future()
+
+    def scan():
+        try:
+            result.set_result(query())
+        except Exception as error:
+            result.set_exception(error)
+
+    threading.Thread(target=scan, daemon=True).start()
+    return run_page(
+        Page("gpu_checking", tuple, tr, actor=actor, checking=True, pending=result),
+        keys,
+        key_timeout=lambda _: 0.1,
+    )
+
+
+def gpu_line(card, tr, language, key=None):
+    def label(columns):
+        room = columns - width(tr(key, name="")) if key else columns
+        name = card.label(language, columns=room)
+        return tr(key, name=name) if key else name
+
+    return label
+
+
+def choose_gpu(
+    page, tr, language, data, query, *, installing=False, override=(False, None)
+):
+    while (result := query()) != "":
+        usable = result.usable
+        overridden = len(usable) >= 2 and override[0]
+        if installing and len(usable) == 1:
+            return result, usable[0]
+        if installing and overridden and gpus.installation_vendor(usable, override[1]):
+            return result, None
+        notes = gpu_selection.result_notes(result, tr, language)
+        title = "gpu_title"
+        if len(usable) < 2:
+            key = "gpu_single" if usable else gpu_selection.result_text(result)
+            if key == "gpu_unsupported" and gpu_selection.needs_linux_driver_hint(
+                result
+            ):
+                key = "gpu_driver"
+            options = [("retry", tr("gpu_retry"))] if not usable else []
+            notes[:0] = [tr(key), *(gpu_line(card, tr, language) for card in usable)]
+        elif overridden and not installing:
+            options = [("retry", tr("gpu_retry"))]
+            notes[:0] = [
+                tr("gpu_overridden"),
+                *(gpu_line(card, tr, language) for card in usable),
+            ]
+        else:
+            title = "gpu_choose_backend" if overridden else "gpu_choose"
+            if overridden:
+                notes.insert(0, tr("gpu_overridden"))
+            saved = None if overridden else gpus.read_choice(data)
+            options = []
+            for index, card in enumerate(usable):
+                key = "gpu_selected" if saved and saved.matches(card) else None
+                options.append((index, gpu_line(card, tr, language, key)))
+            options.append(("retry", tr("gpu_retry")))
+        options.append(("back", tr("host_setup_back")))
+        choice = page(
+            title,
+            lambda: options,
+            notes=notes,
+            gpu_page=True,
+            space_before_notes=len(usable) == 1,
+        )
+        if isinstance(choice, int):
+            return result, usable[choice]
+        if choice != "retry":
+            break
+    return None
+
+
 def choose_comfy(
     root,
     current,
@@ -730,6 +904,7 @@ def choose_comfy(
     actor=None,
     launch_args=(),
     has_token=False,
+    data=None,
 ):
     """Return the updated .env snapshot, or False to go back to language."""
 
@@ -743,6 +918,8 @@ def choose_comfy(
             say(tr("host_comfy_external") + "\n")
         return original, None
 
+    data = data or data_folder(root)
+    gpu_supported = platform.system() in {"Windows", "Linux"}
     default = root / "ComfyUI"
     configured = names_workspace(os.environ.get(DIR))
     problem = None
@@ -804,6 +981,20 @@ def choose_comfy(
             not default.exists() or install_marker(default).is_file()
         )
 
+    def gpu_query():
+        return gpus.query_gpus(platform.system())
+
+    def pick_gpu(*, installing=False, override=(False, None)):
+        return choose_gpu(
+            page,
+            tr,
+            language,
+            data,
+            lambda: check_gpus(tr, keys, actor, gpu_query),
+            installing=installing,
+            override=override,
+        )
+
     ambiguous = []
     picker = picker_command()
     note = tr(problem) if problem else ""
@@ -826,6 +1017,8 @@ def choose_comfy(
                 items.append(("path", tr("host_comfy_path")))
                 if can_install:
                     items.append(("new", tr("host_comfy_new")))
+                if setup and gpu_supported:
+                    items.append(("gpu", tr("gpu_title")))
                 if problem:
                     items.append(("check", tr("host_comfy_check")))
                 return items
@@ -838,6 +1031,48 @@ def choose_comfy(
             )
             if not choice:
                 return False
+            if choice == "gpu":
+                if selected := pick_gpu(
+                    override=gpu_selection.configured_override(root, launch_args)
+                ):
+                    result, card = selected
+                    notes = []
+                    backend = check_gpus(
+                        tr,
+                        keys,
+                        actor,
+                        lambda: (
+                            gpu_selection.installed_backend(current, launch_args),
+                        ),
+                    )
+                    if not backend:
+                        continue
+                    if backend[0] and backend[0] != card.vendor:
+                        key = "gpu_reinstall"
+                    else:
+                        try:
+                            gpus.remember_choice(data, result, card)
+                        except OSError:
+                            key = (
+                                "gpu_clear_failed"
+                                if card.id is None
+                                else "gpu_save_failed_setup"
+                            )
+                        else:
+                            key = "gpu_saved" if card.id is not None else "gpu_no_id"
+                        if card.id is None and key == "gpu_clear_failed":
+                            notes.append(tr("gpu_no_id"))
+                    page(
+                        "gpu_title",
+                        lambda: [("back", tr("host_setup_back"))],
+                        notes=[
+                            *notes,
+                            tr(key),
+                            *([tr("gpu_next")] if key == "gpu_saved" else []),
+                        ],
+                        gpu_page=True,
+                    )
+                continue
             if choice == "keep":
                 return original, None
             entered = str(current) if choice == "check" else None
@@ -868,7 +1103,19 @@ def choose_comfy(
         selected_port = port
         running = isinstance(choice, tuple)
         confirmed = False
+        selected_gpu = None
+        overridden = False
         try:
+            if (
+                choice == "new"
+                and not install_marker(default).exists()
+                and gpu_supported
+            ):
+                override = gpu_selection.configured_override(root, launch_args)
+                selected_gpu = pick_gpu(installing=True, override=override)
+                if selected_gpu is None:
+                    continue
+                overridden = override[0] and len(selected_gpu[0].usable) >= 2
             with notice("host_comfy_checking", entered):
                 if running:
                     workspace, selected_port = choice
@@ -920,6 +1167,27 @@ def choose_comfy(
                 version = version_at(workspace) or tr("host_comfy_unknown")
             note = ""
             summary = []
+            gpu = None
+            gpu_note = ""
+            unavailable = ()
+            if selected_gpu:
+                result, card = selected_gpu
+                if overridden:
+                    summary.append(tr("gpu_overridden"))
+                else:
+                    gpu = gpu_line(card, tr, language, "gpu_using")
+                unavailable = tuple(
+                    gpu_line(other, tr, language, "gpu_unavailable_short")
+                    for other in result.cards
+                    if other.reason
+                )
+                if result.incomplete:
+                    summary.append(tr("gpu_partial"))
+                if gpu_selection.needs_linux_driver_hint(result):
+                    summary.append(tr("gpu_driver_linux"))
+                if not overridden and card.id is None and len(result.usable) > 1:
+                    gpu_note = tr("gpu_no_id")
+                    gpu = gpu_line(card, tr, language, "gpu_line")
             if not running and choice != "new":
                 summary.append(tr("host_comfy_stopped"))
             summary.append(tr("host_comfy_installs"))
@@ -931,8 +1199,17 @@ def choose_comfy(
                 "host_comfy_confirm",
                 lambda: [("yes", tr("host_comfy_yes"))],
                 confirmation=Confirmation(
-                    workspace, selected_port, version, models, output, summary
+                    workspace,
+                    selected_port,
+                    version,
+                    models,
+                    output,
+                    summary,
+                    gpu,
+                    unavailable,
+                    gpu_note,
                 ),
+                gpu_page=selected_gpu is not None,
             ):
                 continue
 
@@ -1024,10 +1301,21 @@ def choose_comfy(
                     )
                     logging.warning("%s", translate("en", key))
                     say(tr(key) + "\n")
-                    return original, updates
+                    saved = original
             else:
                 before_replace()
                 saved = original
+            if overridden:
+                if selected_gpu[1] is not None:
+                    gpus.terminal_install_vendor(data, selected_gpu[1].vendor)
+            elif selected_gpu:
+                try:
+                    gpus.remember_choice(data, *selected_gpu)
+                except OSError:
+                    key = "gpu_save_failed_setup" if setup else "gpu_save_failed"
+                    if selected_gpu[1].id is None:
+                        key = "gpu_clear_failed"
+                    say(tr(key) + "\n")
             return saved, updates
         except EnvCaseError:
             note = tr("host_comfy_env_case")

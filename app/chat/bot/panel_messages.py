@@ -56,6 +56,8 @@ def load_panel_messages(saved, chat_id):
 
 
 class PanelMessages:
+    initial_gpu_panel = None
+
     def save_panel_messages(self):
         try:
             self.save_rooms()
@@ -99,6 +101,38 @@ class PanelMessages:
             other != thread and label == kind and message_id in ids
             for (other, label), ids in self.panel_messages.items()
         )
+
+    def gpu_panel_prefix(self, message):
+        started = self.panel_ids(message.get("message_thread_id"), "started")
+        return "started:" if message.get("message_id") in started else ""
+
+    def accepts_gpu_panel(self, message):
+        thread = message.get("message_thread_id")
+        message_id = message.get("message_id")
+        if message.get("chat", {}).get("id") != self.chat_id or not positive_id(
+            message_id
+        ):
+            return False
+        newer_start = any(
+            label == "started" and ids[0] > message_id
+            for (_, label), ids in self.panel_messages.items()
+        )
+        if self.initial_gpu_panel == (thread, message_id):
+            return True
+        status = self.rooms.get(STATUS, {})
+        for kind in ("status", "settings", "started"):
+            fallback = (
+                status.get("panel")
+                if kind == "status" and thread == status.get("thread")
+                else None
+            )
+            if message_id != self.current_panel(thread, kind, fallback):
+                continue
+            if kind == "started" and newer_start:
+                continue
+            if self.accepts_panel(message, kind, fallback=fallback):
+                return True
+        return False
 
     def discard_request(self, method, fields):
         if time.monotonic() < self.discard_after:
@@ -274,6 +308,8 @@ class PanelMessages:
         if room == SETTINGS and self.rooms[SETTINGS].get("messages"):
             self.clear_settings(replaced=(*old, *ids), current=sent)
         self.record_panel(thread, kind, (*sent, *retain))
+        if kind == "started":
+            self.initial_gpu_panel = None
         if kind in PANEL_KINDS:
             self.discard(ids, menus=old)
         elif is_filter_error(kind):

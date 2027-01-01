@@ -2166,6 +2166,92 @@ class PrivateFrameTest(unittest.TestCase):
 
 
 class FirstStartTest(unittest.TestCase):
+    def test_gpu_install_confirmation_keeps_portrait_at_80_by_24(self):
+        from app.setup import gpus
+
+        root = Path(Path.cwd().anchor) / "telechant-fixture"
+        workspace = root / "ComfyUI"
+        cards = gpus.GPUResult(
+            (
+                gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", 12 * gpus.GIB),
+                gpus.GPU("intel", "Intel(R) UHD Graphics 770", reason="intel"),
+            )
+        )
+        expected = {
+            "en": "Using NVIDIA GeForce RTX 3060 (12 GB)",
+            "ja": "使用：NVIDIA GeForce RTX 3060（12 GB）",
+            "zh-Hant": "使用 NVIDIA GeForce RTX 3060（12 GB）",
+            "zh-Hans": "使用 NVIDIA GeForce RTX 3060（12 GB）",
+        }
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                seen = []
+
+                def page(screen, *args, **kwargs):
+                    if screen.confirmation is None:
+                        return "" if seen else "new"
+                    frame = screen(0, 80, 24).lines
+                    seen.append(frame)
+                    self.assertTrue(any(not isinstance(line, str) for line in frame))
+                    self.assertTrue(
+                        any(
+                            column < 30
+                            for row in frame
+                            if not isinstance(row, str)
+                            for column, _ in parts(row)
+                        )
+                    )
+                    self.assertTrue(all(extent(line) <= 80 for line in frame))
+                    text = "\n".join(
+                        CONTROL.sub("", value)
+                        for line in frame
+                        for column, value in parts(line)
+                    )
+                    self.assertIn(expected[language], text.splitlines())
+                    for item in (
+                        str(workspace),
+                        str(workspace / "output"),
+                        "Intel UHD Graphics 770",
+                        translate(language, "host_comfy_output"),
+                        translate(language, "host_comfy_installs"),
+                    ):
+                        self.assertIn(item, text)
+                    self.assertNotIn(translate(language, "gpu_unavailable"), text)
+                    return ""
+
+                with (
+                    io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as console,
+                    patch.object(sys, "stdout", console),
+                    patch.object(
+                        comfy_screen.platform, "system", return_value="Windows"
+                    ),
+                    patch.object(comfy_screen, "picker_command", return_value=None),
+                    patch.object(comfy_screen, "running_workspaces"),
+                    patch.object(comfy_screen, "check_gpus", return_value=cards),
+                    patch.object(comfy_screen, "run_page", side_effect=page),
+                    patch.object(comfy_screen, "occupied", return_value=False),
+                    patch.object(comfy_screen, "page_can_draw", return_value=False),
+                    patch.object(comfy_screen, "say"),
+                ):
+                    self.assertIs(
+                        comfy_screen.choose_comfy(
+                            root,
+                            workspace,
+                            "8188",
+                            language,
+                            None,
+                            None,
+                            setup=True,
+                            external=False,
+                            revisit=True,
+                            stop=None,
+                            owns_port=None,
+                            actor=Actor(0),
+                        ),
+                        False,
+                    )
+                self.assertEqual(len(seen), 1)
+
     def test_setup_portrait_matches_cropped_action_pixels(self):
         actor = Actor(2)
         actions = Actions.load(PEOPLE / f"{actor.character.id}.xz")

@@ -25,7 +25,6 @@ from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
 from app.setup import engine, first_start, portable_git, releases, tagger_node
-from app.storage.files import SetupError
 
 ROOT = PROJECT
 
@@ -83,12 +82,11 @@ class ChildProcessTest(unittest.TestCase):
             "setup/engine.py": {
                 "command",
                 "str(python)",
-                "str(smi)",
-                "shell",
                 "executable",
                 "*uv",
             },
             "setup/folder_picker.py": {"argv"},
+            "setup/gpus.py": {"command"},
             "setup/portable_git.py": {"executable"},
             "setup/releases.py": {"arguments"},
             "setup/tagger_node.py": {"str(python)"},
@@ -470,12 +468,20 @@ print(json.dumps({
                 )
                 if missing is None:
                     self.assertEqual(
-                        events.read_text(encoding="ascii").split(),
                         [
-                            "source",
-                            "python",
-                            "torch",
-                            "packages",
+                            (fields[0], fields[2])
+                            for line in events.read_text(encoding="ascii").splitlines()
+                            if (fields := line.split())
+                        ],
+                        [
+                            ("source", "0"),
+                            ("source", "1"),
+                            ("python", "0"),
+                            ("python", "1"),
+                            ("torch", "0"),
+                            ("torch", "1"),
+                            ("packages", "0"),
+                            ("packages", "1"),
                         ],
                     )
 
@@ -1342,7 +1348,6 @@ main.run_bot()
                 sys.executable, root, os.environ
             ),
             "version": lambda: engine.python_version(sys.executable),
-            "graphics card": lambda: engine.host_backend("Windows", "AMD64", None),
         }
         if os.name != "nt":
             starts["macOS language"] = first_start.mac_language
@@ -1361,12 +1366,9 @@ main.run_bot()
                     patch.object(
                         subprocess, "Popen", real if name == "manager" else python
                     ),
-                    patch.object(engine, "find_program", return_value="powershell"),
+                    patch.object(engine, "find_program", return_value=sys.executable),
                 ):
-                    try:
-                        start()
-                    except SetupError:
-                        self.assertEqual(name, "graphics card")  # There is none.
+                    start()
                     lines = set(report.read_text().splitlines())
                     self.assertEqual(lines, {"False True False"})
 

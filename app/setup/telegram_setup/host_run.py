@@ -45,7 +45,16 @@ class HostSetupBusy(TimeoutError):
 
 
 def host_setup(
-    root, plan=None, choice=0, authorize=None, progress=None, repairs=None, files=None
+    root,
+    plan=None,
+    choice=0,
+    authorize=None,
+    progress=None,
+    repairs=None,
+    files=None,
+    *,
+    gpu_card=None,
+    gpu_inventory=None,
 ):
     """Check what the host can get, install the chosen parts of a plan, or repair."""
     if not state.COMFY_CLI:
@@ -59,6 +68,9 @@ def host_setup(
             else root / "ComfyUI"
         ),
         backend=None,
+        gpu_card=gpu_card,
+        gpu_inventory=gpu_inventory,
+        use_terminal_vendor=True,
         checkpoint=None,
         upscale=plan is None or "Upscaler" in names,
         tagger=plan is None or "WDTagger" in names,
@@ -88,8 +100,12 @@ def host_setup(
         current = setup(args, root, preview=True)
         if plan is None:
             return current
-        if current.base != plan.base or any(
-            current.options.get(name) != plan.options.get(name) for name in names
+        if (
+            current.base != plan.base
+            or current.gpu_overridden != plan.gpu_overridden
+            or any(
+                current.options.get(name) != plan.options.get(name) for name in names
+            )
         ):
             raise SetupError("Host setup changed after confirmation.")
         if error := current.space.get(frozenset(names)):

@@ -15,9 +15,23 @@ from dotenv.parser import parse_stream
 from app.storage.files import SetupError, atomic_new, keeps_settings, replace_env
 
 
-def read_settings(path):
+def read_settings(path, *, case_insensitive=(), include_environment=True):
     """Return the settings as the Bot gets them, also if they name other variables."""
-    return {**DotEnv(path, override=False).dict(), **os.environ}
+
+    def canonical(source):
+        return (
+            (key.upper() if key.upper() in case_insensitive else key, value)
+            for key, value in source.items()
+        )
+
+    values = {}
+    for key, value in canonical(DotEnv(path, encoding="utf-8", override=False).dict()):
+        if value is None and key in case_insensitive:
+            continue
+        values.setdefault(key, value)  # As load_dotenv: the first spelling counts.
+    if include_environment:
+        values.update(canonical(os.environ))
+    return values
 
 
 class EnvCaseError(SetupError):

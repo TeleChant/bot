@@ -63,3 +63,5 @@ COMFY_DIRECT_PROCESS = None
 COMFY_STARTED = DATA / "comfy-process.local.json"
 COMFY_PROCESS = None
 COMFY_LISTENER = ComfyListener()
+
+GPU_NOTICE = None

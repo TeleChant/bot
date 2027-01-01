@@ -6,6 +6,7 @@ from queue import SimpleQueue
 
 from app.setup.install_progress import ProgressWarning
 from app.setup.telegram_setup.groups import Groups
+from app.setup.telegram_setup.gpu_panel import GPUPanels
 from app.setup.telegram_setup.jobs import SetupJobs
 from app.setup.telegram_setup.offers import Offers
 from app.setup.telegram_setup.progress import ProgressMessages
@@ -13,7 +14,9 @@ from app.setup.telegram_setup.repair_panel import RepairPanel
 from app.setup.telegram_setup.restarts import Restarts
 
 
-class TelegramSetup(ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, Groups):
+class TelegramSetup(
+    ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, Groups, GPUPanels
+):
     def __init__(
         self,
         api,
@@ -49,6 +52,8 @@ class TelegramSetup(ProgressMessages, SetupJobs, Offers, RepairPanel, Restarts, 
         self.restart_blocker = restart_blocker
         self.executor = ThreadPoolExecutor(1, thread_name_prefix="host-setup")
         self.offers = {}
+        self.gpu_settings = {}
+        self.gpu_pending = {}
         self.panels = {}
         self.progress = {}
         self.progress_inflight = {}

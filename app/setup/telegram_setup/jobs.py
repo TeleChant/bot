@@ -7,6 +7,7 @@ from queue import Empty
 from urllib.error import HTTPError
 
 from app.comfy.tagger import tag_workflow_configured
+from app.setup.engine import GPUChoiceRequired, GPUUnavailable
 from app.setup.install_progress import install_stopping
 from app.setup.repair import RepairNeeded, WorkflowAccessError
 from app.setup.setup_host import failure_text
@@ -29,6 +30,7 @@ class SetupJobs:
                 or self.activations
                 or self.waiting
                 or self.restarting
+                or self.gpu_pending
             )
             else 25
         )
@@ -163,7 +165,18 @@ class SetupJobs:
         """Run the setup, then look at ComfyUI, which can be slow to answer."""
         repairs = self.repairs(start)
         result = host_setup(
-            self.root, plan, choice, authorize, progress, repairs, self.files
+            self.root,
+            plan,
+            choice,
+            authorize,
+            progress,
+            repairs,
+            self.files,
+            **(
+                {"gpu_card": start.gpu_card, "gpu_inventory": start.gpu_inventory}
+                if start.gpu_card is not None
+                else {}
+            ),
         )
         if plan is None:
             tagger = result.options.get("WDTagger")
@@ -200,6 +213,7 @@ class SetupJobs:
         self.cooldown = {chat: due for chat, due in self.cooldown.items() if now < due}
         if install_stopping.is_set():
             return
+        gpu_blocker = self.gpu_settings_blocker()
         latest = None
         while True:
             try:
@@ -227,6 +241,7 @@ class SetupJobs:
         }
         if self.job is not None and self.job[2].done():
             self.finish_job(*self.job)
+        self.tick_gpu_settings(now, gpu_blocker)
         self.check_next()
         self.tick_restart(now)
 
@@ -288,7 +303,7 @@ class SetupJobs:
                 self.finish_activation(start)
             else:
                 denied = (
-                    "setup_try_again"
+                    "setup_try_start_again"
                     if administrator is None
                     else "setup_denied" if self.has_owner() else "setup_needs_owner"
                 )
@@ -308,6 +323,12 @@ class SetupJobs:
     def finish_failure(self, start, installed, error):
         if installed:
             self.discard_offer(start)
+        if isinstance(error, (GPUChoiceRequired, GPUUnavailable)) and not installed:
+            if self.allowed(start):
+                self.show_install_gpus(start, error.result)
+            elif not start.quiet:
+                self.show_denied(start)
+            return
         if isinstance(error, RepairNeeded):
             if self.follows_restart(start):  # The owner pressed during this check.
                 return

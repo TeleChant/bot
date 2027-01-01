@@ -8,8 +8,9 @@ import unittest
 from argparse import Namespace
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
-from subprocess import DEVNULL, CalledProcessError, CompletedProcess, TimeoutExpired
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
@@ -17,11 +18,21 @@ from dotenv import dotenv_values
 
 import tests  # noqa: F401  Install the test guard.
 from tests.patches import patch_users
+from app.comfy import comfy_launch
 from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
 from app.setup import engine as setup_engine
-from app.setup import setup_host, space, tagger_node
+from app.setup import (
+    gpus,
+    install_progress,
+    install_report,
+    setup_host,
+    space,
+    tagger_node,
+)
+from app.status import status
+from app.translations import LANGUAGES, translate
 from app.setup.telegram_setup.host_run import failure_reason
 from app.storage.files import SetupError
 from app.workflow import canvas as workflow_canvas
@@ -32,111 +43,39 @@ ASSETS = (model_assets.CHECKPOINT, model_assets.UPSCALER, *model_assets.TAGGER_A
 
 
 class HostBackendTest(unittest.TestCase):
-    def test_git_and_powershell_require_absolute_path_entries(self):
+    def test_git_requires_absolute_path_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            system = root / "system"
-            system.mkdir()
-            active_bin = root / ".venv" / "Scripts"
-            active_bin.mkdir(parents=True)
-            git = "git.exe" if os.name == "nt" else "git"
-            for directory in (root, system, active_bin):
-                for name in (git, "powershell.exe"):
-                    candidate = directory / name
-                    candidate.touch()
-                    candidate.chmod(0o755)
-            cwd = Path.cwd()
-            try:
-                os.chdir(root)
-                with (
-                    patch.dict(
-                        os.environ, {"PATH": ".", "VIRTUAL_ENV": str(root / ".venv")}
-                    ),
-                    patch.object(setup_engine.subprocess, "check_output") as run,
-                ):
-                    with self.assertRaises(FileNotFoundError):
-                        setup_engine.git_value(root, "rev-parse", "HEAD", git=())
-                    with self.assertRaises(SetupError):
-                        setup_engine.host_backend("Windows", "AMD64", None)
-                    run.assert_not_called()
-                    os.environ["PATH"] = os.pathsep.join(
-                        (".", str(active_bin), str(system))
-                    )
-                    run.side_effect = ["revision\n", "PCI\\VEN_10DE"]
-                    self.assertEqual(
-                        setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
-                        "revision",
-                    )
-                    self.assertEqual(
-                        setup_engine.host_backend("Windows", "AMD64", None), "nvidia"
-                    )
-                    self.assertEqual(
-                        [call.args[0][0] for call in run.call_args_list],
-                        [str(system / git), str(system / "powershell.exe")],
-                    )
-            finally:
-                os.chdir(cwd)
-
-    def test_wsl_nvidia_fallback(self):
-        command = ["/usr/lib/wsl/lib/nvidia-smi", "-L"]
-        for vendor, dxg, smi, output, expected in (
-            (None, True, True, b"GPU 0: NVIDIA GeForce\n", "nvidia"),
-            (None, True, True, b"No devices were found\n", None),
-            (None, True, True, CalledProcessError(1, command), None),
-            (None, True, True, TimeoutExpired(command, 10), None),
-            (None, True, False, None, None),
-            (None, False, True, None, None),
-            ("0x1002", True, True, None, "amd"),
-            ("0x10de", True, True, None, "nvidia"),
-        ):
+            root = Path(tmp).resolve()
+            trusted = root / "system"
+            trusted.mkdir()
+            name = "git.exe" if os.name == "nt" else "git"
+            for folder in (root, trusted):
+                candidate = folder / name
+                candidate.touch()
+                candidate.chmod(0o755)
             with (
-                self.subTest(vendor=vendor, dxg=dxg, smi=smi, output=output),
-                patch.object(
-                    Path,
-                    "glob",
-                    return_value=(
-                        [Mock(**{"read_text.return_value": vendor})] if vendor else []
-                    ),
-                ),
-                patch.object(
-                    Path,
-                    "exists",
-                    autospec=True,
-                    side_effect=lambda path: path == Path("/dev/dxg") and dxg,
-                ),
-                patch.object(
-                    Path,
-                    "is_file",
-                    autospec=True,
-                    side_effect=lambda path: path == Path(command[0]) and smi,
-                ),
-                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "fixture-token"}),
-                patch.object(setup_engine.subprocess, "check_output") as probe,
+                patch.dict(os.environ, {"PATH": "."}),
+                patch.object(setup_engine.subprocess, "check_output") as run,
             ):
-                if isinstance(output, Exception):
-                    probe.side_effect = output
-                else:
-                    probe.return_value = output
-                if expected is None:
-                    with self.assertRaisesRegex(
-                        SetupError, "Could not identify one supported GPU"
-                    ):
-                        setup_engine.host_backend("Linux", "x86_64", None)
-                else:
-                    self.assertEqual(
-                        setup_engine.host_backend("Linux", "x86_64", None), expected
-                    )
-                if output is None:
-                    probe.assert_not_called()
-                else:
-                    probe.assert_called_once()
-                    executable, flag = probe.call_args.args[0]
-                    self.assertEqual((Path(executable), flag), (Path(command[0]), "-L"))
-                    self.assertEqual(probe.call_args.kwargs["timeout"], 10)
-                    self.assertEqual(probe.call_args.kwargs["stderr"], DEVNULL)
-                    self.assertNotIn(
-                        "TELEGRAM_BOT_TOKEN", probe.call_args.kwargs["env"]
-                    )
+                with self.assertRaises(FileNotFoundError):
+                    setup_engine.git_value(root, "rev-parse", "HEAD", git=())
+                run.assert_not_called()
+                os.environ["PATH"] = os.pathsep.join((".", str(trusted)))
+                run.return_value = "revision\n"
+                self.assertEqual(
+                    setup_engine.git_value(root, "rev-parse", "HEAD", git=()),
+                    "revision",
+                )
+                self.assertEqual(run.call_args.args[0][0], str(trusted / name))
+
+    def test_backend_override_skips_detection(self):
+        with patch.object(gpus, "query_gpus") as scan:
+            self.assertEqual(
+                setup_engine.host_backend("Windows", "AMD64", "cpu"), "cpu"
+            )
+            with self.assertRaises(SetupError):
+                setup_engine.host_backend("Windows", "AMD64", "amd")
+            scan.assert_not_called()
 
 
 class HostSetupTest(unittest.TestCase):
@@ -215,7 +154,7 @@ class HostSetupTest(unittest.TestCase):
             patch.object(
                 setup_host,
                 "inspect_workspace",
-                side_effect=lambda *_: self.inspection(),
+                return_value=self.inspection(),
             ),
             patch("builtins.print"),
         ):
@@ -299,6 +238,906 @@ class HostSetupTest(unittest.TestCase):
         self.assertEqual(config["TELEGRAM_BOT_TOKEN"], "fake-local-token")
         self.assertNotIn("fake-local-token", str(console.call_args_list))
 
+    def test_gpu_selection_is_saved_after_confirmation_and_resume_uses_marker(self):
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        replacement = "GPU-55931b17-b7e2-204b-62af-7a76d68d2f5b"
+        cards = gpus.GPUResult(
+            (
+                gpus.GPU("nvidia", "NVIDIA GeForce RTX 3060", id=identifier),
+                gpus.GPU("amd", "AMD Radeon", id="GPU-0102030405060708"),
+                gpus.GPU("nvidia", "NVIDIA Replacement", id=replacement),
+                gpus.GPU(
+                    "nvidia", "NVIDIA Unavailable", id="unavailable", reason="failed"
+                ),
+            )
+        )
+        self.args.backend = None
+        self.args.gpu = identifier
+        choice = self.project / gpus.GPU_FILE
+        marker = setup_engine.install_marker(self.workspace)
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(gpus, "query_gpus", return_value=cards) as query,
+            patch.object(setup_host, "confirm") as confirm,
+            patch.object(
+                setup_host, "install_comfy", side_effect=SetupError("interrupted")
+            ) as install,
+        ):
+            self.apply(preview=True)
+            self.assertFalse(choice.exists())
+            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.apply()
+            confirm.assert_called_once()
+            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            receipt = marker.read_bytes()
+            self.assertEqual(json.loads(receipt)["backend"], "nvidia")
+            install.reset_mock()
+            for gpu_id, reason in (
+                (cards.cards[1].id, "different type"),
+                ("unavailable", "unavailable"),
+                ("missing", "unavailable"),
+            ):
+                with (
+                    self.subTest(gpu_id=gpu_id),
+                    self.assertRaisesRegex(SetupError, reason),
+                ):
+                    self.args.gpu = gpu_id
+                    self.apply()
+                self.assertEqual(marker.read_bytes(), receipt)
+                self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            install.assert_not_called()
+
+            query.return_value = gpus.GPUResult((cards.cards[2],))
+            self.args.gpu = replacement
+            previous = choice.read_bytes()
+            self.apply(preview=True)
+            self.assertEqual(marker.read_bytes(), receipt)
+            self.assertEqual(choice.read_bytes(), previous)
+            install.assert_not_called()
+
+            confirm.side_effect = SetupError("cancelled")
+            with self.assertRaisesRegex(SetupError, "cancelled"):
+                self.apply()
+            confirm.side_effect = None
+            install.assert_not_called()
+            self.assertEqual(choice.read_bytes(), previous)
+            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.apply()
+            self.assertEqual(install.call_args.args[1], "nvidia")
+            self.assertEqual(choice.read_bytes(), previous)
+
+            self.workspace.mkdir()
+            (self.workspace / "main.py").touch()
+            self.existing_checkpoint()
+
+            def check_start(*args, env, **kwargs):
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], replacement)
+                self.assertEqual(choice.read_bytes(), previous)
+
+            with (
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[setup_engine.COMFY_SOURCE, setup_engine.COMFY_COMMIT],
+                ),
+                patch.object(
+                    setup_host,
+                    "check_workspace_start",
+                    side_effect=SetupError("check failed"),
+                ) as check,
+                self.assertRaisesRegex(SetupError, "check failed"),
+            ):
+                self.apply()
+            self.assertEqual(
+                check.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], replacement
+            )
+            self.assertEqual(choice.read_bytes(), previous)
+            for launcher, instruction in (
+                ("telechant", "telechant setup"),
+                (None, "uv run --locked --no-dev bot.py --setup"),
+            ):
+                with (
+                    self.subTest(launcher=launcher),
+                    patch("app.paths.COMMAND", launcher),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(
+                        setup_host, "check_workspace_start", side_effect=check_start
+                    ),
+                    patch.object(gpus, "remember_choice", side_effect=PermissionError),
+                    patch.object(setup_host, "say") as say,
+                    self.inspected(),
+                ):
+                    self.apply()
+                say.assert_any_call(
+                    translate("en", "gpu_save_failed_install", command=instruction)
+                )
+                self.assertEqual(choice.read_bytes(), previous)
+                marker.write_bytes(receipt)
+            with (
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[setup_engine.COMFY_SOURCE, setup_engine.COMFY_COMMIT],
+                ),
+                patch.object(
+                    setup_host, "check_workspace_start", side_effect=check_start
+                ),
+                self.inspected(),
+            ):
+                self.apply()
+            self.assertEqual(gpus.read_choice(self.project).id, replacement)
+
+    def test_complete_gpu_installs_preserve_configured_workspace_and_env_bytes(self):
+        first = gpus.GPU(
+            "nvidia", "RTX A", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        second = gpus.GPU(
+            "nvidia", "RTX B", id="GPU-22222222-2222-2222-2222-222222222222"
+        )
+        other = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        self.existing_checkpoint()
+
+        def install(workspace, backend, *args, **kwargs):
+            self.assertEqual(backend, "nvidia")
+            workspace.mkdir()
+            (workspace / "main.py").touch()
+
+        for mode, cards, options in (
+            ("auto", (first,), {}),
+            ("backend", (first, second), {"backend": "nvidia"}),
+            ("gpu", (first, second), {"gpu": second.id}),
+            ("menu", (first, second), {"interactive_gpu": True}),
+            (
+                "telegram",
+                (first, other),
+                {"gpu_card": first, "gpu_inventory": gpus.GPUResult((first, other))},
+            ),
+            ("override", (first, other), {}),
+            ("new-config", (first,), {"gpu": first.id}),
+        ):
+            with self.subTest(mode=mode):
+                self.workspace = self.root / f"{mode} 工作區"
+                args = Namespace(
+                    **(
+                        vars(self.args)
+                        | {"workspace": str(self.workspace), "backend": None}
+                        | options
+                    )
+                )
+                text = "# 本機設定\r\nOTHER = '保持原樣'  # comment\r\n"
+                if mode != "new-config":
+                    text += f'export COMFYUI_DIR = "{self.workspace.as_posix()}"  # 工作區\r\n'
+                if mode == "override":
+                    text += "CUDA_VISIBLE_DEVICES=0\r\n"
+                original = text.encode()
+                self.config.write_bytes(original)
+                (self.project / gpus.GPU_FILE).unlink(missing_ok=True)
+                if mode == "new-config":
+                    gpus.remember_choice(
+                        self.project, gpus.GPUResult((first, second)), second
+                    )
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(
+                        gpus, "query_gpus", return_value=gpus.GPUResult(cards)
+                    ),
+                    patch.object(
+                        setup_host, "choose_install_gpu", return_value=second
+                    ) as choose,
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=install
+                    ) as run,
+                    patch.object(setup_host, "check_workspace_start"),
+                    self.inspected(),
+                ):
+                    self.apply(args)
+                run.assert_called_once()
+                self.assertEqual(choose.call_count, int(mode == "menu"))
+                self.assertEqual(
+                    dotenv_values(self.config)["COMFYUI_DIR"],
+                    (
+                        str(self.workspace)
+                        if mode == "new-config"
+                        else self.workspace.as_posix()
+                    ),
+                )
+                if mode == "new-config":
+                    self.assertEqual(gpus.read_choice(self.project).id, first.id)
+                else:
+                    self.assertEqual(self.config.read_bytes(), original)
+
+    def test_env_paths_use_utf8_with_a_windows_default_encoding(self):
+        old_path = (self.root / "中文工作區").as_posix()
+        new_path = (self.root / "中文 日本語フォルダー").as_posix()
+        original = f'COMFYUI_DIR="{old_path}"\n'.encode("utf-8")
+        self.config.write_bytes(original)
+
+        def open_with_windows_default(path, *args, encoding=None, **kwargs):
+            return open(path, *args, encoding=encoding or "cp1252", **kwargs)
+
+        with patch("dotenv.main.open", open_with_windows_default, create=True):
+            values = setup_host.read_settings(self.config, include_environment=False)
+            self.assertEqual(values["COMFYUI_DIR"], old_path)
+            setup_host.write_env(self.config, original, {"COMFYUI_DIR": new_path})
+            values = setup_host.read_settings(self.config, include_environment=False)
+            self.assertEqual(values["COMFYUI_DIR"], new_path)
+        self.assertIn(new_path.encode("utf-8"), self.config.read_bytes())
+
+    def test_existing_workspace_saves_explicit_gpu_only_for_matching_pytorch(self):
+        self.existing_workspace()
+        previous = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        gpus.remember_choice(self.project, gpus.GPUResult((previous, card)), previous)
+        path = self.project / gpus.GPU_FILE
+        original = path.read_bytes()
+        self.args.gpu = card.id
+        self.args.backend = None
+
+        def inspect(*args, env, **kwargs):
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], card.id)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)
+            self.assertEqual(path.read_bytes(), original)
+            return self.inspection()
+
+        def confirm(*args):
+            self.assertEqual(path.read_bytes(), original)
+
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(gpus, "query_gpus", return_value=gpus.GPUResult((card,))),
+            patch.object(
+                setup_host.gpu_selection,
+                "installed_backend",
+                side_effect=["amd", "nvidia", "nvidia", "nvidia"],
+            ),
+            patch.object(
+                setup_host, "inspect_workspace", side_effect=SetupError("check failed")
+            ) as inspection,
+            patch.object(
+                setup_host, "confirm", side_effect=SetupError("cancelled")
+            ) as confirmation,
+            patch("builtins.print"),
+        ):
+            with self.assertRaisesRegex(SetupError, "reinstall"):
+                self.apply()
+            inspection.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+            with self.assertRaisesRegex(SetupError, "check failed"):
+                self.apply()
+            self.assertEqual(
+                inspection.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], card.id
+            )
+            confirmation.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+            inspection.side_effect = inspect
+            with self.assertRaisesRegex(SetupError, "cancelled"):
+                self.apply()
+            self.assertEqual(path.read_bytes(), original)
+            confirmation.side_effect = confirm
+            self.apply()
+        self.assertEqual(gpus.read_choice(self.project).id, card.id)
+
+    def test_gpu_reselection_checks_candidate_even_with_running_workspace(self):
+        self.existing_workspace()
+        previous = gpus.GPU(
+            "nvidia", "RTX", id="GPU-22222222-2222-2222-2222-222222222222"
+        )
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        inventory = gpus.GPUResult((previous, card))
+        path = self.project / gpus.GPU_FILE
+        self.args.backend = None
+        self.args.yes = False
+        environment = self.workspace / ".venv"
+        python = environment / "bin/python"
+        for name, gpu_id, override, backend, reply, error in (
+            ("unavailable", card.id, "", None, "y", "supported GPU"),
+            ("wrong backend", card.id, "", "amd", "y", "supported GPU"),
+            ("cancelled", card.id, "", "nvidia", "n", "Setup left unchanged"),
+            ("confirmed", card.id, "", "nvidia", "y", None),
+            ("ordinary setup", None, "", None, "n", "Setup left unchanged"),
+            (
+                "environment override",
+                card.id,
+                "CUDA_VISIBLE_DEVICES=0\n",
+                None,
+                "n",
+                "Setup left unchanged",
+            ),
+            (
+                "launch override",
+                card.id,
+                "COMFY_LAUNCH_ARGS=--cuda-device=0\n",
+                None,
+                "n",
+                "Setup left unchanged",
+            ),
+        ):
+            with self.subTest(name=name):
+                gpus.remember_choice(self.project, inventory, previous)
+                original_choice = path.read_bytes()
+                self.config.write_text("COMFYUI_PORT=28188\n" + override)
+                original_env = self.config.read_bytes()
+                self.args.gpu = gpu_id
+
+                def run(command, *, env, **kwargs):
+                    if command[3] == comfy_launch.PROBE:
+                        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], card.id)
+                        self.assertEqual(path.read_bytes(), original_choice)
+                        return CompletedProcess(
+                            [], 0, json.dumps(backend).encode(), b""
+                        )
+                    self.assertEqual(command[3], setup_engine.CATALOG)
+                    return CompletedProcess(
+                        [], 0, json.dumps(self.catalog).encode(), b""
+                    )
+
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(gpus, "query_gpus", return_value=inventory),
+                    patch.object(
+                        setup_host.gpu_selection,
+                        "installed_backend",
+                        return_value="nvidia",
+                    ),
+                    patch.object(
+                        setup_engine,
+                        "interpreter",
+                        return_value=(python, environment, False),
+                    ),
+                    patch.object(
+                        setup_engine, "running_workspace", return_value=True
+                    ) as running,
+                    patch.object(
+                        setup_engine.subprocess, "run", side_effect=run
+                    ) as child,
+                    patch("builtins.input", return_value=reply) as confirm,
+                    patch("builtins.print"),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(SetupError, error):
+                            self.apply()
+                        self.assertEqual(path.read_bytes(), original_choice)
+                        self.assertEqual(self.config.read_bytes(), original_env)
+                    else:
+                        self.apply()
+                        self.assertEqual(gpus.read_choice(self.project).id, card.id)
+
+                commands = [call.args[0][3] for call in child.call_args_list]
+                if gpu_id is None or override:
+                    running.assert_called_once_with(self.workspace, "28188")
+                    self.assertEqual(commands, [setup_engine.CATALOG])
+                else:
+                    running.assert_not_called()
+                    self.assertEqual(commands[0], comfy_launch.PROBE)
+                if error == "supported GPU":
+                    confirm.assert_not_called()
+                    self.assertEqual(commands, [comfy_launch.PROBE])
+                else:
+                    confirm.assert_called_once()
+
+    def test_interactive_install_reuses_saved_gpu_unless_id_is_explicit(self):
+        saved = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")
+        other = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        inventory = gpus.GPUResult((saved, other))
+        self.args.backend = None
+        self.args.interactive_gpu = True
+        for gpu_id, card in ((None, saved), (other.id, other)):
+            with self.subTest(gpu_id=gpu_id):
+                self.args.gpu = gpu_id
+                self.args.workspace = str(self.root / card.vendor)
+                gpus.remember_choice(self.project, inventory, saved)
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(gpus, "query_gpus", return_value=inventory),
+                    patch.object(setup_host, "choose_install_gpu") as choose,
+                    patch.object(setup_host, "confirm"),
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=SetupError("fixture")
+                    ) as install,
+                    self.assertRaisesRegex(SetupError, "fixture"),
+                ):
+                    self.apply()
+                choose.assert_not_called()
+                self.assertEqual(install.call_args.args[1], card.vendor)
+                self.assertTrue(gpus.read_choice(self.project).matches(card))
+
+    def test_gpu_number_menu_warns_and_clears_old_choice_without_blocking_install(self):
+        old = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")
+        new = gpus.GPU("amd", "Radeon")
+        inventory = gpus.GPUResult((gpus.GPU("nvidia", "Replacement RTX"), new))
+        self.args.backend = None
+        self.args.interactive_gpu = True
+        for denied in (False, True):
+            with self.subTest(denied=denied):
+                self.workspace = self.root / f"workspace-{denied}"
+                self.args.workspace = str(self.workspace)
+                gpus.remember_choice(self.project, gpus.GPUResult((old, new)), old)
+                original_unlink = Path.unlink
+
+                def unlink(path, *args, **kwargs):
+                    if denied and path == self.project / gpus.GPU_FILE:
+                        raise PermissionError
+                    return original_unlink(path, *args, **kwargs)
+
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(gpus, "query_gpus", return_value=inventory),
+                    patch("builtins.input", return_value="2"),
+                    patch("builtins.print"),
+                    patch.object(Path, "unlink", autospec=True, side_effect=unlink),
+                    patch.object(setup_host, "confirm") as confirm,
+                    patch.object(setup_host, "say") as say,
+                    status.installing(),
+                    patch.object(
+                        setup_host, "install_comfy", side_effect=SetupError("fixture")
+                    ) as install,
+                    self.assertRaisesRegex(SetupError, "fixture"),
+                ):
+                    self.apply()
+                self.assertIn(translate("en", "gpu_no_id"), confirm.call_args.args[0])
+                self.assertEqual(install.call_args.args[1], "amd")
+                self.assertIsNone(gpus.read_choice(self.project))
+                self.assertEqual((self.project / gpus.GPU_FILE).exists(), denied)
+                report = install_report.read(self.project)
+                self.assertEqual(len(report["gpus"]), 2)
+                self.assertFalse(any(card["selected"] for card in report["gpus"]))
+                if denied:
+                    say.assert_any_call(translate("en", "gpu_clear_failed"))
+        with (
+            patch.object(setup_host.platform, "system", return_value="Linux"),
+            patch.object(setup_host, "confirm"),
+            patch.object(
+                setup_host, "install_comfy", side_effect=SetupError("fixture")
+            ),
+            status.installing(),
+            self.assertRaisesRegex(SetupError, "fixture"),
+        ):
+            self.apply(
+                Namespace(
+                    **(
+                        vars(self.args)
+                        | {
+                            "workspace": str(self.root / "telegram"),
+                            "gpu_card": new,
+                            "gpu_inventory": inventory,
+                        }
+                    )
+                )
+            )
+        self.assertFalse(
+            any(card["selected"] for card in install_report.read(self.project)["gpus"])
+        )
+
+    def test_dotenv_gpu_overrides_reach_startup_and_backend_probe(self):
+        device_env = {
+            key: str(index) for index, key in enumerate(sorted(gpus.OVERRIDE_ENV))
+        }
+        self.config.write_text(
+            "comfy_launch_args=--default-device=0\n"
+            "COMFY_LAUNCH_ARGS=--default-device=1\n"
+            "CUDA_VISIBLE_DEVICES=first\n"
+            + "".join(f"{key.lower()}={value}\n" for key, value in device_env.items())
+            + "HIP_VISIBLE_DEVICES=second\n"
+        )
+        self.workspace.mkdir()
+        (self.workspace / "main.py").touch()
+        setup_engine.install_marker(self.workspace).write_text(
+            json.dumps({"commit": setup_engine.COMFY_COMMIT, "backend": "nvidia"})
+        )
+        card = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")
+        gpus.remember_choice(
+            self.project, gpus.GPUResult((card, gpus.GPU("amd", "Radeon"))), card
+        )
+        environment = self.workspace / ".venv"
+        python = environment / "bin/python"
+        system_env = {"LC_ALL": "en", "CUDA_VISIBLE_DEVICES": "system"}
+        with (
+            patch.object(setup_host.platform, "system", return_value="Windows"),
+            patch.dict(os.environ, system_env, clear=True),
+            patch.object(
+                setup_host,
+                "git_value",
+                side_effect=[setup_engine.COMFY_SOURCE, setup_engine.COMFY_COMMIT],
+            ),
+            patch.object(
+                setup_engine, "environments", return_value=[(environment, python)]
+            ),
+            patch.object(
+                setup_engine, "interpreter", return_value=(python, environment, False)
+            ),
+            patch.object(setup_engine, "running_workspace", return_value=False),
+            patch.object(
+                setup_engine,
+                "run_install_command",
+                return_value=CompletedProcess([], 0, b"", b""),
+            ) as run,
+            patch.object(
+                setup_engine.subprocess,
+                "run",
+                side_effect=[
+                    CompletedProcess([], 0, b'"nvidia"\n', b""),
+                    RuntimeError("fixture probe done"),
+                ],
+            ) as probe,
+            patch.object(gpus, "query_gpus") as query,
+            patch.object(setup_host, "say"),
+            self.assertRaisesRegex(RuntimeError, "fixture probe done"),
+        ):
+            try:
+                setup_host.setup(
+                    self.args, root=self.project, asset_root=self.asset_root
+                )
+            finally:
+                self.assertEqual(dict(os.environ), system_env)
+        expected = device_env | {"CUDA_VISIBLE_DEVICES": "system"}
+        for env in (run.call_args.kwargs["env"], probe.call_args_list[0].kwargs["env"]):
+            self.assertEqual({key: env[key] for key in expected}, expected)
+        self.assertIn("--default-device=0", run.call_args.args[0])
+        self.assertNotIn("--default-device=1", run.call_args.args[0])
+        query.assert_not_called()
+
+    def test_install_with_device_override_keeps_choice_unless_gpu_is_explicit(self):
+        nvidia = gpus.GPU(
+            "nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        )
+        amd = gpus.GPU("amd", "Radeon", id="GPU-0102030405060708")
+        result = gpus.GPUResult((nvidia, amd))
+        gpus.remember_choice(self.project, result, nvidia)
+        self.args.backend = None
+        self.args.interactive_gpu = True
+        for name, setting, gpu_id in (
+            ("auto", "HIP_VISIBLE_DEVICES=0", None),
+            ("backend", "COMFY_LAUNCH_ARGS=--cuda-device=0", None),
+            ("explicit", "HIP_VISIBLE_DEVICES=0", amd.id),
+        ):
+            self.config.write_text(setting + "\n")
+            self.args.gpu = gpu_id
+            self.args.workspace = str(self.root / name)
+            with (
+                patch.object(setup_host.platform, "system", return_value="Linux"),
+                patch.object(gpus, "query_gpus", return_value=result),
+                patch.object(
+                    setup_host, "choose_install_gpu", return_value=amd
+                ) as choose,
+                patch.object(setup_host, "confirm") as confirm,
+                patch.object(
+                    setup_host, "install_comfy", side_effect=SetupError("fixture")
+                ) as install,
+                status.installing(),
+                self.assertRaisesRegex(SetupError, "fixture"),
+            ):
+                self.apply()
+            if name == "backend":
+                choose.assert_called_once_with(result, backend_only=True)
+            else:
+                choose.assert_not_called()
+            self.assertIn(translate("en", "gpu_overridden"), confirm.call_args.args[0])
+            self.assertEqual(install.call_args.args[1], "amd")
+            self.assertEqual(gpus.read_choice(self.project).id, gpu_id or nvidia.id)
+            self.assertFalse(
+                any(
+                    card["selected"]
+                    for card in install_report.read(self.project)["gpus"]
+                )
+            )
+
+    def test_install_report_keeps_timed_steps_when_install_fails_or_is_interrupted(
+        self,
+    ):
+        class Stop(SetupError):
+            pass
+
+        for error, result in (
+            (Stop("/secret/path"), "failed"),
+            (KeyboardInterrupt(), "interrupted"),
+        ):
+            workspace = self.workspace = self.root / result
+            self.args.workspace = str(workspace)
+
+            def install(*args, progress, **kwargs):
+                tracker = status.installation
+                tracker.update("source", downloaded=1024, at=100)
+                tracker.finish_step("finished", 112.5)
+                tracker.update("torch", downloaded=0, at=114)
+                raise error
+
+            with (
+                patch.object(setup_host, "install_comfy", side_effect=install),
+                patch.object(setup_host, "confirm"),
+                status.installing(),
+                self.assertRaises(type(error)),
+                patch("app.setup.install_progress.monotonic", return_value=120),
+            ):
+                self.apply()
+            report = install_report.read(self.project)
+            self.assertEqual(report["backend"], "cpu")
+            self.assertEqual(report["result"], result)
+            self.assertEqual(
+                report["steps"],
+                [
+                    {
+                        "step": "source",
+                        "seconds": 12.5,
+                        "result": "finished",
+                        "downloaded": 1024,
+                    },
+                    {"step": "torch", "seconds": 6.0, "result": result},
+                ],
+            )
+            self.assertNotIn(
+                "/secret", (self.project / install_report.FILE).read_text()
+            )
+
+    def test_startup_check_records_only_comfy_reported_device(self):
+        env = self.workspace / ".venv"
+        cpu = b"\x1b[32m[INFO]\x1b[0m Device: cpu\n"
+        nvidia = b"\x1b[32m[INFO]\x1b[0m Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
+        for devices, expected in (
+            (cpu, "cpu"),
+            (nvidia, "NVIDIA GeForce RTX 3060"),
+            (nvidia + cpu, "NVIDIA GeForce RTX 3060"),
+            (cpu + nvidia, "cpu"),
+        ):
+            with (
+                self.subTest(devices=devices),
+                status.installing() as tracker,
+                patch.object(
+                    setup_engine, "environments", return_value=[(env, env / "python")]
+                ),
+                patch.object(
+                    setup_engine,
+                    "run_install_command",
+                    return_value=CompletedProcess(
+                        [], 0, b"ignored /fixture/path\n", devices
+                    ),
+                ),
+            ):
+                tracker.report = install_report.Report(
+                    self.project, "0.2.0b2", "0.50.0"
+                )
+                tracker.update("check")
+                setup_engine.check_workspace_start(self.workspace, ())
+                tracker.finish_report("finished")
+            report = install_report.read(self.project)
+            self.assertEqual(report["device"], expected)
+            self.assertEqual(report["steps"][0]["result"], "finished")
+            self.assertNotIn(
+                "fixture", (self.project / install_report.FILE).read_text()
+            )
+
+    def test_report_omits_empty_downloads_and_formats_backend_names(self):
+        report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+        step = {"step": "torch", "seconds": 2.5, "result": "finished"}
+        report.steps = [step, {**step, "downloaded": 0}]
+        path = self.project / install_report.FILE
+        for code, label in (
+            ("nvidia", "NVIDIA"),
+            ("amd", "AMD"),
+            ("mac", "Mac"),
+            ("cpu", "CPU"),
+        ):
+            with self.subTest(backend=code):
+                report.header["backend"] = code
+                report.save("finished")
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved["backend"], code)
+                self.assertEqual(saved["steps"], [step, step])
+                self.assertIn(f" · {label} · ", install_report.summary(saved, "en"))
+
+        # Reports written by earlier versions may still contain a zero sample.
+        saved["steps"][0]["downloaded"] = 0
+        path.write_text(json.dumps(saved))
+        self.assertEqual(install_report.read(self.project)["steps"], [step, step])
+        for language in LANGUAGES:
+            self.assertNotIn("MiB", install_report.summary(saved, language))
+
+    def test_stalled_installer_refreshes_report_and_reader_detects_interruption(self):
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with (
+            patch.object(install_progress, "monotonic", lambda: now),
+            patch.object(setup_engine, "monotonic", lambda: now),
+            patch.object(setup_engine, "sleep", sleep),
+            patch.object(install_report, "time", lambda: 10000 + now),
+            status.installing() as tracker,
+        ):
+            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+            tracker.update("check")
+            self.assertFalse(setup_engine.poll_installer(Mock(poll=lambda: None), 7))
+            saved = install_report.read(self.project)
+            self.assertGreaterEqual(saved["steps"][0]["seconds"], 5)
+            self.assertIn("7.0 s · In progress", install_report.summary(saved, "en"))
+            now = 4
+            self.assertIn("5.0 s · In progress", install_report.summary(saved, "en"))
+            now = saved["updated_at"] - 10000 + 90
+            self.assertIn("95.0 s · In progress", install_report.summary(saved, "en"))
+            for age, minutes in (
+                (91, 1),
+                (120, 2),
+                (86401, None),
+            ):
+                now = saved["updated_at"] - 10000 + age
+                for lang in LANGUAGES:
+                    text = install_report.summary(saved, lang)
+                    self.assertIn(translate(lang, "report_interrupted"), text)
+                    self.assertIn(
+                        translate(lang, "report_seconds", seconds="5.0"), text
+                    )
+                    when = (
+                        translate(lang, "report_minutes_ago", minutes=minutes)
+                        if minutes is not None
+                        else date.fromtimestamp(saved["updated_at"]).isoformat()
+                    )
+                    self.assertIn(
+                        translate(lang, "report_last_updated", when=when), text
+                    )
+
+            with patch.object(
+                install_report, "write_json", side_effect=OSError
+            ) as write:
+                tracker.refresh_report(now)
+                tracker.refresh_report(now + 1)
+                write.assert_called_once()
+            self.assertEqual(install_report.read(self.project), saved)
+
+    def test_model_progress_refreshes_report_at_the_interval(self):
+        now = 0
+        model = model_assets.CHECKPOINT
+        with (
+            patch.object(install_progress, "monotonic", lambda: now),
+            patch.object(install_report, "time", lambda: 10000 + now),
+            status.installing() as tracker,
+            status.doing("download", model.name),
+        ):
+            tracker.report = install_report.Report(self.project, "0.2.0b2", "0.50.0")
+            tracker.update("model", 0, model.size, model.name)
+            now = 4
+            status.progress(1024, model.size)
+            self.assertNotIn(
+                "downloaded", install_report.read(self.project)["steps"][0]
+            )
+            now = 5
+            status.progress(2048, model.size)
+            saved = install_report.read(self.project)
+            self.assertEqual(saved["updated_at"], 10005)
+            self.assertEqual(saved["steps"][0]["downloaded"], 2048)
+            self.assertEqual(saved["steps"][0]["seconds"], 5)
+
+    def test_preview_carries_other_cards_only_for_an_automatic_single_choice(self):
+        usable = gpus.GPU("nvidia", "RTX 3060")
+        other = gpus.GPU("nvidia", "RTX 4090")
+        unavailable = (
+            gpus.GPU("amd", "Radeon 780M", reason="amd_windows"),
+            gpus.GPU("intel", "UHD 770", reason="intel"),
+            gpus.GPU("nvidia", "RTX A2000", reason="failed"),
+            gpus.GPU("nvidia", "RTX A4000", reason="driver"),
+        )
+        self.args.backend = None
+        with (
+            patch.object(setup_host.platform, "system", return_value="Windows"),
+            patch.object(gpus, "query_gpus") as query,
+        ):
+            query.return_value = gpus.GPUResult((usable, *unavailable))
+            plan = self.apply(preview=True)
+            self.assertEqual(plan.gpu_unavailable, unavailable[:3])
+            self.assertEqual(plan, replace(plan, gpu_unavailable=()))
+            query.return_value = gpus.GPUResult((usable,))
+            self.assertFalse(self.apply(preview=True).gpu_unavailable)
+            self.args.gpu_card = usable
+            self.args.gpu_inventory = gpus.GPUResult((usable, other, *unavailable))
+            self.assertFalse(self.apply(preview=True).gpu_unavailable)
+
+    def test_report_keeps_home_name_when_getuser_cannot_import_pwd(self):
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(
+                install_report.getpass,
+                "getuser",
+                side_effect=ModuleNotFoundError("pwd"),
+            ),
+            patch.object(Path, "home", return_value=self.root / "home-user"),
+        ):
+            self.assertEqual(install_report.private_words(), ("home-user",))
+
+    def test_report_schema_redacts_names_both_when_written_and_when_read(self):
+        data = self.project
+        token = "123456789:abc_ABC-abcdef123456789"
+        identifier = "GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5"
+        with patch.object(
+            install_report, "private_words", return_value=("private-user",)
+        ):
+            report = install_report.Report(data, "0.2.0b2", "0.50.0")
+            card = gpus.GPU("nvidia", "RTX 3060", 12 * gpus.GIB, identifier)
+            report.cards = (
+                card,
+                gpus.GPU("amd", "/home/private-user/hidden"),
+                gpus.GPU("intel", token, reason="intel"),
+            )
+            report.selected = card
+            report.device = install_report.device_from_output(
+                "Other line ignored\n\x1b[32m[INFO]\x1b[0m Device: cuda:0 NVIDIA GeForce RTX 3060 : cudaMallocAsync\n"
+            )
+            report.steps = [{"step": "check", "seconds": 25.5, "result": "finished"}]
+            report.save("finished")
+            path = data / install_report.FILE
+            raw = path.read_text()
+            for private in ("private-user", identifier, token, "/home"):
+                self.assertNotIn(private, raw)
+            index = json.loads(raw)
+            self.assertEqual(
+                set(index),
+                {
+                    "telechant",
+                    "comfyui",
+                    "system",
+                    "python",
+                    "backend",
+                    "result",
+                    "gpus",
+                    "steps",
+                    "updated_at",
+                    "device",
+                },
+            )
+            self.assertEqual(
+                index["gpus"][0],
+                {"name": "NVIDIA RTX 3060", "selected": True, "memory": 12 * gpus.GIB},
+            )
+            for lang in LANGUAGES:
+                display = install_report.summary(install_report.read(data), lang)
+                self.assertIn(
+                    translate(lang, "report_device", name="NVIDIA GeForce RTX 3060"),
+                    display,
+                )
+                self.assertIn(translate(lang, "report_finished"), display)
+                self.assertEqual(
+                    display.splitlines()[0], translate(lang, "report_title")
+                )
+                self.assertNotIn("MiB", display)
+            for private in (
+                "private-user",
+                "/home/hidden",
+                token,
+                identifier,
+                "x" * 121,
+            ):
+                index["device"] = private
+                path.write_text(json.dumps(index))
+                self.assertEqual(install_report.read(data)["device"], "…")
+            index["steps"][0]["downloaded"] = "/home/user"
+            path.write_text(json.dumps(index))
+            self.assertIsNone(install_report.read(data))
+            index["steps"][0].pop("downloaded")
+            for invalid in (None, True, float("inf"), -1, "10000"):
+                index["updated_at"] = invalid
+                path.write_text(json.dumps(index))
+                self.assertIsNone(install_report.read(data))
+            del index["updated_at"]
+            path.write_text(json.dumps(index))
+            self.assertIsNone(install_report.read(data))
+            path.write_bytes(b"{invalid")
+            self.assertIsNone(install_report.read(data))
+            with patch.object(
+                install_report, "write_json", side_effect=OSError("disk full")
+            ):
+                report.save("finished")
+            self.assertEqual(path.read_bytes(), b"{invalid")
+
     def test_fresh_install_can_prepare_first_workflow_without_hires(self):
         def install(workspace, backend, environment, *, restore):
             self.assertEqual(workspace, self.workspace)
@@ -340,7 +1179,7 @@ class HostSetupTest(unittest.TestCase):
                 for call in console.call_args_list
             )
         )
-        check.assert_called_once_with(self.workspace, ["--cpu"])
+        check.assert_called_once_with(self.workspace, ["--cpu"], data=self.project)
         self.assertIn((("setup_startup_check",), {}), progress.call_args_list)
         self.assertTrue(
             any("Ctrl+C" in call.args[0] for call in console.call_args_list)
@@ -633,7 +1472,7 @@ class HostSetupTest(unittest.TestCase):
         edited = b"# user edit\nTELEGRAM_BOT_TOKEN=new-token\n"
         self.config.write_bytes(original)
 
-        def inspect(*args):
+        def inspect(*args, **kwargs):
             self.config.write_bytes(edited)
             return self.inspection()
 

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import platform
 import signal
 import socket
 import subprocess
@@ -34,6 +35,7 @@ from app.comfy.comfy_launch import (
     write_json,
 )
 from app.comfy.folders import use_comfy_folders
+from app.setup import gpus
 from app.setup.portable_git import comfy_cli_environment
 from app.status import status
 
@@ -64,7 +66,7 @@ def abort_comfy_cli():
     )
 
 
-def comfy(*args, timeout=120, progress=None, environment=None):
+def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=None):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
     if not state.COMFY_CLI:
         raise ComfyError("cli_failed")
@@ -80,6 +82,8 @@ def comfy(*args, timeout=120, progress=None, environment=None):
     env = comfy_cli_environment(
         child_environment(env, workspace=state.COMFY_DIR), state.DATA
     )
+    if gpu_environment and not gpus.device_variables(env, platform.system()):
+        env.update(gpu_environment)
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -163,9 +167,11 @@ def ensure_comfy():
             load_profile(state.COMFY_PROFILE),
             state.COMFY_ARGS,
             state.COMFY_PORT,
+            data=state.DATA,
         )
     except LaunchError as error:
         raise ComfyError(str(error)) from None
+    state.GPU_NOTICE = getattr(plan, "gpu_notice", None)
     with status.doing("start"):
         logging.info("Starting ComfyUI")
         settings, pid = comfy_settings(), None
@@ -178,6 +184,11 @@ def ensure_comfy():
                 *plan.args,
                 timeout=300,
                 environment=plan.environment,
+                **(
+                    {"gpu_environment": plan.gpu_environment}
+                    if plan.gpu_environment
+                    else {}
+                ),
             )
             if not envelope["ok"]:
                 error = envelope["error"].get("code")
@@ -196,6 +207,7 @@ def ensure_comfy():
                         cwd=cwd,
                         env=python_output_environment(
                             launch_environment(os.environ, workspace=state.COMFY_DIR)
+                            | plan.gpu_environment
                         ),
                         stdin=subprocess.DEVNULL,
                         stdout=log,
@@ -513,6 +525,7 @@ def restart_comfy(allowed, commit):
             load_profile(state.COMFY_PROFILE),
             state.COMFY_ARGS,
             state.COMFY_PORT,
+            data=state.DATA,
         )
     except LaunchError as error:
         raise ComfyError(str(error)) from None

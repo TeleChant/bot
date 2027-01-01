@@ -22,12 +22,14 @@ from app.comfy.comfy_launch import (
     environments,
     interpreter,
     launch_environment,
-    probe_backend,
+    probe_launch_backend,
+    validate_gpu_visibility,
     python_output_environment,
     running_workspace,
+    saved_gpu_visibility,
 )
 from app.host.run_log import installer_output
-from app.setup import portable_git
+from app.setup import gpus, portable_git
 from app.setup.assets import missing_file
 from app.setup.install_progress import (
     ENGINE_STAGES,
@@ -231,12 +233,12 @@ def instrument():
         pass
     enabled = True
 
-    def step(name):
+    def step(name, done=False):
         nonlocal enabled
         if enabled:
             try:
                 with open(events, "a", encoding="ascii") as file:
-                    file.write(name + "\n")
+                    file.write(f"{name} {time.monotonic()} {int(done)}\n")
             except OSError:
                 enabled = False
                 report_failure()
@@ -244,11 +246,15 @@ def instrument():
 
     def source(*args, **kwargs):
         step("source")
-        return clone(*args, **kwargs)
+        result = clone(*args, **kwargs)
+        step("source", done=True)
+        return result
 
     def python_step(*args, **kwargs):
         step("python")
-        return ensure(*args, **kwargs)
+        result = ensure(*args, **kwargs)
+        step("python", done=True)
+        return result
 
     def packages(*args, **kwargs):
         if not step("torch"):
@@ -257,10 +263,13 @@ def instrument():
         skip = call.arguments["skip_requirement"]
         call.arguments["skip_requirement"] = True
         dependencies(*call.args, **call.kwargs)
+        step("torch", done=True)
         step("packages")
         call.arguments["skip_requirement"] = skip
         call.arguments["skip_torch_or_directml"] = True
-        return dependencies(*call.args, **call.kwargs)
+        result = dependencies(*call.args, **call.kwargs)
+        step("packages", done=True)
+        return result
 
     install.clone_comfyui = source
     install.ensure_workspace_python = python_step
@@ -304,7 +313,38 @@ def install_marker(workspace):
     return earlier if earlier.exists() and missing_file(marker) else marker
 
 
-def host_backend(system, machine, requested):
+class GPUChoiceRequired(SetupError):
+    def __init__(self, result):
+        self.result = result
+        details = "\n".join(gpu_details(card) for card in result.cards)
+        partial = (
+            " Some graphics cards could not be queried." if result.incomplete else ""
+        )
+        super().__init__(
+            "Multiple graphics cards can be used. Rerun with --gpu <ID> to select "
+            "a card with a listed ID, or use --backend to choose the installation backend."
+            f"{partial}\n{details}"
+        )
+
+    def select(self, identifier):
+        for card in self.result.usable:
+            if card.id is not None and card.id.casefold() == identifier.casefold():
+                return card
+        raise SetupError(f"The requested GPU ID is unavailable. {self}") from None
+
+
+def gpu_details(card):
+    detail = gpus.REASONS[card.reason] if card.reason else card.id
+    return f"  {card.label()}" + (f"  {detail}" if detail else "")
+
+
+class GPUUnavailable(SetupError):
+    def __init__(self, result, message):
+        self.result = result
+        super().__init__(message)
+
+
+def host_backend(system, machine, requested, *, data=None, gpu_id=None, result=None):
     supported = {
         "Darwin": (
             {"mac", "cpu"} if machine.lower() in ("arm64", "aarch64") else {"cpu"}
@@ -320,63 +360,41 @@ def host_backend(system, machine, requested):
         )
     if "mac" in supported:
         return "mac"
-    found = set()
-    if system == "Linux":
-        for path in Path("/sys/class/drm").glob("card[0-9]*/device/vendor"):
-            try:
-                gpu = {"0x10de": "nvidia", "0x1002": "amd"}.get(
-                    path.read_text().strip()
-                )
-            except OSError:
-                continue
-            if gpu:
-                found.add(gpu)
-        if not found and Path("/dev/dxg").exists():
-            smi = Path("/usr/lib/wsl/lib/nvidia-smi")
-            if smi.is_file():
-                try:
-                    devices = subprocess.check_output(
-                        [str(smi), "-L"],
-                        env=child_environment(os.environ),
-                        timeout=10,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    devices = b""
-                if any(line.startswith(b"GPU ") for line in devices.splitlines()):
-                    found.add("nvidia")
-    elif system == "Windows":
-        shell = find_program("powershell.exe")
-        if shell:
-            try:
-                devices = subprocess.check_output(
-                    [
-                        shell,
-                        "-NoProfile",
-                        "-Command",
-                        "(Get-CimInstance Win32_VideoController).PNPDeviceID",
-                    ],
-                    env=child_environment(os.environ),
-                    text=True,
-                    timeout=10,
-                    stderr=subprocess.DEVNULL,
-                ).upper()
-            except (OSError, subprocess.SubprocessError):
-                devices = ""
-            if "VEN_1002" in devices:
-                found.add("amd")
-            if "VEN_10DE" in devices:
-                found.add("nvidia")
-    if found == {"amd"} and system == "Windows":
-        raise SetupError(
-            "For Windows AMD, supply an installed official ROCm Portable workspace, or explicitly choose --backend cpu."
+    if result is None:
+        result = gpus.query_gpus(system)
+    usable = result.usable
+    if len(usable) == 1:
+        card = usable[0]
+        if gpu_id is None or (card.id and card.id.casefold() == gpu_id.casefold()):
+            return card.vendor
+        raise SetupError(f"The requested GPU ID is unavailable.\n{gpu_details(card)}")
+    if usable:
+        if gpu_id is None and data is not None and (choice := gpus.read_choice(data)):
+            if any(choice.matches(card) for card in usable):
+                return choice.vendor
+        raise GPUChoiceRequired(result)
+    if result.reason:
+        reason = (
+            "Graphics card query timed out after 30 seconds."
+            if result.reason == "timeout"
+            else "Graphics card query failed."
         )
-    if len(found) == 1 and found <= supported:
-        return found.pop()
+    elif result.cards:
+        reason = (
+            "The detected graphics cards cannot be used for automatic installation."
+        )
+    else:
+        reason = "No graphics cards were found."
+    details = "".join(f"\n{gpu_details(card)}" for card in result.cards)
+    if system == "Linux" and any(card.reason == "driver" for card in result.cards):
+        details += "\n" + translate("en", "gpu_driver_linux")
     choices = ", ".join(sorted(supported))
-    raise SetupError(
-        f"Could not identify one supported GPU. Choose --backend from {choices}, or supply an existing workspace."
+    hint = (
+        f" Choose --backend from {choices}, or supply an existing workspace."
+        if choices
+        else " Supply an existing workspace."
     )
+    raise GPUUnavailable(result, f"{reason}{hint}{details}")
 
 
 def python_version(python):
@@ -554,11 +572,15 @@ def wait_for_install(
 
 def poll_installer(process, deadline):
     # Avoid wait(timeout), which can hang after Ctrl+C on Windows Python 3.10.
+    tracker = status.installation
     while True:
         check_install_stop()
+        now = monotonic()
+        if tracker is not None:
+            tracker.refresh_report(now)
         if process.poll() is not None:
             return True
-        remaining = deadline - monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             return False
         sleep(min(remaining, 0.025))
@@ -648,10 +670,29 @@ def watch_installer(
     while True:
         if events is not None and progress is not None:
             try:
-                lines = events.read_text(encoding="ascii").splitlines()
-                for latest in lines[seen:]:
-                    if latest in ENGINE_STAGES and latest != stage:
+                lines = events.read_text(encoding="ascii").split("\n")[:-1]
+                for line in lines[seen:]:
+                    latest, *timing = line.split() if line.strip() else ("",)
+                    if latest not in ENGINE_STAGES:
+                        continue
+                    at, done = (
+                        (float(timing[0]), timing[1] == "1")
+                        if timing
+                        else (None, False)
+                    )
+                    if done:
+                        if tracker is not None and tracker.report is not None:
+                            tracker.finish_step("finished", at)
+                            tracker.save_running(monotonic())
+                        continue
+                    if latest != stage:
                         stage, baseline, work_peak = latest, None, 0
+                        if (
+                            tracker is not None
+                            and tracker.report is not None
+                            and at is not None
+                        ):
+                            tracker.update(stage, at=at)
                         progress(stage, None)
                 seen = len(lines)
             except Exception:
@@ -807,7 +848,7 @@ class WorkspaceStartTimeout(SetupError):
     """The startup check could not finish in the allotted time."""
 
 
-def check_workspace_start(workspace, args):
+def check_workspace_start(workspace, args, *, data=None, env=None):
     system = platform.system()
     found = environments(workspace, system)
     expected = workspace / ".venv"
@@ -851,7 +892,15 @@ def check_workspace_start(workspace, args):
             "--help",
         }:
             options.append(arg)
-    env = launch_environment(os.environ, environment, workspace=workspace)
+    env = launch_environment(
+        os.environ if env is None else env, environment, workspace=workspace
+    )
+    visibility, _ = saved_gpu_visibility(data, options, env, system)
+    if visibility:
+        _, visibility, _ = validate_gpu_visibility(
+            python, workspace, options, env, visibility
+        )
+        env.update(visibility)
     try:
         with TemporaryDirectory(prefix="telechant-comfy-check-") as scratch:
             result = run_install_command(
@@ -885,6 +934,10 @@ def check_workspace_start(workspace, args):
             f"Could not run the ComfyUI startup check: {error}"
         ) from None
     output = (result.stdout + b"\n" + result.stderr).decode("utf-8", errors="replace")
+    if (tracker := status.installation) is not None and tracker.report is not None:
+        from app.setup.install_report import device_from_output
+
+        tracker.report.device = device_from_output(output)
     failed = [line for line in output.splitlines() if "IMPORT FAILED:" in line]
     if result.returncode or failed:
         last = (output.strip().splitlines() or ["No diagnostic output."])[-1]
@@ -909,17 +962,23 @@ def check_workspace_start(workspace, args):
         raise inconclusive(reason)
 
 
-def inspect_workspace(workspace, args, port=None):
-    python, environment, portable = interpreter(
-        workspace, platform.system(), os.environ
-    )
-    env = launch_environment(os.environ, environment, workspace=workspace)
+def inspect_workspace(
+    workspace, args, port=None, *, data=None, env=None, gpu_backend=None
+):
+    env = os.environ if env is None else env
+    python, environment, portable = interpreter(workspace, platform.system(), env)
+    env = launch_environment(env, environment, workspace=workspace)
     cwd = workspace.parent if portable else workspace
-    if not running_workspace(
+    # The running server cannot verify the candidate GPU in this environment.
+    if gpu_backend is not None or not running_workspace(
         workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))
     ):
-        probe = probe_backend(python, cwd, args, env)
-        if probe is None and "--cpu" not in args:
+        probe, _, _ = probe_launch_backend(
+            python, cwd, args, env, data, platform.system()
+        )
+        if (gpu_backend is not None and probe != gpu_backend) or (
+            probe is None and "--cpu" not in args
+        ):
             raise SetupError(
                 "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
             )

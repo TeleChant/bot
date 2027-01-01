@@ -20,6 +20,10 @@ class StartRequest:
     restart: str | None = None
     installation: object = None
     retry_options: bool = False
+    gpu_card: object = None
+    gpu_inventory: object = None
+    gpu_save_failed: bool = False
+    repairing: bool = False
     note: str = ""  # What was repaired. The next messages in this place repeat it.
 
     @property
@@ -36,6 +40,7 @@ class InstallOffer:
     restart: object = None  # The restart that this message offers or waits for.
     repair: object = None  # The repair that this message offers.
     model: str | None = None  # The chosen one. None stands for the default model.
+    gpus: object = None
     picked: bool = False  # Whether the message asks to confirm this one.
 
 

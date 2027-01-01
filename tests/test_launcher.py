@@ -28,11 +28,12 @@ root, command, version, mode, *args = sys.argv[1:]
 os.environ.update(TELECHANT_HOME=root, TELECHANT_COMMAND=command)
 if version:
     os.environ["TELECHANT_VERSION"] = version
-if mode == "no-settings":
+if mode in ("no-settings", "report-only"):
+    allowed = "format.local" if mode == "no-settings" else "install-report.local.json"
     def audit(event, args):
         if event == "open" and isinstance(args[0], (str, bytes)):
             path = Path(os.fsdecode(args[0]))
-            if path.is_relative_to(root) and path.name != "format.local":
+            if path.is_relative_to(root) and path.name != allowed:
                 raise AssertionError("Opened settings before the format check")
     sys.addaudithook(audit)
 elif mode == "watch":
@@ -70,6 +71,27 @@ class LauncherTest(unittest.TestCase):
         )
         self.assertNotIn("Traceback", result.stderr)
         return result
+
+    def test_report_can_run_without_settings_or_bot_lock(self):
+        data = self.root / "data"
+        data.mkdir()
+        (data / "bot.lock").touch()
+        (self.root / ".env").write_text("TELEGRAM_BOT_TOKEN=private")
+        for args, command in ((("--report",), ""), (("report",), "telechant")):
+            for language, lang in (
+                ("en", "en"),
+                ("zh_TW", "zh-Hant"),
+                ("zh_CN", "zh-Hans"),
+                ("ja_JP", "ja"),
+            ):
+                result = self.launch(
+                    *args, command=command, language=language, mode="report-only"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip(), translate(lang, "report_missing")
+                )
+                self.assertEqual(result.stderr, "")
 
     def test_separate_home(self):
         self.assertEqual(HOME, PROJECT)

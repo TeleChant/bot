@@ -68,6 +68,7 @@ Settings, images, and models are stored in this folder. Use these equivalents fo
 | `telechant watch` | `uv run --locked --no-dev bot.py --watch` |
 | `telechant setup` | `uv run --locked --no-dev bot.py --setup` |
 | `telechant install` | `uv run --locked --no-dev bot.py --install` |
+| `telechant report` | `uv run --locked --no-dev bot.py --report` |
 | `telechant update` | `git pull` |
 
 ## Supported systems
@@ -112,12 +113,18 @@ You can also run the following command on the host. Add `--upscale` or `--tagger
 telechant install
 ```
 
-If TeleChant cannot detect the GPU, use `--backend` to specify `mac`, `nvidia`, `amd`, or `cpu`. Generating images on the CPU is slower.
+- If only one graphics card can be used, TeleChant uses it automatically. If two or more can be used, the Bot owner can choose one in the terminal or in Telegram.
+- You only need to change this choice if two or more cards can be used. Stop the Bot and run `telechant setup`, or select **Graphics card** under **ComfyUI launch profile** in Telegram. Only the Bot owner can change it. The choice takes effect the next time ComfyUI starts.
+- On Windows, automatic ComfyUI installation supports NVIDIA cards only. For AMD or Intel, use your own ComfyUI.
+- The choice applies when the Bot starts ComfyUI. If you set a device in `COMFY_LAUNCH_ARGS`, that setting takes priority. To switch between NVIDIA and AMD, reinstall ComfyUI.
+- You can still use `--backend` to specify the type (`mac`, `nvidia`, `amd`, or `cpu`), or `--gpu` to specify a card by its ID. Generating images on the CPU is slower.
 
 **Damaged workflow or model**
 - If the default workflow `data/workflow.local.json` is missing, unreadable, or missing required nodes, the owner can send `/start` to rebuild it.
 - If the workflow’s model is missing or damaged, use the same message to choose an installed model or download the default.
 - Original files are kept with numbered names such as `data/workflow.old-1.local.json`. Group and topic settings stay as they are, and working workflows are left intact.
+
+If you run into an installation problem, run `telechant report` and paste the output into your report. It lists the graphics cards, how long each step took, and how much was downloaded when measured. The summary contains no paths, usernames, or tokens.
 
 ## Set the ComfyUI location
 

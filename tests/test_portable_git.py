@@ -16,7 +16,14 @@ import tests
 
 from app.comfy.comfy_launch import launch_environment
 from app.paths import command
-from app.setup import comfy_screen, engine, portable_git as git, releases, setup_host
+from app.setup import (
+    comfy_screen,
+    engine,
+    gpus,
+    portable_git as git,
+    releases,
+    setup_host,
+)
 from app.setup.releases import InstallError
 from app.setup.telegram_setup import host_run
 from app.translations import translate
@@ -416,11 +423,14 @@ class GitTest(unittest.TestCase):
 
     def test_four_language_prompt_and_back(self):
         package = git.package_for("Darwin", "arm64")
+        inventory = gpus.GPUResult((gpus.GPU("nvidia", "NVIDIA fixture"),))
         for language in ("en", "zh-Hant", "zh-Hans", "ja"):
             with self.subTest(language=language):
                 answers = iter(("new", "yes", "back", ""))
 
                 def page(screen, _keys, **kwargs):
+                    if screen.pending is not None:
+                        return screen.pending.result(timeout=2)
                     answer = next(answers)
                     if answer == "back":
                         screen.refresh_options()
@@ -444,6 +454,7 @@ class GitTest(unittest.TestCase):
                     patch.object(comfy_screen, "running_workspaces"),
                     patch.object(comfy_screen, "picker_command", return_value=None),
                     patch.object(comfy_screen, "occupied", return_value=False),
+                    patch.object(gpus, "query_gpus", return_value=inventory),
                     patch.object(git, "check_git", side_effect=git.GitRequired),
                     patch.object(git, "package_for", return_value=package),
                     patch.object(git, "download") as download,

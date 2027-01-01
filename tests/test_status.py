@@ -252,7 +252,9 @@ class StatusTest(unittest.TestCase):
             patch.object(
                 process,
                 "select_launch",
-                return_value=SimpleNamespace(environment={}, args=()),
+                return_value=SimpleNamespace(
+                    environment={}, args=(), gpu_environment={}
+                ),
             ),
             patch.object(process, "check_ready_comfy"),
             patch.object(process, "use_comfy_folders"),

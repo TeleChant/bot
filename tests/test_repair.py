@@ -173,7 +173,7 @@ class RepairCase(ChoiceCase):
     def compatible(path):
         return path.name.startswith(("good", DEFAULT))
 
-    def inspect(self, *args):
+    def inspect(self, *args, data=None):
         loaders = {
             kind: {
                 path.relative_to(self.models / kind).as_posix(): str(path)

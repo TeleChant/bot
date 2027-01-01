@@ -268,6 +268,8 @@ class Panels:
                 time.time() + self.idle.deadline - time.monotonic()
             )
             text = self.tr("idle", time=time.strftime("%H:%M", closing))
+        if state.GPU_NOTICE is not None:
+            text += "\n" + self.tr(state.GPU_NOTICE)
         return text, [
             [
                 button(self.tr("power_on"), "power:on"),
@@ -308,7 +310,8 @@ class Panels:
         except LaunchError as problem:
             selected = None
             error = error or str(problem)
-        choices = host_profiles(platform.system(), platform.machine())
+        system = platform.system()
+        choices = host_profiles(system, platform.machine())
         title = self.tr("launch_help")
         if selected not in choices and selected is not None:
             error = error or "launch_profile_mismatch"
@@ -325,6 +328,10 @@ class Panels:
             ],
             2,
         )
+        if system in {"Windows", "Linux"} and not state.EXTERNAL_COMFY:
+            keyboard.append(
+                [button(self.tr("gpu_title"), f"launch-gpu:{self.chat_id:x}:open")]
+            )
         keyboard.append([button(self.tr("power_on"), prefix + "power:on")])
         return title, keyboard
 
