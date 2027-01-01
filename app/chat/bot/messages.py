@@ -7,14 +7,16 @@ from app.chat.group_join import start_reply
 from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
-from app.comfy.models import checkpoints, selected_upscaler
+from app.comfy.models import checkpoints, load_workflow, selected_upscaler
 from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.paths import command as host_command
 from app.translations import LANGUAGES
+from app.workflow.diagnostics import generation_diagnostic
 from app.workflow.prompts import build_workflow
 from app.workflow.settings import NUMBERS, get_scale, set_size, workflow_size
+from app.workflow.workflow_defaults import WorkflowStructureError
 
 
 class Messages:
@@ -193,11 +195,8 @@ class Messages:
             elif room == STATUS:
                 self.show_status()
             else:
-                self.queue_render(
-                    reply,
-                    build_workflow(self.generation_workflow(thread_id), text),
-                    fresh_prompt=True,
-                    owner=submitter_id(message),
+                self.generate_from_message(
+                    reply, text, thread_id, submitter_id(message)
                 )
         except (
             FileNotFoundError,
@@ -211,6 +210,24 @@ class Messages:
             telegram_request(
                 self.api, "sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
+
+    def generate_from_message(self, reply, text, thread_id, owner):
+        workflow = load_workflow()
+        settings, topic_size = self.generation_settings_for(thread_id)
+        try:
+            self.apply_generation_settings(workflow, thread_id, settings, topic_size)
+            self.queue_render(
+                reply, build_workflow(workflow, text), fresh_prompt=True, owner=owner
+            )
+        except WorkflowStructureError:
+            diagnostic = generation_diagnostic(
+                workflow,
+                self.tr,
+                needs_image_scale="size" in settings or bool(topic_size),
+            )
+            if not diagnostic:
+                raise
+            telegram_request(self.api, "sendMessage", {**reply, "text": diagnostic})
 
     def handle_callback(self, query):
         message = query["message"]

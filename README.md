@@ -88,6 +88,16 @@ Create a topic and send a description such as `a cat sitting by the window`. You
 
 Send `/settings` in General to change the language, model, and other settings. To change just one topic, send `/topic_settings` in that topic.
 
+### Custom workflows
+
+For new images from Telegram prompts, start from the built-in TeleChant workflow. Save changes as an editable ComfyUI workflow JSON and use it as `data/workflow.local.json`.
+
+- Keep one main `KSampler` and connect its `positive` and `negative` inputs directly to separate `CLIPTextEncode` nodes.
+- Keep one main `CheckpointLoaderSimple`, `EmptyLatentImage`, and `ImageScale` for model and size settings. The built-in direct high-resolution branch can keep its second `KSampler`.
+- Flux and SD3 workflow structures are currently unsupported. If TeleChant cannot fill in the workflow because of its structure, it lists the problems and affected nodes in one Telegram reply.
+
+[Generating and managing images](docs/images.md#custom-workflows)
+
 ## Who can use TeleChant
 
 - With private mode off, group members can use your computer to generate images. Add the Bot only to groups you trust.

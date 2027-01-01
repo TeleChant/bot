@@ -88,6 +88,16 @@ Telegram 公式の [BotFather](https://t.me/BotFather) でトークンを取得�
 
 General で `/settings` を送ると、言語やモデルなどを変更できます。ひとつのトピックだけ変更したい場合は、そのトピックで `/topic_settings` を送ります。
 
+### カスタムワークフロー
+
+Telegram で新しいプロンプトから画像を生成するには、TeleChant の組み込みワークフローを元にしてください。編集可能な ComfyUI ワークフローの JSON として保存し、`data/workflow.local.json` を置き換えます。
+
+- メインの `KSampler` を 1 つ残し、`positive` と `negative` の入力をそれぞれ別の `CLIPTextEncode` ノードに直接接続します。
+- モデルとサイズの設定用に、メインの `CheckpointLoaderSimple`、`EmptyLatentImage`、`ImageScale` を 1 つずつ残します。組み込みの高画質出力用の分岐では、2 つ目の `KSampler` を残せます。
+- Flux と SD3 のワークフロー構成には未対応です。構成が原因でプロンプトや設定を適用できない場合、Bot は問題と該当ノードを 1 件の Telegram メッセージにまとめます。
+
+[画像の生成と管理](docs/images.ja.md#カスタムワークフロー)
+
 ## 使える人
 
 - Bot を非公開にしていない場合、グループのメンバーはあなたのパソコンで画像を生成できます。信頼できるグループにだけ追加してください。
