@@ -119,8 +119,9 @@ class ChannelIndex:
 class JobsChannel:
     """Reconcile Channel messages on a worker separate from render and local Jobs."""
 
-    def __init__(self, api, data, request):
+    def __init__(self, api, data, request, *, verify_destination=None):
         self.api, self.data, self.request = api, data, request
+        self.verify_destination = verify_destination
         self.changed = Condition()
         self.destination = None
         self.entries = {}
@@ -184,6 +185,19 @@ class JobsChannel:
             and entry[0] == source
         )
 
+    def can_project(self, destination):
+        if destination is None:
+            return False
+        if self.verify_destination is None:
+            return True
+        try:
+            return self.verify_destination(destination) is True
+        except HTTPError as error:
+            error.close()
+        except ERRORS:
+            pass
+        return False
+
     def work(self):
         indexes = {}
         displayed = {}
@@ -208,7 +222,7 @@ class JobsChannel:
                         pending_buttons.add(source)
             delay = 0
             try:
-                if destination is not None:
+                if self.can_project(destination):
                     key = destination.bot_id, destination.chat_id
                     if key not in indexes:
                         indexes[key] = ChannelIndex(self.data, *key)
@@ -217,6 +231,12 @@ class JobsChannel:
                     self.reconcile(
                         destination, index, entries, displayed, pending_buttons
                     )
+                elif destination is not None:
+                    # Keep recorded posts intact. The next verified pass checks them again.
+                    displayed.clear()
+                    with self.changed:
+                        pending_buttons.update(self.links)
+                        self.links.clear()
             except StopDisplay:
                 pass  # A replacement binding may already be waiting.
             except RetryDisplay as error:

@@ -14,12 +14,19 @@ from uuid import UUID, uuid4
 from app import main
 from app.chat import updates
 from app.chat.bot import Bot
+from app.chat.channel_access import ChannelAccess
 from app.chat.jobs_channel import ChannelDestination, JobsChannel
 from app.chat.jobs_topic import JobsTopics, queue_reference
 from app.comfy import state
 from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
 from app.translations import CATALOGS, translate
+from tests.test_channel_access import (
+    BOT,
+    CHANNEL as ACCESS_CHANNEL,
+    OWNER,
+    FakeTelegram,
+)
 from tests.test_jobs_topic import A, B, ForumSession
 from tests.test_saved_jobs import error, wait_for, workflow
 from tests.workflows import filled_example
@@ -104,11 +111,20 @@ class JobsChannelTest(unittest.TestCase):
         )
 
     @contextmanager
-    def wired(self, steps, dispatch=None):
+    def wired(self, steps, dispatch=None, *, access=None):
         session = self.session
         script = iter(steps)
-        self.channel = JobsChannel("https://telegram.test", self.root, session.request)
-        self.channel.bind(ChannelDestination(CHANNEL, bot_id=42, language="ja"))
+        self.channel = JobsChannel(
+            "https://telegram.test",
+            self.root,
+            session.request,
+            verify_destination=access.verify_destination if access else None,
+        )
+        self.channel.bind(
+            access.binding.destination
+            if access
+            else ChannelDestination(CHANNEL, bot_id=42, language="ja")
+        )
 
         def factory(*args):
             topics = JobsTopics(*args, channel=self.channel)
@@ -439,6 +455,102 @@ class JobsChannelTest(unittest.TestCase):
             request_gate.set()
             render_gate.set()
             release_old_source.set()
+
+    def test_live_channel_access_pauses_projection_and_reconciles_recorded_posts(self):
+        session = self.session
+        authority = FakeTelegram()
+        channel = authority.chats[CHANNEL] = {"id": CHANNEL, "type": "channel"}
+        authority.members[CHANNEL, BOT] = authority.members[ACCESS_CHANNEL, BOT]
+        authority.links[CHANNEL] = authority.links[ACCESS_CHANNEL]
+        access = ChannelAccess(
+            self.root, BOT, authority.request, lambda actor: actor == OWNER
+        )
+        binding = access.bind(OWNER, CHANNEL, language="ja")
+        self.assertIsNotNone(binding)
+        one = session.send_prompt(A, 11, "delivers during pause")
+        two = session.send_prompt(B, 12, "retains its post")
+        three = session.send_prompt(A, 12, "admitted during pause")
+        first_gate, second_gate, looked_up, release_lookup = (
+            threading.Event() for _ in range(4)
+        )
+        unrelated = session.forum.add(CHANNEL, None, sender=17, text="unrecorded")
+        unrelated_id = unrelated["message_id"]
+
+        def hold_queue(event, groups):
+            if event is one:
+                groups[A].renderer.submit(first_gate.wait, 15)
+
+        def render(seed):
+            if seed == two["message"]["message_id"]:
+                second_gate.wait(15)
+
+        def temporarily_unavailable(method, fields):
+            if method == "getChat" and fields == {"chat_id": CHANNEL}:
+                looked_up.set()
+                release_lookup.wait(15)
+                raise TimeoutError
+
+        def steps():
+            yield [one, two]
+            first, second = session.store.read()
+            first_source = session.forum.messages[A, first.data["progress_id"]]
+            second_source = session.forum.messages[B, second.data["progress_id"]]
+            wait_for(lambda: bool(urls(first_source)) and bool(urls(second_source)))
+            before = self.index()
+            second_id = next(iter(before["sources"][str(B)].values()))
+            calls = len(session.channel_calls)
+            channel["active_usernames"] = ["synthetic_public_alias"]
+            self.channel.refresh()
+            wait_for(lambda: not urls(first_source) and not urls(second_source))
+            self.assertEqual(len(session.channel_calls), calls)
+
+            channel.pop("active_usernames")
+            authority.before = temporarily_unavailable
+            self.channel.refresh()
+            self.assertTrue(looked_up.wait(5))
+            yield [three]
+            first_gate.set()
+            wait_for(lambda: len(session.receipts) == 1)
+            third_source = session.progress_for(three)
+            self.assertEqual(urls(third_source), [])
+            self.assertEqual(urls(second_source), [])
+            self.assertEqual(len(session.channel_calls), calls)
+            self.assertEqual(self.index(), before)
+            self.assertIs(access.binding, binding)
+
+            authority.before = lambda *_: None
+            release_lookup.set()
+            self.channel.refresh()
+            wait_for(lambda: bool(urls(third_source)) and bool(urls(second_source)))
+            self.assertEqual(
+                urls(second_source), [private_message_link(CHANNEL, second_id)]
+            )
+            second_post = session.forum.messages[CHANNEL, second_id]
+            self.assertEqual(
+                urls(second_post),
+                [forum_message_link(B, 12, second.data["progress_id"])],
+            )
+            self.assertEqual(self.index()["sources"][str(B)], before["sources"][str(B)])
+            self.assertEqual(session.forum.messages[CHANNEL, unrelated_id], unrelated)
+            self.assertFalse(
+                any(
+                    fields.get("message_id") == unrelated_id
+                    for _, fields, _ in session.channel_calls
+                )
+            )
+            second_gate.set()
+            wait_for(
+                lambda: len(session.receipts) == 3 and session.posts() == [unrelated]
+            )
+
+        session.on_render = render
+        try:
+            with self.wired(steps(), hold_queue, access=access) as run:
+                run()
+        finally:
+            first_gate.set()
+            second_gate.set()
+            release_lookup.set()
 
     def test_general_dispatch_and_delivery_while_source_backlink_is_in_flight(self):
         session = self.session
