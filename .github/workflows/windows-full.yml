@@ -1,0 +1,107 @@
+name: Windows full suite
+on:
+  push:
+    branches: ['worker/telechant-windows-full-92-dfeae75']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {python: ['3.10', '3.13']}}
+    name: windows ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {python-version: '${{ matrix.python }}'}
+      - run: uv sync --locked
+      - {name: Terminal, run: 'uv run --locked --with pywinpty==3.1.2 --with pyte==0.8.2 python -m unittest tests.test_windows_terminal -v'}
+      - name: Native Windows reader and access denial
+        run: uv run --locked python -m unittest -v tests.test_saved_jobs.SavedJobSavingTest.test_real_windows_reader tests.test_saved_jobs.SavedJobSavingTest.test_real_windows_read_only_file_without_reader
+      - name: Cross-process Windows reader
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = (Get-Location).Path
+          $probe = Join-Path $env:RUNNER_TEMP "telechant-job-reader.py"
+          @'
+          """Exercise a synthetic job record with a separate Windows reader process."""
+          
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          
+          import tests  # Activate the repository's test isolation.
+          
+          from app.chat.saved_jobs import SavedJobs
+          
+          READER = """
+          import sys
+          from pathlib import Path
+          
+          with Path(sys.argv[1]).open("rb"):
+              Path(sys.argv[2]).touch()
+              sys.stdin.buffer.read(1)
+          """
+          
+          
+          def main():
+              assert os.name == "nt"
+              with tempfile.TemporaryDirectory(prefix="telechant-reader-") as name:
+                  directory = Path(name)
+                  store = SavedJobs(directory / "jobs")
+                  job = store.create(
+                      {"chat_id": -101, "reply_parameters": {"message_id": 1}},
+                      "tags",
+                      ["synthetic", 0.45],
+                      {},
+                      SimpleNamespace(message_id=1, owner=7, cover=None),
+                      [],
+                  )
+                  original = job.path.read_bytes()
+                  ready = directory / "ready"
+                  reader = subprocess.Popen(
+                      [sys.executable, "-I", "-c", READER, str(job.path), str(ready)],
+                      stdin=subprocess.PIPE,
+                  )
+                  try:
+                      deadline = time.monotonic() + 10
+                      while not ready.exists() and time.monotonic() < deadline:
+                          assert reader.poll() is None
+                          time.sleep(0.02)
+                      assert ready.exists(), "The synthetic reader did not open the record"
+          
+                      job.save(stage="running")
+                      assert not job.done and job.path.read_bytes() == original
+          
+                      def release_reader(_):
+                          reader.stdin.write(b"\n")
+                          reader.stdin.flush()
+                          assert reader.wait(timeout=5) == 0
+          
+                      with patch("app.chat.saved_jobs.time.sleep", side_effect=release_reader) as delay:
+                          job.save(prompt_id="synthetic-prompt")
+                      assert delay.call_count == 1
+                      (restored,) = SavedJobs(store.folder).read()
+                      assert restored.data["version"] == 1
+                      assert restored.data["stage"] == "running"
+                      assert restored.data["prompt_id"] == "synthetic-prompt"
+                  finally:
+                      if reader.poll() is None:
+                          reader.terminate()
+                          reader.wait(timeout=5)
+                      reader.stdin.close()
+          
+              print("Cross-process Windows reader: last record retained and next save restored")
+          
+          
+          if __name__ == "__main__":
+              main()
+          '@ | Set-Content -Encoding utf8 $probe
+          uv run --locked python $probe
+      - {name: Full, if: always(), run: 'uv run --locked python -m unittest discover -v'}
