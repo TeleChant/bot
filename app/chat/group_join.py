@@ -615,14 +615,21 @@ class GroupJoin:
         self.membership.save()
 
     def pair_same_event(self, update_id, chat_id, source, date, actor, *, ready=False):
-        # Sharing a changed assessment requires the exact Telegram event second.
+        # A membership update can arrive after its setup link with an earlier date.
         previous = self.membership.pairs.get((chat_id, None))
         if (
             positive_id(update_id)
             and positive_id(date)
             and previous is not None
             and previous.source != source
-            and previous.date == date
+            and positive_id(previous.date)
+            and (
+                previous.date == date
+                or (
+                    source == "manual"
+                    and 0 < previous.date - date <= JOIN_NOTICE_WINDOW
+                )
+            )
             and previous.actor_id == actor["id"]
             and (
                 ready

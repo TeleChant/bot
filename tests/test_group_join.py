@@ -946,6 +946,93 @@ class GroupJoinTest(SetupCase):
         )
         return (link, join) if link_first else (join, link)
 
+    def test_earlier_membership_pairs_with_acknowledged_lookup_notice(self):
+        for gap in (0, 1, JOIN_NOTICE_WINDOW, JOIN_NOTICE_WINDOW + 1):
+            with self.subTest(gap=gap):
+                self.reset_pair_case()
+                self.member = RIGHTS.copy()
+                first, partner = self.same_add_updates(link_first=True)
+                partner["my_chat_member"]["date"] -= gap
+                self.fail_progress["getChat"] = TimeoutError("temporary lookup")
+                with self.assertLogs(level="WARNING"):
+                    self.dispatch(first)
+                pair = self.assert_pair_record(True, "delivered", status="retry")
+                self.assertEqual(self.receipt_data()["notices"], [909])
+                self.assertEqual(len(self.methods("sendMessage")), 1)
+
+                self.join.membership.acknowledge(910)
+                self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+                self.restart_join()
+                calls = self.calls.copy()
+                self.dispatch(partner)
+                job = self.route.job
+                if job is not None:
+                    self.tick_after_job()
+                if gap <= JOIN_NOTICE_WINDOW:
+                    self.assertIsNone(job)
+                    self.assertEqual(self.calls, calls)
+                    self.assertEqual(
+                        self.receipt_data(), {"notices": [910], "pairs": []}
+                    )
+                else:
+                    self.assertIsNotNone(job)
+                    self.assert_activated()
+
+    def test_earlier_membership_pairs_with_acknowledged_unsent_notice(self):
+        for gap in (0, 1, JOIN_NOTICE_WINDOW, JOIN_NOTICE_WINDOW + 1):
+            with self.subTest(gap=gap):
+                self.reset_pair_case()
+                self.member = dict(RIGHTS, can_delete_messages=False)
+                first, partner = self.same_add_updates(link_first=True)
+                partner["my_chat_member"]["date"] -= gap
+                self.dispatch_with_failed_notice(
+                    first, [RequestNotSent(), RequestNotSent()]
+                )
+                attempts = self.methods("sendMessage")
+                self.assertEqual(len(attempts), 2)
+                pair = self.assert_pair_record(True, "not_sent")
+
+                self.join.membership.acknowledge(910)
+                self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+                self.restart_join()
+                self.member = dict(RIGHTS, can_manage_topics=False)
+                self.dispatch(partner)
+                self.assertIsNone(self.route.job)
+                if gap <= JOIN_NOTICE_WINDOW:
+                    self.restart_join()
+                    self.dispatch(partner)
+                    self.assertEqual(self.methods("sendMessage"), attempts)
+                    self.assertEqual(
+                        self.receipt_data(),
+                        {"notices": [], "pairs": [dict(pair, partner_id=910)]},
+                    )
+                else:
+                    self.assertEqual(len(self.methods("sendMessage")), 3)
+                    self.assertIn(
+                        translate("zh-Hant", "group_join_manage_topics"),
+                        self.texts()[-1],
+                    )
+                    self.assertEqual(self.receipt_data()["notices"], [910])
+
+    def test_earlier_and_later_links_recheck_acknowledged_membership_notice(self):
+        for link_date in (1798840799, 1798840801):
+            with self.subTest(link_date=link_date):
+                self.reset_pair_case()
+                first, link = self.same_add_updates(
+                    link_first=False, link_date=link_date
+                )
+                self.dispatch(first)
+                pair = self.assert_pair_record(False, "delivered")
+                self.join.membership.acknowledge(910)
+                self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+                self.restart_join()
+
+                self.member["can_delete_messages"] = True
+                self.dispatch(link)
+                self.assertIsNotNone(self.route.job)
+                self.tick_after_job()
+                self.assert_activated()
+
     def test_acknowledged_failed_notice_suppresses_the_partner_across_restarts(self):
         for link_first in (False, True):
             for failure in ("not_sent", "unknown"):
@@ -1150,7 +1237,9 @@ class GroupJoinTest(SetupCase):
             for status in ("missing", "retry"):
                 with self.subTest(link_first=link_first, status=status):
                     self.reset_pair_case()
-                    first, partner = self.same_add_updates(link_first)
+                    first, partner = self.same_add_updates(
+                        link_first, link_date=1798840801 if link_first else 1798840800
+                    )
                     if status == "retry":
                         self.fail_progress["getChatMember"] = 429
                         with self.assertLogs(level="WARNING"):
