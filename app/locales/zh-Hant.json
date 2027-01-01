@@ -245,6 +245,7 @@
   "group_join_unmanageable": "請選擇你以非匿名管理員身分管理的群組。",
   "group_join_group_retry": "請按「再檢查一次」，或傳送 /start 重新檢查群組。",
   "group_join_busy": "主機正在安裝其他項目，請稍後按「再檢查一次」。",
+  "group_join_group_busy": "主機正在安裝其他項目，請等待安裝完成。",
   "group_join_retry": "Telegram 暫時無法確認群組，請稍後再試。",
   "group_join_migrated": "群組已升級，請在新群組傳送 /start。",
   "group_join_next": "按「新增群組」選擇要啟用的群組。",

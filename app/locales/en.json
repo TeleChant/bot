@@ -245,6 +245,7 @@
   "group_join_unmanageable": "Choose a group where your account is a visible administrator.",
   "group_join_group_retry": "Tap Check again or send /start to check the group again.",
   "group_join_busy": "The host is installing other components. Please tap Check again later.",
+  "group_join_group_busy": "The host is installing other components. Please wait for the installation to finish.",
   "group_join_retry": "Telegram could not verify the group. Try again shortly.",
   "group_join_migrated": "The group was upgraded. Send /start in the new group.",
   "group_join_next": "Tap Add group to choose a group to activate.",

@@ -52,7 +52,7 @@ assert state.DATA == ROOT / "data"
 assert state.COMFY_DIR == ROOT / "ComfyUI"
 assert state.OUTPUT == state.COMFY_DIR / "output"
 
-OWNER, GROUP = 7, -100123
+OWNER, GROUP, BOT = 7, -100123, 42
 WORKSPACE = ROOT / "ComfyUI"
 sent, clicks, queue = [], 0, []
 registration = None
@@ -149,11 +149,38 @@ shown = {}
 
 def telegram(api, method, fields, **kwargs):
     if method == "getMe":
-        return {"result": {"id": 42, "username": "test_bot"}}
+        return {"result": {"id": BOT, "username": "test_bot"}}
     if method == "getWebhookInfo":
         return {"result": {"url": ""}}
-    if method == "getChatMember":
-        return {"result": {"status": "creator"}}
+    if method == "getChat" and fields["chat_id"] == GROUP:
+        return {
+            "result": {
+                "id": GROUP,
+                "type": "supergroup",
+                "title": "Synthetic setup group",
+                "is_forum": True,
+            }
+        }
+    if method == "getChatMember" and fields["chat_id"] == GROUP:
+        user_id = fields["user_id"]
+        if user_id == BOT:
+            return {
+                "result": {
+                    "status": "administrator",
+                    "user": {"id": BOT, "is_bot": True, "first_name": "Test Bot"},
+                    "can_manage_topics": True,
+                    "can_delete_messages": True,
+                    "is_anonymous": False,
+                }
+            }
+        if user_id == OWNER:
+            return {
+                "result": {
+                    "status": "creator",
+                    "user": {"id": OWNER, "is_bot": False, "first_name": "Owner"},
+                    "is_anonymous": False,
+                }
+            }
     if method == "createForumTopic":
         return {"result": {"message_thread_id": 100 + len(sent)}}
     if method == "getUpdates":

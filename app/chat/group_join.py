@@ -2,14 +2,18 @@
 
 import json
 import logging
+import stat
 import time
 from dataclasses import dataclass, replace
+from enum import Enum
 from functools import partial
 from http.client import HTTPException
 from urllib.error import HTTPError
 
+from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_api import button, reply_target, target, telegram_error
 from app.messaging.topic_sessions import positive_id
+from app.storage.files import write_json
 from app.translations import LANGUAGES, translate
 
 GROUP_REQUEST_ID = 51952
@@ -21,6 +25,14 @@ RECHECK_GROUP = "group-join:check:"
 GROUP_RECHECK = "group-join:recheck"
 RECHECK_LANGUAGES = {f"{GROUP_RECHECK}:{code}": code for code in LANGUAGES}
 LOOKUP_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
+JOIN_NOTICE_WINDOW = 30
+MAX_JOIN_PAIRS = 128
+PAIR_REQUIREMENTS = (
+    "group_join_add",
+    "group_join_topics",
+    "group_join_manage_topics",
+    "group_join_delete_messages",
+)
 
 
 def join_link(username):
@@ -45,12 +57,249 @@ def absent(member):
     )
 
 
+def membership_presence(member, bot_id):
+    if isinstance(member, dict):
+        user = member.get("user")
+        if not isinstance(user, dict):
+            return None
+        user_id = user.get("id")
+        if not positive_id(user_id) or user_id != bot_id:
+            return None
+        status = member.get("status")
+        if status in ABSENT_STATUSES:
+            return False
+        if status in (*ADMIN_STATUSES, "member"):
+            return True
+        if status == "restricted" and type(member.get("is_member")) is bool:
+            return member["is_member"]
+    return None
+
+
+class NoticeDelivery(Enum):
+    DELIVERED = "delivered"
+    NOT_SENT = "not_sent"
+    UNKNOWN = "unknown"
+
+
+class MembershipReceipts:
+    """Keep exact receipts, replay intents and bounded pairing decisions."""
+
+    def __init__(self, path):
+        self.path = path
+        self.notices = set()
+        self.seen = set()
+        self.pairs = {}
+        self.pending = {}
+        if path is not None:
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    items = json.loads(path.read_bytes())
+                    if isinstance(items, dict):
+                        pairs = items.get("pairs")
+                        if isinstance(pairs, list):
+                            for record in pairs[-MAX_JOIN_PAIRS:]:
+                                if pair := JoinNotice.from_record(record, pair=True):
+                                    self.remember_pair(record["chat_id"], pair)
+                        intents = items.get("intents")
+                        if isinstance(intents, list):
+                            for record in intents:
+                                if intent := NoticeIntent.from_record(record):
+                                    for update_id in intent.updates:
+                                        self.pending[update_id] = intent
+                        items = items.get("notices")
+                    if isinstance(items, list):
+                        self.notices = {item for item in items if positive_id(item)}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError) as error:
+                self.log_error(error)
+
+    @staticmethod
+    def log_error(error):
+        logging.warning(
+            "Could not store group join receipts (%s)", type(error).__name__
+        )
+
+    def save(self):
+        if self.path is not None:
+            data = {
+                "notices": sorted(self.notices),
+                "pairs": [
+                    dict(
+                        notice.record(chat_id),
+                        outcome=notice.outcome.value,
+                        partner_id=notice.partner_id,
+                    )
+                    for (chat_id, _), notice in self.pairs.items()
+                    if notice.persistable
+                ],
+            }
+            if self.pending:
+                data["intents"] = [
+                    intent.record() for intent in dict.fromkeys(self.pending.values())
+                ]
+            try:
+                write_json(self.path, data)
+            except OSError as error:
+                self.log_error(error)
+
+    def finish_intent(self, intent):
+        for update_id in intent.updates:
+            self.pending.pop(update_id, None)
+        self.notices.update(intent.updates)
+        self.save()
+
+    def remember_pair(self, chat_id, notice):
+        key = (chat_id, notice.update_id)
+        self.pairs.pop(key, None)
+        self.pairs[key] = notice
+        if len(self.pairs) > MAX_JOIN_PAIRS:
+            del self.pairs[next(iter(self.pairs))]
+
+    def has_partner(self, chat_id, update_id):
+        return any(
+            group == chat_id and notice.partner_id == update_id
+            for (group, _), notice in self.pairs.items()
+        )
+
+    def acknowledge(self, offset):
+        if not offset:
+            return
+        self.seen = {item for item in self.seen if item >= offset}
+        # A partner can arrive in a later poll, after the exact receipt is pruned.
+        remaining = {item for item in self.notices if item >= offset}
+        # The pairing record keeps suppressing the partner after the intent expires.
+        expired = [
+            item
+            for item, intent in self.pending.items()
+            if item < offset or intent.notice.update_id < offset
+        ]
+        for item in expired:
+            self.pending.pop(item).updates.discard(item)
+        consumed = [
+            key
+            for key, notice in self.pairs.items()
+            if notice.partner_id is not None and notice.partner_id < offset
+        ]
+        for key in consumed:
+            del self.pairs[key]
+        if expired or consumed or remaining != self.notices:
+            self.notices = remaining
+            self.save()
+
+
 @dataclass(frozen=True)
 class JoinResult:
     status: str
     missing: tuple = ()
     chat_id: int | None = None
     joined: bool = False
+
+
+@dataclass(frozen=True)
+class JoinNotice:
+    signature: tuple
+    source: str
+    date: int | None
+    actor_id: int
+    update_id: int | None
+    outcome: NoticeDelivery = NoticeDelivery.UNKNOWN
+    partner_id: int | None = None
+
+    @property
+    def persistable(self):
+        return (
+            positive_id(self.date)
+            and positive_id(self.actor_id)
+            and positive_id(self.update_id)
+            and "group_join_add" not in self.signature[1]
+        )
+
+    def record(self, chat_id):
+        status, missing = self.signature
+        return {
+            "chat_id": chat_id,
+            "source": self.source,
+            "date": self.date,
+            "actor_id": self.actor_id,
+            "signature": [status, missing],
+            "update_id": self.update_id,
+        }
+
+    @classmethod
+    def from_record(cls, record, *, pair=False):
+        if not isinstance(record, dict) or not group_id(record.get("chat_id")):
+            return None
+        source, date = record.get("source"), record.get("date")
+        signature = record.get("signature")
+        update_id = record.get("update_id")
+        if (
+            source not in ("manual", "link")
+            or not positive_id(update_id)
+            or not isinstance(signature, list)
+            or len(signature) != 2
+        ):
+            return None
+        status, missing = signature
+        if (
+            status not in ("missing", "busy", "retry")
+            or not isinstance(missing, list)
+            or any(key not in PAIR_REQUIREMENTS for key in missing)
+            or bool(missing) != (status == "missing")
+        ):
+            return None
+        try:
+            outcome = (
+                NoticeDelivery(record.get("outcome", NoticeDelivery.UNKNOWN.value))
+                if pair
+                else NoticeDelivery.UNKNOWN
+            )
+        except ValueError:
+            return None
+        notice = cls(
+            (status, tuple(missing)),
+            source,
+            date if positive_id(date) else None,
+            record.get("actor_id"),
+            update_id,
+            outcome,
+            record.get("partner_id") if pair else None,
+        )
+        if pair and (
+            not notice.persistable
+            or (notice.partner_id is not None and not positive_id(notice.partner_id))
+        ):
+            return None
+        return notice
+
+
+@dataclass(eq=False)
+class NoticeIntent:
+    chat_id: int
+    notice: JoinNotice
+    updates: set
+    paired: bool = False
+
+    def record(self):
+        return dict(
+            self.notice.record(self.chat_id),
+            updates=sorted(self.updates),
+            paired=self.paired,
+        )
+
+    @classmethod
+    def from_record(cls, record):
+        notice = JoinNotice.from_record(record)
+        if notice is None or not isinstance(updates := record.get("updates"), list):
+            return None
+        updates = {item for item in updates if positive_id(item)}
+        if notice.update_id in updates and len(updates) <= 2:
+            return cls(
+                record["chat_id"],
+                notice,
+                updates,
+                record.get("paired") is True or len(updates) == 2,
+            )
 
 
 class GroupJoin:
@@ -67,6 +316,7 @@ class GroupJoin:
         menu,
         languages,
         access=None,
+        membership_file=None,
     ):
         self.api = api
         self.request = request
@@ -80,6 +330,8 @@ class GroupJoin:
         self.menu = menu
         self.languages = languages
         self.access = access
+        self.membership = MembershipReceipts(membership_file)
+        self.live_joins = set()
 
     def active(self, chat_id):
         group = self.groups.get(chat_id)
@@ -119,12 +371,18 @@ class GroupJoin:
                     self.retry_at = max(self.retry_at, time.monotonic() + delay)
         logging.warning("Could not check group requirements (%s)", type(error).__name__)
 
-    def requirements(self, chat, actor):
+    def requirements(
+        self, chat, actor, *, require_membership=False, actor_verified=False
+    ):
         chat_id = chat["id"]
         if chat["type"] not in GROUP_TYPES:
             return JoinResult("unmanageable")
         member = self.lookup("getChatMember", chat_id, user_id=self.bot_id)
+        if actor_verified:
+            return self.bot_requirements(chat, member)
         missing_bot = absent(member)
+        if missing_bot and require_membership:
+            return JoinResult("missing", ("group_join_add",))
         try:
             admin = self.lookup("getChatMember", chat_id, user_id=actor["id"])
         except HTTPError as error:
@@ -140,7 +398,11 @@ class GroupJoin:
             )
         if admin.get("status") not in ADMIN_STATUSES or admin.get("is_anonymous"):
             return JoinResult("unmanageable")
-        if missing_bot:
+        return self.bot_requirements(chat, member)
+
+    @staticmethod
+    def bot_requirements(chat, member):
+        if absent(member):
             return JoinResult("missing", ("group_join_add",))
         missing = []
         if not chat.get("is_forum"):
@@ -156,6 +418,18 @@ class GroupJoin:
             else JoinResult("ready", joined=True)
         )
 
+    def assess_explicit_start(self, message, *, actor_verified=False):
+        chat_id = message["chat"]["id"]
+        sender_chat = message.get("sender_chat")
+        if sender_chat is not None and sender_chat.get("id") != chat_id:
+            return JoinResult("unmanageable", chat_id=chat_id)
+        return self.assess(
+            chat_id,
+            message.get("from") or {},
+            same_group=True,
+            actor_verified=actor_verified or sender_chat is not None,
+        )
+
     def note_join(self, result, actor, source):
         if (
             self.access is not None
@@ -165,14 +439,26 @@ class GroupJoin:
             self.access.sources.setdefault(result.chat_id, source)
             self.access.close_window("group joined")
 
-    def assess(self, chat_id, actor):
-        if not group_id(chat_id) or not human(actor):
+    def assess(
+        self,
+        chat_id,
+        actor,
+        *,
+        require_membership=False,
+        same_group=False,
+        actor_verified=False,
+    ):
+        if not group_id(chat_id) or (not actor_verified and not human(actor)):
             return JoinResult("unmanageable", chat_id=chat_id)
         if time.monotonic() < self.retry_at:
             return JoinResult("retry", chat_id=chat_id)
         try:
             original = chat_id
             chat, chat_id = self.get_chat(original)
+            if same_group and (
+                chat_id != original or (chat and chat["id"] != original)
+            ):
+                return JoinResult("retry", chat_id=original)
             if chat_id != original and self.access is not None:
                 self.access.migrated(original, chat_id)
             if chat is None:
@@ -180,7 +466,15 @@ class GroupJoin:
             if not chat:
                 return JoinResult("missing", ("group_join_add",), chat_id)
             chat_id = chat["id"]
-            return replace(self.requirements(chat, actor), chat_id=chat_id)
+            return replace(
+                self.requirements(
+                    chat,
+                    actor,
+                    require_membership=require_membership,
+                    actor_verified=actor_verified,
+                ),
+                chat_id=chat_id,
+            )
         except LOOKUP_ERRORS as error:
             self.lookup_failed(error)
             return JoinResult("retry", chat_id=chat_id)
@@ -195,7 +489,7 @@ class GroupJoin:
             return result
         if not self.active(chat_id):
             if self.setup.installs_elsewhere(chat_id):
-                return JoinResult("busy", chat_id=chat_id)
+                return replace(result, status="busy")
             group = self.groups.get(chat_id) or self.create(chat_id)
             group.bot_id = self.bot_id
             message = {"chat": {"id": chat_id}, "from": actor, "text": "/start"}
@@ -210,26 +504,26 @@ class GroupJoin:
             return group.language
         return language
 
-    def group_result(self, actor, result, *, message_id=None, language=None):
+    def group_result(
+        self, actor, result, *, message_id=None, language=None, manual=False, group=None
+    ):
         chat_id = result.chat_id
-        group = self.groups.get(chat_id) or self.create(chat_id)
+        group = group or self.groups.get(chat_id) or self.create(chat_id)
         language = self.group_language(group, actor, language)
         tr = partial(translate, language)
+        status = "group_busy" if result.status == "busy" else result.status
         text = (
-            "\n".join(
-                [
-                    *(tr(key) for key in result.missing),
-                    (
-                        tr("group_join_continue", link=join_link(self.username))
-                        if self.can_show_link()
-                        else tr("group_join_again")
-                    ),
-                ]
-            )
+            "\n".join(tr(key) for key in result.missing)
             if result.missing
-            else tr(f"group_join_{result.status}")
+            else tr(f"group_join_{status}")
         )
-        if result.status in ("retry", "unmanageable"):
+        if result.missing and not manual and self.can_show_link():
+            text += "\n" + tr("group_join_continue", link=join_link(self.username))
+        elif (
+            result.missing
+            or manual
+            or result.status in ("busy", "retry", "unmanageable")
+        ):
             text += "\n" + tr("group_join_group_retry")
         rows = (
             []
@@ -243,7 +537,10 @@ class GroupJoin:
         }
         try:
             if message_id is None:
-                self.request(self.api, "sendMessage", fields, timeout=5)
+                try:
+                    self.request(self.api, "sendMessage", fields, timeout=5)
+                except RequestNotSent:
+                    self.request(self.api, "sendMessage", fields, timeout=5)
             else:
                 self.request(
                     self.api,
@@ -251,22 +548,215 @@ class GroupJoin:
                     dict(fields, message_id=message_id),
                     timeout=5,
                 )
+        except RequestNotSent as error:
+            self.lookup_failed(error)
+            return NoticeDelivery.NOT_SENT
         except LOOKUP_ERRORS as error:
             self.lookup_failed(error)
+            return NoticeDelivery.UNKNOWN
+        return NoticeDelivery.DELIVERED
 
-    def start_from_group(self, chat_id, actor):
-        if self.active(chat_id) or not human(actor):
+    def send_intent(self, intent, actor, *, replay=False):
+        notice = intent.notice
+        status, missing = notice.signature
+        key = (intent.chat_id, notice.update_id)
+        pair = self.membership.pairs.get(key)
+        if replay and pair is not None and pair.outcome is NoticeDelivery.NOT_SENT:
+            self.membership.pairs[key] = replace(pair, outcome=NoticeDelivery.UNKNOWN)
+            self.membership.save()
+        outcome = self.group_result(
+            actor,
+            JoinResult(status, missing, intent.chat_id),
+            manual=notice.source == "manual",
+        )
+        if pair is not None:
+            if (
+                replay
+                and pair.outcome is NoticeDelivery.UNKNOWN
+                and outcome is NoticeDelivery.NOT_SENT
+            ):
+                outcome = NoticeDelivery.UNKNOWN
+            if pair.partner_id is not None and outcome is NoticeDelivery.DELIVERED:
+                del self.membership.pairs[key]
+            else:
+                self.membership.pairs[key] = replace(pair, outcome=outcome)
+        if outcome is NoticeDelivery.DELIVERED:
+            self.membership.finish_intent(intent)
+        else:
+            self.membership.save()
+
+    def replay_intent(self, update_id, actor):
+        intent = self.membership.pending.get(update_id)
+        if intent is None:
+            return False
+        if update_id != intent.notice.update_id:
+            self.membership.seen.add(update_id)
+            return True
+        self.membership.seen.update(intent.updates)
+        if not self.active(intent.chat_id):
+            self.send_intent(intent, actor, replay=True)
+        return True
+
+    def use_pair(self, update_id, chat_id, notice):
+        del self.membership.pairs[chat_id, notice.update_id]
+        self.membership.seen.add(update_id)
+        if notice.outcome is NoticeDelivery.DELIVERED:
+            self.membership.notices.add(update_id)
+        else:
+            # Keep the suppression until ACK and share confirmed delivery
+            # if the original update later replays successfully.
+            if (intent := self.membership.pending.get(notice.update_id)) is not None:
+                intent.paired = True
+                intent.updates.add(update_id)
+                self.membership.pending[update_id] = intent
+            self.membership.remember_pair(
+                chat_id, replace(notice, partner_id=update_id)
+            )
+        self.membership.save()
+
+    def pair_same_event(self, update_id, chat_id, source, date, actor):
+        # A membership update can arrive after its setup link with an earlier date.
+        # In that order, keep the link's decision even if permissions have changed.
+        if not positive_id(update_id) or not positive_id(date):
+            return False
+        window = JOIN_NOTICE_WINDOW if source == "manual" else 0
+        candidates = (
+            notice
+            for (group, _), notice in self.membership.pairs.items()
+            if group == chat_id
+            and notice.partner_id is None
+            and notice.source != source
+            and notice.actor_id == actor["id"]
+            and 0 <= notice.date - date <= window
+        )
+        if previous := min(
+            candidates, key=lambda notice: (notice.date, notice.update_id), default=None
+        ):
+            self.use_pair(update_id, chat_id, previous)
+            return True
+        return False
+
+    def join_notice(self, update_id, actor, result, source, date):
+        exact_update = positive_id(update_id)
+        if exact_update:
+            self.membership.seen.add(update_id)
+        signature = (result.status, result.missing)
+        chat_id = result.chat_id
+        notice = JoinNotice(signature, source, date, actor["id"], update_id)
+        eligible = result.joined or result.status == "retry" or source == "manual"
+        if eligible and notice.persistable:
+            self.membership.remember_pair(chat_id, notice)
+        if exact_update:
+            intent = NoticeIntent(chat_id, notice, {update_id})
+            self.membership.pending[update_id] = intent
+            self.membership.save()
+            self.send_intent(intent, actor)
+        else:
+            self.group_result(actor, result, manual=source == "manual")
+
+    def clear_notice(self, chat_id):
+        outstanding = [
+            key
+            for key, notice in self.membership.pairs.items()
+            if key[0] == chat_id and notice.partner_id is None
+        ]
+        for key in outstanding:
+            del self.membership.pairs[key]
+        if outstanding:
+            self.membership.save()
+
+    def start_from_group(self, update_id, chat_id, actor, date):
+        if (
+            self.active(chat_id)
+            or not human(actor)
+            or (
+                positive_id(update_id)
+                and (
+                    update_id in self.membership.seen
+                    or update_id in self.membership.notices
+                )
+            )
+        ):
+            return True
+        if positive_id(update_id):
+            if self.replay_intent(update_id, actor):
+                return True
+            if self.membership.has_partner(chat_id, update_id):
+                self.membership.seen.add(update_id)
+                return True
+        if self.pair_same_event(update_id, chat_id, "link", date, actor):
             return True
         result = self.assess(chat_id, actor)
+        if result.chat_id != chat_id:
+            date = None
         self.note_join(result, actor, "link")
         result = self.start(result, actor)
+        if result.status == "started" and self.active(result.chat_id):
+            self.clear_notice(result.chat_id)
         if result.status == "unmanageable":
             return False
         if result.status in ("missing", "retry", "busy") and not self.setup.pending(
             result.chat_id
         ):
-            self.group_result(actor, result)
+            self.join_notice(update_id, actor, result, "link", date)
         return True
+
+    def handle_membership(self, update_id, change):
+        if not positive_id(update_id) or not isinstance(change, dict):
+            return
+        chat = change.get("chat")
+        if not isinstance(chat, dict) or chat.get("type") not in GROUP_TYPES:
+            return
+        chat_id = chat.get("id")
+        if not group_id(chat_id) or update_id in self.membership.seen:
+            return
+        before = membership_presence(change.get("old_chat_member"), self.bot_id)
+        after = membership_presence(change.get("new_chat_member"), self.bot_id)
+        if before is None or after is None or before == after:
+            return
+        actor = change.get("from")
+        if not isinstance(actor, dict) or not positive_id(actor.get("id")):
+            return
+        self.membership.seen.add(update_id)
+        if not after:
+            self.live_joins.discard(chat_id)
+            self.clear_notice(chat_id)
+            return
+        if self.active(chat_id):
+            return
+        if human(actor) and self.replay_intent(update_id, actor):
+            self.live_joins.add(chat_id)
+            return
+        already_joined = chat_id in self.live_joins
+        self.live_joins.add(chat_id)
+        if (
+            update_id in self.membership.notices
+            or self.membership.has_partner(chat_id, update_id)
+            or not human(actor)
+        ):
+            return
+        if (
+            self.pair_same_event(
+                update_id, chat_id, "manual", change.get("date"), actor
+            )
+            or already_joined
+            or self.setup.pending(chat_id)
+        ):
+            return
+        result = self.assess(chat_id, actor, require_membership=True)
+        if (
+            (not result.joined and result.status != "retry")
+            or self.active(result.chat_id)
+            or self.setup.pending(result.chat_id)
+        ):
+            return
+        self.note_join(result, actor, "manual")
+        date = change.get("date") if result.chat_id == chat_id else None
+        result = self.start(result, actor)
+        if result.status == "started" and self.active(result.chat_id):
+            self.clear_notice(result.chat_id)
+        elif result.status in ("missing", "busy", "retry"):
+            self.join_notice(update_id, actor, result, "manual", date)
 
     def shared_update(self, message):
         shared, chat = message["chat_shared"], message["chat"]
@@ -453,6 +943,9 @@ class GroupJoin:
         )
 
     def handle_update(self, update):
+        if "my_chat_member" in update:
+            self.handle_membership(update.get("update_id"), update["my_chat_member"])
+            return True
         if query := update.get("callback_query"):
             message = query.get("message") or {}
             chat = message.get("chat") or {}
@@ -478,6 +971,8 @@ class GroupJoin:
                 feedback = None
                 self.note_join(result, actor, "link")
                 result = self.start(result, actor)
+                if self.active(result.chat_id):
+                    self.clear_notice(result.chat_id)
             if feedback:
                 group = self.groups.get(result.chat_id) or self.create(result.chat_id)
                 fields["text"] = translate(
@@ -489,7 +984,10 @@ class GroupJoin:
                 self.lookup_failed(error)
             if not feedback:
                 self.group_result(
-                    actor, result, message_id=message["message_id"], language=language
+                    actor,
+                    result,
+                    message_id=message["message_id"],
+                    language=language,
                 )
             return True
         message = update.get("message")
@@ -510,7 +1008,9 @@ class GroupJoin:
             return False
         if message.get("sender_chat") is not None:
             return False
-        return self.start_from_group(message["chat"]["id"], actor)
+        return self.start_from_group(
+            update.get("update_id"), message["chat"]["id"], actor, message.get("date")
+        )
 
     def is_setup_link(self, parts):
         return (

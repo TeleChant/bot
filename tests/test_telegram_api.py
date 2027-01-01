@@ -125,15 +125,63 @@ class TelegramTransportTest(unittest.TestCase):
                 method = request.url.path.rsplit("/", 1)[-1]
                 if method == "getMe":
                     return response({"id": 42, "username": "test_bot"})
+                if method == "getChat":
+                    trace.append(("join", -101))
+                    return response({"id": -101, "type": "group"})
+                if method == "getChatMember":
+                    return response({"status": "administrator"})
+                if method == "sendMessage":
+                    return response({"message_id": 100})
                 return response({"url": ""} if method == "getWebhookInfo" else True)
+
+            join = {
+                "update_id": 77,
+                "my_chat_member": {
+                    "date": 1798840800,
+                    "chat": {"id": -101, "type": "group"},
+                    "from": {"id": 7, "is_bot": False},
+                    "old_chat_member": {
+                        "status": "left",
+                        "user": {"id": 42, "is_bot": True, "first_name": "Test"},
+                    },
+                    "new_chat_member": {
+                        "status": "administrator",
+                        "user": {"id": 42, "is_bot": True, "first_name": "Test"},
+                    },
+                },
+            }
+            link = {
+                "update_id": 78,
+                "message": {
+                    "date": 1798840800,
+                    "chat": join["my_chat_member"]["chat"],
+                    "from": join["my_chat_member"]["from"],
+                    "message_id": 100,
+                    "text": "/start@test_bot setup",
+                },
+            }
 
             def poll(request):
                 fields = {key: json.loads(v[0]) for key, v in form(request).items()}
                 trace.append(("poll", fields, request.extensions["timeout"]["read"]))
+                if fields["offset"]:
+                    receipt = Path(tmp) / "group-join.42.local.json"
+                    self.assertEqual(
+                        json.loads(receipt.read_bytes()),
+                        {"notices": [77, 78], "pairs": []},
+                    )
                 return response(
                     []
                     if fields["offset"]
-                    else [{"update_id": number} for number in range(75, 79)]
+                    else [
+                        {"update_id": 75},
+                        {"update_id": 76},
+                        join,
+                        join,
+                        link,
+                        {"update_id": 79},
+                        {"update_id": 80},
+                    ]
                 )
 
             def dispatch(update, *_args):
@@ -166,11 +214,23 @@ class TelegramTransportTest(unittest.TestCase):
                         {
                             "offset": 0,
                             "timeout": 25,
-                            "allowed_updates": ["message", "callback_query"],
+                            "allowed_updates": [
+                                "message",
+                                "callback_query",
+                                "my_chat_member",
+                            ],
                         },
                         35,
                     ),
-                    *(("dispatch", number) for number in range(75, 79)),
-                    ("poll", {"offset": 79, "timeout": 0, "limit": 1}, 30),
+                    ("dispatch", 75),
+                    ("dispatch", 76),
+                    ("join", -101),
+                    ("dispatch", 79),
+                    ("dispatch", 80),
+                    ("poll", {"offset": 81, "timeout": 0, "limit": 1}, 30),
                 ],
+            )
+            self.assertEqual(
+                json.loads((Path(tmp) / "group-join.42.local.json").read_bytes()),
+                {"notices": [], "pairs": []},
             )
