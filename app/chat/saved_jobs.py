@@ -35,6 +35,8 @@ from app.workflow.workflow_defaults import get_widget, set_widget
 MAX_AGE = 24 * 60 * 60
 SAVE_ATTEMPT_DELAYS = (0, 0.02, 0.04, 0.08)
 WINDOWS_LOCK_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+WINDOWS_ACCESS_DENIED = 5
+WINDOWS_PROBE_OPENED = 0
 WINDOWS = os.name == "nt"
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{32}\.json")
 IMAGE_FIELDS = (
@@ -59,6 +61,7 @@ RESULT_FIELDS = (
 
 
 def windows_delete_probe(path):
+    """Return zero for an opened handle, a WinError, or None if unavailable."""
     from ctypes import WinDLL, get_last_error, wintypes
 
     kernel = WinDLL("kernel32", use_last_error=True)
@@ -93,33 +96,35 @@ def windows_delete_probe(path):
         None,
     )
     if handle == wintypes.HANDLE(-1).value:  # INVALID_HANDLE_VALUE
-        return get_last_error()
+        return get_last_error() or None
     close(handle)
-    return None
+    return WINDOWS_PROBE_OPENED
 
 
-def windows_access_denied_by_reader(error, path):
+def windows_replace_denial_probe(error, path):
     if not (
         WINDOWS
-        and getattr(error, "winerror", None) == 5  # ERROR_ACCESS_DENIED
+        and getattr(error, "winerror", None) == WINDOWS_ACCESS_DENIED
         and error.filename2 == str(path)
         and NAME.fullmatch(path.name)
     ):
-        return False
+        return None
     path = path.absolute()
     try:
         if behind_link(path.parent):
-            return False
+            return None
         info = path.lstat()
+        attributes = getattr(info, "st_file_attributes", 0)
         if (
             not stat.S_ISREG(info.st_mode)
-            or getattr(info, "st_file_attributes", 0)
-            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
-            return False
-        return windows_delete_probe(path) in WINDOWS_LOCK_ERRORS
+            return None
+        if attributes & stat.FILE_ATTRIBUTE_READONLY:
+            return WINDOWS_ACCESS_DENIED
+        return windows_delete_probe(path)
     except OSError:
-        return False
+        return None
 
 
 def remove(path, *, warn=True):
@@ -213,9 +218,14 @@ class SavedJob:
                         if SavedJob.leaving and receipt:
                             return
                         winerror = getattr(error, "winerror", None)
-                        if winerror not in WINDOWS_LOCK_ERRORS and not (
-                            windows_access_denied_by_reader(error, self.path)
-                        ):
+                        if winerror in WINDOWS_LOCK_ERRORS:
+                            continue
+                        probe = windows_replace_denial_probe(error, self.path)
+                        if probe == WINDOWS_PROBE_OPENED:
+                            # The reader may have closed after the failed replace.
+                            logging.warning("Could not replace a saved job for restart")
+                            return
+                        if probe not in WINDOWS_LOCK_ERRORS:
                             raise
                     else:
                         self.unsaved_changes = False

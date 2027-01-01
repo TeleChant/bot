@@ -850,6 +850,69 @@ class SavedJobSavingTest(unittest.TestCase):
         self.job.save(prompt_id="fixture-prompt")
         self.assertEqual(self.read_saved_data()["stage"], "running")
 
+    def assert_reader_release_preserves_checkpoint(self, replace_file, probe_file):
+        path = self.job.path
+        before = path.read_bytes()
+
+        def observe_denial(temp, target):
+            self.assertEqual(target, path)
+            self.assertFalse(reader.closed)
+            with self.assertRaises(OSError) as denied:
+                replace_file(temp, target)
+            self.assertEqual(denied.exception.winerror, 5)
+            self.assertEqual(denied.exception.filename2, str(path))
+            raise denied.exception
+
+        def release_at_probe(target):
+            replace.assert_called_once()
+            self.assertFalse(reader.closed)
+            self.assertEqual(reader.read(), before)
+            reader.close()
+            return probe_file(target)
+
+        # On Windows this CRT reader holds the destination without FILE_SHARE_DELETE.
+        with (
+            path.open("rb") as reader,
+            patch.object(saved_jobs, "WINDOWS", True),
+            patch.object(
+                Path, "replace", autospec=True, side_effect=observe_denial
+            ) as replace,
+            patch.object(
+                saved_jobs, "windows_delete_probe", side_effect=release_at_probe
+            ) as probe,
+            patch.object(saved_jobs.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING"),
+        ):
+            self.job.begin_attempt()
+            replace.assert_called_once()
+            probe.assert_called_once_with(path)
+            sleep.assert_not_called()
+            self.assertTrue(reader.closed)
+
+        self.assertFalse(self.job.done)
+        self.assertTrue(self.job.unsaved_changes)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.read_saved_data()["stage"], "queued")
+
+        self.job.save(prompt_id="fixture-prompt")
+        self.assertFalse(self.job.unsaved_changes)
+        data = self.read_saved_data()
+        self.assertEqual(data, self.job.data)
+        self.assertEqual(data["stage"], "running")
+        self.assertEqual(data["prompt_id"], "fixture-prompt")
+        self.assertEqual(data["interruptions"], 1)
+
+    def test_windows_reader_released_before_probe(self):
+        self.assert_reader_release_preserves_checkpoint(
+            lambda _, target: self.deny_replace(target), lambda _: 0
+        )
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_real_windows_reader_released_before_probe(self):
+        self.assert_reader_release_preserves_checkpoint(
+            Path.replace, saved_jobs.windows_delete_probe
+        )
+
     @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
     def test_real_windows_reader(self):
         path = self.job.path
@@ -908,16 +971,12 @@ class SavedJobSavingTest(unittest.TestCase):
                 saved_jobs.write_json(path, self.job.data)
             self.assertEqual(denied.exception.winerror, 5)
             with (
-                patch.object(
-                    saved_jobs,
-                    "windows_delete_probe",
-                    wraps=saved_jobs.windows_delete_probe,
-                ) as probe,
+                patch.object(saved_jobs, "windows_delete_probe") as probe,
                 patch.object(saved_jobs.time, "sleep") as sleep,
                 self.assertLogs(level="WARNING"),
             ):
                 self.job.save(stage="running")
-            probe.assert_called_once_with(path)
+            probe.assert_not_called()
             sleep.assert_not_called()
             self.assertTrue(self.job.done)
             self.assertEqual(path.read_bytes(), before)
