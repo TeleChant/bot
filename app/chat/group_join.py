@@ -5,6 +5,7 @@ import logging
 import stat
 import time
 from dataclasses import dataclass, replace
+from enum import Enum
 from functools import partial
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -74,8 +75,14 @@ def membership_presence(member, bot_id):
     return None
 
 
+class NoticeDelivery(Enum):
+    DELIVERED = "delivered"
+    NOT_SENT = "not_sent"
+    UNKNOWN = "unknown"
+
+
 class MembershipReceipts:
-    """Keep exact receipts and confirmed notices eligible for pairing."""
+    """Keep exact receipts, replay intents and bounded pairing decisions."""
 
     def __init__(self, path):
         self.path = path
@@ -91,8 +98,8 @@ class MembershipReceipts:
                         pairs = items.get("pairs")
                         if isinstance(pairs, list):
                             for record in pairs[-MAX_JOIN_PAIRS:]:
-                                if pair := JoinNotice.from_record(record):
-                                    self.pairs[record["chat_id"]] = pair
+                                if pair := JoinNotice.from_record(record, pair=True):
+                                    self.remember_pair(record["chat_id"], pair)
                         intents = items.get("intents")
                         if isinstance(intents, list):
                             for record in intents:
@@ -118,8 +125,13 @@ class MembershipReceipts:
             data = {
                 "notices": sorted(self.notices),
                 "pairs": [
-                    notice.pair_record(chat_id)
-                    for chat_id, notice in self.pairs.items()
+                    dict(
+                        notice.record(chat_id),
+                        outcome=notice.outcome.value,
+                        partner_id=notice.partner_id,
+                    )
+                    for (chat_id, _), notice in self.pairs.items()
+                    if notice.persistable
                 ],
             }
             if self.pending:
@@ -131,10 +143,6 @@ class MembershipReceipts:
             except OSError as error:
                 self.log_error(error)
 
-    def confirm_notice(self, update_id):
-        self.notices.add(update_id)
-        self.save()
-
     def finish_intent(self, intent):
         for update_id in intent.updates:
             self.pending.pop(update_id, None)
@@ -142,10 +150,9 @@ class MembershipReceipts:
         self.save()
 
     def remember_pair(self, chat_id, notice):
-        previous = self.pairs.get(chat_id)
-        if previous is not None and previous.date > notice.date:
-            return
-        self.pairs[chat_id] = notice
+        key = (chat_id, notice.partner_id)
+        self.pairs.pop(key, None)
+        self.pairs[key] = notice
         if len(self.pairs) > MAX_JOIN_PAIRS:
             del self.pairs[next(iter(self.pairs))]
 
@@ -158,7 +165,10 @@ class MembershipReceipts:
         expired = [item for item in self.pending if item < offset]
         for item in expired:
             self.pending.pop(item).updates.discard(item)
-        if expired or remaining != self.notices:
+        consumed = [key for key in self.pairs if key[1] is not None and key[1] < offset]
+        for key in consumed:
+            del self.pairs[key]
+        if expired or consumed or remaining != self.notices:
             self.notices = remaining
             self.save()
 
@@ -169,17 +179,27 @@ class JoinResult:
     missing: tuple = ()
     chat_id: int | None = None
     joined: bool = False
-    retry_at: float = 0
 
 
 @dataclass(frozen=True)
 class JoinNotice:
     signature: tuple
     source: str
-    confirmed: bool
     date: int | None
     received_at: float | None
-    actor_id: int | None = None
+    actor_id: int
+    update_id: int | None
+    outcome: NoticeDelivery = NoticeDelivery.UNKNOWN
+    partner_id: int | None = None
+
+    @property
+    def persistable(self):
+        return (
+            positive_id(self.date)
+            and positive_id(self.actor_id)
+            and positive_id(self.update_id)
+            and "group_join_add" not in self.signature[1]
+        )
 
     def overlaps(self, date, received_at):
         if positive_id(self.date) and positive_id(date):
@@ -189,47 +209,63 @@ class JoinNotice:
             and received_at - self.received_at <= JOIN_NOTICE_WINDOW
         )
 
-    def pair_record(self, chat_id):
-        status, missing, _ = self.signature
+    def record(self, chat_id):
+        status, missing = self.signature
         return {
             "chat_id": chat_id,
             "source": self.source,
             "date": self.date,
             "actor_id": self.actor_id,
             "signature": [status, missing],
+            "update_id": self.update_id,
         }
 
     @classmethod
-    def from_record(cls, record, *, confirmed=True):
+    def from_record(cls, record, *, pair=False):
         if not isinstance(record, dict) or not group_id(record.get("chat_id")):
             return None
         source, date = record.get("source"), record.get("date")
         signature = record.get("signature")
+        update_id = record.get("update_id")
         if (
             source not in ("manual", "link")
-            or (confirmed and not positive_id(date))
+            or not positive_id(update_id)
             or not isinstance(signature, list)
             or len(signature) != 2
         ):
             return None
         status, missing = signature
         if (
-            status
-            not in (("missing", "busy") if confirmed else ("missing", "busy", "retry"))
+            status not in ("missing", "busy", "retry")
             or not isinstance(missing, list)
             or any(key not in PAIR_REQUIREMENTS for key in missing)
             or bool(missing) != (status == "missing")
         ):
             return None
-        actor_id = record.get("actor_id")
-        return cls(
-            (status, tuple(missing), 0),
+        try:
+            outcome = (
+                NoticeDelivery(record.get("outcome", NoticeDelivery.UNKNOWN.value))
+                if pair
+                else NoticeDelivery.UNKNOWN
+            )
+        except ValueError:
+            return None
+        notice = cls(
+            (status, tuple(missing)),
             source,
-            confirmed,
             date if positive_id(date) else None,
             None,
-            actor_id if positive_id(actor_id) else None,
+            record.get("actor_id"),
+            update_id,
+            outcome,
+            record.get("partner_id") if pair else None,
         )
+        if pair and (
+            not notice.persistable
+            or (notice.partner_id is not None and not positive_id(notice.partner_id))
+        ):
+            return None
+        return notice
 
 
 @dataclass(eq=False)
@@ -240,15 +276,15 @@ class NoticeIntent:
     paired: bool = False
 
     def record(self):
-        return {
-            **self.notice.pair_record(self.chat_id),
-            "updates": sorted(self.updates),
-            "paired": self.paired,
-        }
+        return dict(
+            self.notice.record(self.chat_id),
+            updates=sorted(self.updates),
+            paired=self.paired,
+        )
 
     @classmethod
     def from_record(cls, record):
-        notice = JoinNotice.from_record(record, confirmed=False)
+        notice = JoinNotice.from_record(record)
         if notice is None or not isinstance(updates := record.get("updates"), list):
             return None
         updates = {item for item in updates if positive_id(item)}
@@ -291,7 +327,6 @@ class GroupJoin:
         self.access = access
         self.membership = MembershipReceipts(membership_file)
         self.live_joins = set()
-        self.join_notices = {}
 
     def active(self, chat_id):
         group = self.groups.get(chat_id)
@@ -324,15 +359,12 @@ class GroupJoin:
             raise ValueError("Telegram rejected the group lookup") from None
 
     def lookup_failed(self, error):
-        retry_at = 0
         if isinstance(error, HTTPError):
             with error:
                 if error.code == 429:
                     _, delay = telegram_error(error)
                     self.retry_at = max(self.retry_at, time.monotonic() + delay)
-                    retry_at = self.retry_at
         logging.warning("Could not check group requirements (%s)", type(error).__name__)
-        return retry_at
 
     def requirements(
         self, chat, actor, *, require_membership=False, actor_verified=False
@@ -414,7 +446,7 @@ class GroupJoin:
         if not group_id(chat_id) or (not actor_verified and not human(actor)):
             return JoinResult("unmanageable", chat_id=chat_id)
         if time.monotonic() < self.retry_at:
-            return JoinResult("retry", chat_id=chat_id, retry_at=self.retry_at)
+            return JoinResult("retry", chat_id=chat_id)
         try:
             original = chat_id
             chat, chat_id = self.get_chat(original)
@@ -439,8 +471,8 @@ class GroupJoin:
                 chat_id=chat_id,
             )
         except LOOKUP_ERRORS as error:
-            retry_at = self.lookup_failed(error)
-            return JoinResult("retry", chat_id=chat_id, retry_at=retry_at)
+            self.lookup_failed(error)
+            return JoinResult("retry", chat_id=chat_id)
 
     def start(self, result, actor):
         chat_id = result.chat_id
@@ -511,28 +543,47 @@ class GroupJoin:
                     dict(fields, message_id=message_id),
                     timeout=5,
                 )
+        except RequestNotSent as error:
+            self.lookup_failed(error)
+            return NoticeDelivery.NOT_SENT
         except LOOKUP_ERRORS as error:
             self.lookup_failed(error)
-            return False
-        return True
+            return NoticeDelivery.UNKNOWN
+        return NoticeDelivery.DELIVERED
 
-    def send_intent(self, intent, actor):
-        status, missing, _ = intent.notice.signature
-        result = JoinResult(status, missing, intent.chat_id)
-        confirmed = self.group_result(
-            actor, result, manual=intent.notice.source == "manual"
+    def send_intent(self, intent, actor, *, replay=False):
+        notice = intent.notice
+        status, missing = notice.signature
+        partner_id = next(
+            (item for item in intent.updates if item != notice.update_id), None
         )
-        if confirmed:
-            notice = replace(intent.notice, confirmed=True)
+        key = (intent.chat_id, partner_id)
+        pair = self.membership.pairs.get(key)
+        if pair is not None and pair.update_id != notice.update_id:
+            pair = None
+        if replay and pair is not None and pair.outcome is NoticeDelivery.NOT_SENT:
+            self.membership.pairs[key] = replace(pair, outcome=NoticeDelivery.UNKNOWN)
+            self.membership.save()
+        outcome = self.group_result(
+            actor,
+            JoinResult(status, missing, intent.chat_id),
+            manual=notice.source == "manual",
+        )
+        if pair is not None:
             if (
-                not intent.paired
-                and positive_id(notice.date)
-                and status in ("missing", "busy")
-                and "group_join_add" not in missing
+                replay
+                and pair.outcome is NoticeDelivery.UNKNOWN
+                and outcome is NoticeDelivery.NOT_SENT
             ):
-                self.membership.remember_pair(intent.chat_id, notice)
+                outcome = NoticeDelivery.UNKNOWN
+            if pair.partner_id is not None and outcome is NoticeDelivery.DELIVERED:
+                del self.membership.pairs[key]
+            else:
+                self.membership.pairs[key] = replace(pair, outcome=outcome)
+        if outcome is NoticeDelivery.DELIVERED:
             self.membership.finish_intent(intent)
-        return confirmed
+        else:
+            self.membership.save()
 
     def replay_intent(self, update_id, actor):
         intent = self.membership.pending.get(update_id)
@@ -540,50 +591,46 @@ class GroupJoin:
             return False
         self.membership.seen.update(intent.updates)
         if not self.active(intent.chat_id):
-            self.send_intent(intent, actor)
+            self.send_intent(intent, actor, replay=True)
         return True
 
-    def share_intent(self, update_id, intent):
-        intent.paired = True
-        intent.updates.add(update_id)
-        self.membership.pending[update_id] = intent
-        self.membership.seen.add(update_id)
+    def use_pair(self, update_id, chat_id, notice):
+        self.membership.pairs.pop((chat_id, None))
+        if positive_id(update_id):
+            self.membership.seen.add(update_id)
+            if notice.outcome is NoticeDelivery.DELIVERED:
+                self.membership.notices.add(update_id)
+            else:
+                # Keep the suppressed ID until ACK. Only an outstanding original
+                # intent can make it eligible for replay.
+                if (
+                    intent := self.membership.pending.get(notice.update_id)
+                ) is not None:
+                    intent.paired = True
+                    intent.updates.add(update_id)
+                    self.membership.pending[update_id] = intent
+                self.membership.remember_pair(
+                    chat_id, replace(notice, partner_id=update_id)
+                )
         self.membership.save()
 
-    def share_attempted_intent(self, update_id, chat_id, source, date, actor):
-        if not positive_id(update_id) or not positive_id(date):
-            return False
-        for prior_id, intent in reversed(self.membership.pending.items()):
-            notice = intent.notice
-            if (
-                prior_id in self.membership.seen
-                and not intent.paired
-                and intent.chat_id == chat_id
-                and notice.source != source
-                and notice.date == date
-                and notice.actor_id == actor["id"]
-            ):
-                if self.join_notices.get(chat_id) is notice:
-                    self.join_notices.pop(chat_id)
-                self.share_intent(update_id, intent)
-                return True
-        return False
-
-    def pair_before_setup(self, update_id, result, source, date, actor):
-        # A changed assessment only shares a confirmed outcome with the same add action.
-        previous = self.membership.pairs.get(result.chat_id)
+    def pair_same_event(self, update_id, chat_id, source, date, actor, *, ready=False):
+        # Sharing a changed assessment requires the exact Telegram event second.
+        previous = self.membership.pairs.get((chat_id, None))
         if (
-            result.status == "ready"
-            and positive_id(update_id)
+            positive_id(update_id)
             and positive_id(date)
             and previous is not None
             and previous.source != source
             and previous.date == date
             and previous.actor_id == actor["id"]
+            and (
+                ready
+                or previous.outcome is not NoticeDelivery.DELIVERED
+                or previous.signature[0] == "retry"
+            )
         ):
-            self.membership.pairs.pop(result.chat_id)
-            self.join_notices.pop(result.chat_id, None)
-            self.membership.confirm_notice(update_id)
+            self.use_pair(update_id, chat_id, previous)
             return True
         return False
 
@@ -591,54 +638,40 @@ class GroupJoin:
         exact_update = positive_id(update_id)
         if exact_update:
             self.membership.seen.add(update_id)
-        signature = (result.status, result.missing, result.retry_at)
+        signature = (result.status, result.missing)
         chat_id = result.chat_id
-        saved_pair = self.membership.pairs.pop(chat_id, None)
-        previous = self.join_notices.pop(chat_id, None) or saved_pair
+        key = (chat_id, None)
+        previous = self.membership.pairs.get(key)
         if (
-            previous
+            previous is not None
             and previous.signature == signature
             and previous.source != source
-            and previous.actor_id in (None, actor["id"])
+            and previous.actor_id == actor["id"]
             and previous.overlaps(date, received_at)
         ):
-            if exact_update:
-                if previous.confirmed:
-                    self.membership.confirm_notice(update_id)
-                else:
-                    intent = next(
-                        (
-                            item
-                            for item in self.membership.pending.values()
-                            if item.notice is previous
-                        ),
-                        None,
-                    )
-                    if intent is None:
-                        intent = NoticeIntent(chat_id, previous, set())
-                    self.share_intent(update_id, intent)
-            elif saved_pair is not None:
-                self.membership.save()
+            self.use_pair(update_id, chat_id, previous)
             return
 
-        notice = JoinNotice(signature, source, False, date, received_at, actor["id"])
+        self.membership.pairs.pop(key, None)
+        notice = JoinNotice(
+            signature, source, date, received_at, actor["id"], update_id
+        )
+        eligible = result.joined or result.status == "retry" or source == "manual"
+        if eligible:
+            self.membership.remember_pair(chat_id, notice)
         if exact_update:
             intent = NoticeIntent(chat_id, notice, {update_id})
             self.membership.pending[update_id] = intent
             self.membership.save()
-            confirmed = self.send_intent(intent, actor)
+            self.send_intent(intent, actor)
         else:
-            confirmed = self.group_result(actor, result, manual=source == "manual")
-            if saved_pair is not None:
-                self.membership.save()
-        if result.joined or result.status == "retry" or source == "manual":
-            self.join_notices[chat_id] = (
-                replace(notice, confirmed=True) if confirmed else notice
-            )
+            outcome = self.group_result(actor, result, manual=source == "manual")
+            if eligible:
+                self.membership.pairs[key] = replace(notice, outcome=outcome)
+            self.membership.save()
 
     def clear_notice(self, chat_id):
-        self.join_notices.pop(chat_id, None)
-        if self.membership.pairs.pop(chat_id, None) is not None:
+        if self.membership.pairs.pop((chat_id, None), None) is not None:
             self.membership.save()
 
     def start_from_group(self, update_id, chat_id, actor, date):
@@ -655,15 +688,20 @@ class GroupJoin:
             )
         ):
             return True
-        if self.replay_intent(update_id, actor) or self.share_attempted_intent(
-            update_id, chat_id, "link", date, actor
+        if positive_id(update_id) and (
+            self.replay_intent(update_id, actor)
+            or (chat_id, update_id) in self.membership.pairs
         ):
+            return True
+        if self.pair_same_event(update_id, chat_id, "link", date, actor):
             return True
         result = self.assess(chat_id, actor)
         if result.chat_id != chat_id:
             date = None
         self.note_join(result, actor, "link")
-        if self.pair_before_setup(update_id, result, "link", date, actor):
+        if result.status == "ready" and self.pair_same_event(
+            update_id, result.chat_id, "link", date, actor, ready=True
+        ):
             return True
         result = self.start(result, actor)
         if result.status == "started":
@@ -708,11 +746,12 @@ class GroupJoin:
         self.live_joins.add(chat_id)
         if (
             update_id in self.membership.notices
+            or (chat_id, update_id) in self.membership.pairs
             or not human(actor)
             or self.setup.pending(chat_id)
         ):
             return
-        if self.share_attempted_intent(
+        if self.pair_same_event(
             update_id, chat_id, "manual", change.get("date"), actor
         ):
             return
@@ -725,7 +764,9 @@ class GroupJoin:
             return
         self.note_join(result, actor, "manual")
         date = change.get("date") if result.chat_id == chat_id else None
-        if self.pair_before_setup(update_id, result, "manual", date, actor):
+        if result.status == "ready" and self.pair_same_event(
+            update_id, result.chat_id, "manual", date, actor, ready=True
+        ):
             return
         result = self.start(result, actor)
         if result.status == "started":
@@ -956,8 +997,14 @@ class GroupJoin:
             except LOOKUP_ERRORS as error:
                 self.lookup_failed(error)
             if not feedback:
-                if self.group_result(
-                    actor, result, message_id=message["message_id"], language=language
+                if (
+                    self.group_result(
+                        actor,
+                        result,
+                        message_id=message["message_id"],
+                        language=language,
+                    )
+                    is NoticeDelivery.DELIVERED
                 ):
                     self.clear_notice(result.chat_id)
             return True

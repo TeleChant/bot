@@ -672,6 +672,9 @@ class GroupJoinTest(SetupCase):
                                         "missing",
                                         ["group_join_manage_topics"],
                                     ],
+                                    "update_id": 909,
+                                    "outcome": "delivered",
+                                    "partner_id": None,
                                 }
                             ],
                         },
@@ -714,7 +717,9 @@ class GroupJoinTest(SetupCase):
                         self.dispatch(join)
                     self.assertFalse(self.receipt_data()["notices"])
                     self.assertTrue(self.receipt_data()["intents"])
-                    self.assertFalse(self.receipt_data()["pairs"])
+                    self.assertEqual(
+                        self.receipt_data()["pairs"][0]["outcome"], "unknown"
+                    )
                 self.join.membership.acknowledge(910)
                 self.assertEqual(self.join.membership.notices, set())
                 self.assertNotIn("intents", self.receipt_data())
@@ -798,7 +803,10 @@ class GroupJoinTest(SetupCase):
         self.fail_progress["getChatMember"] = 429
         with self.assertLogs(level="WARNING"):
             self.dispatch(first)
-        self.assertEqual(self.receipt_data(), {"notices": [909], "pairs": []})
+        (pair,) = self.receipt_data()["pairs"]
+        self.assertEqual(pair["signature"], ["retry", []])
+        self.assertEqual(pair["outcome"], "delivered")
+        self.assertEqual(self.receipt_data()["notices"], [909])
         calls = self.calls.copy()
         self.dispatch(second)
         self.assertEqual(self.calls, calls)
@@ -938,6 +946,277 @@ class GroupJoinTest(SetupCase):
         )
         return (link, join) if link_first else (join, link)
 
+    def test_acknowledged_failed_notice_suppresses_the_partner_across_restarts(self):
+        for link_first in (False, True):
+            for failure in ("not_sent", "unknown"):
+                for ready in (False, True):
+                    with self.subTest(
+                        link_first=link_first, failure=failure, ready=ready
+                    ):
+                        self.check_acknowledged_failed_notice(
+                            link_first, failure, ready
+                        )
+
+    def check_acknowledged_failed_notice(self, link_first, failure, ready):
+        self.reset_pair_case()
+        first, partner = self.same_add_updates(link_first)
+        errors = (
+            [RequestNotSent(), RequestNotSent()]
+            if failure == "not_sent"
+            else [TimeoutError()]
+        )
+        self.dispatch_with_failed_notice(first, errors)
+        attempts = self.methods("sendMessage").copy()
+        self.assertEqual(len(attempts), len(errors))
+        pair = self.assert_pair_record(link_first, failure)
+
+        self.join.membership.acknowledge(910)
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+        self.restart_join()
+        self.member["can_delete_messages"] = ready
+        calls = self.calls.copy()
+        self.dispatch(partner)
+        self.assertEqual(
+            self.receipt_data(),
+            {"notices": [], "pairs": [dict(pair, partner_id=910)]},
+        )
+        self.restart_join()
+        self.dispatch(partner)
+        self.assertEqual(self.calls, calls)
+        self.assertIsNone(self.route.job)
+        self.join.membership.acknowledge(911)
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
+        self.member["can_delete_messages"] = True
+        self.group_recheck()
+        self.assertIsNotNone(self.route.job)
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_failed_original_replay_keeps_the_telegram_event_window(self):
+        for link_first in (False, True):
+            for gap in (0, 30, 31):
+                with self.subTest(link_first=link_first, gap=gap):
+                    self.reset_pair_case()
+                    # In either order, the partner's Telegram date is later.
+                    first, partner = self.same_add_updates(link_first)
+                    payload = partner["my_chat_member" if link_first else "message"]
+                    payload["date"] += gap
+                    failures = [RequestNotSent(), RequestNotSent()]
+                    self.dispatch_with_failed_notice(first, failures)
+                    self.assert_pair_record(link_first, "not_sent")
+
+                    self.restart_join()
+                    self.clock += 3600
+                    self.member["can_delete_messages"] = gap == 0
+                    self.dispatch_with_failed_notice(first, failures)
+                    self.assert_pair_record(link_first, "not_sent")
+                    self.dispatch(first)
+                    self.dispatch(partner)
+                    self.dispatch(partner)
+                    attempts = self.methods("sendMessage")
+                    self.assertEqual(len(attempts), 4 + (gap == 31))
+                    self.assertTrue(
+                        all(fields == attempts[0] for fields in attempts[:4])
+                    )
+                    self.assertIsNone(self.route.job)
+                    data = self.receipt_data()
+                    self.assertEqual(data["notices"], [910] if gap == 31 else [])
+                    (intent,) = data["intents"]
+                    self.assertEqual(
+                        intent["updates"], [909] if gap == 31 else [909, 910]
+                    )
+                    if gap < 31:
+                        self.assert_pair_record(link_first, "not_sent", partner_id=910)
+                    else:
+                        self.assertEqual(data["pairs"][0]["date"], payload["date"])
+                        self.assertEqual(data["pairs"][0]["outcome"], "delivered")
+
+                    self.member["can_delete_messages"] = True
+                    self.dispatch(
+                        self.message_update(
+                            911, text="/start@qa_bot setup", date=1798840832
+                        )
+                    )
+                    self.assertIsNotNone(self.route.job)
+                    self.tick_after_job()
+                    self.assert_activated()
+
+    def test_definitely_unsent_replay_does_not_resolve_an_earlier_lost_response(self):
+        for link_first in (False, True):
+            with self.subTest(link_first=link_first):
+                self.reset_pair_case()
+                first, partner = self.same_add_updates(link_first)
+                self.dispatch_with_failed_notice(first, [TimeoutError()])
+                self.restart_join()
+                self.dispatch_with_failed_notice(
+                    first, [RequestNotSent(), RequestNotSent()]
+                )
+                pair = self.assert_pair_record(link_first, "unknown")
+
+                self.join.membership.acknowledge(910)
+                self.restart_join()
+                self.member["can_delete_messages"] = True
+                self.dispatch(partner)
+                self.assertIsNone(self.route.job)
+                self.assertEqual(len(self.methods("sendMessage")), 3)
+                self.assertEqual(
+                    self.receipt_data(),
+                    {"notices": [], "pairs": [dict(pair, partner_id=910)]},
+                )
+
+    def test_pair_without_an_outcome_cannot_confirm_delivery(self):
+        self.member["can_delete_messages"] = False
+        first, partner = self.same_add_updates(link_first=False)
+        self.dispatch_with_failed_notice(first, [RequestNotSent(), RequestNotSent()])
+        self.join.membership.acknowledge(910)
+        data = self.receipt_data()
+        del data["pairs"][0]["outcome"]
+        self.membership_file.write_text(json.dumps(data))
+
+        self.restart_join()
+        self.member["can_delete_messages"] = True
+        self.dispatch(partner)
+        self.assertIsNone(self.route.job)
+        self.assertEqual(len(self.methods("sendMessage")), 2)
+        self.assertEqual(self.receipt_data()["notices"], [])
+        self.assertNotIn("intents", self.receipt_data())
+        self.assert_pair_record(False, "unknown", partner_id=910)
+
+    def test_intent_without_an_original_update_id_cannot_restore_a_pair(self):
+        self.member["can_delete_messages"] = False
+        first, _ = self.same_add_updates(link_first=False)
+        self.dispatch_with_failed_notice(first, [RequestNotSent(), RequestNotSent()])
+        data = self.receipt_data()
+        data["pairs"].clear()
+        del data["intents"][0]["update_id"]
+        self.membership_file.write_text(json.dumps(data))
+
+        self.restart_join()
+        self.assertFalse(self.join.membership.pairs)
+        self.assertFalse(self.join.membership.pending)
+        self.assertFalse(self.join.membership.notices)
+
+    def test_confirmed_lookup_retry_pairs_after_restart_in_both_ack_states(self):
+        for link_first in (False, True):
+            for acknowledged in (False, True):
+                for ready in (False, True):
+                    with self.subTest(
+                        link_first=link_first, acknowledged=acknowledged, ready=ready
+                    ):
+                        self.reset_pair_case()
+                        first, partner = self.same_add_updates(link_first)
+                        self.fail_progress["getChatMember"] = 429
+                        with self.assertLogs(level="WARNING"):
+                            self.dispatch(first)
+                        pair = self.assert_pair_record(
+                            link_first, "delivered", status="retry"
+                        )
+                        self.assertEqual(len(self.methods("sendMessage")), 1)
+                        if acknowledged:
+                            self.join.membership.acknowledge(910)
+                        receipts = [] if acknowledged else [909]
+                        self.assertEqual(
+                            self.receipt_data(), {"notices": receipts, "pairs": [pair]}
+                        )
+
+                        self.restart_join()
+                        self.member["can_delete_messages"] = ready
+                        calls = self.calls.copy()
+                        if not acknowledged:
+                            self.dispatch(first)
+                        self.dispatch(partner)
+                        self.restart_join()
+                        self.dispatch(partner)
+                        self.assertEqual(self.calls, calls)
+                        self.assertIsNone(self.route.job)
+                        self.assertEqual(
+                            self.receipt_data(),
+                            {"notices": [*receipts, 910], "pairs": []},
+                        )
+                        self.member["can_delete_messages"] = True
+                        self.dispatch(
+                            self.message_update(
+                                911, text="/start@qa_bot setup", date=1798840800
+                            )
+                        )
+                        self.assertIsNotNone(self.route.job)
+                        self.tick_after_job()
+                        self.assert_activated()
+
+    def test_acknowledged_pair_does_not_block_unrelated_administrator(self):
+        other = {"id": 8}
+        self.admins.add((CHAT, other["id"]))
+        for link_first in (False, True):
+            for status in ("missing", "retry"):
+                with self.subTest(link_first=link_first, status=status):
+                    self.reset_pair_case()
+                    first, partner = self.same_add_updates(link_first)
+                    if status == "retry":
+                        self.fail_progress["getChatMember"] = 429
+                        with self.assertLogs(level="WARNING"):
+                            self.dispatch(first)
+                    else:
+                        self.dispatch_with_failed_notice(
+                            first, [RequestNotSent(), RequestNotSent()]
+                        )
+                    self.join.membership.acknowledge(910)
+                    self.restart_join()
+                    self.member["can_delete_messages"] = True
+                    partner["my_chat_member" if link_first else "message"][
+                        "from"
+                    ] = other
+                    self.dispatch(partner)
+                    self.assertIsNotNone(self.route.job)
+                    self.tick_after_job()
+                    self.assert_activated()
+
+    def reset_pair_case(self):
+        self.groups.clear()
+        self.topics.clear()
+        group_rooms_file(CHAT).unlink(missing_ok=True)
+        self.membership_file.unlink(missing_ok=True)
+        self.calls.clear()
+        self.member["can_delete_messages"] = False
+        self.restart_join()
+
+    def dispatch_with_failed_notice(self, event, errors):
+        failures = iter(errors)
+        request = self.join.request
+
+        def send(api, method, fields, **options):
+            if method == "sendMessage" and (failure := next(failures, None)):
+                if isinstance(failure, RequestNotSent):
+                    self.calls.append((method, fields))
+                    raise failure
+                request(api, method, fields, **options)
+                raise failure
+            return request(api, method, fields, **options)
+
+        with patch.object(self.join, "request", send), self.assertLogs(level="WARNING"):
+            self.dispatch(event)
+
+    def assert_pair_record(
+        self, link_first, outcome, *, status="missing", partner_id=None
+    ):
+        (pair,) = self.receipt_data()["pairs"]
+        self.assertEqual(
+            pair,
+            {
+                "chat_id": CHAT,
+                "actor_id": OWNER["id"],
+                "source": "link" if link_first else "manual",
+                "date": 1798840800,
+                "signature": [
+                    status,
+                    ["group_join_delete_messages"] if status == "missing" else [],
+                ],
+                "update_id": 909,
+                "outcome": outcome,
+                "partner_id": partner_id,
+            },
+        )
+        return pair
+
     def test_pending_notice_replays_original_reason_after_permissions_change(self):
         for link_first in (False, True):
             for lost in (False, True):
@@ -985,7 +1264,9 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(len(attempts), 1 if lost else 2)
         data = self.receipt_data()
         self.assertEqual(data["notices"], [])
-        self.assertEqual(data["pairs"], [])
+        (pair,) = data["pairs"]
+        self.assertEqual(pair["outcome"], "unknown" if lost else "not_sent")
+        self.assertEqual(pair["partner_id"], 910 if paired else None)
         (intent,) = data["intents"]
         updates = [910] if acknowledged else [909, 910] if paired else [909]
         self.assertEqual(intent["updates"], updates)
@@ -1114,7 +1395,9 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.receipt_data(), pending)
         self.join.membership.acknowledge(910)
-        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
+        self.assertEqual(
+            self.receipt_data(), {"notices": [], "pairs": pending["pairs"]}
+        )
 
     def test_ready_link_with_different_actor_or_second_starts_setup(self):
         other_admin = {"id": 8}
@@ -1203,7 +1486,10 @@ class GroupJoinTest(SetupCase):
                     self.assertEqual(self.methods("sendMessage"), attempts)
                     self.assertFalse(self.join.membership.notices)
                     self.assertFalse(self.receipt_data()["notices"])
-                    self.assertTrue(self.receipt_data()["intents"])
+                    if name == "accepted then timed out":
+                        self.assertNotIn("intents", self.receipt_data())
+                    else:
+                        self.assertTrue(self.receipt_data()["intents"])
                     self.assertFalse(self.receipt_data()["pairs"])
                     lookups = 1 if cooldown else 2
                     self.assertEqual(len(self.methods("getChat")), lookups)
