@@ -1842,7 +1842,7 @@ wheels = [
 
 [[package]]
 name = "telechant"
-version = "0.2.0b1"
+version = "0.2.0b2"
 source = { virtual = "." }
 dependencies = [
     { name = "comfy-cli" },

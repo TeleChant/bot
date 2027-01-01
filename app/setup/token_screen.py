@@ -334,7 +334,7 @@ def run_page(screen, keys, *, refresh=False, finish=None, key_timeout=None):
                 if result is not None:
                     if drawn and (portrait := getattr(screen, "portrait", None)):
                         leaving = True
-                        if finish is not None and result:
+                        if finish is not None and result != "":
                             finish(read, live)
                         else:
                             portrait.leave(live)
