@@ -37,6 +37,10 @@ def forum_message_link(chat_id, thread_id, message_id):
         return f"{topic}/{message_id}?single"
 
 
+def private_message_link(chat_id, message_id):
+    return forum_link(chat_id, message_id)
+
+
 @dataclass
 class TopicSession:
     source: int

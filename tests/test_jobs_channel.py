@@ -1,0 +1,583 @@
+"""Run the real shared renderer queue with an optional, fake Telegram Channel."""
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID, uuid4
+
+from app import main
+from app.chat import updates
+from app.chat.bot import Bot
+from app.chat.jobs_channel import ChannelDestination, JobsChannel
+from app.chat.jobs_topic import JobsTopics, queue_reference
+from app.comfy import state
+from app.messaging.errors import RequestNotSent
+from app.messaging.topic_sessions import forum_message_link, private_message_link
+from app.translations import CATALOGS, translate
+from tests.test_jobs_topic import A, B, ForumSession
+from tests.test_saved_jobs import error, wait_for, workflow
+from tests.workflows import filled_example
+
+CHANNEL, OTHER_CHANNEL = -1000000000901, -1000000000902
+COLLIDING_IDS = [UUID(int=0x27A), UUID(int=0x713)]
+
+
+def urls(message):
+    return [
+        button["url"]
+        for row in message["reply_markup"]["inline_keyboard"]
+        for button in row
+        if "url" in button
+    ]
+
+
+class ChannelSession(ForumSession):
+    def __init__(self, root):
+        super().__init__(root)
+        self.channel_request = lambda *_: None
+        self.source_request = lambda *_: None
+        self.channel_calls = []
+        self.source_numbers = Counter()
+
+    def receipt(self, fields, index):
+        # The common fixture records a numeric topic even when Telegram omits it.
+        super().receipt({"message_thread_id": 1, **fields}, index)
+
+    def request(self, api, method, fields, timeout=30, **kwargs):
+        chat = fields.get("chat_id")
+        if chat in (CHANNEL, OTHER_CHANNEL):
+            self.channel_calls.append((method, fields.copy(), kwargs.get("background")))
+            self.channel_request(method, fields)
+            result = super().request(api, method, fields, timeout, **kwargs)
+            if isinstance(result["result"], dict):
+                result["result"]["chat"] = {"id": chat, "type": "channel"}
+            return result
+        if method == "editMessageReplyMarkup" and kwargs.get("background"):
+            self.source_request(fields)
+        result = super().request(api, method, fields, timeout, **kwargs)
+        if method == "sendMessage" and fields.get("message_thread_id") in (11, 12):
+            keyboard = fields.get("reply_markup", {}).get("inline_keyboard", [])
+            if any(
+                button.get("callback_data", "").startswith("cancel:")
+                for row in keyboard
+                for button in row
+            ):
+                # Separate groups can legitimately give their first progress the same ID.
+                self.source_numbers[chat] += 1
+                number = 20_000 + self.source_numbers[chat]
+                old = result["result"]["message_id"]
+                message = self.forum.messages.pop((chat, old))
+                self.forum.messages[chat, number] = message
+                message["message_id"] = result["result"]["message_id"] = number
+        return result
+
+    def posts(self, chat=CHANNEL):
+        if chat not in (CHANNEL, OTHER_CHANNEL):
+            return super().posts(chat)
+        return [
+            post
+            for (group, _), post in sorted(self.forum.messages.copy().items())
+            if group == chat
+        ]
+
+
+class JobsChannelTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.session = ChannelSession(self.root)
+        for chat in (A, B):
+            self.session.settings(chat)
+        self.template = filled_example(self.root)
+        self.groups = {}
+
+    def index(self, chat=CHANNEL):
+        return json.loads(
+            (self.root / f"jobs-channel.42.{chat}.local.json").read_text()
+        )
+
+    @contextmanager
+    def wired(self, steps, dispatch=None):
+        session = self.session
+        script = iter(steps)
+        self.channel = JobsChannel("https://telegram.test", self.root, session.request)
+        self.channel.bind(ChannelDestination(CHANNEL, bot_id=42, language="ja"))
+
+        def factory(*args):
+            topics = JobsTopics(*args, channel=self.channel)
+            topics.set_channel_sources({A, B})
+            return topics
+
+        def on_poll(fields):
+            answer = next(script, None)
+            return session.finish(fields) if answer is None else answer
+
+        def update(event, groups, *args):
+            self.groups.update(groups)
+            if dispatch:
+                dispatch(event, groups)
+            return updates.handle_update(event, groups, *args)
+
+        session.deadline = time.monotonic() + 20
+        session.on_poll = on_poll
+        with (
+            patch.object(main, "JobsTopics", factory),
+            patch.object(state, "WORKFLOW", self.template),
+            patch.object(state, "TAG_WORKFLOW", self.root / "absent-tagger.json"),
+        ):
+            yield lambda: session.poll(dispatch=update)
+
+    def callback(self, message, data):
+        self.session.forum.next_id += 1
+        return {
+            "update_id": self.session.forum.next_id,
+            "callback_query": {
+                "id": "fixture-tap",
+                "from": {"id": 7},
+                "message": message,
+                "data": data,
+            },
+        }
+
+    def assert_links(self, jobs):
+        session = self.session
+        wait_for(
+            lambda: len(session.posts()) == len(jobs)
+            and all(map(urls, session.posts()))
+        )
+        posts = session.posts()
+        expected = {}
+        for record, post in zip(jobs, posts):
+            chat = record.data["reply"]["chat_id"]
+            thread = record.data["reply"].get("message_thread_id", 1)
+            number = record.data["progress_id"]
+            job_id = record.path.stem.partition("-")[2]
+            reference = queue_reference(job_id)
+            channel_id = post["message_id"]
+            expected.setdefault(str(chat), {})[job_id] = channel_id
+            forward = (
+                private_message_link(chat, number)
+                if thread == 1
+                else forum_message_link(chat, thread, number)
+            )
+            self.assertEqual(urls(post), [forward])
+            self.assertTrue(post["text"].endswith(f" · {reference}"))
+            self.assertTrue(post["link_preview_options"]["is_disabled"])
+            self.assertNotIn("reference", record.data)
+            source = session.forum.messages[chat, number]
+            link = private_message_link(CHANNEL, channel_id)
+            wait_for(lambda: urls(session.forum.messages[chat, number]) == [link])
+            controls, backlink = source["reply_markup"]["inline_keyboard"]
+            self.assertTrue(controls[0]["callback_data"].startswith("cover:"))
+            self.assertEqual(controls[1]["callback_data"], f"cancel:{job_id}")
+            self.assertEqual(
+                backlink,
+                [
+                    {
+                        "text": translate(
+                            "en", "jobs_channel_backlink", reference=reference
+                        ),
+                        "url": link,
+                    }
+                ],
+            )
+        self.assertEqual(
+            self.index(), {"bot_id": 42, "chat_id": CHANNEL, "sources": expected}
+        )
+        return [post["message_id"] for post in posts]
+
+    def test_ordinary_again_and_four_more_keep_exact_links_after_restart(self):
+        session = self.session
+        gate, rendering, released = (threading.Event() for _ in range(3))
+        ordinary = session.send_prompt(A, 11, "prompt-canary")
+        actions = []
+        for chat, thread, action in ((B, 12, "again"), (A, 12, "again4")):
+            data = f"{action}:fixture.png"
+            photo = session.forum.add(
+                chat,
+                thread,
+                photo=[{"file_id": "image-canary"}],
+                author_signature="author-canary",
+                reply_markup={
+                    "inline_keyboard": [[{"text": action, "callback_data": data}]]
+                },
+            )
+            actions.append(self.callback(photo, data))
+        graph = workflow(800)
+        graph["1"]["inputs"]["negative"] = ["4", 0]
+        graph["4"] = {
+            "class_type": "CLIPTextEncode",
+            "inputs": {"text": "negative-canary"},
+        }
+        original_ids = []
+        original_posts = []
+        job_ids = iter([*COLLIDING_IDS, *(uuid4() for _ in range(4))])
+
+        def hold(event, groups):
+            if event is ordinary:
+                groups[A].renderer.submit(gate.wait, 10)
+
+        def initial():
+            yield [ordinary, *actions]
+            wait_for(lambda: len(list(session.store.read())) == 6)
+            jobs = list(session.store.read())
+            self.assertEqual(
+                [j.data["reply"]["chat_id"] for j in jobs], [A, B, A, A, A, A]
+            )
+            self.assertEqual(jobs[0].data["progress_id"], jobs[1].data["progress_id"])
+            self.assertEqual(queue_reference(COLLIDING_IDS[0].hex), "7VEJ")
+            self.assertEqual(queue_reference(COLLIDING_IDS[1].hex), "7VEJ")
+            original_ids.extend(job.path for job in jobs)
+            original_posts.extend(self.assert_links(jobs))
+            self.assertEqual(len(set(original_posts)), 6)
+            self.assertEqual(
+                [post["text"].split(" · ")[0] for post in session.posts()],
+                [translate("ja", "jobs_channel_waiting", count=i) for i in range(6)],
+            )
+            for method, fields, background in session.channel_calls:
+                self.assertTrue(background)
+                self.assertLessEqual(
+                    set(fields),
+                    {
+                        "chat_id",
+                        "text",
+                        "reply_markup",
+                        "link_preview_options",
+                        "disable_notification",
+                        "message_id",
+                    },
+                )
+                for canary in (
+                    "prompt-canary",
+                    "image-canary",
+                    "author-canary",
+                    "cancel:",
+                    "negative-canary",
+                ):
+                    self.assertNotIn(canary, str(fields))
+                for row in fields.get("reply_markup", {}).get("inline_keyboard", []):
+                    self.assertEqual(set(row[0]), {"text", "url"})
+            session.stop()
+            gate.set()
+            yield []
+
+        def on_render(seed):
+            if seed == ordinary["message"]["message_id"]:
+                rendering.set()
+                released.wait(10)
+
+        def restored():
+            jobs = list(session.store.read())
+            self.assertEqual([job.path for job in jobs], original_ids)
+            self.assertEqual(self.assert_links(jobs), original_posts)
+            yield []
+            self.assertTrue(rendering.wait(5))
+            wait_for(
+                lambda: session.posts()[0]["text"].startswith(
+                    translate("ja", "jobs_channel_active")
+                )
+            )
+            first = jobs[0]
+            progress = session.forum.messages[A, first.data["progress_id"]]
+            yield [
+                self.callback(progress, f"cancel:{first.path.stem.partition('-')[2]}")
+            ]
+            wait_for(lambda: len(session.posts()) == 5)
+            self.assertIn((CHANNEL, original_posts[0]), session.forum.deleted)
+            self.assertTrue(
+                session.posts()[0]["text"].startswith(
+                    translate("ja", "jobs_channel_waiting", count=1)
+                )
+            )
+            wait_for(lambda: not urls(progress))
+            self.assertTrue(session.posts(A) and session.posts(B))
+            released.set()
+            wait_for(lambda: len(session.receipts) == 5 and not session.posts())
+            wait_for(lambda: not self.index()["sources"])
+            self.assertEqual(self.index()["sources"], {})
+            self.assertEqual(
+                [receipt[2] for receipt in session.receipts], [B, A, A, A, A]
+            )
+
+        try:
+            with (
+                self.wired(initial(), hold) as run,
+                patch("app.chat.saved_jobs.uuid4", side_effect=lambda: next(job_ids)),
+                patch.object(Bot, "image_file", return_value=self.root / "fixture.png"),
+                patch(
+                    "app.chat.bot.jobs.load_graph_with_base",
+                    return_value=(graph, {}, False),
+                ),
+            ):
+                run()
+            session.on_render = on_render
+            with (
+                self.wired(restored()) as run,
+                patch("app.chat.progress.cancel_job") as cancel,
+            ):
+                run()
+                cancel.assert_called_once_with(
+                    f"prompt-{ordinary['message']['message_id']}"
+                )
+        finally:
+            gate.set()
+            released.set()
+
+    def test_missing_source_and_post_repair_while_channel_can_stall(self):
+        session = self.session
+        jobs = [session.seed(i, group=chat) for i, chat in ((81, A), (82, B))]
+        for record in jobs:
+            chat = record.data["reply"]["chat_id"]
+            record.save(progress_id=session.forum.add(chat, 11)["message_id"])
+        rendered, render_gate, stalled, request_gate = (
+            threading.Event() for _ in range(4)
+        )
+        denied = threading.Event()
+        old_source_edit, release_old_source = threading.Event(), threading.Event()
+        probe = session.send_prompt(B, 12, "normal while channel is slow")
+
+        def render(seed):
+            if seed == 81:
+                rendered.set()
+                render_gate.wait(10)
+
+        def stall(method, fields):
+            if method == "editMessageText" and not stalled.is_set():
+                stalled.set()
+                request_gate.wait(10)
+
+        def deny(method, fields):
+            if method == "editMessageText":
+                denied.set()
+                raise error(403, "not enough rights")
+
+        def steps():
+            ids = self.assert_links(jobs)
+            yield [probe]
+            self.assertTrue(rendered.wait(5))
+            wait_for(
+                lambda: len(session.posts()) == 3 and all(map(urls, session.posts()))
+            )
+            group = self.groups[A]
+            number = jobs[0].data["progress_id"]
+            _, progress = group.running[number]
+            session.forum.messages.pop((A, number))
+            progress.show("fixture progress changed")
+            wait_for(lambda: not urls(session.posts()[0]))
+            self.assertIn(
+                translate("ja", "jobs_topic_no_progress"), session.posts()[0]["text"]
+            )
+            replacement = session.forum.add(A, 11, reply_markup=progress.keyboard())
+            old_number = replacement["message_id"]
+
+            def fail_old_source(fields):
+                if fields["chat_id"] == A and fields["message_id"] == old_number:
+                    old_source_edit.set()
+                    release_old_source.wait(10)
+                    raise error(400, "message to edit not found")
+
+            session.source_request = fail_old_source
+            with progress.message_lock:
+                progress.message_id = old_number
+                group.jobs_topics.link_changed(progress)
+            self.assertTrue(old_source_edit.wait(5))
+            replacement = session.forum.add(A, 11, reply_markup=progress.keyboard())
+            with progress.message_lock:
+                progress.message_id = replacement["message_id"]
+                group.jobs_topics.link_changed(progress)
+            release_old_source.set()
+            wait_for(
+                lambda: urls(session.posts()[0])
+                == [forum_message_link(A, 11, progress.message_id)]
+            )
+            wait_for(
+                lambda: urls(replacement) == [private_message_link(CHANNEL, ids[0])]
+            )
+            self.assertNotEqual(progress.display_missing_id, progress.message_id)
+            session.forum.messages[CHANNEL, ids[0]]["text"] = "changed-canary"
+            session.forum.messages.pop((CHANNEL, ids[1]))
+            prior_index = self.index()
+            session.channel_request = deny
+            self.channel.refresh()
+            self.assertTrue(denied.wait(5))
+            self.assertEqual(self.index(), prior_index)
+            session.channel_request = lambda *_: None
+            self.channel.refresh()
+            wait_for(
+                lambda: len(session.posts()) == 3
+                and all(map(urls, session.posts()))
+                and session.posts()[1]["message_id"] != ids[1]
+            )
+            fixed = [message["message_id"] for message in session.posts()]
+            self.assertEqual(fixed[0], ids[0])
+            self.assertNotIn("changed-canary", session.posts()[0]["text"])
+            wait_for(
+                lambda: urls(session.forum.messages[B, jobs[1].data["progress_id"]])
+                == [private_message_link(CHANNEL, fixed[1])]
+            )
+            session.channel_request = stall
+            self.channel.refresh()
+            self.assertTrue(stalled.wait(5))
+            render_gate.set()
+            wait_for(lambda: len(session.receipts) == 3)
+            self.assertFalse(request_gate.is_set())
+            request_gate.set()
+            wait_for(lambda: not session.posts())
+
+        session.on_render = render
+        try:
+            with self.wired(steps()) as run:
+                run()
+        finally:
+            request_gate.set()
+            render_gate.set()
+            release_old_source.set()
+
+    def test_general_dispatch_and_delivery_while_source_backlink_is_in_flight(self):
+        session = self.session
+        general = session.send_prompt(A, None, "general fixture")
+        numbered = session.send_prompt(B, 12, "numbered fixture")
+        render_gate, next_gate, stalled, reply_gate = (
+            threading.Event() for _ in range(4)
+        )
+        requests = []
+
+        def hold_first(event, groups):
+            if event is general:
+                groups[A].renderer.submit(render_gate.wait, 15)
+
+        def hold_next(seed):
+            if seed == numbered["message"]["message_id"]:
+                next_gate.wait(15)
+
+        def stall(fields):
+            requests.append(fields)
+            if len(requests) == 1:
+                stalled.set()
+                reply_gate.wait(15)
+
+        def steps():
+            yield [general, numbered]
+            self.assertTrue(stalled.wait(5))
+            first, second = session.store.read()
+            first_number = first.data["progress_id"]
+            source = session.forum.messages[A, first_number]
+            self.assertNotIn("message_thread_id", general["message"])
+            self.assertNotIn("message_thread_id", source)
+            self.assertNotIn("message_thread_id", first.data["reply"])
+            first_post = session.posts()[0]
+            self.assertEqual(urls(first_post), [f"https://t.me/c/101/{first_number}"])
+            self.assertEqual(
+                urls(requests[0]),
+                [private_message_link(CHANNEL, first_post["message_id"])],
+            )
+            latest_cover, cancel = requests[0]["reply_markup"]["inline_keyboard"][0]
+            _, progress = self.groups[A].running[first_number]
+            yield [self.callback(source, latest_cover["callback_data"])]
+            wait_for(lambda: progress.cover.covered)
+            wait_for(lambda: bool(urls(source)))
+            changed, latest_cancel = source["reply_markup"]["inline_keyboard"][0]
+            self.assertNotEqual(changed, latest_cover)
+            self.assertEqual(latest_cancel, cancel)
+            self.assertEqual(urls(source), urls(requests[0]))
+
+            # Keep the finished progress visible so a late stale edit is observable.
+            session.forum.refuse.add((A, first_number))
+            render_gate.set()
+            wait_for(lambda: len(session.receipts) == 1 and progress.closed is not None)
+            self.assertEqual(session.receipts[0][2:], (A, 1, True))
+            self.assertFalse(reply_gate.is_set())
+            reply_gate.set()
+
+            wait_for(lambda: source["reply_markup"]["inline_keyboard"] == [])
+            wait_for(
+                lambda: len(session.posts()) == 1 and all(map(urls, session.posts()))
+            )
+            self.assert_links([second])
+            self.assertEqual(
+                urls(session.posts()[0]),
+                [f"https://t.me/c/102/12/{second.data['progress_id']}?single"],
+            )
+            next_gate.set()
+            wait_for(lambda: len(session.receipts) == 2 and not session.posts())
+            self.assertEqual(session.receipts[1][2:], (B, 12, False))
+
+        session.source_request = stall
+        session.on_render = hold_next
+        try:
+            with self.wired(steps(), hold_first) as run:
+                run()
+        finally:
+            render_gate.set()
+            next_gate.set()
+            reply_gate.set()
+
+    def test_ambiguous_send_survives_restart_and_stays_with_its_destination(self):
+        session = self.session
+        job = session.seed(91, group=A)
+        job.save(progress_id=session.forum.add(A, 11)["message_id"])
+        sends = Counter()
+        lost = threading.Event()
+
+        def fail(method, fields):
+            if method != "sendMessage" or fields["chat_id"] != CHANNEL:
+                return
+            sends[CHANNEL] += 1
+            if sends[CHANNEL] == 1:
+                raise RequestNotSent
+            if sends[CHANNEL] == 2:
+                session.forum("https://telegram.test/sendMessage", fields)
+                lost.set()
+                raise TimeoutError
+
+        def initial():
+            self.assertTrue(lost.wait(5))
+            self.assertEqual(
+                self.index()["sources"], {str(A): {job.path.stem.partition("-")[2]: 0}}
+            )
+            session.stop()
+            yield []
+
+        session.channel_request = fail
+        with self.wired(initial()) as run:
+            run()
+
+        def restored():
+            self.channel.bind(ChannelDestination(OTHER_CHANNEL, bot_id=42))
+            wait_for(
+                lambda: len(session.posts(OTHER_CHANNEL)) == 1
+                and urls(session.posts(OTHER_CHANNEL)[0])
+            )
+            other_id = session.posts(OTHER_CHANNEL)[0]["message_id"]
+            wait_for(
+                lambda: urls(session.forum.messages[A, job.data["progress_id"]])
+                == [private_message_link(OTHER_CHANNEL, other_id)]
+            )
+            self.channel.bind(ChannelDestination(CHANNEL, bot_id=42, language="ja"))
+            wait_for(
+                lambda: not urls(session.forum.messages[A, job.data["progress_id"]])
+            )
+            self.assertEqual(sends[CHANNEL], 2)
+            self.assertEqual(len(session.posts()), 1)
+            self.assertEqual(
+                session.posts()[0]["text"], translate("ja", "jobs_channel_unavailable")
+            )
+            self.assertEqual(urls(session.posts()[0]), [])
+            self.assertIn((OTHER_CHANNEL, other_id), session.forum.messages)
+            session.stop()
+            yield []
+
+        with self.wired(restored()) as run:
+            run()
+
+    def test_channel_labels_exist_in_each_locale(self):
+        for catalog in CATALOGS.values():
+            for key in ("active", "waiting", "unavailable", "backlink"):
+                self.assertIn(f"jobs_channel_{key}", catalog)

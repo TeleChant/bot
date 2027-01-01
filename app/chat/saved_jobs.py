@@ -752,7 +752,7 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
 
     if progress_id is not None:
         try:
-            request(
+            edited = request(
                 "editMessageReplyMarkup",
                 {
                     "chat_id": chat_id,
@@ -760,6 +760,7 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
                     "reply_markup": progress.keyboard(),
                 },
             )
+            progress.verify_display_route(edited)
         except HTTPError as error:
             if error.code not in (400, 403, 404, 429):
                 raise
@@ -792,6 +793,7 @@ def restore_job(saved, group, request, bot_id, membership, fallback):
             # The group can forbid messages independently of a topic's existence.
             return reject("telegram_failed")
         progress.message_id = sent["message_id"]
+        progress.verify_display_route(sent)
         saved.save(progress_id=progress.message_id)
     result = saved.result()
     if result is not None and progress.cover is not None:
