@@ -63,6 +63,13 @@ ID_FORMATS = {
     "amd": r"GPU-[0-9a-f]{16}",
 }
 PCI = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])")
+RX_MODEL = r"[0-9]{3,4}(?: ?(?:XTX|XT|GRE|M(?: ?XT)?|S))?"
+ARC_MODEL = r"[AB][0-9]{3}M?"
+GPU_MODEL_LIST = re.compile(
+    rf"(?:(?:AMD )?Radeon )?RX {RX_MODEL}(?: ?/ ?(?:RX )?{RX_MODEL})+|"
+    rf"(?:Intel )?Arc {ARC_MODEL}(?: ?/ ?(?:Arc )?{ARC_MODEL})+",
+    re.IGNORECASE | re.ASCII,
+)
 WINDOWS_QUERY = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -95,11 +102,11 @@ def tidy_name(name):
 
 def clean_name(name, vendor):
     name = tidy_name("".join(c for c in name if category(c)[0] != "C"))
-    # Host-reported names are also displayed in Telegram. In relative paths,
-    # spaces inside a directory name are allowed, but the slashes join segments.
+    # A slash is safe to display only when the entire name is a GPU model list.
+    if "/" in name and not GPU_MODEL_LIST.fullmatch(name):
+        return LABELS[vendor]
     if re.search(
-        r"\\|(?<!\w)(?:[A-Za-z]:/|(?:\.{1,2}|~)?/{1,2}[^\s/])|"
-        r"[^\s/]/[^\s/][^/]*(?<!\s)/[^\s/]|"
+        r"\\|"
         r"[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|GPU-[0-9a-f]{16}",
         name,

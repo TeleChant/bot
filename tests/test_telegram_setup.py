@@ -793,17 +793,27 @@ class TelegramSetupTest(SetupCase):
                         self.assertTrue(all(line not in text for line in expected))
                     start.gpu_inventory = None
 
-    def test_install_options_preserve_slashes_in_gpu_model_names(self):
+    def test_install_options_preserve_gpu_model_lists_and_hide_paths(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
-        model = "AMD Radeon RX 6800/6800 XT / 6900 XT"
-        path = "drivers/shader cache/item"
+        models = (
+            "AMD Radeon RX 6800/6800 XT/6900 XT",
+            "AMD Radeon RX 6600/6600 XT/6600M",
+            "AMD Radeon RX 6800/6800 XT / 6900 XT",
+        )
+        paths = (
+            "synthetic/shader cache/item",
+            "synthetic/cache",
+            f"{models[0]} synthetic/cache",
+        )
+        selected = gpus.GPU("nvidia", "RTX 3060")
         offer = replace(
             self.plan,
-            gpu=gpus.GPU("nvidia", "RTX 3060"),
-            gpu_unavailable=(
-                gpus.GPU("amd", model, 16 * GIB, reason="amd_windows"),
-                gpus.GPU("amd", path, reason="amd_windows"),
+            gpu=selected,
+            gpu_unavailable=tuple(
+                gpus.GPU("amd", name, memory, reason="amd_windows")
+                for names, memory in ((models, 16 * GIB), (paths, None))
+                for name in names
             ),
         )
 
@@ -813,16 +823,26 @@ class TelegramSetupTest(SetupCase):
                     group.language = language
                     self.route.show_choice(self.route.offer(start, offer), 0)
                     text = show.call_args.kwargs["text"]
-                    for name in (group.tr("gpu_memory", name=model, gb=16), "AMD"):
-                        self.assertIn(
-                            group.tr(
-                                "gpu_detected_unavailable",
-                                name=name,
-                                reason=group.tr("gpu_amd_windows"),
-                            ),
-                            text.splitlines(),
+                    names = [
+                        group.tr("gpu_memory", name=model, gb=16) for model in models
+                    ]
+                    names.extend(["AMD"] * len(paths))
+                    expected = [
+                        group.tr(
+                            "gpu_detected_unavailable",
+                            name=name,
+                            reason=group.tr("gpu_amd_windows"),
                         )
-                    self.assertNotIn(path, text)
+                        for name in names
+                    ]
+                    lines = text.splitlines()
+                    selected_line = "• " + group.tr(
+                        "gpu_line", name=selected.label(language)
+                    )
+                    first = lines.index(selected_line) + 1
+                    self.assertEqual(lines[first : first + len(expected)], expected)
+                    for path in paths:
+                        self.assertNotIn(path, text)
 
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
