@@ -117,7 +117,13 @@ class GroupAccessTest(unittest.TestCase):
         elif method == "getUpdates":
             return {"result": self.probe()}
         elif method == "getChat":
-            return {"result": {"id": GROUP, "type": "supergroup", "is_forum": True}}
+            return {
+                "result": {
+                    "id": fields["chat_id"],
+                    "type": "supergroup",
+                    "is_forum": True,
+                }
+            }
         elif method == "getChatMember":
             return {
                 "result": {

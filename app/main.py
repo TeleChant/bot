@@ -1081,6 +1081,7 @@ def _poll_bot(
                             profile["username"],
                             profile["id"],
                             host_setup,
+                            group_join,
                         )
                     ):
                         idle.extend()

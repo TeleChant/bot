@@ -24,6 +24,7 @@ RECHECK_GROUP = "group-join:check:"
 GROUP_RECHECK = "group-join:recheck"
 RECHECK_LANGUAGES = {f"{GROUP_RECHECK}:{code}": code for code in LANGUAGES}
 LOOKUP_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError)
+JOIN_NOTICE_WINDOW = 30
 
 
 def join_link(username):
@@ -125,6 +126,13 @@ class JoinNotice:
     signature: tuple
     source: str
     confirmed: bool
+    date: int | None
+    received_at: float
+
+    def overlaps(self, date, received_at):
+        if positive_id(self.date) and positive_id(date):
+            return abs(self.date - date) <= JOIN_NOTICE_WINDOW
+        return received_at - self.received_at <= JOIN_NOTICE_WINDOW
 
 
 class GroupJoin:
@@ -223,7 +231,11 @@ class GroupJoin:
             )
         if admin.get("status") not in ADMIN_STATUSES or admin.get("is_anonymous"):
             return JoinResult("unmanageable")
-        if missing_bot:
+        return self.bot_requirements(chat, member)
+
+    @staticmethod
+    def bot_requirements(chat, member):
+        if absent(member):
             return JoinResult("missing", ("group_join_add",))
         missing = []
         if not chat.get("is_forum"):
@@ -238,6 +250,30 @@ class GroupJoin:
             if missing
             else JoinResult("ready", joined=True)
         )
+
+    def check_explicit_start(self, group, message, *, authorized):
+        # The dispatcher's authorization applies to the original group only.
+        chat_id = message["chat"]["id"]
+        result = JoinResult("retry", chat_id=chat_id)
+        if authorized and time.monotonic() >= self.retry_at:
+            try:
+                chat, current_id = self.get_chat(chat_id)
+                if current_id == chat_id and chat is not None:
+                    if not chat:
+                        result = JoinResult("missing", ("group_join_add",), chat_id)
+                    elif chat["id"] == chat_id and chat["type"] in GROUP_TYPES:
+                        member = self.lookup(
+                            "getChatMember", chat_id, user_id=self.bot_id
+                        )
+                        result = replace(
+                            self.bot_requirements(chat, member), chat_id=chat_id
+                        )
+            except LOOKUP_ERRORS as error:
+                self.lookup_failed(error)
+        if result.status == "ready":
+            return True
+        self.group_result(message.get("from") or {}, result, manual=True, group=group)
+        return False
 
     def note_join(self, result, actor, source):
         if (
@@ -297,10 +333,10 @@ class GroupJoin:
         return language
 
     def group_result(
-        self, actor, result, *, message_id=None, language=None, manual=False
+        self, actor, result, *, message_id=None, language=None, manual=False, group=None
     ):
         chat_id = result.chat_id
-        group = self.groups.get(chat_id) or self.create(chat_id)
+        group = group or self.groups.get(chat_id) or self.create(chat_id)
         language = self.group_language(group, actor, language)
         tr = partial(translate, language)
         status = "group_busy" if result.status == "busy" else result.status
@@ -345,23 +381,29 @@ class GroupJoin:
             return False
         return True
 
-    def join_notice(self, update_id, actor, result, source):
+    def join_notice(self, update_id, actor, result, source, date, received_at):
         # An explicit link still checks current requirements before reusing a notice.
         signature = (result.status, result.missing, result.retry_at)
         previous = self.join_notices.pop(result.chat_id, None)
-        if previous and previous.signature == signature and previous.source != source:
+        if (
+            previous
+            and previous.signature == signature
+            and previous.source != source
+            and previous.overlaps(date, received_at)
+        ):
             confirmed = previous.confirmed
         else:
             confirmed = self.group_result(actor, result, manual=source == "manual")
             if result.joined or result.status == "retry" or source == "manual":
                 # Unconfirmed outcomes only suppress the opposite entry in this process.
                 self.join_notices[result.chat_id] = JoinNotice(
-                    signature, source, confirmed
+                    signature, source, confirmed, date, received_at
                 )
         if confirmed and positive_id(update_id):
             self.membership.confirm_notice(update_id)
 
-    def start_from_group(self, update_id, chat_id, actor):
+    def start_from_group(self, update_id, chat_id, actor, date):
+        received_at = time.monotonic()
         if (
             self.active(chat_id)
             or not human(actor)
@@ -378,10 +420,11 @@ class GroupJoin:
         if result.status in ("missing", "retry", "busy") and not self.setup.pending(
             result.chat_id
         ):
-            self.join_notice(update_id, actor, result, "link")
+            self.join_notice(update_id, actor, result, "link", date, received_at)
         return True
 
     def handle_membership(self, update_id, change):
+        received_at = time.monotonic()
         if not positive_id(update_id) or not isinstance(change, dict):
             return
         chat = change.get("chat")
@@ -422,7 +465,9 @@ class GroupJoin:
         self.note_join(result, actor, "manual")
         result = self.start(result, actor)
         if result.status in ("missing", "busy", "retry"):
-            self.join_notice(update_id, actor, result, "manual")
+            self.join_notice(
+                update_id, actor, result, "manual", change.get("date"), received_at
+            )
 
     def shared_update(self, message):
         shared, chat = message["chat_shared"], message["chat"]
@@ -671,7 +716,7 @@ class GroupJoin:
         if message.get("sender_chat") is not None:
             return False
         return self.start_from_group(
-            update.get("update_id"), message["chat"]["id"], actor
+            update.get("update_id"), message["chat"]["id"], actor, message.get("date")
         )
 
     def is_setup_link(self, parts):

@@ -8,7 +8,14 @@ from app.translations import DEFAULT_LANGUAGE, translate, user_language
 
 
 def handle_update(
-    update, groups, create_group, api, username, bot_id=None, host_setup=None
+    update,
+    groups,
+    create_group,
+    api,
+    username,
+    bot_id=None,
+    host_setup=None,
+    group_join=None,
 ):
     if "message" in update:
         message = update["message"]
@@ -62,6 +69,9 @@ def handle_update(
                 else group.admin_status(sender.get("id"))
             )
             if admin is not True:
+                if admin is None and group_join is not None:
+                    group_join.check_explicit_start(group, message, authorized=False)
+                    return
                 language = (
                     group.language
                     if group.rooms_file.exists()
@@ -112,6 +122,12 @@ def handle_update(
                 or not comfy_configured()
             )
         ):
+            if (
+                not group.initialized
+                and group_join is not None
+                and not group_join.check_explicit_start(group, message, authorized=True)
+            ):
+                return False
             host_setup.begin(
                 group,
                 message,
