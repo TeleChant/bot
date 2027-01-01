@@ -14,6 +14,7 @@ from app.comfy import state
 from app.messaging.topic_sessions import forum_message_link
 from app.translations import CATALOGS, translate
 from app.workflow.canvas import prompt_node
+from app.workflow.prompts import tidy_prompt
 from app.workflow.workflow_defaults import get_widget
 from tests.fake_telegram import ForumMessages
 from tests.test_saved_jobs import Session, error, wait_for, workflow
@@ -462,52 +463,116 @@ class JobsTopicTest(unittest.TestCase):
             ("'90s portrait", '''"relative/O'Brien, studio; notes.png"'''),
             ("portrait", "「relative/Fixture, studio; notes.png」"),
             ("portrait", "“/tmp/Fixture's, studio; notes.png”"),
+            ("portrait", "‘/tmp/Director’s, studio; sketch.png’"),
+            ("portrait", "‘Director’s folder/Private snapshot.png’"),
+            ("'90s portrait", "'O'Brien folder/Private snapshot.png'"),
+            ("artist’s sketch", r"'C:\Fixture\O'Brien, studio; notes.png'"),
+            ("portrait", r"« \\fixture\share\O'Brien, studio; notes.png »"),
         ]
         prompts = [
             f"{i} {prose}, {path}, red / blue clouds"
             for i, (prose, path) in enumerate(cases)
         ]
+        attached = [
+            ("肖像‘/tmp/Director’s, studio; sketch.png’青空", "肖像…青空"),
+            ("肖像' /tmp/Director's, studio; synthetic-notes.png '青空", "肖像…青空"),
+            (
+                "portrait＇Director＇s folder/synthetic-notes.png＇clouds",
+                "portrait…clouds",
+            ),
+            ("肖像「素材/O'Brien, studio.png」青空", "肖像…青空"),
+            ("portrait“/tmp/O'Brien, studio.png”clouds", "portrait…clouds"),
+            ("參考：＂/tmp/花, 桜.png＂、青空", "參考：…、青空"),
+        ]
+        prompts.extend(f"{i + len(cases)} {raw}" for i, (raw, _) in enumerate(attached))
+        prompts.extend(
+            (
+                "portrait, /tmp/O'Brien, studio; synthetic-notes.png, clouds",
+                "'90s portrait, relative folder/notes.png, clouds",
+            )
+        )
         jobs = [s.send_prompt(A, 11, prompt) for prompt in prompts]
         release = threading.Event()
-        s.on_render = lambda _: release.wait(8)
+        s.on_render = lambda _: wait_for(
+            lambda: release.is_set() or s.delivery.stop_requested()
+        )
+
+        expected = [
+            f"{i} {prose}, …, red / blue clouds" for i, (prose, _) in enumerate(cases)
+        ]
+        expected.extend(
+            f"{i + len(cases)} {text}" for i, (_, text) in enumerate(attached)
+        )
+        expected.extend((None, None))
+
+        def assert_display(expected):
+            wait_for(
+                lambda: s.texts(A)
+                == [
+                    "Job from Topic #11" + (f"\n\n{text}" if text else "")
+                    for text in expected
+                ]
+            )
+            records = list(s.store.read())
+            self.assertEqual(len(records), len(expected))
+            for text, record, card in zip(expected, records, s.posts(A)):
+                if text is None:
+                    self.assertNotIn("display_prompt", record.data)
+                    self.assertEqual(
+                        card["reply_markup"]["inline_keyboard"][0][0]["url"],
+                        forum_message_link(A, 11, record.data["progress_id"]),
+                    )
+                else:
+                    self.assertEqual(record.data["display_prompt"], text)
+            index = self.index(A)
+            self.assertEqual(set(index), {"chat_id", "thread", "jobs"})
+            self.assertEqual(index["chat_id"], A)
+            self.assertEqual(index["thread"], s.topics[A])
+            self.assertEqual(
+                set(index["jobs"]),
+                {r.path.stem.split("-", 1)[1] for r in records},
+            )
+            for entry in index["jobs"].values():
+                self.assertEqual(set(entry), {"card", "notice", "wait", "waiting"})
+                self.assertIs(type(entry["waiting"]), bool)
+                for key in ("card", "notice", "wait"):
+                    self.assertTrue(entry[key] is None or type(entry[key]) is int)
+            self.assertTrue(all("parse_mode" not in post for post in s.posts(A)))
 
         def steps():
             yield jobs
-            expected = [
-                f"{i} {prose}, …, red / blue clouds"
-                for i, (prose, _) in enumerate(cases)
-            ]
-            wait_for(
-                lambda: s.texts(A)
-                == [f"Job from Topic #11\n\n{text}" for text in expected]
-            )
-            self.assertEqual(
-                [r.data["display_prompt"] for r in s.store.read()], expected
-            )
-            for fragment in (
-                "Users",
-                "fixture",
-                "Folder",
-                '"B"',
-                "canary",
-                "Private.png",
-                "SyntheticCanary",
-                "O'Brien",
-                "notes.png",
-            ):
-                self.assertNotIn(fragment, self.index_path(A).read_text())
-            self.assertTrue(all("parse_mode" not in post for post in s.posts(A)))
+            assert_display(expected)
+            wait_for(lambda: len(s.generated) == 1)
+            s.stop()
             release.set()
-            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
-            self.assertEqual(
-                [positive for positive, _ in s.generated],
-                [prompt.lower() for prompt in prompts],
-            )
+            yield []
 
         try:
             self.poll(steps())
         finally:
             release.set()
+
+        remaining = list(s.store.read())
+        expected_by_message = {
+            job["message"]["message_id"]: display
+            for job, display in zip(jobs, expected)
+        }
+        remaining_display = [
+            expected_by_message[record.data["reply"]["reply_parameters"]["message_id"]]
+            for record in remaining
+        ]
+        self.assertIn(remaining_display, (expected, expected[1:]))
+
+        def restart():
+            assert_display(remaining_display)
+            yield []
+            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
+
+        self.poll(restart())
+        self.assertEqual(
+            [positive for positive, _ in s.generated],
+            [tidy_prompt(prompt) for prompt in prompts],
+        )
 
     def test_restore_repairs_a_missing_card_suffix_and_relinks_progress(self):
         s = self.session
@@ -1003,3 +1068,114 @@ class JobsTopicTest(unittest.TestCase):
                 self.assertEqual(
                     display_text(f"{prose}, {path}, clouds"), f"{prose}, …, clouds"
                 )
+
+        for group, cases in (
+            (
+                "single quotes",
+                (
+                    (
+                        "portrait, '/tmp/O'Brien, studio; sketch.png', clouds",
+                        "portrait, …, clouds",
+                    ),
+                    (
+                        "portrait, '/tmp/O'Brien/Private, studio; notes.png', clouds",
+                        "portrait, …, clouds",
+                    ),
+                    (
+                        "portrait, 'O'Brien/Private snapshot.png', clouds",
+                        "portrait, …, clouds",
+                    ),
+                    (
+                        "portrait, ‘Director’s/Private snapshot.png’, clouds",
+                        "portrait, …, clouds",
+                    ),
+                    (
+                        "portrait, ‘/tmp/Director’s, studio; sketch.png’, clouds",
+                        "portrait, …, clouds",
+                    ),
+                    ("肖像‘/tmp/Director’s, studio; sketch.png’青空", "肖像…青空"),
+                    ("肖像‘Director’s folder/Private snapshot.png’青空", "肖像…青空"),
+                    ("肖像'Director's folder/synthetic-notes.png'青空", "肖像…青空"),
+                    (
+                        "portrait＇\u202f/tmp/Director＇s, studio.png\u202f＇clouds",
+                        "portrait…clouds",
+                    ),
+                    (
+                        "portrait'folder/O'Brien.png'clouds 'at dusk'",
+                        "portrait…clouds 'at dusk'",
+                    ),
+                ),
+            ),
+            (
+                "localized quotes",
+                (
+                    ("肖像「素材/O'Brien, studio.png」青空", "肖像…青空"),
+                    (
+                        "portrait『C:/Fixture/O’Brien, studio.png』clouds",
+                        "portrait…clouds",
+                    ),
+                    (
+                        r"portrait「\\fixture\share\O'Brien, studio.png」clouds",
+                        "portrait…clouds",
+                    ),
+                    (
+                        "portrait, «\u00a0/tmp/sky; dusk.png\u00a0», bleu",
+                        "portrait, …, bleu",
+                    ),
+                    ("參考：＂/tmp/花, 桜.png＂、青空", "參考：…、青空"),
+                ),
+            ),
+            (
+                "ordinary text",
+                (
+                    (
+                        "'90s portrait, 'tmp/O'Brien, notes.png', clouds",
+                        "'90s portrait, …, clouds",
+                    ),
+                    (
+                        "'90s portrait, relative/notes.png, 'at dusk'",
+                        "'90s portrait, …, 'at dusk'",
+                    ),
+                    (
+                        "artist's portrait, relative/notes.png, 'at dusk'",
+                        "artist's portrait, …, 'at dusk'",
+                    ),
+                    (
+                        "portrait, /tmp/O'Brien/Private.png, 'at dusk'",
+                        "portrait, …, 'at dusk'",
+                    ),
+                    ("portrait, O'Brien/Private.png, clouds", "portrait, …, clouds"),
+                    (
+                        "red / blue, relative/notes.png, clouds",
+                        "red / blue, …, clouds",
+                    ),
+                    ("portrait ./relative/notes.png, clouds", "portrait …, clouds"),
+                    (
+                        "The dogs' toys, artist’s sketch, and red / blue",
+                        "The dogs' toys, artist’s sketch, and red / blue",
+                    ),
+                    ("<b>肖像</b>「素材/O'Brien, studio.png」青空", "<b>肖像</b>…青空"),
+                    (
+                        "背景用「紅 / 藍」和« une phrase »",
+                        "背景用「紅 / 藍」和« une phrase »",
+                    ),
+                ),
+            ),
+            (
+                "uncertain path boundary",
+                (
+                    ("portrait, ‘/tmp/Director’s, studio; sketch.png, clouds", None),
+                    ("portrait, ‘/tmp/sample.png’s, studio; sketch.png, clouds", None),
+                    (
+                        "portrait, /tmp/O'Brien, studio; synthetic-notes.png, clouds",
+                        None,
+                    ),
+                    ("portrait「素材/O'Brien, studio.png", None),
+                    ("'90s portrait, relative folder/notes.png, clouds", None),
+                    ("first line\nrelative folder/notes.png\nclouds", None),
+                ),
+            ),
+        ):
+            for raw, expected in cases:
+                with self.subTest(group=group, raw=raw):
+                    self.assertEqual(display_text(raw), expected)
