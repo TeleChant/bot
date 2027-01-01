@@ -675,10 +675,11 @@ class JobsChannelTest(unittest.TestCase):
             )
             self.channel.bind(ChannelDestination(CHANNEL, bot_id=42, language="ja"))
             wait_for(
-                lambda: not urls(session.forum.messages[A, job.data["progress_id"]])
+                lambda: len(session.posts()) == 2
+                and bool(urls(session.forum.messages[A, job.data["progress_id"]]))
             )
-            self.assertEqual(sends[CHANNEL], 2)
-            self.assertEqual(len(session.posts()), 1)
+            self.assertEqual(sends[CHANNEL], 3)
+            self.assertEqual(sum(bool(urls(post)) for post in session.posts()), 1)
             self.assertEqual(
                 session.posts()[0]["text"], translate("ja", "jobs_channel_unavailable")
             )
@@ -694,3 +695,224 @@ class JobsChannelTest(unittest.TestCase):
         for catalog in CATALOGS.values():
             for key in ("active", "waiting", "unavailable", "backlink"):
                 self.assertIn(f"jobs_channel_{key}", catalog)
+
+    def test_retirement_failure_restart_and_switch_back_keep_indexes_independent(self):
+        from app.chat.jobs_topic import QueueSource
+
+        s = self.session
+        old = ChannelDestination(CHANNEL, 42)
+        new = ChannelDestination(OTHER_CHANNEL, 42)
+        source = QueueSource(A, 11, 42, "1" * 32)
+        unrelated = s.forum.add(CHANNEL, None, sender=7, text="untracked")
+        cleanup_attempted = threading.Event()
+
+        def deny_cleanup(method, fields):
+            if method == "deleteMessage" and fields["chat_id"] == CHANNEL:
+                cleanup_attempted.set()
+                raise TimeoutError
+
+        def worker(verifier):
+            channel = JobsChannel(
+                "https://telegram.test",
+                self.root,
+                s.request,
+                verify_retirement=verifier,
+            )
+            channel.start(lambda _: True)
+            return channel
+
+        first = worker(lambda _: True)
+        try:
+            first.bind(old)
+            first.update([(source, None)])
+            wait_for(lambda: first.backlink(source) is not None)
+            s.channel_request = deny_cleanup
+            first.bind(new)
+            wait_for(
+                lambda: len(s.posts(OTHER_CHANNEL)) == 1
+                and urls(s.posts(OTHER_CHANNEL)[0])
+            )
+            self.assertTrue(cleanup_attempted.wait(5))
+            first.update([])
+            wait_for(lambda: not s.posts(OTHER_CHANNEL))
+            self.assertEqual(len(s.posts()), 2)
+        finally:
+            first.close()
+
+        checking, release = threading.Event(), threading.Event()
+
+        def verify(old_destination):
+            if old_destination.chat_id == CHANNEL and not checking.is_set():
+                checking.set()
+                release.wait(5)
+            return True
+
+        s.channel_request = lambda *_: None
+        restored = worker(verify)
+        try:
+            restored.note_binding(new)
+            self.assertTrue(checking.wait(5))
+            restored.bind(old)
+            restored.update([(source, None)])
+            release.set()
+            wait_for(lambda: restored.backlink(source) is not None)
+            self.assertEqual(len(s.posts()), 2)
+            restored.bind(new)
+            restored.update([])
+            wait_for(lambda: s.posts() == [unrelated])
+        finally:
+            release.set()
+            restored.close()
+
+    def test_two_unknown_channel_sends_require_explicit_repair_after_restart(self):
+        from app.chat.jobs_topic import QueueSource
+
+        s = self.session
+        destination = ChannelDestination(CHANNEL, 42)
+        source = QueueSource(A, 11, 42, "2" * 32)
+        attempts = []
+        exhausted = threading.Event()
+        repair_started, release_repair = threading.Event(), threading.Event()
+
+        def late(method, fields):
+            if method == "sendMessage":
+                attempts.append(fields)
+                if len(attempts) <= 2:
+                    s.forum("https://telegram.test/sendMessage", fields)
+                    if len(attempts) == 2:
+                        exhausted.set()
+                    raise TimeoutError
+                if len(attempts) == 3:
+                    repair_started.set()
+                    release_repair.wait(5)
+                    raise TimeoutError
+
+        s.channel_request = late
+
+        def start():
+            channel = JobsChannel("https://telegram.test", self.root, s.request)
+            channel.start(lambda _: True)
+            channel.bind(destination)
+            channel.update([(source, None)])
+            return channel
+
+        channel = start()
+        try:
+            self.assertTrue(exhausted.wait(6))
+            self.assertEqual(self.index()["sources"][str(A)][source.job_id], -1)
+        finally:
+            channel.close()
+        checked = threading.Event()
+        reconcile = JobsChannel.reconcile
+
+        def observe(*args):
+            reconcile(*args)
+            checked.set()
+
+        with patch.object(JobsChannel, "reconcile", observe):
+            channel = start()
+            try:
+                self.assertTrue(checked.wait(5))
+                self.assertEqual(len(attempts), 2)
+                self.assertTrue(all(not urls(post) for post in s.posts()))
+                channel.repair(destination)
+                self.assertTrue(repair_started.wait(5))
+                channel.repair(destination)
+                channel.update([(source, 1)])
+                release_repair.set()
+                wait_for(lambda: channel.repair_destination is None)
+                self.assertEqual(len(attempts), 3)
+                channel.repair(destination)
+                wait_for(lambda: channel.backlink(source) is not None)
+                self.assertEqual(len(attempts), 4)
+                self.assertEqual(sum(bool(urls(post)) for post in s.posts()), 1)
+                channel.update([])
+                wait_for(lambda: self.index()["sources"] == {})
+                self.assertEqual(len(s.posts()), 2)
+            finally:
+                release_repair.set()
+                channel.close()
+
+    def test_confirmed_channel_post_is_edited_after_restart_without_resending(self):
+        from app.chat.jobs_topic import QueueSource
+
+        s = self.session
+        destination = ChannelDestination(CHANNEL, 42)
+        source = QueueSource(A, 11, 42, "3" * 32)
+        editing = threading.Event()
+
+        def fail_edit(method, fields):
+            if method == "editMessageText":
+                editing.set()
+                raise TimeoutError
+
+        def start():
+            worker = JobsChannel("https://telegram.test", self.root, s.request)
+            worker.start(lambda _: True)
+            worker.bind(destination)
+            worker.update([(source, None)])
+            return worker
+
+        s.channel_request = fail_edit
+        worker = start()
+        try:
+            self.assertTrue(editing.wait(5))
+            post = self.index()["sources"][str(A)][source.job_id]
+            self.assertEqual(s.posts()[0]["message_id"], post)
+            self.assertFalse(urls(s.posts()[0]))
+        finally:
+            worker.close()
+
+        s.channel_request = lambda *_: None
+        worker = start()
+        try:
+            wait_for(lambda: worker.backlink(source) is not None)
+            self.assertEqual(s.posts()[0]["message_id"], post)
+            self.assertEqual(
+                sum(method == "sendMessage" for method, _, _ in s.channel_calls), 1
+            )
+        finally:
+            worker.close()
+
+    def test_late_neutral_confirmation_is_not_promoted_after_switch_and_exit(self):
+        from app.chat.jobs_topic import QueueSource
+
+        s = self.session
+        old = ChannelDestination(CHANNEL, 42)
+        new = ChannelDestination(OTHER_CHANNEL, 42)
+        source = QueueSource(A, 11, 42, "4" * 32)
+        inflight, release = threading.Event(), threading.Event()
+
+        def delay(method, fields):
+            if method == "sendMessage" and fields["chat_id"] == CHANNEL:
+                inflight.set()
+                release.wait(5)
+
+        s.channel_request = delay
+        worker = JobsChannel(
+            "https://telegram.test",
+            self.root,
+            s.request,
+            verify_retirement=lambda _: True,
+        )
+        worker.start(lambda _: True)
+        try:
+            worker.bind(old)
+            worker.update([(source, None)])
+            self.assertTrue(inflight.wait(5))
+            worker.bind(new)
+            worker.update([])
+            release.set()
+            wait_for(
+                lambda: any(
+                    method == "deleteMessage" for method, _, _ in s.channel_calls
+                )
+            )
+            wait_for(lambda: not s.posts() and not s.posts(OTHER_CHANNEL))
+            self.assertFalse(
+                any(method == "editMessageText" for method, _, _ in s.channel_calls)
+            )
+            wait_for(lambda: self.index()["sources"] == {})
+        finally:
+            release.set()
+            worker.close()

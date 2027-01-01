@@ -221,6 +221,44 @@ class ChannelAccessTest(unittest.TestCase):
         self.assertIs(self.access.binding, prior)
         self.assertEqual(self.service().binding, prior)
 
+    def test_owner_reselects_confirmed_revoked_link_without_rotating_on_uncertainty(
+        self,
+    ):
+        prior = self.bind()
+        old_request = self.application()
+        for code, description in (
+            (429, "retry later"),
+            (403, "not enough rights"),
+            (400, "invalid response"),
+        ):
+            with self.subTest(code=code):
+
+                def fail(method, fields):
+                    if method == "editChatInviteLink":
+                        raise error(code, description)
+
+                self.telegram.before = fail
+                self.telegram.calls.clear()
+                self.assertIsNone(self.access.bind(OWNER, CHANNEL))
+                self.assertIs(self.access.binding, prior)
+                self.assertNotIn(
+                    "createChatInviteLink",
+                    [method for method, _ in self.telegram.calls],
+                )
+
+        def revoked(method, fields):
+            if method == "editChatInviteLink":
+                raise error(400, "invite link was revoked")
+
+        self.telegram.before = revoked
+        self.telegram.links[CHANNEL] = link("https://t.me/+replacement_fixture")
+        replacement = self.bind()
+        self.assertEqual(
+            replacement.invite_link, self.telegram.links[CHANNEL]["invite_link"]
+        )
+        self.assertEqual(self.service().binding, replacement)
+        self.assertEqual(self.access.decide(old_request, [A, B]), "ignored")
+
     def test_membership_in_either_group_and_definite_denial(self):
         self.bind()
         variants = (

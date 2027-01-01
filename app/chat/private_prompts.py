@@ -177,7 +177,7 @@ class PrivatePromptSettings:
             and self.channel_selector
             and any(group.initialized for group in self.groups.values())
         ):
-            keyboard.append([self.channel_selector.entry_button(user_id, language)])
+            keyboard.extend(self.channel_selector.entry_rows(user_id, language))
         self.show_menu(
             user_id,
             tr,

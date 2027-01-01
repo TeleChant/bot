@@ -5,15 +5,21 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
+from unittest.mock import Mock
 from unittest.mock import patch
 
 from app.chat import updates
 from app.chat.bot import Bot
+from app.chat.channel_access import ChannelAccess
+from app.chat.channel_runtime import ChannelRuntime
 from app.chat.commands import queue_commands
 from app.chat.jobs_topic import queue_reference
 from app.comfy import state
+from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
 from app.setup.telegram_setup import TelegramSetup
 from app.storage.files import write_json
@@ -24,6 +30,7 @@ from tests.test_channel_access import (
     CHANNEL as AUTH_CHANNEL,
     OWNER,
     FakeTelegram,
+    link,
     membership,
     user,
 )
@@ -58,8 +65,19 @@ class IntegratedSession(ChannelSession):
             self.authority.members[chat, OWNER] = membership(OWNER, "creator")
             self.authority.members[chat, APPLICANT] = membership(APPLICANT, "left")
         self.subscriptions = []
+        self.offer_attempts = 0
 
     def request(self, api, method, fields, timeout=30, **kwargs):
+        if method == "sendMessage" and fields.get("text") == translate(
+            "en", "channel_setup_offer"
+        ):
+            self.offer_attempts += 1
+            if self.offer_attempts == 1:
+                raise RequestNotSent("fixture: definitely not sent")
+            result = super().request(api, method, fields, timeout=timeout, **kwargs)
+            if self.offer_attempts == 2:
+                raise TimeoutError("fixture: accepted with a lost response")
+            return result
         if (
             fields.get("chat_id") in (A, B)
             and method in ("getChat", "getChatMember")
@@ -111,6 +129,61 @@ class IntegratedSession(ChannelSession):
 
 
 class ChannelIntegrationTest(unittest.TestCase):
+    def test_offer_pending_only_from_activation_and_definite_failure_retries_on_restart(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as folder:
+            notices = []
+            fail = True
+
+            def request(api, method, fields, **_):
+                self.assertEqual(method, "sendMessage")
+                notices.append(fields)
+                if fail:
+                    raise RequestNotSent
+                return {"result": {"message_id": 123}}
+
+            def submit(work, *args):
+                future = Future()
+                future.set_result(work(*args))
+                return future
+
+            def runtime():
+                return ChannelRuntime(
+                    "https://telegram.test",
+                    Path(folder),
+                    request,
+                    {"id": BOT, "username": "fixture_bot"},
+                    {
+                        A: SimpleNamespace(initialized=True),
+                        B: SimpleNamespace(initialized=True),
+                    },
+                    SimpleNamespace(
+                        owner=OWNER,
+                        is_owner=lambda actor: actor == OWNER,
+                        languages=SimpleNamespace(selected=lambda _: "en"),
+                    ),
+                    Mock(),
+                    Mock(),
+                    Mock(),
+                    SimpleNamespace(submit=submit),
+                )
+
+            initial = runtime()
+            initial.tick()
+            self.assertEqual(notices, [])
+            initial.offer()
+            initial.tick()
+            self.assertTrue(initial.pending_offer.is_file())
+            self.assertFalse(initial.offer_record.exists())
+            fail = False
+            restarted = runtime()
+            restarted.tick()
+            self.assertEqual(notices[0], notices[1])
+            self.assertEqual(len(notices), 2)
+            runtime().tick()
+            self.assertEqual(len(notices), 2)
+
     def test_private_setup_activation_permissions_application_and_restart(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -219,6 +292,7 @@ class ChannelIntegrationTest(unittest.TestCase):
         }
 
         def initial():
+            nonlocal url
             yield [session.private(text="/start")]
             self.assertIsNotNone(owner_entry())
             self.assertIsNone(labelled(OWNER, translate("en", "channel_setup_offer")))
@@ -319,6 +393,44 @@ class ChannelIntegrationTest(unittest.TestCase):
             self.assertEqual(urls(control(B)), [url])
             known[B] = session.posts()[1]["message_id"]
 
+            retired_application = application()
+            retired_url = url
+            url = "https://t.me/+rotated_in_owner_picker"
+
+            def revoked(method, fields):
+                if (
+                    method == "editChatInviteLink"
+                    and fields["invite_link"] == retired_url
+                ):
+                    raise error(400, "invite link was revoked")
+
+            session.authority.links[CHANNEL] = link(url)
+            session.authority.before = revoked
+            yield [session.private(text="/start channel-setup")]
+            confirmation = labelled(OWNER, translate("en", "channel_setup_confirm"))
+            confirm = confirmation["reply_markup"]["inline_keyboard"][0][0][
+                "callback_data"
+            ]
+            yield [session.press(confirmation, confirm)]
+            keyboard = labelled(OWNER, translate("en", "channel_setup_picker"))
+            request = keyboard["reply_markup"]["keyboard"][0][0]["request_chat"]
+            yield [
+                session.private(
+                    chat_shared={
+                        "request_id": request["request_id"],
+                        "chat_id": CHANNEL,
+                    }
+                )
+            ]
+            yield from until(
+                lambda: all(
+                    control(chat) and urls(control(chat)) == [url] for chat in (A, B)
+                )
+            )
+            yield [retired_application]
+            self.assertEqual(session.authority.decisions, [])
+            session.authority.before = lambda *_: None
+
             for group in (A, B):
                 session.authority.members[group, APPLICANT] = membership(
                     APPLICANT, "member"
@@ -395,6 +507,7 @@ class ChannelIntegrationTest(unittest.TestCase):
             patch.object(state, "TAG_WORKFLOW", root / "absent-tagger.json"),
             patch.object(TelegramSetup, "begin", ready_setup),
             patch.object(Bot, "open_rooms"),
+            patch("app.chat.channel_runtime.OFFER_RETRY_INTERVAL", 0.05),
             patch.object(Bot, "image_file", return_value=root / "fixture.png"),
             patch(
                 "app.chat.bot.jobs.load_graph_with_base",
@@ -409,6 +522,7 @@ class ChannelIntegrationTest(unittest.TestCase):
         self.assertTrue(
             all("chat_join_request" in scope for scope in session.subscriptions)
         )
+        self.assertEqual(session.offer_attempts, 2)
 
     def test_command_menu_excludes_jobs_in_both_scopes_and_all_locales(self):
         for language in CATALOGS:
@@ -428,3 +542,93 @@ class ChannelIntegrationTest(unittest.TestCase):
                         "help",
                     ],
                 )
+
+    def test_owner_repairs_exhausted_posts_and_idle_verification_recovers_deleted_invite(
+        self,
+    ):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        s = IntegratedSession(root)
+        s.settings(A)
+        write_json(root / "owner.local.json", {"owner_id": OWNER})
+        write_json(
+            root / "owner-language.local.json", {"owner_id": OWNER, "language": "en"}
+        )
+        access = ChannelAccess(
+            root, BOT, s.authority.request, lambda actor: actor == OWNER
+        )
+        binding = access.bind(OWNER, CHANNEL)
+        self.assertIsNotNone(binding)
+        record = s.seed(91, group=A)
+        progress = s.forum.add(A, 11)
+        record.save(progress_id=progress["message_id"])
+        job_id = record.path.stem.partition("-")[2]
+        s.topics[A] = 970
+        write_json(
+            root / f"jobs-topic.{A}.local.json",
+            {"chat_id": A, "thread": 970, "jobs": {}, "invitation": -1},
+        )
+        write_json(
+            root / f"jobs-channel.{BOT}.{CHANNEL}.local.json",
+            {"bot_id": BOT, "chat_id": CHANNEL, "sources": {str(A): {job_id: -1}}},
+        )
+        render_gate = threading.Event()
+        s.on_render = lambda _: render_gate.wait(10)
+        self.addCleanup(render_gate.set)
+        template = filled_example(root)
+
+        def invitation():
+            return next(
+                (post for post in s.posts(A) if urls(post) == [binding.invite_link]),
+                None,
+            )
+
+        def until(check):
+            for _ in range(500):
+                if check():
+                    return
+                time.sleep(0.01)
+                yield []
+            self.fail("Repair did not converge")
+
+        def steps():
+            yield [s.private(text="/start")]
+            owner_menu = next(
+                post
+                for (chat, _), post in s.forum.messages.copy().items()
+                if chat == OWNER
+                and "Repair shared queue posts" in str(post.get("reply_markup"))
+            )
+            repair = next(
+                button["callback_data"]
+                for row in owner_menu["reply_markup"]["inline_keyboard"]
+                for button in row
+                if button["text"] == "Repair shared queue posts"
+            )
+            self.assertIsNone(invitation())
+            self.assertFalse(s.posts())
+            yield [s.press(owner_menu, repair)]
+            yield from until(lambda: invitation() and s.posts() and urls(s.posts()[0]))
+            self.assertEqual(
+                urls(s.posts()[0]), [forum_message_link(A, 11, progress["message_id"])]
+            )
+            render_gate.set()
+            yield from until(lambda: s.receipts and not s.posts())
+            old = invitation()["message_id"]
+            s.forum.messages.pop((A, old))
+            yield from until(lambda: invitation() and invitation()["message_id"] != old)
+            s.stop()
+            yield []
+
+        script = steps()
+        s.on_poll = lambda fields: next(script, [])
+        try:
+            with (
+                patch.object(state, "WORKFLOW", template),
+                patch.object(state, "TAG_WORKFLOW", root / "absent-tagger.json"),
+                patch("app.chat.channel_runtime.REFRESH_INTERVAL", 0.05),
+            ):
+                s.poll(dispatch=updates.handle_update)
+        finally:
+            render_gate.set()

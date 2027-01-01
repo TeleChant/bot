@@ -7,9 +7,11 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from http.client import HTTPException
 from threading import Lock
+from time import time
 from urllib.error import HTTPError
 
 from app.chat.jobs_channel import ChannelDestination
+from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
 from app.translations import DEFAULT_LANGUAGE
 
@@ -149,13 +151,72 @@ class ChannelAccess:
             return False
 
     def check_invitation(self, binding):
-        result = self.call(
-            "editChatInviteLink",
-            chat_id=binding.destination.chat_id,
-            invite_link=binding.invite_link,
-            creates_join_request=True,
+        try:
+            result = self.request(
+                "editChatInviteLink",
+                {
+                    "chat_id": binding.destination.chat_id,
+                    "invite_link": binding.invite_link,
+                    "creates_join_request": True,
+                },
+                timeout=5,
+                background=True,
+            )["result"]
+        except HTTPError as error:
+            with error:
+                reason, _ = telegram_error(error)
+            reason = reason or str(error.reason).casefold()
+            if error.code == 400 and reason.removeprefix("bad request: ") in (
+                "invite_hash_expired",
+                "invite link is expired",
+                "invite link expired",
+                "invite link has expired",
+                "invite link was revoked",
+                "invite link is revoked",
+                "invite link revoked",
+            ):
+                return False
+            return None
+        if (
+            isinstance(result, dict)
+            and confirmed_link(
+                {**result, "is_revoked": False, "expire_date": None}, self.bot_id
+            )
+            == binding.invite_link
+            and (
+                result.get("is_revoked") is True
+                or type(expires := result.get("expire_date")) is int
+                and 0 < expires <= time()
+            )
+        ):
+            return False
+        return (
+            True if confirmed_link(result, self.bot_id) == binding.invite_link else None
         )
-        return confirmed_link(result, self.bot_id) == binding.invite_link
+
+    def verify_retirement(self, destination):
+        try:
+            binding = self.binding
+            chat = destination.chat_id
+            if (
+                destination.bot_id != self.bot_id
+                or binding is None
+                or binding.destination.chat_id == chat
+                or not exact_user(self.call("getMe"), self.bot_id, bot=True)
+                or self.chat(chat, ("channel",)) is None
+            ):
+                return False
+            member = self.member(chat, self.bot_id, bot=True)
+            return (
+                self.binding is binding
+                and member.get("status") == "administrator"
+                and (
+                    member.get("can_delete_messages") is True
+                    or member.get("can_edit_messages") is True
+                )
+            )
+        except FAILURES:
+            return False
 
     def verify_invitation(self, binding):
         """Recheck the persisted link without changing the current binding."""
@@ -185,13 +246,14 @@ class ChannelAccess:
                 )
                 if self.is_owner(owner_id) is not True:
                     return None
-                if current:
-                    url = (
-                        previous.invite_link
-                        if self.check_invitation(previous)
-                        else None
-                    )
+                usable = self.check_invitation(previous) if current else False
+                if usable is None:
+                    return None
+                if usable:
+                    url = previous.invite_link
                 else:
+                    if current and not self._channel_ready(chat_id):
+                        return None
                     result = self.call(
                         "createChatInviteLink",
                         chat_id=chat_id,
@@ -201,7 +263,7 @@ class ChannelAccess:
                 if url is None:
                     return None
                 same_link = previous is not None and url == previous.invite_link
-                if current != same_link:
+                if usable != same_link:
                     return None
                 binding = ChannelBinding(destination, url)
                 with self.binding_change:

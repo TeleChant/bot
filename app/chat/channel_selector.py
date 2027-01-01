@@ -56,11 +56,12 @@ class Selection:
 class ChannelSelector:
     """Keep menu state on the private dispatcher and send binding work to submit()."""
 
-    def __init__(self, menu, access, is_owner, submit):
+    def __init__(self, menu, access, is_owner, submit, *, repair=None):
         self.menu = menu
         self.access = access
         self.is_owner = is_owner
         self.submit = submit
+        self.repair = repair
         self.entry = None
         self.flow = None
         self.job = None
@@ -76,6 +77,22 @@ class ChannelSelector:
         return button(
             translate(language, "channel_setup_entry"), f"{CALLBACK}open:{token}"
         )
+
+    def entry_rows(self, owner, language):
+        entry = self.entry_button(owner, language)
+        if entry is None:
+            return []
+        rows = [[entry]]
+        if self.repair is not None and self.access.binding is not None:
+            rows.append(
+                [
+                    button(
+                        translate(language, "channel_setup_repair"),
+                        f"{CALLBACK}repair:{self.entry[2]}",
+                    )
+                ]
+            )
+        return rows
 
     def _private_owner(self, message, actor):
         chat = message.get("chat") or {}
@@ -183,8 +200,7 @@ class ChannelSelector:
 
     def _result(self, flow, key):
         self.flow = None
-        entry = self.entry_button(flow.owner, flow.language)
-        self._show(flow, key, [[entry]] if entry else [])
+        self._show(flow, key, self.entry_rows(flow.owner, flow.language))
 
     def _active_picker(self, flow):
         return self.menu.temporary_view.get(flow.owner) == flow.view[
@@ -217,6 +233,15 @@ class ChannelSelector:
         action, _, token = data[len(CALLBACK) :].partition(":")
         if action == "open" and self.entry == (owner, view[1], token):
             self._confirm(owner, language, message=number)
+        elif (
+            action == "repair"
+            and self.entry == (owner, view[1], token)
+            and self.repair is not None
+        ):
+            self.entry = None
+            if self.repair(owner):
+                flow = Selection(owner, language, token, view)
+                self._result(flow, "channel_setup_repair_queued")
         elif (
             (flow := self.flow)
             and flow.owner == owner

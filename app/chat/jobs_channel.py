@@ -4,13 +4,15 @@ import json
 import stat
 import time
 from dataclasses import dataclass
-from threading import Condition, Thread
+from threading import Condition, Event, Lock, Thread
 from urllib.error import HTTPError
 
 from app.chat.jobs_topic import (
     ERRORS,
+    EXHAUSTED,
     INTENT,
     JOB_ID,
+    NEUTRAL_INTENTS,
     JobsTopics,
     RetryDisplay,
     StopDisplay,
@@ -88,12 +90,12 @@ class ChannelIndex:
                 if (
                     not JOB_ID.fullmatch(job)
                     or type(post) is not int
-                    or post != INTENT
+                    or post not in NEUTRAL_INTENTS
                     and (not message_id(post) or post in known)
                 ):
                     raise ValueError("Invalid channel post index")
                 self.posts[source, job] = post
-                if post:
+                if message_id(post):
                     known.add(post)
 
     def flush(self):
@@ -119,36 +121,147 @@ class ChannelIndex:
 class JobsChannel:
     """Reconcile Channel messages on a worker separate from render and local Jobs."""
 
-    def __init__(self, api, data, request, *, verify_destination=None):
+    def __init__(
+        self,
+        api,
+        data,
+        request,
+        *,
+        verify_destination=None,
+        verify_retirement=None,
+        current_binding=None,
+    ):
         self.api, self.data, self.request = api, data, request
         self.verify_destination = verify_destination
+        self.verify_retirement = verify_retirement
+        self.current_binding = current_binding
         self.changed = Condition()
         self.destination = None
+        self.latest_destination = None
+        self.indexes = {}
+        self.index_locks = {}
+        self.repair_destination = None
         self.entries = {}
         self.links = {}
         self.restored = False
         self.dirty = self.verify = self.stopped = False
         self.worker = Thread(target=self.work, name="jobs-channel", daemon=True)
+        self.retirement_wake = Event()
+        self.retirement_worker = Thread(
+            target=self.retire, name="jobs-channel-retirement", daemon=True
+        )
 
     def start(self, sync_button):
         self.sync_button = sync_button
         self.worker.start()
+        if self.verify_retirement is not None:
+            self.retirement_worker.start()
 
     def close(self):
         with self.changed:
             self.stopped = True
             self.changed.notify()
+        self.retirement_wake.set()
         if self.worker.ident is not None:
             self.worker.join(timeout=0.2)
+        if self.retirement_worker.ident is not None:
+            self.retirement_worker.join(timeout=0.2)
 
     def bind(self, destination):
         """Supply a validated binding, or None while the display is disabled."""
         if destination is not None and not isinstance(destination, ChannelDestination):
             raise ValueError("Expected a validated channel destination")
         with self.changed:
+            if self.destination is not destination:
+                self.repair_destination = None
             self.destination = destination
+            if destination is not None:
+                self.latest_destination = destination
             self.verify = self.dirty = True
             self.changed.notify()
+        self.retirement_wake.set()
+
+    def note_binding(self, destination):
+        """Protect the recorded current Channel even while its projection is suspended."""
+        with self.changed:
+            self.latest_destination = destination
+        self.retirement_wake.set()
+
+    def repair(self, destination):
+        with self.changed:
+            if (
+                self.destination is destination
+                and self.repair_destination is not destination
+            ):
+                self.repair_destination = destination
+                self.dirty = True
+                self.changed.notify()
+
+    def index_lock(self, key):
+        with self.changed:
+            return self.index_locks.setdefault(key, Lock())
+
+    def index(self, key):
+        if key not in self.indexes:
+            self.indexes[key] = ChannelIndex(self.data, *key)
+        index = self.indexes[key]
+        index.flush()
+        return index
+
+    def retiring(self, destination):
+        latest = (
+            self.current_binding() if self.current_binding else self.latest_destination
+        )
+        return (
+            latest is not None
+            and latest.bot_id == destination.bot_id
+            and latest.chat_id != destination.chat_id
+        )
+
+    def retire(self):
+        retry_at = {}
+        while not self.stopped:
+            self.retirement_wake.clear()
+            with self.changed:
+                latest = self.latest_destination
+            if latest is not None:
+                prefix = f"jobs-channel.{latest.bot_id}."
+                for path in self.data.glob(f"{prefix}*.local.json"):
+                    try:
+                        chat = int(
+                            path.name.removeprefix(prefix).removesuffix(".local.json")
+                        )
+                        old = ChannelDestination(chat, latest.bot_id, latest.language)
+                        key = old.bot_id, old.chat_id
+                        if time.monotonic() < retry_at.get(key, 0):
+                            continue
+                        with self.changed:
+                            if self.stopped or not self.retiring(old):
+                                continue
+                        with self.index_lock(key):
+                            with self.changed:
+                                if self.stopped or not self.retiring(old):
+                                    continue
+                            index = self.index(key)
+                            for source, post in tuple(index.posts.items()):
+                                if post in NEUTRAL_INTENTS:
+                                    index.record(source, None)
+                            has_posts = bool(index.posts)
+                        if not has_posts or not self.verify_retirement(old):
+                            continue
+                        with self.index_lock(key):
+                            index = self.index(key)
+                            for source, post in tuple(index.posts.items()):
+                                if message_id(post):
+                                    self.remove(old, post, retired=True)
+                                    index.record(source, None)
+                    except HTTPError as error:
+                        error.close()
+                    except RetryDisplay as error:
+                        retry_at[key] = time.monotonic() + error.delay
+                    except (StopDisplay, *ERRORS, RecursionError):
+                        continue
+            self.retirement_wake.wait(5)
 
     def update(self, entries):
         """Accept only ordered, verified source identifiers and queue positions."""
@@ -180,9 +293,14 @@ class JobsChannel:
         entry = self.entries.get(source.key)
         return (
             not self.stopped
-            and self.destination is destination
+            and self.current_destination(destination)
             and entry is not None
             and entry[0] == source
+        )
+
+    def current_destination(self, destination):
+        return self.destination is destination and (
+            self.current_binding is None or self.current_binding() is destination
         )
 
     def can_project(self, destination):
@@ -199,7 +317,6 @@ class JobsChannel:
         return False
 
     def work(self):
-        indexes = {}
         displayed = {}
         pending_buttons = set()
         retry_at = 0
@@ -213,6 +330,9 @@ class JobsChannel:
                 if self.stopped:
                     return
                 destination, entries = self.destination, self.entries
+                repair = (
+                    destination is not None and self.repair_destination is destination
+                )
                 if self.verify:
                     displayed.clear()
                 self.verify = self.dirty = False
@@ -224,13 +344,24 @@ class JobsChannel:
             try:
                 if self.can_project(destination):
                     key = destination.bot_id, destination.chat_id
-                    if key not in indexes:
-                        indexes[key] = ChannelIndex(self.data, *key)
-                    index = indexes[key]
-                    index.flush()
-                    self.reconcile(
-                        destination, index, entries, displayed, pending_buttons
-                    )
+                    with self.index_lock(key):
+                        index = self.index(key)
+                        if repair:
+                            with self.changed:
+                                if self.destination is not destination:
+                                    raise StopDisplay
+                            for source in entries.keys() & index.posts.keys():
+                                if index.posts[source] == EXHAUSTED:
+                                    index.record(source, INTENT)
+                        try:
+                            self.reconcile(
+                                destination, index, entries, displayed, pending_buttons
+                            )
+                        finally:
+                            if repair:
+                                with self.changed:
+                                    if self.repair_destination is destination:
+                                        self.repair_destination = None
                 elif destination is not None:
                     # Keep recorded posts intact. The next verified pass checks them again.
                     displayed.clear()
@@ -261,9 +392,14 @@ class JobsChannel:
                 with self.changed:
                     self.dirty = True
 
-    def call(self, destination, method, fields):
+    def call(self, destination, method, fields, *, retired=False):
         with self.changed:
-            if self.stopped or self.destination is not destination:
+            eligible = (
+                self.retiring(destination)
+                if retired
+                else self.current_destination(destination)
+            )
+            if self.stopped or not eligible:
                 raise StopDisplay
         return self.request(
             self.api,
@@ -286,15 +422,23 @@ class JobsChannel:
             ):
                 return post
 
-    def create(self, destination, index, key):
+    def create(self, destination, index, source):
+        key = source.key
+        previous = index.posts.get(key)
         try:
-            index.record(key, INTENT)
+            index.record(key, EXHAUSTED if previous == INTENT else INTENT)
         except OSError:
             # No API request was made. Flush the rollback before any later operations.
-            index.posts.pop(key, None)
+            if previous is None:
+                index.posts.pop(key, None)
+            else:
+                index.posts[key] = previous
             index.dirty = True
             raise
         try:
+            with self.changed:
+                if not self.current_source(destination, source):
+                    raise StopDisplay
             response = self.call(
                 destination,
                 "sendMessage",
@@ -304,23 +448,28 @@ class JobsChannel:
                 },
             )
         except (RequestNotSent, StopDisplay):
-            index.record(key, None)
+            index.record(key, previous)
             raise
         except HTTPError as error:
             with error:
                 _, delay = telegram_error(error)
             if 400 <= error.code < 500 and error.code != 408:
-                index.record(key, None)
+                index.record(key, previous)
             raise RetryDisplay(delay if error.code == 429 else 0) from None
         post = self.confirmed(destination, response)
         if post and post not in index.posts.values():
             index.record(key, post)
             return post
+        if previous is None:
+            raise RetryDisplay
 
-    def edit(self, destination, post, fields):
+    def edit(self, destination, post, fields, *, retired=False):
         try:
             response = self.call(
-                destination, "editMessageText", {**fields, "message_id": post}
+                destination,
+                "editMessageText",
+                {**fields, "message_id": post},
+                retired=retired,
             )
         except HTTPError as error:
             with error:
@@ -335,9 +484,14 @@ class JobsChannel:
             raise RetryDisplay
         return True
 
-    def remove(self, destination, post):
+    def remove(self, destination, post, *, retired=False):
         try:
-            if self.call(destination, "deleteMessage", {"message_id": post}) is True:
+            if (
+                self.call(
+                    destination, "deleteMessage", {"message_id": post}, retired=retired
+                )
+                is True
+            ):
                 return
         except HTTPError as error:
             with error:
@@ -354,6 +508,7 @@ class JobsChannel:
                     destination,
                     post,
                     JobsTopics.payload(destination.tr("jobs_channel_unavailable")),
+                    retired=retired,
                 )
                 return
             raise RetryDisplay(delay if error.code == 429 else 0) from None
@@ -389,7 +544,7 @@ class JobsChannel:
                 if (
                     self.stopped
                     or self.entries is not entries
-                    or self.destination is not destination
+                    or not self.current_destination(destination)
                 ):
                     raise StopDisplay
 
@@ -404,15 +559,25 @@ class JobsChannel:
             index.record(key, None)
 
         for key, post in tuple(index.posts.items()):
-            if post and key not in active:
-                drop(key)
+            if key not in active:
+                if post in NEUTRAL_INTENTS:
+                    check_snapshot()
+                    index.record(key, None)
+                else:
+                    drop(key)
         for position, key in enumerate(desired):
             check_snapshot()
             source, ahead = entries[key]
             post = index.posts.get(key)
-            if post == INTENT:
+            if post == EXHAUSTED:
                 continue
-            later = [item for item in desired[position + 1 :] if index.posts.get(item)]
+            if post == INTENT:
+                post = None
+            later = [
+                item
+                for item in desired[position + 1 :]
+                if message_id(index.posts.get(item))
+            ]
             out_of_order = post and any(index.posts[item] < post for item in later)
             fields = self.payload(destination, source, ahead)
             if post and not out_of_order:
@@ -432,7 +597,7 @@ class JobsChannel:
                 with self.changed:
                     if not self.current_source(destination, source):
                         continue
-                post = self.create(destination, index, key)
+                post = self.create(destination, index, source)
                 if not post:
                     continue
                 with self.changed:

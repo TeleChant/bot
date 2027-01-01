@@ -603,6 +603,12 @@ def _poll_bot(
         telegram_request,
         verify_destination=lambda destination: channels is not None
         and channels.verify_display(destination),
+        verify_retirement=lambda destination: channels is not None
+        and channels.access.verify_retirement(destination),
+        current_binding=lambda: channels is not None
+        and (binding := channels.access.binding) is not None
+        and binding.destination
+        or None,
     )
     jobs_topics = JobsTopics(api, state.DATA, telegram_request, channel=channel_display)
     workers.callback(jobs_topics.close)

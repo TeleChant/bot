@@ -31,6 +31,8 @@
   "host_status_stop_retained": "残り {count} 件は次回起動時に再開します",
   "host_status_stop_keys": "もう一度 Ctrl+C：すぐに終了",
   "channel_setup_offer": "参加グループのジョブを一緒に確認できる非公開チャンネルを設定できます。",
+  "channel_setup_repair": "共有キューの投稿を修復",
+  "channel_setup_repair_queued": "修復を受け付けました。Bot は権限を確認してから未確認の投稿を再試行します。",
   "channel_setup_entry": "共有チャンネルを設定",
   "channel_setup_confirm": "この Bot で初期設定が済み、確認できるすべてのグループが、ジョブの待ち行列を一つの非公開チャンネルで共有します。条件を満たすグループメンバーは参加を申請できます。チャンネルの選択に進みますか？",
   "channel_setup_continue": "続ける",

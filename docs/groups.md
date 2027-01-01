@@ -67,7 +67,7 @@ Jobs submitted before the switch will still finish and be delivered. While chat-
 
 ## Jobs topic
 
-In an enabled forum group, the Bot creates its **Jobs** topic when the first job is queued or restored, if Telegram allows topic creation. Cards show that group’s active jobs in queue order. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use **Open progress** on a card to open the original progress message. The submitter or a group admin can cancel the job from that message.
+In an enabled forum group, the Bot creates its **Jobs** topic when the first job is queued or restored, if Telegram allows topic creation. Cards show that group’s active jobs in queue order. With a verified shared Channel configured, the Bot can also create this topic while the group is idle so members can apply. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use **Open progress** on a card to open the original progress message. The submitter or a group admin can cancel the job from that message.
 
 Cards preview the original prompt when it comes from a verified message the user sent directly in that group.
 
@@ -77,11 +77,13 @@ Telegram limits message deletion to 48 hours. After that window, the Bot tries t
 
 ### Optional shared Channel
 
-In the Bot’s private menu, the registered owner can tap **Set up shared Channel**. Confirm that all initialized groups the Bot can verify will share the Channel, then select a private Channel.
+In the Bot’s private menu, the registered owner can tap **Set up shared Channel**. Confirm that all initialized groups the Bot can verify will share the Channel, then select a private Channel. If the picker only lists existing Channels, use Telegram’s **New Channel** action, set the Channel type to **Private**, then return to the Bot and select it.
 
 The **Jobs** topic in each participating group shows the same **Apply to join** link. Eligible current members of any participating group can use it to apply.
 
 The Channel shows the shared queue. Each entry and its original progress message show the same four-character job reference. Tap **Open progress** in the Channel to open that job’s progress message. Tap **Open shared queue** on the progress message to open that job’s exact Channel post.
+
+If Telegram doesn’t confirm a send, a neutral placeholder may remain without a link or job details. The Bot tries one automatic replacement. If the control or entry is still missing, the registered owner can use **Repair shared queue posts** in the Bot’s private menu.
 
 ## Spoiler mode
 

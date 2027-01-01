@@ -31,6 +31,8 @@
   "host_status_stop_retained": "{count} will resume after restart",
   "host_status_stop_keys": "Press Ctrl+C again to exit immediately",
   "channel_setup_offer": "You can set up an optional private Channel to share the job queue across participating groups.",
+  "channel_setup_repair": "Repair shared queue posts",
+  "channel_setup_repair_queued": "Repair requested. The Bot will verify access before retrying unconfirmed posts.",
   "channel_setup_entry": "Set up shared Channel",
   "channel_setup_confirm": "All initialized groups that this Bot can verify will share one private Channel for their job queue. Qualifying group members may apply to join. Continue to choose the Channel?",
   "channel_setup_continue": "Continue",

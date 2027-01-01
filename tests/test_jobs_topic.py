@@ -13,6 +13,7 @@ from app.chat.bot.rooms import Rooms
 from app.chat.jobs_topic import JobsTopics, display_text
 from app.chat.shared_prompts import SharedPrompts
 from app.comfy import state
+from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link
 from app.translations import CATALOGS, translate
 from app.workflow.canvas import prompt_node
@@ -247,7 +248,7 @@ class JobsTopicTest(unittest.TestCase):
             )
             self.assertTrue(invite(B)["link_preview_options"]["is_disabled"])
             s.forum.messages.pop((A, first))
-            self.topics.refresh()
+            self.topics.set_channel_invitation(changed, active_groups.values())
             wait_for(lambda: current_url(A) == changed)
             self.assertNotEqual(invite(A)["message_id"], first)
             self.topics.set_channel_invitation(changed, [active_groups[A]])
@@ -297,16 +298,22 @@ class JobsTopicTest(unittest.TestCase):
             self.assertFalse(release.is_set())
             release.set()
             self.assertTrue(denied.wait(5))
-            self.assertEqual(self.index(A)["invitation"], 0)
+            self.assertIn(self.index(A)["invitation"], (0, -1))
             self.assertNotIn(B, s.topics)
             s.stop()
             yield []
 
         def restored():
+            wait_for(lambda: self.index(A)["invitation"] == -1)
+            wait_for(lambda: s.creates.count(("sendMessage", A)) == 2)
+            s.stop()
+            yield []
+
+        def exhausted():
             self.assertTrue(resumed.wait(5))
-            self.assertEqual(s.creates.count(("sendMessage", A)), 1)
-            self.assertEqual(self.index(A)["invitation"], 0)
-            self.assertEqual(s.texts(A), [translate("en", "jobs_topic_name")])
+            self.assertEqual(s.creates.count(("sendMessage", A)), 2)
+            self.assertEqual(self.index(A)["invitation"], -1)
+            self.assertEqual(s.texts(A), [translate("en", "jobs_topic_name")] * 2)
             self.assertEqual(
                 s.posts(A)[0].get("reply_markup", {"inline_keyboard": []}),
                 {
@@ -330,8 +337,52 @@ class JobsTopicTest(unittest.TestCase):
                 self.poll_with_invitation(
                     restored(), "https://t.me/+rotated_fixture", {A, B}
                 )
+                resumed.clear()
+                self.poll_with_invitation(exhausted(), url, {A, B})
         finally:
             release.set()
+
+    def test_verified_idle_group_creates_topic_and_recovers_saved_invitation(self):
+        s = self.session
+        url = "https://t.me/+idle_fixture"
+        edit_attempted = threading.Event()
+        foreign = s.forum.add(A, None, sender=7, forum_topic_created={"name": "Jobs"})
+
+        def lose_then_confirm(method, fields):
+            if method == "sendMessage" and not any(s.posts(A)):
+                if s.creates.count(("sendMessage", A)) == 1:
+                    raise RequestNotSent
+                if s.creates.count(("sendMessage", A)) == 2:
+                    raise TimeoutError
+            if method == "editMessageText":
+                edit_attempted.set()
+                raise TimeoutError
+
+        def stop_before_edit():
+            self.assertTrue(edit_attempted.wait(6))
+            self.assertNotEqual(s.topics[A], foreign["message_id"])
+            self.assertNotIn(B, s.topics)
+            self.assertEqual(s.creates.count(("sendMessage", A)), 3)
+            self.assertEqual(s.posts(A)[0]["message_id"], self.index(A)["invitation"])
+            s.stop()
+            yield []
+
+        def recover():
+            wait_for(
+                lambda: s.posts(A)[0]["text"] == translate("en", "jobs_topic_invite")
+            )
+            self.assertEqual(s.creates.count(("sendMessage", A)), 3)
+            self.assertEqual(s.posts(A)[0]["message_id"], self.index(A)["invitation"])
+            self.assertIn((A, foreign["message_id"]), s.forum.messages)
+            self.assertFalse(s.renders)
+            s.stop()
+            yield []
+
+        s.topic_request = lose_then_confirm
+        with patch("app.chat.jobs_topic.RETRY_DELAYS", (0, 0.03, 0.03)):
+            self.poll_with_invitation(stop_before_edit(), url, {A})
+        s.topic_request = lambda *_: None
+        self.poll_with_invitation(recover(), url, {A})
 
     def cancel_update(self, update):
         s = self.session

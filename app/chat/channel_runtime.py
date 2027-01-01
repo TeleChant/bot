@@ -1,5 +1,6 @@
 """Connect the private Channel services to the Telegram polling session."""
 
+import json
 from concurrent.futures import CancelledError
 from functools import partial
 from http.client import HTTPException
@@ -9,10 +10,12 @@ from urllib.error import HTTPError
 
 from app.chat.channel_access import ChannelAccess
 from app.chat.channel_selector import ChannelSelector, notification_button
+from app.messaging.errors import RequestNotSent
 from app.storage.files import atomic_new
 from app.translations import translate
 
 REFRESH_INTERVAL = 30
+OFFER_RETRY_INTERVAL = 5
 
 
 class ChannelRuntime:
@@ -40,15 +43,26 @@ class ChannelRuntime:
             data, profile["id"], self.request, registration.is_owner
         )
         self.selector = ChannelSelector(
-            menu, self.access, registration.is_owner, executor.submit
+            menu,
+            self.access,
+            registration.is_owner,
+            executor.submit,
+            repair=self.repair,
         )
         self.offer_record = data / f"channel-offer.{profile['id']}.local"
+        self.pending_offer = self.offer_record.with_suffix(".pending.local")
+        self.offer_job = None
+        self.next_offer = 0
         self.published = None
+        self.invitation_binding = self.access.binding
+        if self.invitation_binding is not None:
+            self.display.note_binding(self.invitation_binding.destination)
         self.sources = ()
         self.failed_display = SimpleQueue()
         self.next_check = 0
         self.revision = 0
         self.check = None
+        self.repair_binding = None
 
     def candidates(self):
         return tuple(chat for chat, group in self.groups.items() if group.initialized)
@@ -59,14 +73,31 @@ class ChannelRuntime:
         self.published = binding
         self.sources = sources
         self.topics.set_channel_sources(sources)
+        current = self.access.binding
+        retain_intents = (
+            self.candidates()
+            if current is not None and current is self.invitation_binding
+            else ()
+        )
+        self.invitation_binding = current
         self.topics.set_channel_invitation(
             binding.invite_link if binding else None,
             (self.groups[chat] for chat in sources if chat in self.groups),
+            retain_intents=retain_intents,
         )
 
     def refresh(self):
         self.revision += 1
         self.next_check = 0
+
+    def repair(self, owner):
+        binding = self.access.binding
+        if binding is None or not self.registration.is_owner(owner):
+            return False
+        if self.repair_binding is not binding:
+            self.repair_binding = binding
+            self.refresh()
+        return True
 
     def verify_display(self, destination):
         if self.access.verify_destination(destination):
@@ -83,7 +114,17 @@ class ChannelRuntime:
         return None, ()
 
     def tick(self):
+        if self.offer_job is not None and self.offer_job.done():
+            self.offer_job = None
+        if (
+            self.offer_job is None
+            and monotonic() >= self.next_offer
+            and self.pending_offer.is_file()
+        ):
+            self.offer_job = self.executor.submit(self.send_offer)
+            self.next_offer = monotonic() + OFFER_RETRY_INTERVAL
         if binding := self.selector.tick():
+            self.display.note_binding(binding.destination)
             if binding is not self.published:
                 self.publish(None)
             self.refresh()
@@ -109,6 +150,10 @@ class ChannelRuntime:
                 self.publish(binding, sources)
                 if binding is not None:
                     self.display.refresh()
+                    if self.repair_binding is binding:
+                        self.topics.repair_invitations(binding.invite_link, sources)
+                        self.display.repair(binding.destination)
+                self.repair_binding = None
 
         if self.check is None and monotonic() >= self.next_check:
             binding = self.access.binding
@@ -129,6 +174,7 @@ class ChannelRuntime:
             self.check is not None
             or self.selector.job is not None
             or not self.failed_display.empty()
+            or self.pending_offer.is_file()
         ):
             return 1
         if self.access.binding is None:
@@ -168,13 +214,29 @@ class ChannelRuntime:
                 self.registration.languages.selected(owner)
                 or self.registration.host_language
             )
-            self.executor.submit(self.send_offer, owner, language)
+            if not self.offer_record.exists():
+                try:
+                    atomic_new(
+                        self.pending_offer,
+                        lambda file: file.write(json.dumps([owner, language]).encode()),
+                    )
+                except OSError:
+                    pass
+                self.next_offer = 0
 
-    def send_offer(self, owner, language):
-        if not self.registration.is_owner(owner):
+    def send_offer(self):
+        try:
+            owner, language = json.loads(self.pending_offer.read_text(encoding="utf-8"))
+            if not self.registration.is_owner(owner):
+                self.pending_offer.unlink(missing_ok=True)
+                return
+            atomic_new(self.offer_record, lambda file: file.write(b"offered\n"))
+        except FileExistsError:
+            self.pending_offer.unlink(missing_ok=True)
+            return
+        except (OSError, ValueError, TypeError):
             return
         try:
-            atomic_new(self.offer_record, lambda file: file.write(b"offered\n"))
             self.request(
                 "sendMessage",
                 {
@@ -190,7 +252,11 @@ class ChannelRuntime:
                 timeout=5,
                 background=True,
             )
+        except RequestNotSent:
+            self.offer_record.unlink(missing_ok=True)
+            return
         except HTTPError as error:
             error.close()
         except (HTTPException, OSError):
             pass
+        self.pending_offer.unlink(missing_ok=True)

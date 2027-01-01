@@ -25,6 +25,8 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
 INVITATION = "invitation"
 INTENT = 0
+EXHAUSTED = -1
+NEUTRAL_INTENTS = (INTENT, EXHAUSTED)
 MESSAGE_LIMIT = 2**31
 RETRY_DELAYS = (0, 2, 10)
 ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, CancelledError)
@@ -124,7 +126,7 @@ def read_index(path, chat_id):
         if (
             type(invitation) is not int
             or not message_id(thread)
-            or invitation != INTENT
+            or invitation not in NEUTRAL_INTENTS
             and not thread < invitation < MESSAGE_LIMIT
         ):
             raise ValueError
@@ -171,6 +173,7 @@ class JobsTopics:
         self.channel = channel
         self.channel_sources = None
         self.channel_invitation = None
+        self.invitation_repairs = set()
         self.open_requested = set()
         self.dirty = {}
         self.threads = {}
@@ -244,25 +247,37 @@ class JobsTopics:
             self.channel_sources = frozenset(chats)
             self.project_channel()
 
-    def set_channel_invitation(self, url, groups=()):
+    def set_channel_invitation(self, url, groups=(), *, retain_intents=()):
         """Publish the confirmed application URL for the verified groups, or clear it."""
         verified = {
             group.chat_id: group
             for group in groups
             if url is not None and self.eligible(group)
         }
-        desired = url, frozenset(verified)
+        desired = url, frozenset(verified), frozenset(retain_intents)
         with self.changed:
             self.groups.update(verified)
             if self.channel_invitation != desired:
                 self.channel_invitation = desired
+                self.invitation_repairs.clear()
                 for chat in self.groups:
+                    self.mark(chat)
+            else:
+                for chat in verified:
                     self.mark(chat)
 
     def invitation_for(self, group):
         with self.changed:
-            url, chats = self.channel_invitation
+            url, chats, _ = self.channel_invitation
             return url if group.chat_id in chats and self.eligible(group) else None
+
+    def repair_invitations(self, url, chats):
+        with self.changed:
+            if self.channel_invitation is None or self.channel_invitation[0] != url:
+                return
+            for chat in self.channel_invitation[1].intersection(chats):
+                self.invitation_repairs.add((chat, url))
+                self.mark(chat)
 
     def channel_button(self, progress):
         if self.channel is None or progress.channel_reference is None:
@@ -483,23 +498,24 @@ class JobsTopics:
         )["result"]
 
     def create(self, index, entry, key, method, fields):
-        entry[key] = INTENT
+        previous = entry.get(key)
+        entry[key] = EXHAUSTED if key == INVITATION and previous == INTENT else INTENT
         try:
             self.persist(index)
         except OSError:
-            entry[key] = None
+            entry[key] = previous
             raise
         try:
             response = self.call(index["chat_id"], method, fields)
         except RequestNotSent:
-            entry[key] = None
+            entry[key] = previous
             self.persist(index)
             raise
         except HTTPError as error:
             with error:
                 description, delay = telegram_error(error)
             if 400 <= error.code < 500 and error.code != 408:
-                entry[key] = None
+                entry[key] = previous
                 self.persist(index)
                 if method == "sendMessage" and deleted_topic(description):
                     raise TopicDeleted from None
@@ -634,17 +650,34 @@ class JobsTopics:
     def reconcile_invitation(self, group, index):
         if self.channel_invitation is None or not message_id(index["thread"]):
             return
-        post = index.get(INVITATION)
-        if post == INTENT:
-            return  # An unconfirmed send may have left a neutral post in this topic.
         url = self.invitation_for(group)
+        with self.changed:
+            repair = (group.chat_id, url) in self.invitation_repairs
+        try:
+            self.update_invitation(group, index, url, repair)
+        finally:
+            if repair:
+                with self.changed:
+                    self.invitation_repairs.discard((group.chat_id, url))
+
+    def update_invitation(self, group, index, url, repair):
+        post = index.get(INVITATION)
         if url is None:
-            if post:
-                self.clean(group, index, INVITATION)
+            with self.changed:
+                retain = group.chat_id in self.channel_invitation[2]
+            if retain and post in NEUTRAL_INTENTS:
+                return
+            if post is not None:
+                if message_id(post):
+                    self.clean(group, index, INVITATION)
                 del index[INVITATION]
                 self.persist(index)
             return
-        if post is None:
+        if post == EXHAUSTED:
+            if not repair:
+                return
+            index[INVITATION] = post = INTENT
+        if post is None or post == INTENT:
             self.create(
                 index,
                 index,
@@ -657,11 +690,13 @@ class JobsTopics:
                 },
             )
             post = index[INVITATION]
+            if post == INTENT:
+                raise RetryDisplay
         else:
             # A previous send may have confirmed the ID before a local write failed.
             self.persist(index)
         # The binding may have changed while Telegram was creating the placeholder.
-        if post and self.invitation_for(group) == url:
+        if message_id(post) and self.invitation_for(group) == url:
             fields = self.payload(
                 group.tr("jobs_topic_invite"),
                 [[{"text": group.tr("jobs_topic_apply"), "url": url}]],
@@ -693,7 +728,15 @@ class JobsTopics:
             cleanup_failure = (
                 self.clean_inactive(group, index, cards) if jobs or requested else None
             )
-            if not cards and not requested:
+            if (
+                not cards
+                and not requested
+                and (
+                    index["thread"] is not None
+                    or self.channel_invitation is None
+                    or self.invitation_for(group) is None
+                )
+            ):
                 self.reconcile_invitation(group, index)
                 if cleanup_failure:
                     raise cleanup_failure

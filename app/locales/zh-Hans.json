@@ -31,6 +31,8 @@
   "host_status_stop_retained": "其余 {count} 个任务将在下次启动后继续",
   "host_status_stop_keys": "再按一次 Ctrl+C：立即退出",
   "channel_setup_offer": "你可以设置可选的私人频道，让参与的群组共用任务队列。",
+  "channel_setup_repair": "修复共享队列帖子",
+  "channel_setup_repair_queued": "已收到修复请求。Bot 会先确认权限，再重试未确认的帖子。",
   "channel_setup_entry": "设置共享频道",
   "channel_setup_confirm": "这个 Bot 已初始化且可验证的所有群组，都会共用一个私人频道来显示任务队列。符合资格的群组成员可以申请加入。要继续选择频道吗？",
   "channel_setup_continue": "继续",
