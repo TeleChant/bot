@@ -53,6 +53,7 @@ class Bot(
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
         self.recovery = None
+        self.jobs_topics = None
         self.transfers = transfers
         self.delivery = delivery
         self.shared_prompts = shared_prompts
@@ -72,7 +73,8 @@ class Bot(
             else {}
         )
         self.rooms = saved.get("rooms", {})
-        if saved.get("chat_id", chat_id) != chat_id:
+        local_settings = saved.get("chat_id", chat_id) == chat_id
+        if not local_settings:
             for room in self.rooms.values():  # These numbers belong to another group.
                 room.pop("panel", None)
                 room.pop("messages", None)
@@ -87,9 +89,10 @@ class Bot(
         self.default_negative = saved.get("default_negative")
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
-        self.topic_names = {
-            int(key): name for key, name in (saved.get("topic_names") or {}).items()
-        }
+        topic_names = (
+            saved.get("topic_names") if saved.get("chat_id") == chat_id else None
+        )
+        self.topic_names = {int(key): name for key, name in (topic_names or {}).items()}
         self.topic_inputs = {}
         self.filter_inputs = {}
         self.filter_probe = None
@@ -116,3 +119,8 @@ class Bot(
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
+
+    def is_jobs_topic(self, thread_id):
+        return self.jobs_topics is not None and self.jobs_topics.owns_topic(
+            self.chat_id, thread_id
+        )

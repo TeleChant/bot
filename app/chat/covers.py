@@ -298,7 +298,7 @@ class CoverUpdates:
         with self.changed:
             self.resume[group.chat_id] = time.monotonic() + delay
 
-    def failure(self, group, error):
+    def failure(self, group, error, *, progress=None):
         """Return "limited", "retry", "refused", or "done" for a failed request."""
         if not isinstance(error, HTTPError):
             logging.warning("Could not update a photo (%s)", type(error).__name__)
@@ -309,6 +309,8 @@ class CoverUpdates:
         if error.code >= 500:
             return "retry"
         description, _ = telegram_error(error)
+        if getattr(progress, "jobs_topic", None) is not None:
+            progress.note_progress_error(error.code, description)
         return "done" if "message is not modified" in description else "refused"
 
     def edit(self, photo):
@@ -354,7 +356,7 @@ class CoverUpdates:
                 return 0.1
             outcome = "done"
         except Exception as error:
-            outcome = self.failure(group, error)
+            outcome = self.failure(group, error, progress=progress)
         with self.changed:
             if job.order != order:
                 return 0

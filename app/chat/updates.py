@@ -83,6 +83,8 @@ def handle_update(
             group.show_jobs(message)
             return False
         thread_id = message.get("message_thread_id")
+        if group.is_jobs_topic(thread_id):
+            return False
         if group.is_unresolved_topic(thread_id):
             if command == "/topic_settings":
                 telegram_request(

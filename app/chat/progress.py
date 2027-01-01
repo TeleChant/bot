@@ -14,6 +14,7 @@ from app.comfy.jobs import Cancelled
 from app.comfy.process import SavedJobExpired
 from app.messaging.telegram_api import button
 from app.messaging.telegram_api import request as telegram_request
+from app.messaging.telegram_api import telegram_error
 from app.status import status
 from app.storage.output_folders import topic_number
 
@@ -62,6 +63,8 @@ class Progress:
         self.thread_id = topic_number(reply.get("message_thread_id"))
         self.job_id = uuid4().hex
         self.message_id = None
+        self.jobs_topic = None
+        self.display_missing_id = None
         self.note = ""  # Stays above every later text.
         self.shown = text
         self.edited = time.monotonic()
@@ -112,6 +115,16 @@ class Progress:
             ValueError,
         ) as error:  # 進度顯示失敗不能影響生圖
             if (
+                self.jobs_topic is not None
+                and method == "editMessageText"
+                and fields["message_id"] == self.message_id
+                and isinstance(error, HTTPError)
+                and error.code in (400, 404)
+            ):
+                with error:
+                    description, _ = telegram_error(error)
+                self.note_progress_error(error.code, description)
+            if (
                 final
                 and self.defer_final
                 and (
@@ -133,6 +146,19 @@ class Progress:
                 "Could not update progress (%s)",
                 getattr(error, "code", type(error).__name__),
             )
+
+    def note_progress_error(self, code, description):
+        if (
+            self.jobs_topic is not None
+            and self.display_missing_id != self.message_id
+            and code in (400, 404)
+            and (
+                "message to edit not found" in description
+                or "message_id_invalid" in description
+            )
+        ):
+            self.display_missing_id = self.message_id
+            self.jobs_topic.link_changed(self)
 
     def keyboard(self):
         row = []

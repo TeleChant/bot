@@ -431,7 +431,9 @@ class SavedJobs:
             pass
         return 0
 
-    def create(self, reply, kind, argument, options, progress, forced):
+    def create(
+        self, reply, kind, argument, options, progress, forced, *, display_prompt=None
+    ):
         self.order = max(self.order + 1, time.time_ns())
         record = SavedJob(
             self.folder / f"{self.order:020d}-{uuid4().hex}.json",
@@ -457,6 +459,8 @@ class SavedJobs:
             persisted=False,
             store=self,
         )
+        if kind == "image" and display_prompt:
+            record.data["display_prompt"] = display_prompt
         record.save()
         return record
 
