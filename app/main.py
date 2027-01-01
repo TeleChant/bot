@@ -609,6 +609,9 @@ def _poll_bot(
     command_updates = SimpleQueue()
     shared_prompts = SharedPrompts(state.DATA / "forced-prompts.local.json")
 
+    def is_owner(user_id):
+        return registration is not None and registration.is_owner(user_id)
+
     def create_group(chat_id):
         group = Bot(
             api,
@@ -620,6 +623,7 @@ def _poll_bot(
             delivery=delivery,
             shared_prompts=shared_prompts,
             covers=covers,
+            is_owner=is_owner,
         )
         group.update_member_tag = access.tag
         group.saved_jobs = saved_jobs

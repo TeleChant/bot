@@ -43,6 +43,7 @@ class Bot(
         delivery=None,
         shared_prompts=None,
         covers=None,
+        is_owner=lambda _user_id: False,
     ):
         self.api = api
         self.chat_id = chat_id
@@ -55,6 +56,7 @@ class Bot(
         self.transfers = transfers
         self.delivery = delivery
         self.shared_prompts = shared_prompts
+        self.is_owner = is_owner
         self.covers = covers or CoverUpdates(telegram_request)
         self.command_updates = command_updates
         self.status_lock = threading.RLock()

@@ -193,10 +193,9 @@ class AccessAnimation:
         message = (query.get("message") if query else update.get("message")) or {}
         sender = (query or message).get("from") or {}
         chat = message.get("chat") or {}
-        user_id = sender.get("id")
         if (
             chat.get("type") != "private"
-            or not positive_id(user_id)
+            or not positive_id(user_id := sender.get("id"))
             or chat.get("id") != user_id
             or sender.get("is_bot")
             or message.get("sender_chat")

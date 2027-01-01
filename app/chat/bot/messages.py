@@ -11,6 +11,7 @@ from app.comfy.models import checkpoints, load_workflow, selected_upscaler
 from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
+from app.messaging.topic_sessions import positive_id
 from app.paths import command as host_command
 from app.translations import LANGUAGES
 from app.workflow.diagnostics import generation_diagnostic
@@ -264,6 +265,21 @@ class Messages:
             self.handle_cover(query, value)
             return
         answer = {"callback_query_id": query["id"]}
+        power_denied = False
+        if (
+            present
+            and session is None
+            and data in ("power:on", "power:off", "started:power:on")
+        ):
+            sender = query.get("from")
+            user_id = sender.get("id") if isinstance(sender, dict) else None
+            power_denied = (
+                not positive_id(user_id)
+                or sender.get("is_bot")
+                or not self.is_owner(user_id)
+            )
+            if power_denied:
+                answer["text"] = self.tr("power_owner_only")
         if action == "cover" and message.get("date") == 0:
             # Telegram no longer lets the bot read or change this message.
             answer["text"] = self.tr("cover_failed")
@@ -271,7 +287,7 @@ class Messages:
             telegram_request(self.api, "answerCallbackQuery", answer)
         except OSError:
             pass  # 按鈕按下太久才處理，Telegram 不再接受回應，動作照做
-        if not present:
+        if power_denied or not present:
             return
         if session is not None:
             if action == "s" and session.source_image is None:
@@ -286,11 +302,7 @@ class Messages:
             control, _, setting = value.partition(":")
             if control == "launch":
                 self.handle_launch_profile(query, setting, prefix="started:")
-            elif (
-                control == "power"
-                and setting == "on"
-                and self.is_admin(query["from"].get("id"))
-            ):
+            elif control == "power" and setting == "on":
                 self.handle_power(setting)
             return
         if action == "power":
@@ -310,8 +322,7 @@ class Messages:
                     ),
                 ):
                     return
-                if value not in ("on", "off") or self.is_admin(query["from"].get("id")):
-                    self.handle_power(value)
+                self.handle_power(value)
             return
         kind = {
             "filter": "settings",

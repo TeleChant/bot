@@ -141,7 +141,7 @@ Initial setup and `telechant setup` handle this for you. To configure it manuall
 - When starting ComfyUI, TeleChant first looks for `.venv` or `venv` inside the ComfyUI folder, then for an active ComfyUI environment. For Windows Portable, it checks which GPU the bundled Python supports and uses that Python to start ComfyUI.
 - TeleChant uses the image input and output folders reported by the running ComfyUI and keeps using those locations after ComfyUI closes. Until ComfyUI reports them for the first time, TeleChant uses the launch options. If you start ComfyUI manually and set these folders, use absolute paths.
 
-**Launch profile** — Group owners and admins can open **ComfyUI launch profile** from `/start`, choose **Auto**, **Mac** for Apple Silicon, or **AMD** or **NVIDIA** for Linux or Windows, then press **🔌 Start**. All groups share this setting. It applies to both manual and automatic starts.
+**Launch profile** — Telegram group creators and admins can open **ComfyUI launch profile** from `/start` and choose **Auto**, **Mac** for Apple Silicon, or **AMD** or **NVIDIA** for Linux or Windows. All groups share this setting. It applies to both manual and automatic starts. Only the registered TeleChant Bot owner can use **🔌 Start**.
 
 **Stopping ComfyUI** — The **⏻ Stop** button and automatic idle shutdown only stop a ComfyUI instance that TeleChant started and has a record of.
 
