@@ -349,11 +349,14 @@ class Rooms:
         """Remember a topic's name. Bots can only see it in the messages they get."""
         thread_id = message.get("message_thread_id")
         first = message.get("reply_to_message") or {}
-        change = (
-            message.get("forum_topic_edited")
-            or message.get("forum_topic_created")
-            or (thread_id not in self.topic_names and first.get("forum_topic_created"))
-        )
+        change = message.get("forum_topic_edited") or message.get("forum_topic_created")
+        if (
+            not change
+            and thread_id not in self.topic_names
+            and (first.get("chat") or {}).get("id") == self.chat_id
+            and first.get("message_thread_id", first.get("message_id")) == thread_id
+        ):
+            change = first.get("forum_topic_created")
         name = change.get("name") if change else None
         if (
             not isinstance(name, str)

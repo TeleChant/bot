@@ -5,7 +5,7 @@ import html
 import logging
 import time
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from functools import partial
 from http.client import HTTPException
@@ -262,9 +262,9 @@ class Jobs:
                     if not future.done():
                         future.set_result(None)
                     return
-                if progress.jobs_topic is not None:
-                    progress.jobs_topic.started(progress)
                 try:
+                    if progress.jobs_topic is not None:
+                        progress.jobs_topic.started(progress)
                     result = self.prepare_job(
                         reply,
                         job,
@@ -283,9 +283,10 @@ class Jobs:
                 except ObserveJob:
                     return True
                 finally:
-                    if progress.jobs_topic is not None:
-                        progress.jobs_topic.leave(progress)
-                    self.delivery.finish_render(future)
+                    with self.delivery.changed:
+                        self.delivery.finish_render(future)
+                        if progress.jobs_topic is not None:
+                            progress.jobs_topic.leave(self, progress)
 
             def schedule_prepare(**options):
                 try:
@@ -617,7 +618,7 @@ class Jobs:
                 progress.needs_recovery = False
                 progress.saved.remove()
                 if progress.jobs_topic is not None:
-                    progress.jobs_topic.leave(progress, terminal=True)
+                    progress.jobs_topic.leave(self, progress, terminal=True)
                 progress.show(self.tr("saved_job_expired"), final=True)
             if future.done() and (progress.closed or 0) <= recent:
                 del self.running[key]
@@ -749,9 +750,10 @@ class Jobs:
         # Recheck the captured job after the authorization request.
         if not self.cancellable(future, progress):
             return
-        if progress.jobs_topic is not None:
-            progress.jobs_topic.leave(progress, terminal=True)
-        pending = future.cancel()
+        with self.delivery.changed if self.delivery is not None else nullcontext():
+            if progress.jobs_topic is not None:
+                progress.jobs_topic.leave(self, progress, terminal=True)
+            pending = future.cancel()
         progress.cancel(self.transfer_file if self.transfers is not None else None)
         if pending or progress.needs_recovery:
             progress.show(self.tr("cancelled"), final=True)

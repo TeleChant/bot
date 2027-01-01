@@ -143,6 +143,22 @@ class JobsTopicTest(unittest.TestCase):
     def index(self, chat):
         return json.loads(self.index_path(chat).read_text())
 
+    def cancel_update(self, update):
+        s = self.session
+        message = s.progress_for(update)
+        s.forum.next_id += 1
+        return {
+            "update_id": s.forum.next_id,
+            "callback_query": {
+                "id": "fixture-cancel",
+                "from": {"id": 7},
+                "message": message,
+                "data": message["reply_markup"]["inline_keyboard"][0][-1][
+                    "callback_data"
+                ],
+            },
+        }
+
     def set_prompt_canaries(self):
         settings = self.root / f"rooms.{A}.json"
         data = json.loads(settings.read_text())
@@ -291,6 +307,192 @@ class JobsTopicTest(unittest.TestCase):
             sending.set()
             foreign_tail.set()
 
+    def test_cancel_keeps_only_the_acquired_slot_until_renderer_release(self):
+        s = self.session
+        third = B - 1
+        s.settings(third)
+        acquired, release, between_jobs, continue_queue = (
+            threading.Event() for _ in range(4)
+        )
+        groups = {}
+        started = JobsTopics.started
+
+        def dispatch(update, current, *args):
+            groups.update(current)
+            return updates.handle_update(update, current, *args)
+
+        def pause_display_start(worker, progress):
+            if progress.chat_id == A:
+                acquired.set()
+                self.assertTrue(release.wait(8))
+            started(worker, progress)
+
+        def hold_renderer_between_jobs():
+            between_jobs.set()
+            self.assertTrue(continue_queue.wait(8))
+
+        def steps():
+            active = s.send_prompt(A, 11, "cancel with renderer")
+            yield [active]
+            self.assertTrue(acquired.wait(5))
+            wait_for(lambda: s.posts(A))
+            group = groups[A]
+            original = s.progress_for(active)
+            future, progress = group.running[original["message_id"]]
+            self.assertTrue(future.running())
+            self.assertIs(group.delivery.render_progress, progress)
+            group.renderer.submit(hold_renderer_between_jobs)
+            yield [self.cancel_update(active)]
+            wait_for(lambda: not s.posts(A))
+
+            queued = s.send_prompt(B, 11, "cancel before renderer")
+            yield [queued]
+            wait_for(
+                lambda: s.texts(B)
+                == [
+                    translate("en", "jobs_topic_wait", count=1),
+                    "Job from Topic #11\n\ncancel before renderer",
+                ]
+            )
+            self.assertIs(group.delivery.render_progress, progress)
+            self.assertFalse(s.renders)
+            queued_progress = s.progress_for(queued)
+            queued_future, _ = groups[B].running[queued_progress["message_id"]]
+            self.assertFalse(queued_future.running())
+            yield [self.cancel_update(queued)]
+            wait_for(lambda: not s.posts(B))
+            self.assertTrue(queued_future.cancelled())
+
+            release.set()
+            self.assertTrue(between_jobs.wait(5))
+            self.assertIsNone(group.delivery.render_progress)
+            survivor = s.send_prompt(third, 11, "deliver after release")
+            yield [survivor]
+            wait_for(
+                lambda: s.texts(third)
+                == ["Job from Topic #11\n\ndeliver after release"]
+            )
+            self.assertEqual(next(iter(self.index(third)["jobs"].values()))["wait"], 0)
+            continue_queue.set()
+            wait_for(lambda: len(s.receipts) == 1 and not s.posts(third))
+            number = survivor["message"]["message_id"]
+            self.assertEqual(s.renders, [number])
+            self.assertEqual([receipt[0] for receipt in s.receipts], [number])
+            self.assertFalse(s.posts(A) or s.posts(B))
+
+        try:
+            with patch.object(JobsTopics, "started", pause_display_start):
+                self.poll(steps(), dispatch)
+        finally:
+            release.set()
+            continue_queue.set()
+
+    def test_source_names_are_scoped_to_the_group_and_thread(self):
+        s = self.session
+        settings = self.root / f"rooms.{A}.json"
+        data = json.loads(settings.read_text())
+        data.update(
+            chat_id=B,
+            topic_names={"11": "foreign saved title"},
+            rooms={"foreign saved room": {"thread": 12}},
+        )
+        settings.write_text(json.dumps(data))
+        release = threading.Event()
+        s.on_render = lambda _: release.wait(8)
+
+        def source(chat, thread, name):
+            return {
+                "chat": {"id": chat},
+                "message_id": thread,
+                "message_thread_id": thread,
+                "forum_topic_created": {"name": name},
+            }
+
+        jobs = [
+            s.send_prompt(A, 11, "settings title"),
+            s.send_prompt(A, 12, "settings room"),
+            s.send_prompt(
+                A, 13, "cross chat", reply_to_message=source(B, 13, "foreign reply")
+            ),
+            s.send_prompt(
+                A, 14, "cross topic", reply_to_message=source(A, 13, "other thread")
+            ),
+            s.send_prompt(
+                A, 15, "same topic", reply_to_message=source(A, 15, "Local title")
+            ),
+        ]
+
+        def steps():
+            yield jobs
+            wait_for(
+                lambda: s.texts(A)
+                == [
+                    "Job from Topic #11\n\nsettings title",
+                    "Job from Topic #12\n\nsettings room",
+                    "Job from Topic #13\n\ncross chat",
+                    "Job from Topic #14\n\ncross topic",
+                    "Job from Local title\n\nsame topic",
+                ]
+            )
+            self.assertEqual(
+                json.loads(settings.read_text())["topic_names"], {"15": "Local title"}
+            )
+            release.set()
+            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
+
+        try:
+            self.poll(steps())
+        finally:
+            release.set()
+
+    def test_quoted_paths_are_redacted_only_from_display(self):
+        s = self.session
+        paths = [
+            """'/Users/fixture/Folder "B"/Private.png'""",
+            '''"fixture models/canary's folder/Private.png"''',
+        ]
+        prompts = [
+            f"{i} <b>portrait</b>, {path}, red / blue clouds"
+            for i, path in enumerate(paths)
+        ]
+        jobs = [s.send_prompt(A, 11, prompt) for prompt in prompts]
+        release = threading.Event()
+        s.on_render = lambda _: release.wait(8)
+
+        def steps():
+            yield jobs
+            expected = [
+                f"{i} <b>portrait</b>, …, red / blue clouds" for i in range(len(jobs))
+            ]
+            wait_for(
+                lambda: s.texts(A)
+                == [f"Job from Topic #11\n\n{text}" for text in expected]
+            )
+            self.assertEqual(
+                [r.data["display_prompt"] for r in s.store.read()], expected
+            )
+            for fragment in (
+                "Users",
+                "fixture",
+                "Folder",
+                '"B"',
+                "canary",
+                "Private.png",
+            ):
+                self.assertNotIn(fragment, self.index_path(A).read_text())
+            self.assertTrue(all("parse_mode" not in post for post in s.posts(A)))
+            release.set()
+            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
+            self.assertEqual(
+                [positive for positive, _ in s.generated],
+                [prompt.lower() for prompt in prompts],
+            )
+
+        try:
+            self.poll(steps())
+        finally:
+            release.set()
+
     def test_restore_repairs_a_missing_card_suffix_and_relinks_progress(self):
         s = self.session
         records = [
@@ -369,7 +571,80 @@ class JobsTopicTest(unittest.TestCase):
             [record.path for record in s.store.read()], [r.path for r in records]
         )
         self.assertTrue(self.index(A)["jobs"][ids[1]]["waiting"])
+        self.assertEqual(self.index(A)["jobs"][ids[1]]["notice"], notice)
         self.assertFalse(s.renders)
+
+    def test_partial_index_restart_restores_order_and_preserves_the_known_prefix(self):
+        s = self.session
+        s.topics[A] = 970
+        prompts = ["known prefix", "missing first", "known second"]
+        ids = []
+        for number, prompt in enumerate(prompts, 21):
+            saved = s.seed(number, group=A, display_prompt=prompt)
+            progress = s.forum.add(A, 11, date=1)
+            saved.save(progress_id=progress["message_id"])
+            ids.append(saved.path.stem.partition("-")[2])
+        prefix, notice, last = [
+            s.forum.add(A, 970, text=text)["message_id"]
+            for text in ("old prefix", "old notice", "old last")
+        ]
+        jobs = {
+            ids[2]: {"card": last, "notice": notice, "wait": 4, "waiting": True},
+            ids[0]: {"card": prefix, "notice": None, "wait": 0, "waiting": True},
+        }
+        self.index_path(A).write_text(
+            json.dumps({"chat_id": A, "thread": 970, "jobs": jobs})
+        )
+        expected = [
+            "Job from Topic #11\n\nknown prefix",
+            "Job from Topic #11\n\nmissing first",
+            translate("en", "jobs_topic_wait", count=4),
+            "Job from Topic #11\n\nknown second",
+        ]
+
+        def repair():
+            wait_for(lambda: s.texts(A) == expected)
+            s.stop()
+            yield []
+
+        self.poll(repair())
+        before = self.index(A)["jobs"]
+        self.assertEqual(before[ids[0]]["card"], prefix)
+        self.assertEqual(before[ids[2]]["wait"], 4)
+        self.assertTrue(before[ids[2]]["waiting"])
+        self.assertTrue({(A, notice), (A, last)} <= s.forum.deleted)
+        self.assertEqual(s.creates, [("sendMessage", A)] * 3)
+        self.assertFalse(s.renders)
+
+        reconciled = threading.Event()
+        reconcile = JobsTopics.reconcile
+
+        def observe_restart(worker, group, index):
+            reconcile(worker, group, index)
+            if group.chat_id == A:
+                reconciled.set()
+
+        def restart():
+            wait_for(reconciled.is_set)
+            self.assertEqual(s.texts(A), expected)
+            self.assertEqual(self.index(A)["jobs"], before)
+            self.assertEqual(
+                [post["message_id"] for post in s.posts(A)],
+                [
+                    prefix,
+                    before[ids[1]]["card"],
+                    before[ids[2]]["notice"],
+                    before[ids[2]]["card"],
+                ],
+            )
+            yield []
+            wait_for(lambda: len(s.receipts) == 3 and not s.posts(A))
+
+        with patch.object(JobsTopics, "reconcile", observe_restart):
+            self.poll(restart())
+        self.assertEqual(s.creates, [("sendMessage", A)] * 3)
+        self.assertEqual(s.renders, [21, 22, 23])
+        self.assertEqual([receipt[0] for receipt in s.receipts], [21, 22, 23])
 
     def test_restored_queue_without_counts_only_counts_toward_new_admissions(self):
         s = self.session

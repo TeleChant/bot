@@ -18,9 +18,14 @@ from app.storage.files import write_json
 
 # Treat ambiguous path-like text conservatively. Quoted paths can include spaces.
 PATH_START = r"(?:file:/{1,3}|[a-z]:[/\\]|\\\\|//|~[/\\]|\.{1,2}[/\\]|/|\\)"
+QUOTED_PATH = "|".join(
+    rf"{quote}(?:{PATH_START}|[^{quote}\n/\\]*[^{quote}\s/\\][/\\](?=[^{quote}\s]))"
+    rf"[^{quote}\n]*{quote}"
+    for quote in ("'", '"')
+)
 PATH = re.compile(
     r"""(</(?:b|i|u|s|a|code|pre|span|strong|em|blockquote)>)"""
-    rf"""|(?P<quote>["'])(?:{PATH_START}|[^"'\n/\\]*[^"'\s/\\][/\\](?=[^"'\s]))[^"'\n]*(?P=quote)"""
+    rf"""|{QUOTED_PATH}"""
     rf"""|(?<!\w)(?![/\\](?:\s|$)){PATH_START}[^,;\n"'<>]*"""
     r"""|(?<![^\s,;:"'<>])[^\s,;:"'<>]+[/\\][^,;\n"'<>]+""",
     re.IGNORECASE,
@@ -175,7 +180,8 @@ class JobsTopics:
         chat, job_id = group.chat_id, progress.job_id
         if not JOB_ID.fullmatch(job_id):
             return
-        with self.changed:
+        # Serialize the queue snapshot with cancellation and renderer release.
+        with group.delivery.changed, self.changed:
             self.groups[chat] = group
             self.open_requested.add(chat)
             cards = self.cards.setdefault(chat, {})
@@ -205,8 +211,7 @@ class JobsTopics:
                     and (saved is None or saved.done or saved.persisted_stage is None)
                 )
             )
-            if terminal or not stopping():
-                self.leave(progress, terminal=terminal)
+            self.leave(group, progress, terminal=terminal, retain=stopping())
 
         future.add_done_callback(finished)
 
@@ -218,18 +223,19 @@ class JobsTopics:
                 card.waiting = False
                 self.mark(chat)
 
-    def leave(self, progress, *, terminal=False):
+    def leave(self, group, progress, *, terminal=False, retain=False):
         chat, job_id = progress.chat_id, progress.job_id
-        with self.changed:
+        with group.delivery.changed, self.changed:
+            if group.delivery.render_progress is not progress:
+                self.render_queue.pop((chat, job_id), None)
             cards = self.cards.get(chat, {})
             card = cards.get(job_id)
             if card is None or card.progress is not progress:
                 return
-            self.render_queue.pop((chat, job_id), None)
             if terminal:
                 del cards[job_id]
                 self.mark(chat)
-            elif card.waiting:
+            elif card.waiting and not retain:
                 card.waiting = False
                 self.mark(chat)
 
@@ -447,11 +453,7 @@ class JobsTopics:
 
     def card_payload(self, group, card):
         progress = card.progress
-        source = group.topic_names.get(progress.thread_id)
-        if not source:
-            room = group.room_of({"message_thread_id": progress.thread_id})
-            source = room
-        source = display_text(source, 128) or (
+        source = display_text(group.topic_names.get(progress.thread_id), 128) or (
             group.tr("jobs_topic_general")
             if progress.thread_id == 1
             else f'{group.tr("output_topic")} #{progress.thread_id}'
@@ -515,9 +517,8 @@ class JobsTopics:
             if not index["thread"]:
                 return
             desired = []
-            for job_id, entry in jobs.items():
-                if job_id not in cards:
-                    continue
+            for job_id in cards:
+                entry = jobs[job_id]
                 if entry["waiting"] and entry["wait"]:
                     desired.append((job_id, "notice"))
                 desired.append((job_id, "card"))
@@ -533,14 +534,21 @@ class JobsTopics:
                 post = entry[key]
                 if post == INTENT:
                     continue  # The neutral post may exist, but its ID cannot be recovered.
-                if post and self.edit(chat, post, fields):
+                suffix = desired[position + 1 :]
+                later_posts = [jobs[later][field] for later, field in suffix]
+                # Message IDs give the display order even when the index keys differ.
+                out_of_order = post and any(
+                    later and later < post for later in later_posts
+                )
+                if post and not out_of_order and self.edit(chat, post, fields):
                     continue
-                entry[key] = None
-                if post or any(
-                    jobs[later][field] for later, field in desired[position + 1 :]
-                ):
+                if out_of_order:
+                    self.clean(group, entry, key)
+                else:
+                    entry[key] = None
+                if post or any(later_posts):
                     # The gap can only be appended. Remove confirmed posts after it first.
-                    for later, field in reversed(desired[position + 1 :]):
+                    for later, field in reversed(suffix):
                         self.clean(group, jobs[later], field)
                     self.persist(index)
                 if not self.current(chat, job_id, key):

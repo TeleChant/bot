@@ -73,7 +73,8 @@ class Bot(
             else {}
         )
         self.rooms = saved.get("rooms", {})
-        if saved.get("chat_id", chat_id) != chat_id:
+        local_settings = saved.get("chat_id", chat_id) == chat_id
+        if not local_settings:
             for room in self.rooms.values():  # These numbers belong to another group.
                 room.pop("panel", None)
                 room.pop("messages", None)
@@ -88,9 +89,8 @@ class Bot(
         self.default_negative = saved.get("default_negative")
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
-        self.topic_names = {
-            int(key): name for key, name in (saved.get("topic_names") or {}).items()
-        }
+        topic_names = saved.get("topic_names") if local_settings else None
+        self.topic_names = {int(key): name for key, name in (topic_names or {}).items()}
         self.topic_inputs = {}
         self.filter_inputs = {}
         self.filter_probe = None
