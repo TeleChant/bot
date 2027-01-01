@@ -31,6 +31,8 @@ from app.workflow.canvas import graph_nodes
 from app.workflow.workflow_defaults import get_widget, set_widget
 
 MAX_AGE = 24 * 60 * 60
+SAVE_ATTEMPT_DELAYS = (0, 0.02, 0.04, 0.08)
+WINDOWS_LOCK_ERRORS = (32, 33)  # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{32}\.json")
 IMAGE_FIELDS = (
     "path",
@@ -117,22 +119,42 @@ class SavedJob:
         self.lock = RLock()
         self.done = False
         self.counted_interruption = False
+        self.unsaved_changes = False
 
     def save(self, **changes):
         with self.lock:
-            if self.done:
+            if self.done or SavedJob.leaving:
                 return
             self.data.update(changes)
+            self.unsaved_changes = True
             try:
                 folder = self.path.parent
                 folder.mkdir(mode=0o700, exist_ok=True)
-                if is_link(folder):
-                    raise OSError
-                write_json(self.path, self.data)
+                for delay in SAVE_ATTEMPT_DELAYS:
+                    if delay:
+                        if SavedJob.leaving:
+                            return
+                        time.sleep(delay)
+                    if is_link(folder):
+                        raise OSError
+                    if SavedJob.leaving:
+                        return
+                    try:
+                        write_json(self.path, self.data)
+                    except OSError as error:
+                        if getattr(error, "winerror", None) not in WINDOWS_LOCK_ERRORS:
+                            raise
+                    else:
+                        self.unsaved_changes = False
+                        return
             except (OSError, TypeError, ValueError):
                 self.done = True
                 logging.warning("Could not save a job for restart")
                 remove(self.path, warn=False)
+            else:
+                logging.warning(
+                    "Could not save a job for restart while its file was locked"
+                )
 
     def remove(self):
         if SavedJob.leaving:
@@ -148,16 +170,21 @@ class SavedJob:
 
     def begin_attempt(self, stage="running"):
         with self.lock:
-            self.save(stage=stage, interruptions=self.data["interruptions"] + 1)
-            self.counted_interruption = not self.done
+            interruptions = self.data["interruptions"] + 1
+            self.save(stage=stage, interruptions=interruptions)
+            if self.data["interruptions"] == interruptions:
+                self.counted_interruption = not self.done
 
     def undo_interruption(self):
         """Best effort during a forced terminal exit."""
         if not self.lock.acquire(blocking=False):
             return
         try:
+            # A failed save leaves pending changes in memory. Preserve the last
+            # committed record if forced exit arrives before another save.
             if (
                 self.done
+                or self.unsaved_changes
                 or not self.counted_interruption
                 or not self.data["interruptions"]
                 or is_link(self.path.parent)

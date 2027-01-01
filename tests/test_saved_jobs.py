@@ -707,6 +707,146 @@ def update_worker(root, mode):
         session.poll(dispatch, real_signals=True, transport=transport)
 
 
+class SavedJobSavingTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        leaving = patch.object(saved_jobs.SavedJob, "leaving", False)
+        leaving.start()
+        self.addCleanup(leaving.stop)
+        self.store = saved_jobs.SavedJobs(Path(folder.name) / "jobs")
+        self.job = self.store.create(
+            reply(1),
+            "tags",
+            ["fixture", 0.45],
+            {},
+            SimpleNamespace(message_id=1, owner=7, cover=None),
+            [],
+        )
+
+    def read_saved_data(self):
+        self.assertEqual(list(self.store.folder.iterdir()), [self.job.path])
+        (record,) = saved_jobs.SavedJobs(self.store.folder).read()
+        self.assertEqual(record.path, self.job.path)
+        return record.data
+
+    def test_windows_lock_retry_and_later_save(self):
+        before = self.job.path.read_bytes()
+        replace = Path.replace
+        error = PermissionError("fixture lock")
+        error.winerror = 32
+        locked = True
+
+        def replace_job(temp, target):
+            self.assertEqual(target, self.job.path)
+            if locked:
+                raise error
+            return replace(temp, target)
+
+        with (
+            patch.object(
+                Path, "replace", autospec=True, side_effect=replace_job
+            ) as write,
+            patch.object(saved_jobs.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING"),
+        ):
+            self.job.begin_attempt()
+            self.assertEqual(write.call_count, 4)
+            self.assertEqual(
+                [call.args[0] for call in sleep.call_args_list], [0.02, 0.04, 0.08]
+            )
+            self.assertFalse(self.job.done)
+            self.assertEqual(self.job.path.read_bytes(), before)
+            self.assertEqual(self.read_saved_data()["stage"], "queued")
+
+            write.reset_mock()
+            sleep.reset_mock()
+            error.winerror = 33
+
+            def release_reader(_):
+                nonlocal locked
+                locked = False
+
+            sleep.side_effect = release_reader
+            self.job.save(prompt_id="fixture-prompt")
+            self.assertEqual(write.call_count, 2)
+            sleep.assert_called_once_with(0.02)
+
+        self.assertEqual(self.read_saved_data(), self.job.data)
+        self.assertEqual(self.job.data["stage"], "running")
+        self.assertEqual(self.job.data["prompt_id"], "fixture-prompt")
+        self.assertEqual(self.job.data["interruptions"], 1)
+        self.job.remove()
+        self.job.save(prompt_id="late")
+        self.assertFalse(self.job.path.exists())
+
+    def test_forced_exit_during_retry_preserves_last_record(self):
+        self.job.save(interruptions=1)
+        before = self.job.path.read_bytes()
+        error = PermissionError("fixture sharing violation")
+        error.winerror = 32
+
+        def force_exit(_):
+            saved_jobs.SavedJob.leaving = True
+
+        with (
+            patch.object(Path, "replace", side_effect=error) as replace,
+            patch.object(saved_jobs.time, "sleep", side_effect=force_exit) as sleep,
+        ):
+            self.job.begin_attempt()
+            replace.assert_called_once()
+            sleep.assert_called_once_with(0.02)
+        self.job.undo_interruption()
+        self.job.save(prompt_id="late")
+        self.assertEqual(self.job.path.read_bytes(), before)
+        self.assertEqual(self.read_saved_data()["interruptions"], 1)
+
+        (restored,) = self.store.read()
+        restored.begin_attempt()
+        restored.undo_interruption()
+        self.assertEqual(self.job.path.read_bytes(), before)
+
+    def test_windows_access_denied_keeps_existing_failure_behavior(self):
+        error = PermissionError("fixture access denied")
+        error.winerror = 5
+        with (
+            patch.object(Path, "replace", side_effect=error) as replace,
+            patch.object(saved_jobs.time, "sleep") as sleep,
+            self.assertLogs(level="WARNING"),
+        ):
+            self.job.save(stage="running")
+        replace.assert_called_once()
+        sleep.assert_not_called()
+        self.assertTrue(self.job.done)
+        self.assertEqual(list(self.store.folder.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_real_windows_reader(self):
+        path = self.job.path
+        before = path.read_bytes()
+        # The Windows CRT opens this reader without FILE_SHARE_DELETE.
+        with path.open("rb") as reader:
+            with self.assertRaises(OSError) as blocked:
+                saved_jobs.write_json(path, self.job.data)
+            self.assertIn(blocked.exception.winerror, (32, 33))
+            with self.assertLogs(level="WARNING"):
+                self.job.save(stage="running")
+            self.assertFalse(self.job.done)
+            self.assertEqual(reader.read(), before)
+            self.assertEqual(path.read_bytes(), before)
+
+            # Release the real handle after the first replacement fails.
+            with patch.object(
+                saved_jobs.time, "sleep", side_effect=lambda _: reader.close()
+            ) as sleep:
+                self.job.save(prompt_id="fixture-prompt")
+            sleep.assert_called_once_with(0.02)
+
+        self.assertEqual(self.read_saved_data(), self.job.data)
+        self.assertEqual(self.job.data["stage"], "running")
+        self.assertEqual(self.job.data["prompt_id"], "fixture-prompt")
+
+
 class SavedJobsTest(unittest.TestCase):
     def setUp(self):
         leaving = patch.object(saved_jobs.SavedJob, "leaving", False, create=True)
