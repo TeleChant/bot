@@ -49,6 +49,7 @@ class Progress:
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.saved = restored
+        self.restored = restored is not None
         self.expires_at = None
         self.reviewing_output = False
         self.submission_started = False

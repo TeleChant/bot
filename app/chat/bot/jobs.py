@@ -664,10 +664,33 @@ class Jobs:
     def handle_cancel(self, query, job_id):
         message = query["message"]
         entry = self.running.get(message["message_id"])
+        date = message.get("date")
+        if (
+            entry is None
+            and job_id
+            and type(date) is int
+            and date > 0
+            and self.delivery is not None
+            and (self.delivery.restoring or self.delivery.waiting_for_poll)
+        ):
+            # After another restart, a replacement can leave a queued button
+            # pointing to a message ID that is no longer in running.
+            now = time.time()
+            entry = next(
+                (
+                    (future, progress)
+                    for future, progress in self.running.values()
+                    if progress.restored
+                    and progress.job_id == job_id
+                    and progress.expires_at is not None
+                    and now < progress.expires_at
+                ),
+                None,
+            )
         answer = {"callback_query_id": query["id"]}
         if (
             entry is None
-            or message.get("date") == 0
+            or date == 0
             or message.get("photo")
             or message["chat"]["id"] != self.chat_id
             or topic_number(message.get("message_thread_id")) != entry[1].thread_id

@@ -1456,6 +1456,144 @@ class SavedJobsTest(unittest.TestCase):
                     [(81, 0, OTHER, 11, False), (82, 0, OTHER, 11, False)],
                 )
 
+    def test_cancel_with_replaced_progress_message_after_two_restarts(self):
+        for deny_save in (False, True):
+            with self.subTest(deny_save=deny_save):
+                session = self.session()
+                session.settings(OTHER)
+                dispatched = []
+                standard = main.handle_update
+
+                def dispatch(update, groups, *args):
+                    if "callback_query" in update:
+                        self.assertTrue(session.delivery.restoring)
+                        self.assertEqual(session.receipts, [(1, 0, GROUP, 11, False)])
+                        return standard(update, groups, *args)
+                    dispatched.append(update["update_id"])
+                    group = groups[GROUP]
+                    group.queue_image_reply(
+                        reply(1), workflow(1), group.render_and_reply, owner=7
+                    )
+                    return True
+
+                def initial_poll(fields):
+                    if not fields["offset"]:
+                        return [{"update_id": 910}]
+                    wait_for(lambda: not session.idle.pending())
+                    raise main.StopPolling
+
+                def reject_second_photo(_, index):
+                    if index == 1:
+                        raise error(400, "fixture photo rejected")
+
+                session.on_poll = initial_poll
+                session.on_upload = reject_second_photo
+                session.poll(dispatch)
+                (saved,) = session.store.read()
+                self.assertEqual(saved.result().sent_count, 1)
+                original = saved.data["progress_id"]
+                action = f"cancel:{saved.path.stem.partition('-')[2]}"
+                session.deleted.add(original)
+
+                pending = []
+                if not deny_save:
+                    pending.append(callback(918, action, original, thread=11, date=1))
+                request = session.request
+                replacements = []
+
+                def capture_replacement(api, method, fields, *args, **kwargs):
+                    response = request(api, method, fields, *args, **kwargs)
+                    if method == "sendMessage" and fields.get("reply_markup"):
+                        button = fields["reply_markup"]["inline_keyboard"][0][-1]
+                        self.assertEqual(button["callback_data"], action)
+                        replacement = response["result"]["message_id"]
+                        replacements.append(replacement)
+                        if deny_save:
+                            pending.append(
+                                callback(918, action, replacement, thread=11, date=1)
+                            )
+                    return response
+
+                def stop_before_poll(fields):
+                    self.assertEqual(fields["offset"], 0)
+                    self.assertTrue(pending)
+                    raise main.StopPolling
+
+                def reject_progress_checkpoint(path, data):
+                    self.assertEqual(path, saved.path)
+                    self.assertEqual(data["progress_id"], replacements[0])
+                    raise PermissionError(errno.EACCES, "fixture checkpoint rejected")
+
+                session.request = capture_replacement
+                session.on_poll = stop_before_poll
+                session.on_upload = lambda *_: None
+                checkpoint = (
+                    patch.object(saved_jobs, "write_json", reject_progress_checkpoint)
+                    if deny_save
+                    else nullcontext()
+                )
+                with checkpoint:
+                    session.poll(dispatch)
+                (replacement,) = replacements
+                (restored,) = session.store.read()
+                self.assertEqual(restored.path, saved.path)
+                self.assertEqual(restored.data["result"], saved.data["result"])
+                self.assertEqual(
+                    restored.data["progress_id"], original if deny_save else replacement
+                )
+
+                session.request = request
+                concurrent = session.rendered(2)
+                stale = replacement if deny_save else original
+                unauthorized = callback(916, action, stale, thread=11, date=1)
+                unauthorized["callback_query"]["from"]["id"] = 8
+                pending[:0] = [
+                    callback(911, action, stale, thread=11, date=0),
+                    callback(912, action[:-1], stale, thread=11, date=1),
+                    callback(913, "cancel:", stale, thread=11, date=1),
+                    callback(914, action, stale, chat_id=OTHER, thread=11, date=1),
+                    callback(915, action, stale, thread=12, date=1),
+                    unauthorized,
+                    callback(
+                        917, action, concurrent.data["progress_id"], thread=11, date=1
+                    ),
+                ]
+
+                def drain(fields):
+                    offset = fields["offset"]
+                    updates = [{"update_id": 910}, *pending]
+                    return [u for u in updates if u["update_id"] >= offset] or (
+                        session.finish(fields)
+                    )
+
+                session.on_poll = drain
+                session.poll(dispatch)
+                self.assertEqual(dispatched, [910])
+                self.assertEqual(session.renders, [1])
+                self.assertEqual(session.interrupts, [])
+                self.assertEqual(
+                    session.receipts,
+                    [(1, 0, GROUP, 11, False), (2, 0, GROUP, 11, False)],
+                )
+                self.assertEqual(
+                    [
+                        fields
+                        for method, fields in session.requests
+                        if method == "answerCallbackQuery"
+                    ],
+                    [
+                        {
+                            "callback_query_id": str(number),
+                            "text": translate(
+                                "en", "cancel_denied" if number == 916 else "finished"
+                            ),
+                        }
+                        for number in range(911, 918)
+                    ]
+                    + [{"callback_query_id": "918"}],
+                )
+                self.assertEqual(list(session.store.read()), [])
+
     def test_rendered_update_replays_without_a_new_submission(self):
         cases = (
             # Confirmed images, last output, replay uploads, needs recovery.
@@ -1818,23 +1956,39 @@ class SavedJobsTest(unittest.TestCase):
         now = time.time()
         expired_at = now - saved_jobs.MAX_AGE + 10
         session.seed(82, queued_at=expired_at)
-        session.rendered(83, queued_at=expired_at)
+        expiring = session.rendered(83, queued_at=expired_at)
         session.seed(84, queued_at=now)
         session.rendered(85, queued_at=now)
         clock = [now]
 
         def poll(fields):
-            if session.delivery.restoring:
+            if session.delivery.restoring and not fields["offset"]:
                 self.assertEqual(session.renders, [])
                 self.assertEqual(session.receipts, [])
                 clock[0] = now + 20
-                return []
+                return [
+                    callback(
+                        910,
+                        f"cancel:{expiring.path.stem.partition('-')[2]}",
+                        983,
+                        thread=11,
+                        date=1,
+                    )
+                ]
             return session.finish(fields)
 
         session.on_poll = poll
         with patch.object(time, "time", side_effect=lambda: clock[0]):
             session.poll()
         self.assertEqual(clock[0], now + 20)
+        self.assertEqual(
+            [
+                fields
+                for method, fields in session.requests
+                if method == "answerCallbackQuery"
+            ],
+            [{"callback_query_id": "910", "text": translate("en", "finished")}],
+        )
         self.assertEqual(session.renders, [84])
         self.assertCountEqual(
             session.receipts, [(84, 0, GROUP, 11, False), (85, 0, GROUP, 11, False)]
