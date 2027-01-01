@@ -225,7 +225,7 @@ class JobsTopicTest(unittest.TestCase):
             self.assertTrue(started.wait(8))
             yield jobs[1:]
             expected = [
-                "Job from Synthetic source\n\nA1 <b>portrait</b>, …, clouds",
+                "Job from Synthetic source",
                 notice(1),
                 "Job from Topic #12\n\nA2 watercolor",
                 notice(2),
@@ -249,9 +249,7 @@ class JobsTopicTest(unittest.TestCase):
             self.assertNotIn("B1 landscape", "\n".join(s.texts(A)))
             self.assertNotIn("A1", "\n".join(s.texts(B)))
             direct = next(s.store.read())
-            self.assertEqual(
-                direct.data["display_prompt"], "A1 <b>portrait</b>, …, clouds"
-            )
+            self.assertNotIn("display_prompt", direct.data)
             card = s.posts(A)[0]
             self.assertNotIn("parse_mode", card)
             original = s.progress_for(a1)
@@ -446,70 +444,36 @@ class JobsTopicTest(unittest.TestCase):
         finally:
             release.set()
 
-    def test_quoted_paths_are_redacted_only_from_display(self):
+    def test_paths_omit_only_the_preview_before_and_after_restart(self):
         s = self.session
-        cases = [
-            ("<b>portrait</b>", """'/Users/fixture/Folder "B"/Private.png'"""),
-            ("<b>portrait</b>", '''"fixture models/canary's folder/Private.png"'''),
-            (
-                "cat's portrait",
-                '''"/Users/fixture/Director's SyntheticCanary Cabinet/Photo.png"''',
-            ),
-            (
-                "artist's sketch",
-                r'''"C:\Fixture\O'Brien, studio; notes.png"''',
-            ),
-            ("'90s portrait", '''"/tmp/O'Brien, studio; notes.png"'''),
-            ("'90s portrait", '''"relative/O'Brien, studio; notes.png"'''),
-            ("portrait", "「relative/Fixture, studio; notes.png」"),
-            ("portrait", "“/tmp/Fixture's, studio; notes.png”"),
-            ("portrait", "‘/tmp/Director’s, studio; sketch.png’"),
-            ("portrait", "‘Director’s folder/Private snapshot.png’"),
-            ("'90s portrait", "'O'Brien folder/Private snapshot.png'"),
-            ("artist’s sketch", r"'C:\Fixture\O'Brien, studio; notes.png'"),
-            ("portrait", r"« \\fixture\share\O'Brien, studio; notes.png »"),
-        ]
+        settings = self.root / f"rooms.{A}.json"
+        data = json.loads(settings.read_text())
+        data["topic_names"] = {"11": "Synthetic source"}
+        settings.write_text(json.dumps(data))
+        safe = "<b>Artist's portrait</b>, '90s palette; red / blue, 16/9, f/1.8"
         prompts = [
-            f"{i} {prose}, {path}, red / blue clouds"
-            for i, (prose, path) in enumerate(cases)
+            "Fixture render gate",
+            "portrait, /tmp/team, draft.png",
+            "C:/fixture/team; draft.png",
+            "portrait, /tmp/team.png, draft.png, clouds",
+            "肖像「素材/O'Brien, studio.png」青空",
+            r"""artist's sketch, ＂C:\Fixture\O'Brien, studio; notes.png＂""",
+            "'90s portrait, Director's, studio; reference folder/notes.png, clouds",
+            safe,
         ]
-        attached = [
-            ("肖像‘/tmp/Director’s, studio; sketch.png’青空", "肖像…青空"),
-            ("肖像' /tmp/Director's, studio; synthetic-notes.png '青空", "肖像…青空"),
-            (
-                "portrait＇Director＇s folder/synthetic-notes.png＇clouds",
-                "portrait…clouds",
-            ),
-            ("肖像「素材/O'Brien, studio.png」青空", "肖像…青空"),
-            ("portrait“/tmp/O'Brien, studio.png”clouds", "portrait…clouds"),
-            ("參考：＂/tmp/花, 桜.png＂、青空", "參考：…、青空"),
-        ]
-        prompts.extend(f"{i + len(cases)} {raw}" for i, (raw, _) in enumerate(attached))
-        prompts.extend(
-            (
-                "portrait, /tmp/O'Brien, studio; synthetic-notes.png, clouds",
-                "'90s portrait, relative folder/notes.png, clouds",
-            )
-        )
+        expected = [prompts[0]] + [None] * (len(prompts) - 2) + [safe]
         jobs = [s.send_prompt(A, 11, prompt) for prompt in prompts]
+        originals = {}
         release = threading.Event()
         s.on_render = lambda _: wait_for(
             lambda: release.is_set() or s.delivery.stop_requested()
         )
 
-        expected = [
-            f"{i} {prose}, …, red / blue clouds" for i, (prose, _) in enumerate(cases)
-        ]
-        expected.extend(
-            f"{i + len(cases)} {text}" for i, (_, text) in enumerate(attached)
-        )
-        expected.extend((None, None))
-
         def assert_display(expected):
             wait_for(
                 lambda: s.texts(A)
                 == [
-                    "Job from Topic #11" + (f"\n\n{text}" if text else "")
+                    "Job from Synthetic source" + (f"\n\n{text}" if text else "")
                     for text in expected
                 ]
             )
@@ -518,12 +482,23 @@ class JobsTopicTest(unittest.TestCase):
             for text, record, card in zip(expected, records, s.posts(A)):
                 if text is None:
                     self.assertNotIn("display_prompt", record.data)
-                    self.assertEqual(
-                        card["reply_markup"]["inline_keyboard"][0][0]["url"],
-                        forum_message_link(A, 11, record.data["progress_id"]),
-                    )
                 else:
                     self.assertEqual(record.data["display_prompt"], text)
+                reply = record.data["reply"]
+                source_id = reply["reply_parameters"]["message_id"]
+                self.assertEqual(reply["message_thread_id"], 11)
+                self.assertEqual(record.data["progress_id"], originals[source_id])
+                self.assertEqual(
+                    card["reply_markup"]["inline_keyboard"],
+                    [
+                        [
+                            {
+                                "text": translate("en", "jobs_topic_progress"),
+                                "url": forum_message_link(A, 11, originals[source_id]),
+                            }
+                        ]
+                    ],
+                )
             index = self.index(A)
             self.assertEqual(set(index), {"chat_id", "thread", "jobs"})
             self.assertEqual(index["chat_id"], A)
@@ -541,6 +516,10 @@ class JobsTopicTest(unittest.TestCase):
 
         def steps():
             yield jobs
+            for job in jobs:
+                originals[job["message"]["message_id"]] = s.progress_for(job)[
+                    "message_id"
+                ]
             assert_display(expected)
             wait_for(lambda: len(s.generated) == 1)
             s.stop()
@@ -1001,181 +980,90 @@ class JobsTopicTest(unittest.TestCase):
             release.set()
             wait_for(returned.is_set)
 
-    def test_labels_in_all_locales_and_plain_path_redaction(self):
+    def test_labels_in_all_locales(self):
         for key in ("name", "source", "wait", "progress", "no_progress", "general"):
             values = {catalog[f"jobs_topic_{key}"] for catalog in CATALOGS.values()}
             self.assertGreaterEqual(len(values), 3)
-        text = display_text(
-            '<b>literal</b>, "/Users/fixture/hidden photo.png", C:\\Fixture Folder\\secret.png,'
-            "\n./relative/folder/file.png, \\\\fixture\\share\\canary, cloud"
-        )
-        self.assertEqual(text, "<b>literal</b>, …, …,\n…, …, cloud")
-        self.assertEqual(
-            display_text(
-                'portrait, "fixture models/canary folder/model.safetensors", clouds'
-            ),
-            "portrait, …, clouds",
-        )
-        self.assertEqual(display_text("red / blue"), "red / blue")
-        self.assertLessEqual(len(display_text("🌱" * 5000).encode("utf-16-le")), 2800)
 
-    def test_quoted_paths_and_plain_text(self):
-        for raw, expected in (
-            (
-                "A cat's portrait and the dogs' toys",
-                "A cat's portrait and the dogs' toys",
-            ),
-            ("'90s portrait and 紅 / 藍", "'90s portrait and 紅 / 藍"),
-            ("“紅 / 藍”, 「portrait, clouds」", "“紅 / 藍”, 「portrait, clouds」"),
-            (
-                """A cat's portrait, 'relative/My "Photo", studio; notes.png', clouds""",
-                "A cat's portrait, …, clouds",
-            ),
-            (
-                """The dogs' toys,"/tmp/O'Brien, studio; notes.png", clouds""",
-                "The dogs' toys,…, clouds",
-            ),
-            ("portrait'/tmp/hidden photo.png'clouds", "portrait…clouds"),
-            ("portrait'folder/hidden photo.png'clouds", "portrait…clouds"),
-            ("""portrait"fixture models/hidden photo.png"clouds""", "portrait…clouds"),
-            (
-                """portrait, 'folder "label"/image with space.png', clouds""",
-                "portrait, …, clouds",
-            ),
-            (
-                """portrait, 'folder 「label」/image with space.png', clouds""",
-                "portrait, …, clouds",
-            ),
+    def test_display_path_detection(self):
+        for raw in (
+            "/tmp/team, draft.png",
+            "C:/fixture/team; draft.png",
+            "portrait, /tmp/team.png, draft.png, clouds",
+            "肖像「素材/O'Brien, studio.png」青空",
+            "/etc",
+            "portrait, file:///tmp/reference, clouds",
+            r"C:\Fixture Folder\reference",
+            r"portrait, \\fixture\share\reference, clouds",
+            "//fixture/share/reference",
+            "~/Fixture Folder/reference",
+            "~fixture/reference",
+            "./reference",
+            r"..\reference",
+            "portrait, drafts/reference/canary, clouds",
+            r"drafts\reference",
+            "assets/portrait.png",
+            "assets/.gitignore",
+            "assets/revision.123",
+            "assets/1.23",
+            "assets/fixture revision2.123",
+            "2027/01/01/private.png",
+            "Windows/macOS/Linux/private.png",
+            "Android/iOS/private.png",
+            "3.10/3.13/private.png",
+            "artist's sketch, assets/O'Brien, studio; notes.png, clouds",
+            "'90s portrait, Director's, studio; reference folder/notes.png, clouds",
+            "portrait, Director’s folder/ O’Brien, studio; notes.png, clouds",
+            """A cat's portrait, 'relative/My "Photo", studio; notes.png', clouds""",
+            """portrait, 'folder 「label」/image with space.png', clouds""",
+            """The dogs' toys,"/tmp/O'Brien, studio; notes.png", clouds""",
+            "portrait'/tmp/hidden photo'clouds",
+            "portrait'folder/hidden photo.png'clouds",
+            'portrait"fixture models/hidden photo.png"clouds',
+            "肖像‘/tmp/Director’s, studio; sketch.png’青空",
+            "portrait＇Director＇s folder/synthetic-notes.png＇clouds",
+            "portrait『C:/Fixture/O’Brien, studio.png』clouds",
+            "參考：＂/tmp/花, 桜.png＂、青空",
+            r"portrait, « \\fixture\share\O'Brien, studio; notes.png », clouds",
+            "<b>肖像</b>「素材/O'Brien, studio.png」青空",
+            "portrait, ‘/tmp/Director’s, studio; sketch.png, clouds",
+            "first line\nrelative folder/notes.png\nclouds",
+            "a" * 1500 + " /tmp/reference",
+            "a" * 8300 + " /tmp/reference",
+            "portrait, .\u200b./reference",
+        ):
+            with self.subTest(raw=raw[:100], length=len(raw)):
+                self.assertIsNone(display_text(raw))
+
+    def test_safe_display_text(self):
+        for raw in (
+            "16:9",
+            "16/9",
+            "3:2",
+            "f/1.8",
+            "1/125 s",
+            "ISO 100",
+            "red / blue",
+            "Windows/macOS/Linux",
+            "Linux/Unix",
+            "OS/2",
+            "<b>literal</b>, <em>portrait</em>",
+            "A cat's portrait and the dogs' toys",
+            "'90s portrait, it’s warm; don’t crop",
+            "“紅 / 藍”, 「portrait, clouds」",
+            "背景用「紅 / 藍」和« une phrase »",
+            "red/blue and green/yellow",
+            "red/blue with a 2.8 aperture",
+            'portrait, 1/2.3" sensor, 50mm F/2.8',
+            "Android/iOS software comparison, Python 3.10/3.13",
+            "Portrait at 2027/01/01, red / blue",
+            """<b>Artist's sketch</b>, '90s color; red / blue, 16/9, f/1.8, 1/125 s, ISO 100. Linux/Unix.""",
         ):
             with self.subTest(raw=raw):
-                self.assertEqual(display_text(raw), expected)
-
-        for prose, path in (
-            ("'90s portrait", '''"/tmp/O'Brien, studio; notes.png"'''),
-            ("'90s portrait", '''"relative/O'Brien, studio; notes.png"'''),
-            ("'90s portrait", r'''"C:\Fixture\O'Brien, studio; notes.png"'''),
-            ("'90s portrait", r'''"\\Fixture\share\O'Brien, studio; notes.png"'''),
-            ("portrait", "“relative/O'Brien, studio; notes.png”"),
-            ("‘90s portrait", "“relative/O’Brien, studio; notes.png”"),
-            ("portrait", """‘relative/Fixture "notes"; studio.png’"""),
-            ("portrait", "「relative/Fixture, studio; notes.png」"),
-            ("portrait", "『relative/Fixture’s, studio; notes.png』"),
-            ("portrait", "«C:/Fixture's, studio; notes.png»"),
-            ("portrait", "＂/tmp/Fixture's, studio; notes.png＂"),
-            ("portrait", "＇relative/Fixture, studio; notes.png＇"),
-        ):
-            with self.subTest(prose=prose, path=path):
-                self.assertEqual(
-                    display_text(f"{prose}, {path}, clouds"), f"{prose}, …, clouds"
-                )
-
-        for group, cases in (
-            (
-                "single quotes",
-                (
-                    (
-                        "portrait, '/tmp/O'Brien, studio; sketch.png', clouds",
-                        "portrait, …, clouds",
-                    ),
-                    (
-                        "portrait, '/tmp/O'Brien/Private, studio; notes.png', clouds",
-                        "portrait, …, clouds",
-                    ),
-                    (
-                        "portrait, 'O'Brien/Private snapshot.png', clouds",
-                        "portrait, …, clouds",
-                    ),
-                    (
-                        "portrait, ‘Director’s/Private snapshot.png’, clouds",
-                        "portrait, …, clouds",
-                    ),
-                    (
-                        "portrait, ‘/tmp/Director’s, studio; sketch.png’, clouds",
-                        "portrait, …, clouds",
-                    ),
-                    ("肖像‘/tmp/Director’s, studio; sketch.png’青空", "肖像…青空"),
-                    ("肖像‘Director’s folder/Private snapshot.png’青空", "肖像…青空"),
-                    ("肖像'Director's folder/synthetic-notes.png'青空", "肖像…青空"),
-                    (
-                        "portrait＇\u202f/tmp/Director＇s, studio.png\u202f＇clouds",
-                        "portrait…clouds",
-                    ),
-                    (
-                        "portrait'folder/O'Brien.png'clouds 'at dusk'",
-                        "portrait…clouds 'at dusk'",
-                    ),
-                ),
-            ),
-            (
-                "localized quotes",
-                (
-                    ("肖像「素材/O'Brien, studio.png」青空", "肖像…青空"),
-                    (
-                        "portrait『C:/Fixture/O’Brien, studio.png』clouds",
-                        "portrait…clouds",
-                    ),
-                    (
-                        r"portrait「\\fixture\share\O'Brien, studio.png」clouds",
-                        "portrait…clouds",
-                    ),
-                    (
-                        "portrait, «\u00a0/tmp/sky; dusk.png\u00a0», bleu",
-                        "portrait, …, bleu",
-                    ),
-                    ("參考：＂/tmp/花, 桜.png＂、青空", "參考：…、青空"),
-                ),
-            ),
-            (
-                "ordinary text",
-                (
-                    (
-                        "'90s portrait, 'tmp/O'Brien, notes.png', clouds",
-                        "'90s portrait, …, clouds",
-                    ),
-                    (
-                        "'90s portrait, relative/notes.png, 'at dusk'",
-                        "'90s portrait, …, 'at dusk'",
-                    ),
-                    (
-                        "artist's portrait, relative/notes.png, 'at dusk'",
-                        "artist's portrait, …, 'at dusk'",
-                    ),
-                    (
-                        "portrait, /tmp/O'Brien/Private.png, 'at dusk'",
-                        "portrait, …, 'at dusk'",
-                    ),
-                    ("portrait, O'Brien/Private.png, clouds", "portrait, …, clouds"),
-                    (
-                        "red / blue, relative/notes.png, clouds",
-                        "red / blue, …, clouds",
-                    ),
-                    ("portrait ./relative/notes.png, clouds", "portrait …, clouds"),
-                    (
-                        "The dogs' toys, artist’s sketch, and red / blue",
-                        "The dogs' toys, artist’s sketch, and red / blue",
-                    ),
-                    ("<b>肖像</b>「素材/O'Brien, studio.png」青空", "<b>肖像</b>…青空"),
-                    (
-                        "背景用「紅 / 藍」和« une phrase »",
-                        "背景用「紅 / 藍」和« une phrase »",
-                    ),
-                ),
-            ),
-            (
-                "uncertain path boundary",
-                (
-                    ("portrait, ‘/tmp/Director’s, studio; sketch.png, clouds", None),
-                    ("portrait, ‘/tmp/sample.png’s, studio; sketch.png, clouds", None),
-                    (
-                        "portrait, /tmp/O'Brien, studio; synthetic-notes.png, clouds",
-                        None,
-                    ),
-                    ("portrait「素材/O'Brien, studio.png", None),
-                    ("'90s portrait, relative folder/notes.png, clouds", None),
-                    ("first line\nrelative folder/notes.png\nclouds", None),
-                ),
-            ),
-        ):
-            for raw, expected in cases:
-                with self.subTest(group=group, raw=raw):
-                    self.assertEqual(display_text(raw), expected)
+                self.assertEqual(display_text(raw), raw)
+        self.assertEqual(
+            display_text("  sky\r\ncloud\r\t\x00\u200b blue  "), "sky\ncloud\n\t blue"
+        )
+        self.assertEqual(display_text("🌱" * 5000), "🌱" * 700)
+        self.assertIsNone(display_text(" \r\t\x00 "))
+        self.assertIsNone(display_text({"text": "not a string"}))

@@ -16,54 +16,33 @@ from app.messaging.telegram_api import telegram_error
 from app.messaging.topic_sessions import forum_link, forum_message_link
 from app.storage.files import write_json
 
-# Treat ambiguous path-like text conservatively. Quoted paths can include spaces.
-PATH_START = r"(?:file:/{1,3}|[a-z]:[/\\]|\\\\|//|~[/\\]|\.{1,2}[/\\]|/|\\)"
-SINGLE_QUOTES = ("'", "‘", "＇")
-QUOTE_PAIRS = (
-    ("'", "'"),
-    ('"', '"'),
-    ("“", "”"),
-    ("‘", "’"),
-    ("「", "」"),
-    ("『", "』"),
-    ("«", "»"),
-    ("＂", "＂"),
-    ("＇", "＇"),
-)
-QUOTE_ENDS = dict(QUOTE_PAIRS)
-QUOTE_MARKS = "".join(dict.fromkeys(char for pair in QUOTE_PAIRS for char in pair))
-QUOTE_MARK = re.compile(rf"[{QUOTE_MARKS}]")
-WORD = re.compile(r"\w")
-WORD_APOSTROPHE = r"(?<=\w)['’＇](?=\w)"
-APOSTROPHE = re.compile(WORD_APOSTROPHE)
-LEADING_APOSTROPHE = re.compile(r"(?:[0-9]{2}s|tis|twas|twere|em)\b", re.IGNORECASE)
-APOSTROPHE_SUFFIX = re.compile(r"(?:s|t|d|m|re|ve|ll)\b", re.IGNORECASE)
-FILENAME_END = re.compile(r"\.[^\W_]+$")
-ATTACHED_PATH = re.compile(
-    rf"""(?:{PATH_START}|[^\s{QUOTE_MARKS},;<>/\\]+[/\\])(?=\S)""",
-    re.IGNORECASE,
-)
-
-
-def compile_quoted_path_start():
-    # A relative path must reach its first separator outside any nested quotes.
-    component = [rf"[^{QUOTE_MARKS}/\\]", WORD_APOSTROPHE]
-    for opening, closing in QUOTE_PAIRS:
-        boundary = r"(?<!\w)" if opening in SINGLE_QUOTES else ""
-        component.append(rf"{boundary}{opening}[^{closing}/\\]*{closing}")
-    relative = rf"(?:{'|'.join(component)})+(?<!\s)[/\\](?=[^{QUOTE_MARKS}\s])"
-    return re.compile(rf"(?P<root>{PATH_START})(?=\S)|{relative}", re.IGNORECASE)
-
-
-QUOTED_PATH_START = compile_quoted_path_start()
-PATH_BODY = rf"(?:[^,;\n{QUOTE_MARKS}<>]|{WORD_APOSTROPHE})"
-PATH_COMPONENT = rf"(?:[^\s,;:{QUOTE_MARKS}<>]|{WORD_APOSTROPHE})"
+# Look for filesystem syntax without trying to determine where a filename ends.
+# Skip literal closing tags and common slash notation before checking relative paths.
+# A relative forward slash needs another separator or a filename-like component.
 PATH = re.compile(
-    r"""(</(?:b|i|u|s|a|code|pre|span|strong|em|blockquote)>)"""
-    rf"""|(?<!\w)(?![/\\](?:\s|$)){PATH_START}{PATH_BODY}*"""
-    rf"""|(?<![^\s,;:{QUOTE_MARKS}<>])(?P<relative>{PATH_COMPONENT}+[/\\]{PATH_BODY}+)""",
-    re.IGNORECASE,
+    r"""
+    </[a-z][\w:-]*\s*>
+    | (?<![\w/\\]) (?:windows|macos|linux|unix|android|ios)
+      (?:/(?:windows|macos|linux|unix|android|ios))+ (?![\w/\\]|\.\w)
+    | (?<![\w./\\])
+      (?: f/\d+(?:\.\d+)? | \d+(?:\.\d+)*(?:/\d+(?:\.\d+)*)+ | os/2 )
+      (?![\w/\\]|\.\w)
+    | (?P<path>
+        (?<!\w) (?:file:/+|[a-z]:[/\\]|~[\w.-]*[/\\]|\.{1,2}[/\\]|[/\\]{2})
+      | (?<![\w/\\]) [/\\] (?=[^\s<>/\\])
+      | (?<=[^\s/\\]) \\ (?=[^\s<>])
+      | (?<=[^\s/\\]) /
+        (?: [^\s/\\<>]+ [/\\] (?=[^\s<>/\\])
+          | \d+\.\d
+          # A standalone decimal later in the text is not filename evidence.
+          | [^/\\\r\n<>]*?
+            (?: (?<!\d) \.\w | \.(?!\d)\w | (?<!\w) [^\W\d]\w* \.\d )
+        )
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
+
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
 INTENT = 0
@@ -72,150 +51,25 @@ RETRY_DELAYS = (0, 2, 10)
 ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, CancelledError)
 
 
-def attached_closer(line, start, end):
-    before, after = line[end - 1], line[end + 1]
-    return (
-        FILENAME_END.search(line, start + 1, end)
-        and not APOSTROPHE_SUFFIX.match(line, end + 1)
-    ) or (
-        unicodedata.name(before, "").startswith("LATIN ")
-        and unicodedata.name(after, "").startswith(
-            ("CJK ", "HIRAGANA ", "KATAKANA ", "HANGUL ")
-        )
-    )
-
-
-def quote_end(line, start, opening, closing):
-    attached = None
-    for mark in QUOTE_MARK.finditer(line, start + 1):
-        end = mark.start()
-        if opening not in SINGLE_QUOTES:
-            if mark[0] == closing:
-                return end
-            continue
-        if mark[0] == closing:
-            before_word = WORD.fullmatch(line[end - 1])
-            after_word = WORD.match(line, end + 1)
-            if APOSTROPHE.match(line, end):
-                # This may be a word apostrophe. Look for an explicit closer.
-                attached = end
-                continue
-            if mark[0] != opening or not (
-                ATTACHED_PATH.match(line, end + 1)
-                or (
-                    attached is not None
-                    and not before_word
-                    and after_word
-                    and attached_closer(line, start, attached)
-                )
-            ):
-                return end
-        if mark[0] == opening:
-            break
-    if attached is not None and attached_closer(line, start, attached):
-        return attached
-    return None
-
-
-def redact_unquoted(text):
-    parts = []
-    offset = 0
-    for match in PATH.finditer(text):
-        start, end = match.span()
-        filename_end = FILENAME_END.search(match[0].rstrip())
-        if match["relative"] and filename_end:
-            prefix = text[offset:start].rstrip()
-            if prefix and prefix[-1] not in ",;:<>":
-                # The preceding text may be part of the first path component.
-                return None
-        if (
-            end < len(text)
-            and text[end] in ",;"
-            and APOSTROPHE.search(text, start, end)
-            and not filename_end
-        ):
-            # The punctuation may be part of an unquoted filename.
-            return None
-        parts.extend((text[offset:start], match[1] or "…"))
-        offset = end
-    parts.append(text[offset:])
-    return "".join(parts)
-
-
-def redact_paths(line):
-    parts = []
-    offset = 0
-    for mark in QUOTE_MARK.finditer(line):
-        start = mark.start()
-        opening = mark[0]
-        closing = QUOTE_ENDS.get(opening)
-        if start < offset or closing is None:
-            continue
-        single = opening in SINGLE_QUOTES
-        immediate_path = single and ATTACHED_PATH.match(line, start + 1)
-        attached = (
-            single and opening == closing and start and WORD.fullmatch(line[start - 1])
-        )
-        if (
-            single
-            and not immediate_path
-            and (
-                LEADING_APOSTROPHE.match(line, start + 1)
-                or (attached and APOSTROPHE_SUFFIX.match(line, start + 1))
-            )
-        ):
-            continue
-        end = quote_end(line, start, opening, closing)
-        body = line[start + 1 : end]
-        path_start = QUOTED_PATH_START.match(body.lstrip())
-        if attached:
-            if not path_start:
-                continue
-            if APOSTROPHE.match(line, start) and any(
-                match.end() == start and not match[1]
-                for match in PATH.finditer(line, offset, start)
-            ):
-                # The apostrophe continues a path that started before this word.
-                continue
-        if end is None:
-            if path_start and (not attached or immediate_path and path_start["root"]):
-                return None
-            continue
-        # Keep fallback matches on either side of the complete quoted range.
-        before = redact_unquoted(line[offset:start])
-        if before is None:
-            return None
-        parts.append(before)
-        if path_start or redact_unquoted(body) != body:
-            parts.append("…")
-        else:
-            parts.append(line[start : end + 1])
-        offset = end + 1
-    tail = redact_unquoted(line[offset:])
-    if tail is None:
-        return None
-    parts.append(tail)
-    return "".join(parts)
+def contains_path(text):
+    return any(match.lastgroup == "path" for match in PATH.finditer(text))
 
 
 def display_text(value, limit=1400):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or contains_path(value):
         return None
     plain = "".join(
         char
-        for char in value[:8192].replace("\r\n", "\n").replace("\r", "\n")
+        for char in value.replace("\r\n", "\n").replace("\r", "\n")
         if char in "\n\t" or (unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
     )
-    lines = []
-    for line in plain.split("\n"):
-        redacted = redact_paths(line)
-        if redacted is None:
-            # Omit the entire preview when a path cannot be safely bounded.
-            return None
-        lines.append(redacted)
-    plain = "\n".join(lines).strip()
+    if plain != value and contains_path(plain):
+        return None
     # Telegram measures entities in UTF-16. Leave room for labels and links.
-    return plain.encode("utf-16-le")[: 2 * limit].decode("utf-16-le", "ignore") or None
+    return (
+        plain.strip().encode("utf-16-le")[: 2 * limit].decode("utf-16-le", "ignore")
+        or None
+    )
 
 
 def message_id(value):
