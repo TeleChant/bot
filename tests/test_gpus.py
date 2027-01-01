@@ -54,8 +54,13 @@ class DetectionTest(unittest.TestCase):
             self.assertEqual(gpus.clean_name(name, "intel"), name)
 
     def test_gpu_names_hide_unprefixed_windows_and_multisegment_paths(self):
-        for name in (r"Intel drivers\cache", "Intel drivers/cache/item"):
-            self.assertEqual(gpus.clean_name(name, "intel"), "Intel")
+        for name in (
+            r"Intel drivers\cache",
+            "Intel drivers/cache/item",
+            "Intel drivers/shader cache/item",
+            "Intel drivers/local driver data/shader cache/item",
+        ):
+            self.assertEqual(gpus.clean_name(name, "intel"), "Intel", name)
         self.assertEqual(gpus.clean_name("Arc A770/A750", "intel"), "Arc A770/A750")
 
     def test_nvidia_query_formats(self):

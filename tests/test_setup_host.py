@@ -18,6 +18,7 @@ from dotenv import dotenv_values
 
 import tests  # noqa: F401  Install the test guard.
 from tests.patches import patch_users
+from app.comfy import comfy_launch
 from app.comfy import models as comfy_models
 from app.paths import ASSETS as BUNDLED_ASSETS
 from app.setup import assets as model_assets
@@ -524,6 +525,106 @@ class HostSetupTest(unittest.TestCase):
             confirmation.side_effect = confirm
             self.apply()
         self.assertEqual(gpus.read_choice(self.project).id, card.id)
+
+    def test_gpu_reselection_checks_candidate_even_with_running_workspace(self):
+        self.existing_workspace()
+        previous = gpus.GPU(
+            "nvidia", "RTX", id="GPU-22222222-2222-2222-2222-222222222222"
+        )
+        card = gpus.GPU(
+            "nvidia", "RTX 3060", id="GPU-11111111-1111-1111-1111-111111111111"
+        )
+        inventory = gpus.GPUResult((previous, card))
+        path = self.project / gpus.GPU_FILE
+        self.args.backend = None
+        self.args.yes = False
+        environment = self.workspace / ".venv"
+        python = environment / "bin/python"
+        for name, gpu_id, override, backend, reply, error in (
+            ("unavailable", card.id, "", None, "y", "supported GPU"),
+            ("wrong backend", card.id, "", "amd", "y", "supported GPU"),
+            ("cancelled", card.id, "", "nvidia", "n", "Setup left unchanged"),
+            ("confirmed", card.id, "", "nvidia", "y", None),
+            ("ordinary setup", None, "", None, "n", "Setup left unchanged"),
+            (
+                "environment override",
+                card.id,
+                "CUDA_VISIBLE_DEVICES=0\n",
+                None,
+                "n",
+                "Setup left unchanged",
+            ),
+            (
+                "launch override",
+                card.id,
+                "COMFY_LAUNCH_ARGS=--cuda-device=0\n",
+                None,
+                "n",
+                "Setup left unchanged",
+            ),
+        ):
+            with self.subTest(name=name):
+                gpus.remember_choice(self.project, inventory, previous)
+                original_choice = path.read_bytes()
+                self.config.write_text("COMFYUI_PORT=28188\n" + override)
+                original_env = self.config.read_bytes()
+                self.args.gpu = gpu_id
+
+                def run(command, *, env, **kwargs):
+                    if command[3] == comfy_launch.PROBE:
+                        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], card.id)
+                        self.assertEqual(path.read_bytes(), original_choice)
+                        return CompletedProcess(
+                            [], 0, json.dumps(backend).encode(), b""
+                        )
+                    self.assertEqual(command[3], setup_engine.CATALOG)
+                    return CompletedProcess(
+                        [], 0, json.dumps(self.catalog).encode(), b""
+                    )
+
+                with (
+                    patch.object(setup_host.platform, "system", return_value="Linux"),
+                    patch.object(gpus, "query_gpus", return_value=inventory),
+                    patch.object(
+                        setup_host.gpu_selection,
+                        "installed_backend",
+                        return_value="nvidia",
+                    ),
+                    patch.object(
+                        setup_engine,
+                        "interpreter",
+                        return_value=(python, environment, False),
+                    ),
+                    patch.object(
+                        setup_engine, "running_workspace", return_value=True
+                    ) as running,
+                    patch.object(
+                        setup_engine.subprocess, "run", side_effect=run
+                    ) as child,
+                    patch("builtins.input", return_value=reply) as confirm,
+                    patch("builtins.print"),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(SetupError, error):
+                            self.apply()
+                        self.assertEqual(path.read_bytes(), original_choice)
+                        self.assertEqual(self.config.read_bytes(), original_env)
+                    else:
+                        self.apply()
+                        self.assertEqual(gpus.read_choice(self.project).id, card.id)
+
+                commands = [call.args[0][3] for call in child.call_args_list]
+                if gpu_id is None or override:
+                    running.assert_called_once_with(self.workspace, "28188")
+                    self.assertEqual(commands, [setup_engine.CATALOG])
+                else:
+                    running.assert_not_called()
+                    self.assertEqual(commands[0], comfy_launch.PROBE)
+                if error == "supported GPU":
+                    confirm.assert_not_called()
+                    self.assertEqual(commands, [comfy_launch.PROBE])
+                else:
+                    confirm.assert_called_once()
 
     def test_interactive_install_reuses_saved_gpu_unless_id_is_explicit(self):
         saved = gpus.GPU("nvidia", "RTX", id="GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5")

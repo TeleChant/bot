@@ -649,6 +649,8 @@ def _setup(args, root, *, asset_root, preview, progress):
             raise SetupError(translate(system_language(), "gpu_reinstall"))
         save_after_confirm = True
         use_gpu_for_checks(gpu_card)
+        if not overridden:
+            launch_options["gpu_backend"] = gpu_card.vendor
 
     python, cwd, process_env, catalog = inspect_workspace(
         workspace, flags, port, data=place, **launch_options

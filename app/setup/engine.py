@@ -962,18 +962,23 @@ def check_workspace_start(workspace, args, *, data=None, env=None):
         raise inconclusive(reason)
 
 
-def inspect_workspace(workspace, args, port=None, *, data=None, env=None):
+def inspect_workspace(
+    workspace, args, port=None, *, data=None, env=None, gpu_backend=None
+):
     env = os.environ if env is None else env
     python, environment, portable = interpreter(workspace, platform.system(), env)
     env = launch_environment(env, environment, workspace=workspace)
     cwd = workspace.parent if portable else workspace
-    if not running_workspace(
+    # The running server cannot verify the candidate GPU in this environment.
+    if gpu_backend is not None or not running_workspace(
         workspace, port or configured_port(os.environ.get("COMFYUI_PORT"))
     ):
         probe, _, _ = probe_launch_backend(
             python, cwd, args, env, data, platform.system()
         )
-        if probe is None and "--cpu" not in args:
+        if (gpu_backend is not None and probe != gpu_backend) or (
+            probe is None and "--cpu" not in args
+        ):
             raise SetupError(
                 "The selected Python could not find a supported GPU. Check its PyTorch/driver or explicitly configure --cpu."
             )

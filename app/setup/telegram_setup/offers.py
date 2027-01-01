@@ -56,9 +56,7 @@ class Offers:
                 )
                 language = offer.start.group.language
                 for card in plan.gpu_unavailable:
-                    # Reject path fragments before applying the usual GPU name rules.
-                    name = "" if "/" in card.name or "\\" in card.name else card.name
-                    label = replace(card, name=gpus.clean_name(name, card.vendor))
+                    label = replace(card, name=gpus.clean_name(card.name, card.vendor))
                     lines.append(
                         tr(
                             "gpu_detected_unavailable",

@@ -793,6 +793,37 @@ class TelegramSetupTest(SetupCase):
                         self.assertTrue(all(line not in text for line in expected))
                     start.gpu_inventory = None
 
+    def test_install_options_preserve_slashes_in_gpu_model_names(self):
+        group = self.create_group(-101)
+        start = StartRequest(group, {}, {}, 7)
+        model = "AMD Radeon RX 6800/6800 XT / 6900 XT"
+        path = "drivers/shader cache/item"
+        offer = replace(
+            self.plan,
+            gpu=gpus.GPU("nvidia", "RTX 3060"),
+            gpu_unavailable=(
+                gpus.GPU("amd", model, 16 * GIB, reason="amd_windows"),
+                gpus.GPU("amd", path, reason="amd_windows"),
+            ),
+        )
+
+        with patch.object(self.route, "show") as show:
+            for language in translations.LANGUAGES:
+                with self.subTest(language=language):
+                    group.language = language
+                    self.route.show_choice(self.route.offer(start, offer), 0)
+                    text = show.call_args.kwargs["text"]
+                    for name in (group.tr("gpu_memory", name=model, gb=16), "AMD"):
+                        self.assertIn(
+                            group.tr(
+                                "gpu_detected_unavailable",
+                                name=name,
+                                reason=group.tr("gpu_amd_windows"),
+                            ),
+                            text.splitlines(),
+                        )
+                    self.assertNotIn(path, text)
+
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
