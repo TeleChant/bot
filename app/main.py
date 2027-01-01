@@ -1067,7 +1067,8 @@ def _poll_bot(
             recovered_updates.clear()
             # Final progress edits use the polling thread so replies can keep sending.
             edit = delivery.poll_done(outage, poll_started)
-            if outage is not None and not delivery.waiting_for_poll:
+            # A recovery Future may finish after the first scan for this outage.
+            if delivery.drained_outage and not delivery.waiting_for_poll:
                 for group in groups.values():
                     group.retry_recoveries()
             if edit:

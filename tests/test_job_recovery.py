@@ -16,13 +16,22 @@ from urllib.parse import parse_qs, urlsplit
 
 from app import main
 from app.chat import saved_jobs
+from app.chat.bot import Bot
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.saved_jobs import SavedJob, restore_job
 from app.comfy import state
 from app.comfy.api import request_json
 from app.messaging.telegram_ptb import PtbTransport
 from app.translations import translate
-from tests.test_saved_jobs import GROUP, OTHER, Session, callback, reply, workflow
+from tests.test_saved_jobs import (
+    GROUP,
+    OTHER,
+    Session,
+    callback,
+    reply,
+    wait_for,
+    workflow,
+)
 
 
 @contextmanager
@@ -461,6 +470,68 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertEqual(
             {saved.path for saved in session.store.read()}, {ambiguous.path, no_id.path}
         )
+
+    def test_reconnect_rechecks_after_in_flight_preparation_finishes(self):
+        session = self.session
+        job = session.seed(77, stage="running", prompt_id="original-77")
+        preparing = threading.Event()
+        drained = threading.Event()
+        prepare = Bot.prepare_job
+        retry = Bot.retry_recoveries
+        initial_future = None
+        disconnected = False
+        healthy_polls = 0
+        history_call = ("GET", "/history/original-77", None)
+
+        def pause_preparation(group, *args, **options):
+            if options.get("recovering") and not preparing.is_set():
+                preparing.set()
+                self.assertTrue(drained.wait(5))
+            return prepare(group, *args, **options)
+
+        def scan(group):
+            nonlocal initial_future
+            if group.chat_id == GROUP and not drained.is_set():
+                initial_future, progress = group.running[177]
+                self.assertFalse(initial_future.done())
+                self.assertFalse(progress.needs_recovery)
+                self.assertEqual(self.engine_calls.count(history_call), 2)
+                retry(group)
+                self.assertIs(group.running[177][0], initial_future)
+                self.remember_result("original-77", "completed-during-preparation.png")
+                drained.set()
+            else:
+                retry(group)
+
+        def updates(fields):
+            nonlocal disconnected, healthy_polls
+            if not fields["offset"]:
+                return [jobs_message(1)]
+            if not disconnected:
+                self.assertTrue(preparing.wait(5))
+                disconnected = self.reconnect = True
+                return []
+            if drained.is_set():
+                wait_for(initial_future.done)
+                healthy_polls += 1
+                if healthy_polls > 3:
+                    return session.finish(fields)
+            return []
+
+        session.on_poll = updates
+        with (
+            patch.object(Bot, "prepare_job", pause_preparation),
+            patch.object(Bot, "retry_recoveries", scan),
+            patch.object(main, "time", SimpleNamespace(sleep=lambda _: None)),
+        ):
+            self.poll()
+
+        self.assertTrue(drained.is_set())
+        self.assertEqual(self.engine_calls.count(history_call), 3)
+        self.assertFalse(any(method == "POST" for method, _, _ in self.engine_calls))
+        self.assertEqual(session.renders, [])
+        self.assertEqual(self.accepted, [(77, GROUP, 11)])
+        self.assertFalse(job.path.exists())
 
     def test_transient_history_errors_retry_until_original_result_is_available(self):
         session = self.session

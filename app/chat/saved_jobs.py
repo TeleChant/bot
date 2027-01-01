@@ -198,7 +198,7 @@ class SavedJob:
         self.counted_interruption = False
         self.unsaved_changes = False
 
-    def save(self, *, receipt=False, preserve_queued=False, **changes):
+    def save(self, *, receipt=False, **changes):
         """Save a job, allowing a confirmed delivery one attempt during forced exit."""
         with self.lock:
             if self.done or (SavedJob.leaving and not receipt):
@@ -240,7 +240,7 @@ class SavedJob:
                 if SavedJob.leaving and receipt:
                     return
                 logging.warning("Could not save a job for restart")
-                if preserve_queued:
+                if self.queued_on_disk:
                     return
                 self.done = True
                 if remove(self.path, warn=False):
@@ -263,24 +263,29 @@ class SavedJob:
         with self.lock:
             self.save(covers=self.data["covers"] | {str(message_id): covered})
 
-    def begin_attempt(self, stage="running", *, preserve_queued=False):
+    def begin_attempt(self, stage="running", **changes):
         with self.lock:
             interruptions = self.data["interruptions"] + 1
             self.save(
                 stage=stage,
                 interruptions=interruptions,
-                preserve_queued=preserve_queued,
+                **changes,
             )
             if self.data["interruptions"] == interruptions:
                 self.counted_interruption = not self.done
 
-    def checkpoint_submission(self):
+    def checkpoint_submission(self, workflow):
         with self.lock:
-            interruptions = self.data["interruptions"]
-            self.begin_attempt(preserve_queued=self.queued_on_disk)
+            before = self.data.copy()
+            changes = (
+                dict(argument=saved_workflow(workflow), fixed_models=True)
+                if self.data["kind"] == "image"
+                else {}
+            )
+            self.begin_attempt(**changes)
             if self.queued_on_disk:
                 # A later save (such as a cover change) must leave this job queued.
-                self.data.update(stage="queued", interruptions=interruptions)
+                self.data.update(before)
                 self.counted_interruption = False
                 return False
             return not self.leaving

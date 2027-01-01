@@ -236,6 +236,8 @@ class Jobs:
             future = Future()
             saved = progress.saved
             if saved is not None and self.recovery is not None:
+                # Start from the current generation for both new jobs and retries.
+                progress.observed_outage = self.delivery.drained_outage
                 progress.retry_recovery = partial(
                     self.submit_job, reply, job, argument, progress, restored=True
                 )
@@ -298,10 +300,9 @@ class Jobs:
             def start_observation():
                 prompt_id = progress.original_prompt_id
                 progress.observing = True
-                deadline = time.monotonic() + min(
-                    state.TIMEOUT,
-                    max(0, saved.data["queued_at"] + MAX_AGE - time.time()),
-                )
+                expires = saved.data["queued_at"] + MAX_AGE
+                deadline = time.monotonic() + min(state.TIMEOUT, expires - time.time())
+                observed_outage = self.delivery.drained_outage
 
                 def stopping():
                     return self.delivery.ending or self.delivery.stop_requested()
@@ -309,7 +310,7 @@ class Jobs:
                 def cancelled():
                     return progress.cancelled or progress.cancel_wanted
 
-                def observe(*, waiting=False, retry_delay=0):
+                def wait_for_poll():
                     with self.delivery.changed:
                         self.delivery.changed.wait_for(
                             lambda: stopping()
@@ -319,6 +320,10 @@ class Jobs:
                                 or self.delivery.waiting_for_poll
                             )
                         )
+
+                def observe(*, waiting=False, retry_delay=0):
+                    nonlocal observed_outage
+                    wait_for_poll()
                     if stopping() or future.cancelled():
                         progress.observing = False
                         stop_preparing()
@@ -327,11 +332,25 @@ class Jobs:
                     try:
                         if not waiting:
                             progress.show(self.tr("job_checking"))
+                            wait_for_poll()
                         progress.check()
                         if not stopping() and (waiting or not reusable(saved.result())):
+                            now = time.monotonic()
+                            age_left = expires - time.time()
+                            drained_outage = self.delivery.drained_outage
+                            check_deadline = min(deadline, now + age_left)
+                            if now >= deadline and drained_outage != observed_outage:
+                                # Polling drained the offline actions after this
+                                # observation ran out of time. Check the same ID once.
+                                check_deadline = now + min(state.TIMEOUT, age_left)
                             active = False
                             try:
-                                history, active = observe_history(prompt_id, deadline)
+                                if now < check_deadline:
+                                    observed_outage = drained_outage
+                                    progress.observed_outage = drained_outage
+                                    history, active = observe_history(
+                                        prompt_id, check_deadline
+                                    )
                             except (HTTPException, OSError) as error:
                                 if isinstance(error, HTTPError):
                                     error.close()
@@ -353,7 +372,11 @@ class Jobs:
                                     )
                                 progress.check()
                                 # Rejoin the pool between checks of the original job.
-                                if not stopping() and time.monotonic() < deadline:
+                                if not stopping() and (
+                                    time.monotonic() < deadline
+                                    or self.delivery.waiting_for_poll
+                                    or self.delivery.drained_outage != observed_outage
+                                ):
                                     self.recovery.submit(
                                         observe, waiting=True, retry_delay=retry_delay
                                     )
@@ -395,6 +418,7 @@ class Jobs:
                 progress.retry_recovery is not None
                 and future.done()
                 and progress.needs_recovery
+                and progress.observed_outage != self.delivery.drained_outage
                 and not progress.saved.done
                 and not (progress.cancelled or progress.cancel_wanted)
                 and progress.original_prompt_id

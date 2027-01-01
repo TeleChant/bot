@@ -114,6 +114,7 @@ class Delivery:
         self.pending = []
         self.polling = polling
         self.outage = 0
+        self.drained_outage = 0
         self.waiting_for_poll = False
         self.final_edits = deque()
         self.resume = {}
@@ -270,7 +271,8 @@ class Delivery:
     def poll_done(self, outage, started):
         with self.changed:
             self.restoring = False
-            if outage == self.outage:
+            if self.waiting_for_poll and outage == self.outage:
+                self.drained_outage = outage
                 self.waiting_for_poll = False
             self.changed.notify_all()
             if self.final_edits and self.final_edits[0][0] <= started:

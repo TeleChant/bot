@@ -48,12 +48,12 @@ class Progress:
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.saved = restored
-        self.saved_workflow = False
         self.reviewing_output = False
         self.submission_started = False
         self.needs_recovery = False
         self.retry_recovery = None
         self.observing = False
+        self.observed_outage = 0
         self.stopped_prompts = set()
         self.chat_id = reply["chat_id"]
         self.thread_id = topic_number(reply.get("message_thread_id"))
@@ -288,20 +288,10 @@ class Progress:
             return
         self.check()
         if self.saved is not None and self.saved.data["stage"] == "queued":
-            if not self.saved.checkpoint_submission():
+            if not self.saved.checkpoint_submission(workflow):
                 raise SubmissionCheckpointUnavailable
         self.check()
         self.submission_started = True
-        if (
-            self.saved is not None
-            and not self.saved_workflow
-            and self.saved.data["kind"] == "image"
-            and self.saved.data["stage"] == "running"
-        ):
-            from app.chat.saved_jobs import saved_workflow
-
-            self.saved_workflow = True
-            self.saved.save(argument=saved_workflow(workflow), fixed_models=True)
 
     def close(self):
         with self.message_lock:

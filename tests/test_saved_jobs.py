@@ -1,6 +1,7 @@
 """Restart real polling sessions against fake Telegram and ComfyUI."""
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -35,6 +36,7 @@ from app.chat.covers import CoverUpdates
 from app.chat.delivery import PreparedImage, PreparedReply
 from app.chat.delivery import Delivery
 from app.chat.panels import STATUS
+from app.chat.progress import Progress, SubmissionCheckpointUnavailable
 from app.comfy import api as comfy_api, jobs as comfy_jobs, state
 from app.comfy.idle import IdleTimer
 from app.host.run_log import PrivateFile, run_log
@@ -823,6 +825,7 @@ class SavedJobSavingTest(unittest.TestCase):
         self.assertEqual(self.job.path.read_bytes(), before)
 
     def test_windows_access_denied_keeps_existing_failure_behavior(self):
+        self.job.begin_attempt()
         with (
             patch.object(saved_jobs, "WINDOWS", True),
             patch.object(saved_jobs, "windows_delete_probe", return_value=5) as probe,
@@ -830,7 +833,7 @@ class SavedJobSavingTest(unittest.TestCase):
             patch.object(saved_jobs.time, "sleep") as sleep,
             self.assertLogs(level="WARNING"),
         ):
-            self.job.save(stage="running")
+            self.job.save(prompt_id="fixture-prompt")
         replace.assert_called_once()
         probe.assert_called_once_with(self.job.path)
         sleep.assert_not_called()
@@ -975,6 +978,7 @@ class SavedJobSavingTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "requires Windows read-only attributes")
     def test_real_windows_read_only_file_without_reader(self):
+        self.job.begin_attempt()
         path = self.job.path
         before = path.read_bytes()
         path.chmod(stat.S_IREAD)
@@ -987,13 +991,150 @@ class SavedJobSavingTest(unittest.TestCase):
                 patch.object(saved_jobs.time, "sleep") as sleep,
                 self.assertLogs(level="WARNING"),
             ):
-                self.job.save(stage="running")
+                self.job.save(prompt_id="fixture-prompt")
             probe.assert_not_called()
             sleep.assert_not_called()
             self.assertTrue(self.job.done)
             self.assertEqual(path.read_bytes(), before)
         finally:
             path.chmod(stat.S_IWRITE)
+
+    def test_failed_optional_queued_writes_keep_last_record(self):
+        self.job.save(spoiler=False)
+        before = self.job.path.read_bytes()
+        group = bot_jobs.Jobs()
+        group.api = "https://telegram.test"
+        group.tr = lambda key: key
+        group.running = {}
+        group.covers = CoverUpdates(lambda *_: None, threaded=False)
+
+        def request(method, fields):
+            if method == "editMessageReplyMarkup":
+                raise error(400, "message to edit not found")
+            self.assertEqual(method, "sendMessage")
+            return {"message_id": 20}
+
+        def register(reply, job, argument, progress, *, restored):
+            self.assertTrue(restored)
+            group.running[progress.message_id] = Future(), progress
+
+        with (
+            patch.object(group, "submit_job", side_effect=register),
+            patch.object(
+                Path, "replace", side_effect=PermissionError("fixture")
+            ) as replace,
+            self.assertLogs(level="WARNING"),
+        ):
+            saved_jobs.restore_job(
+                self.job, group, request, 42, {GROUP: True}, group.tr
+            )
+            _, progress = group.running[20]
+            group.covers.set_job(group, progress, True)
+
+        self.assertEqual(replace.call_count, 2)
+        self.assertFalse(self.job.done)
+        self.assertEqual(self.job.path.read_bytes(), before)
+        self.assertEqual(self.read_saved_data()["progress_id"], 1)
+        self.assertTrue(progress.cover.covered)
+        progress.on_workflow({})
+        data = self.read_saved_data()
+        self.assertEqual(
+            (data["stage"], data["progress_id"], data["spoiler"]), ("running", 20, True)
+        )
+        self.assertEqual(data["argument"], ["fixture", 0.45])
+        self.assertFalse(data["fixed_models"])
+
+    def test_resolved_workflow_and_running_stage_share_one_replace(self):
+        for failure in (
+            None,
+            PermissionError("fixture denial"),
+            OSError(errno.EIO, "fixture I/O"),
+        ):
+            with self.subTest(failure=failure):
+                self.job.remove()
+                self.job = self.store.create(
+                    reply(1),
+                    "image",
+                    workflow(10),
+                    {},
+                    SimpleNamespace(message_id=1, owner=7, cover=None),
+                    [],
+                )
+                before = self.job.path.read_bytes()
+                progress = Progress(
+                    "https://telegram.test",
+                    reply(1),
+                    "pending",
+                    lambda key: key,
+                    restored=self.job,
+                )
+                resolved = workflow(11)
+                replace = Path.replace
+                attempts = []
+
+                def replace_job(temp, target):
+                    attempts.append(json.loads(temp.read_text(encoding="utf-8")))
+                    if failure is not None or len(attempts) > 1:
+                        raise failure or PermissionError("fixture second replace")
+                    return replace(temp, target)
+
+                def submit_workflow(*_, **__):
+                    self.assertEqual(self.read_saved_data(), attempts[0])
+                    return {"ok": True, "data": {}}
+
+                with (
+                    patch.object(
+                        Path, "replace", autospec=True, side_effect=replace_job
+                    ),
+                    patch.multiple(
+                        comfy_jobs,
+                        start_comfy=lambda *_: None,
+                        use_available_models=lambda *_: None,
+                        check_comfy_workspace=lambda: None,
+                        post_comfy=lambda *_: None,
+                    ),
+                    patch.object(progress, "show"),
+                    patch.object(
+                        comfy_jobs, "comfy", side_effect=submit_workflow
+                    ) as submit,
+                ):
+                    if failure is None:
+                        comfy_jobs.run_workflow(resolved, progress)
+                        submit.assert_called_once()
+                    else:
+                        with (
+                            self.assertLogs(level="WARNING"),
+                            self.assertRaises(SubmissionCheckpointUnavailable),
+                        ):
+                            comfy_jobs.run_workflow(resolved, progress)
+                        submit.assert_not_called()
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(attempts[0]["stage"], "running")
+                self.assertEqual(attempts[0]["argument"], resolved)
+                self.assertTrue(attempts[0]["fixed_models"])
+                self.assertEqual(progress.submission_started, failure is None)
+                if failure is None:
+                    self.assertEqual(self.read_saved_data(), attempts[0])
+                    progress.on_event({"type": "queued", "prompt_id": "fixture-image"})
+                    progress.reviewing_output = True
+                    with patch.object(Path, "replace") as review_write:
+                        progress.on_workflow(workflow(12))
+                        progress.on_event(
+                            {"type": "queued", "prompt_id": "fixture-review"}
+                        )
+                    review_write.assert_not_called()
+                    self.assertEqual(progress.original_prompt_id, "fixture-image")
+                    self.assertEqual(
+                        self.read_saved_data()["prompt_id"], "fixture-image"
+                    )
+                else:
+                    self.job.undo_interruption()
+                    self.assertEqual(self.job.path.read_bytes(), before)
+                    self.assertEqual(self.read_saved_data(), self.job.data)
+                    self.job.save(spoiler=True)
+                    self.assertEqual(
+                        self.read_saved_data() | {"spoiler": None}, json.loads(before)
+                    )
 
     def deliver(self, result, **options):
         group = bot_jobs.Jobs()
@@ -1698,6 +1839,131 @@ class SavedJobsTest(unittest.TestCase):
             )
         )
         self.assertEqual(list(session.store.folder.iterdir()), [])
+
+    def test_outage_past_observation_deadline_checks_original_id_once(self):
+        session = self.session()
+        records = {
+            number: session.seed(number, stage="running", prompt_id=f"prompt-{number}")
+            for number in range(70, 74)
+        }
+        records[72].save(queued_at=time.time() - saved_jobs.MAX_AGE + 30)
+        session.seed(
+            74,
+            stage="running",
+            prompt_id="prompt-74",
+            queued_at=time.time() - saved_jobs.MAX_AGE - 1,
+        )
+        session.image(session.output / "recovered.png", 0)
+        initial, after = [], []
+        calls = clock_shift = 0
+        scan_done = threading.Event()
+        running = {}
+        local_deadline = 0.5
+
+        def engine(route, *, timeout):
+            self.assertGreater(timeout, 0)
+            if route == "queue":
+                return {
+                    "queue_running": [[0, f"prompt-{n}"] for n in records],
+                    "queue_pending": [],
+                }
+            prompt_id = route.removeprefix("history/")
+            if not session.delivery.drained_outage:
+                initial.append(prompt_id)
+                wait_for(lambda: session.delivery.waiting_for_poll)
+                return {}
+            after.append(prompt_id)
+            self.assertTrue(scan_done.wait(3))
+            if prompt_id != "prompt-70":
+                return {}
+            future, progress = running[170]
+            self.assertFalse(future.done())
+            self.assertTrue(progress.cover.covered)
+            self.assertEqual(progress.original_prompt_id, "prompt-70")
+            return {
+                prompt_id: {
+                    "status": {"status_str": "success", "completed": True},
+                    "outputs": {
+                        "3": {
+                            "images": [
+                                {
+                                    "filename": "recovered.png",
+                                    "subfolder": "",
+                                    "type": "output",
+                                }
+                            ]
+                        }
+                    },
+                }
+            }
+
+        def poll(fields):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return []
+            if calls == 2:
+                wait_for(lambda: len(initial) >= len(records))
+                raise OSError("fixture Telegram outage")
+            if calls == 3:
+                return [{"update_id": i, "fixture": True} for i in range(1, 101)]
+            if calls == 4:
+                self.assertEqual(after, [])
+                return [
+                    callback(101, "cancel:", 171, thread=11, date=1),
+                    callback(102, "cover:on:7", 170, thread=11, date=1),
+                ]
+            return session.finish(fields)
+
+        def offline_wait(_):
+            nonlocal clock_shift
+            clock_shift = 60
+            time.sleep(local_deadline + 0.15)
+
+        handle = main.handle_update
+        retry = Bot.retry_recoveries
+
+        def dispatch(update, groups, *args):
+            if update.get("fixture"):
+                return False
+            if not running:
+                running.update(groups[GROUP].running)
+            return handle(update, groups, *args)
+
+        def retry_after_drain(group):
+            retry(group)
+            if not scan_done.is_set():
+                self.assertEqual(group.running[170], running[170])
+                scan_done.set()
+
+        session.on_poll = poll
+        with (
+            patch.object(state, "TIMEOUT", local_deadline),
+            patch.object(comfy_jobs, "comfy_json", side_effect=engine),
+            patch("app.comfy.idle.comfy_queue", return_value=False),
+            patch("app.chat.progress.cancel_job") as cancel_job,
+            patch.object(main, "time", SimpleNamespace(sleep=offline_wait)),
+            patch.object(
+                bot_jobs,
+                "time",
+                SimpleNamespace(
+                    monotonic=time.monotonic, time=lambda: time.time() + clock_shift
+                ),
+            ),
+            patch.object(Bot, "retry_recoveries", retry_after_drain),
+        ):
+            session.poll(dispatch)
+
+        self.assertCountEqual(
+            initial, ["prompt-70", "prompt-71", "prompt-72", "prompt-73"]
+        )
+        self.assertCountEqual(after, ["prompt-70", "prompt-73"])
+        self.assertTrue(scan_done.is_set())
+        self.assertEqual(session.renders, [])
+        self.assertEqual(session.receipts, [(70, 0, GROUP, 11, True)])
+        cancel_job.assert_called_once_with("prompt-71")
+        self.assertTrue(running[171][1].cancelled)
+        self.assertFalse(records[71].path.exists())
 
     def test_expired_filtered_missing_group_topic_and_twice_interrupted(self):
         session = self.session()
