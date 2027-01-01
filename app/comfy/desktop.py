@@ -3,8 +3,11 @@
 import json
 import os
 import platform
+import plistlib
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 import psutil
 
@@ -18,9 +21,19 @@ from app.comfy.comfy_launch import (
     same_workspace,
 )
 from app.storage.files import SetupError
+from app.workflow.canvas import HIRES_SWITCH, hires_node
+from app.workflow.workflow_defaults import get_widget, omit_example_hires
 
 SETTING = "COMFYUI_DESKTOP"
+FOLDER_SETTING = "COMFYUI_DESKTOP_FOLDERS"
 OPEN_DESKTOP = "comfy_desktop_start"
+DESKTOP_TAGGER = "WDTagger + PreviewAny"
+MAC_BUNDLE_IDS = {
+    "com.todesktop.241012ess7yxs0e",
+    "org.comfy.comfyui-desktop-2",
+    "org.comfy.comfyui-launcher",
+}
+METADATA_LIMIT = 1024 * 1024
 
 
 class DesktopError(SetupError):
@@ -63,7 +76,7 @@ def registration_files():
         modern = config / "Comfy Desktop"
     elif system == "Darwin":
         config = home / "Library/Application Support"
-        modern = config / "comfyui-desktop-2"
+        modern = config / "Comfy Desktop"
     else:
         config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
         modern = (
@@ -71,7 +84,9 @@ def registration_files():
             / "comfyui-desktop-2"
         )
     modern_dirs = (
-        (modern, config / "comfyui-desktop-2") if system == "Windows" else (modern,)
+        (modern, config / "comfyui-desktop-2")
+        if system in {"Darwin", "Windows"}
+        else (modern,)
     )
     return (
         (config / "ComfyUI/config.json", ("basePath",)),
@@ -85,9 +100,16 @@ def registration_files():
 def registered_roots():
     """Read only the known registry files, and use their paths for exact matches."""
     for file, keys in registration_files():
+        if file.name == "installations.json":
+            yield file.parent
         try:
-            with file.open(encoding="utf-8") as stream:
-                records = json.loads(stream.read(1024 * 1024))
+            if file.is_symlink() or not file.is_file():
+                continue
+            with file.open("rb") as stream:
+                data = stream.read(METADATA_LIMIT + 1)
+            if len(data) > METADATA_LIMIT:
+                continue
+            records = json.loads(data)
             for record in records if isinstance(records, list) else [records]:
                 if isinstance(record, dict):
                     for key in keys:
@@ -108,8 +130,94 @@ def desktop_folder(path):
     )
     if any(desktop_workspace(candidate) for candidate in candidates):
         return True
-    # A legacy data root also has installation-specific configuration and data.
-    return any(path in (root, root / "ComfyUI") for root in registered_roots())
+    return packaged_mac_app(path) or any(
+        path in (root, root / "ComfyUI") for root in registered_roots()
+    )
+
+
+def packaged_mac_app(path):
+    contents = path / "Contents"
+    if (
+        platform.system() != "Darwin"
+        or path.suffix.casefold() != ".app"
+        or not (contents / "Resources/app.asar").is_file()
+    ):
+        return False
+    info_file = contents / "Info.plist"
+    try:
+        if info_file.is_symlink() or not info_file.is_file():
+            return False
+        with info_file.open("rb") as stream:
+            data = stream.read(METADATA_LIMIT + 1)
+        if len(data) > METADATA_LIMIT or b"<!ENTITY" in data:
+            return False
+        info = plistlib.loads(data)
+        identifier = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
+        return isinstance(identifier, str) and identifier in MAC_BUNDLE_IDS
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        ExpatError,
+        plistlib.InvalidFileException,
+    ):
+        return False
+
+
+def selection_folders(value, workspace, port):
+    """Decode the approved folder pair for this exact workspace and port."""
+    try:
+        selection = json.loads(value)
+        if not isinstance(selection, list):
+            return None
+        source, selected_port, input_dir, output_dir = selection
+        if (
+            Path(source) == workspace
+            and selected_port == str(port)
+            and all(
+                isinstance(path, str) and "\0" not in path and Path(path).is_absolute()
+                for path in (input_dir, output_dir)
+            )
+        ):
+            return Path(input_dir), Path(output_dir)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def selected_desktop(workspace, port, value):
+    approved = selection_folders(value, workspace, port)
+    if approved is None:
+        raise DesktopError()
+    instance = running_desktop(workspace, port)
+    if instance.folders != approved:
+        raise DesktopError()
+    return instance
+
+
+def without_inactive_hires(workflow):
+    """Return the ordinary canvas when its recognized Hires switch is off."""
+    if "nodes" not in workflow:
+        return workflow
+    try:
+        switch = hires_node(workflow, HIRES_SWITCH)
+        if (
+            switch
+            and switch["type"] == "ComfySwitchNode"
+            and switch.get("mode", 0) == 0
+            and get_widget(switch, "switch") is False
+            and not any(
+                slot.get("name") == "switch" and slot.get("link") is not None
+                for slot in switch["inputs"]
+            )
+        ):
+            plain = deepcopy(workflow)
+            omit_example_hires(plain)
+            return plain
+    except (AttributeError, LookupError, TypeError, ValueError):
+        pass
+    return workflow
 
 
 def node_options(catalog, node, field):

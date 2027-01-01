@@ -22,13 +22,17 @@ from app.comfy.comfy_launch import (
     workspace_path,
 )
 from app.comfy.desktop import (
+    DESKTOP_TAGGER,
+    FOLDER_SETTING,
     SETTING,
     DesktopError,
     desktop_folder,
     desktop_workspace,
     node_options,
     running_desktop,
+    selected_desktop,
     tagger_available,
+    without_inactive_hires,
 )
 from app.paths import ASSETS, HOME, command, require_home
 from app.setup.assets import (
@@ -286,8 +290,9 @@ def _setup(args, root, *, asset_root, preview, progress):
     ):
         if values.get(SETTING) != "1" or not configured:
             raise DesktopError()
+        instance = selected_desktop(workspace, port, values.get(FOLDER_SETTING))
         return setup_desktop(
-            args, workspace, port, place, template, asset_root, preview, report
+            args, instance, place, template, asset_root, preview, report
         )
     marker = install_marker(workspace)
     flags = parse_launch_args(values.get("COMFY_LAUNCH_ARGS") or "")
@@ -1069,9 +1074,8 @@ def _setup(args, root, *, asset_root, preview, progress):
     return SetupPlan((), updates, failures)
 
 
-def setup_desktop(args, workspace, port, place, template, asset_root, preview, report):
+def setup_desktop(args, instance, place, template, asset_root, preview, report):
     """Prepare TeleChant workflows using only the running Desktop catalog."""
-    instance = running_desktop(workspace, port)
     catalog = instance.catalog()
     checkpoints = sorted(node_options(catalog, "CheckpointLoaderSimple", "ckpt_name"))
     upscalers = sorted(node_options(catalog, "UpscaleModelLoader", "model_name"))
@@ -1104,6 +1108,7 @@ def setup_desktop(args, workspace, port, place, template, asset_root, preview, r
                 known,
                 no_download,
                 repairs.works,
+                inactive_hires=without_inactive_hires,
             )
             if original is not None or repairs.expected
             else None
@@ -1151,7 +1156,10 @@ def setup_desktop(args, workspace, port, place, template, asset_root, preview, r
     plain = deepcopy(example)
     omit_example_hires(plain)
     selected = workflow_models(workflow)["upscaler"]
-    if original is not None and selected.difference(upscalers):
+    missing = selected.difference(upscalers)
+    if original is not None and missing.intersection(
+        workflow_models(without_inactive_hires(workflow))["upscaler"]
+    ):
         raise option_error("Upscaler")
 
     base = (
@@ -1162,7 +1170,10 @@ def setup_desktop(args, workspace, port, place, template, asset_root, preview, r
     options, failures = {}, {}
     upgraded = None
     if args.upscale:
-        if selected:
+        if missing:
+            failures["Upscaler"] = error = option_error("Upscaler")
+            options["Upscaler"] = OptionPlan(error=error)
+        elif selected:
             options["Upscaler"] = OptionPlan(installed=True)
         elif upscalers and (
             original is None or workflow in (plain, earlier_example(plain))
@@ -1184,7 +1195,7 @@ def setup_desktop(args, workspace, port, place, template, asset_root, preview, r
             options["Upscaler"] = OptionPlan(error=error)
     if args.tagger:
         if not tagger_available(catalog):
-            failures["WDTagger"] = error = option_error("WDTagger")
+            failures["WDTagger"] = error = option_error(DESKTOP_TAGGER)
             options["WDTagger"] = OptionPlan(error=error)
         elif tag_workflow.exists():
             options["WDTagger"] = (

@@ -133,7 +133,7 @@ If you run into an installation problem, run `telechant report` and paste the ou
 
 Initial setup and `telechant setup` handle this for you. For a manual or Portable install, edit `~/TeleChant/.env`.
 
-Open ComfyUI Desktop and select its **Running ComfyUI** entry in the terminal. This works with the bundled legacy edition and Desktop-managed builds. TeleChant uses the input and output folders and model options reported by that instance. If its port changes, run `telechant setup` and select the running entry again.
+Open ComfyUI Desktop and select its **Running ComfyUI** entry in the terminal. This works with the bundled legacy edition and Desktop-managed builds. TeleChant uses the input and output folders and model options reported by that instance. If its port or either folder changes, run `telechant setup` and confirm the running entry again.
 
 | Setting | What it does |
 |---|---|

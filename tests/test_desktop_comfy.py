@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import plistlib
 import socket
 import subprocess
 import sys
@@ -16,20 +17,24 @@ from unittest.mock import Mock, patch
 
 import psutil
 
+from app.chat.bot import messages
 from app.chat.bot.panels import Panels
-from app.comfy import desktop, folders, jobs, process, state, tagger
+from app.comfy import desktop, folders, jobs, models, process, state, tagger
 from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import running_workspaces
 from app.setup import comfy_screen, setup_host, startup_checks
 from app.setup.repair import RepairNeeded
 from app.setup.telegram_setup.host_run import failure_reason
-from app.translations import translate
+from app.setup.telegram_setup.offers import Offers
+from app.translations import LANGUAGES, translate
+from app.workflow.canvas import HIRES_SWITCH, hires_node
 from app.workflow.settings import workflow_works
 from app.workflow.workflow_defaults import (
     TAGGER_WORKFLOW,
     WORKFLOW,
     find_node,
     get_widget,
+    set_widget,
     upscale_loaders,
 )
 from tests.guard import allow_port
@@ -38,6 +43,7 @@ from tests.process_helpers import kill_tree
 SERVER = """
 import argparse
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -92,7 +98,7 @@ class Engine(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(value).encode())
 
 server = HTTPServer(("127.0.0.1", args.port), Engine)
-print(server.server_port, flush=True)
+print(json.dumps({"port": server.server_port, "pid": os.getpid()}), flush=True)
 server.serve_forever()
 """
 
@@ -158,6 +164,7 @@ class DesktopTest(unittest.TestCase):
         self.registration.write_text(json.dumps({"basePath": str(self.base)}))
         self.installs = self.root / "installations.json"
         self.installs.write_text("[]")
+        self.registry_files = desktop.registration_files.__wrapped__
         stack.enter_context(
             patch.object(
                 desktop,
@@ -243,7 +250,9 @@ class DesktopTest(unittest.TestCase):
         return source
 
     @contextmanager
-    def server(self, source, *, extras=False, report_folder=None, modern=False):
+    def server(
+        self, source, *, extras=False, report_folder=None, modern=False, redirect=False
+    ):
         self.catalog_file.write_text(json.dumps(catalog(extras)))
         cwd = source.parent if modern else source
         cmd = [
@@ -260,13 +269,25 @@ class DesktopTest(unittest.TestCase):
             cmd.extend(("--input-directory", str(self.input)))
         else:
             cmd.extend(("--base-directory", str(self.base)))
+        if redirect:
+            cmd = [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))",
+                *cmd,
+            ]
         with subprocess.Popen(cmd, cwd=cwd, text=True, stdout=subprocess.PIPE) as child:
             try:
-                self.assertEqual(child.stdout.readline().strip(), self.port)
+                readiness = json.loads(child.stdout.readline())
+                self.assertEqual(str(readiness["port"]), self.port)
                 parent = psutil.Process(child.pid)
+                listener = psutil.Process(readiness["pid"])
+                self.assertIn(listener, [parent, *parent.children(recursive=True)])
+                if redirect:
+                    self.assertNotEqual(listener, parent)
                 with (
-                    patch.object(psutil, "process_iter", return_value=[parent]),
-                    allow_port(self.port, pid=child.pid),
+                    patch.object(psutil, "process_iter", return_value=[listener]),
+                    allow_port(self.port, pid=listener.pid),
                 ):
                     yield child
             finally:
@@ -313,6 +334,9 @@ class DesktopTest(unittest.TestCase):
             "COMFYUI_DIR": str(source),
             "COMFYUI_PORT": self.port,
             desktop.SETTING: "1",
+            desktop.FOLDER_SETTING: json.dumps(
+                [str(source), self.port, str(self.input), str(self.output)]
+            ),
         }
         setup_host.write_env(self.env, None, values)
         folders.apply_setup_config(values, None)
@@ -332,7 +356,7 @@ class DesktopTest(unittest.TestCase):
         for modern in (False, True):
             with self.subTest(modern=modern):
                 source = self.layout(modern=modern)
-                with self.server(source, modern=modern):
+                with self.server(source, modern=modern, redirect=modern):
                     found = []
                     running_workspaces(time.monotonic() + 2, found)
                     self.assertEqual(found, [(source, self.port)])
@@ -344,6 +368,14 @@ class DesktopTest(unittest.TestCase):
                             "COMFYUI_DIR": str(source),
                             "COMFYUI_PORT": self.port,
                             desktop.SETTING: "1",
+                            desktop.FOLDER_SETTING: json.dumps(
+                                [
+                                    str(source),
+                                    self.port,
+                                    str(self.input),
+                                    str(self.output),
+                                ]
+                            ),
                         },
                     )
                     self.assertEqual(pages[-1].confirmation.output, self.output)
@@ -388,6 +420,72 @@ class DesktopTest(unittest.TestCase):
             self.assertTrue(desktop.desktop_folder(self.base))
         with self.assertRaisesRegex(desktop.DesktopError, desktop.OPEN_DESKTOP):
             setup_host.setup(self.setup_args(source), self.host)
+
+    def test_macos_package_identity_and_exact_user_data(self):
+        with (
+            patch.object(desktop.Path, "home", return_value=self.root),
+            patch.object(desktop.platform, "system", return_value="Darwin"),
+            patch.object(desktop, "registration_files", new=self.registry_files),
+        ):
+            locations = self.root / "Library/Application Support"
+            packaged = locations / "Comfy Desktop"
+            developer = locations / "comfyui-desktop-2"
+            legacy = locations / "ComfyUI"
+            wrapper = self.root / "Imported workspace"
+            source = wrapper / "ComfyUI"
+            source.mkdir(parents=True)
+            (source / "main.py").write_text(SERVER)
+            adopted = self.root / "Adopted base"
+            adopted.mkdir()
+            for path in (packaged, developer, legacy):
+                path.mkdir(parents=True)
+            (packaged / "installations.json").write_text(
+                json.dumps([{"installPath": str(wrapper)}])
+            )
+            (developer / "installations.json").write_text(
+                json.dumps([{"adoptedBaseDir": str(adopted)}])
+            )
+            (legacy / "config.json").write_text(
+                json.dumps({"basePath": str(self.base)})
+            )
+            bundle = self.root / "Comfy Desktop.app"
+            resources = bundle / "Contents/Resources"
+            resources.mkdir(parents=True)
+            (resources / "app.asar").touch()
+            plist = resources.parent / "Info.plist"
+            for identifier in desktop.MAC_BUNDLE_IDS:
+                plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier}))
+                self.assertTrue(desktop.desktop_folder(bundle))
+            for path in (
+                bundle,
+                packaged,
+                developer,
+                source,
+                wrapper,
+                adopted,
+                self.base,
+            ):
+                for literal in (False, True):
+                    with self.subTest(path=path, literal=literal):
+                        with self.assertRaisesRegex(
+                            comfy_screen.ChoiceError, desktop.OPEN_DESKTOP
+                        ):
+                            comfy_screen.entered_workspace(str(path), literal=literal)
+            with patch.object(state, "COMFY_DIR", source):
+                self.assertTrue(state.desktop_mode())
+                with self.assertRaisesRegex(ComfyError, desktop.OPEN_DESKTOP):
+                    process.ensure_comfy()
+            with self.server(source, modern=True):
+                (_, updates), _ = self.menu(["running", "yes"])
+                self.assertEqual(updates[desktop.SETTING], "1")
+                self.assertEqual(updates["COMFYUI_DIR"], str(source))
+
+            plist.write_bytes(
+                plistlib.dumps({"CFBundleIdentifier": "org.example.other"})
+            )
+            self.assertFalse(desktop.desktop_folder(bundle))
+            plist.write_bytes(b"x" * (desktop.METADATA_LIMIT + 1))
+            self.assertFalse(desktop.desktop_folder(bundle))
 
     def test_refuses_resource_folder_and_wrong_instance(self):
         source = self.layout()
@@ -434,13 +532,177 @@ class DesktopTest(unittest.TestCase):
                 function()
         self.assertTrue(
             any(
-                "Open ComfyUI Desktop" in line
+                translate("en", desktop.OPEN_DESKTOP) in line
                 for line in startup_checks.startup_issues("new")
             )
         )
         with self.assertRaisesRegex(desktop.DesktopError, desktop.OPEN_DESKTOP):
             setup_host.setup(self.setup_args(source), self.host)
         self.assertIsNone(process.own_comfy())
+
+    def test_restarted_listener_cannot_change_approved_folders(self):
+        source = self.layout()
+        alternate = self.root / "Other output"
+        alternate.mkdir()
+        image = {"filename": "fake.png", "subfolder": "", "type": "output"}
+        content = b"fake generated image"
+        for directory in (self.output, alternate):
+            (directory / image["filename"]).write_bytes(content)
+        with self.server(source):
+            (_, updates), _ = self.menu(["running", "yes"])
+            folders.apply_setup_config(updates, None)
+        self.assertEqual(folders.configured_folders(), (self.input, self.output))
+        with self.server(source):
+            process.ensure_comfy()
+        with self.server(source, report_folder=alternate):
+            for verify in (
+                process.check_comfy_workspace,
+                process.ensure_comfy,
+                lambda: process.start_comfy(Mock()),
+            ):
+                with self.assertRaisesRegex(ComfyError, desktop.OPEN_DESKTOP):
+                    verify()
+            self.assertIsNone(process.comfy_queue())
+            self.assertIsNone(jobs.matching_render_path(image, content))
+            with self.assertRaisesRegex(ComfyError, desktop.OPEN_DESKTOP):
+                jobs.fetch_render_image(image, Mock())
+            with self.assertRaisesRegex(desktop.DesktopError, desktop.OPEN_DESKTOP):
+                setup_host.setup(self.setup_args(source), self.host, preview=True)
+
+            original = self.env.read_bytes()
+            with patch.object(comfy_screen, "write_env", side_effect=OSError):
+                result, _ = self.menu(["running", "yes", False])
+            self.assertFalse(result)
+            self.assertEqual(self.env.read_bytes(), original)
+            self.assertEqual((state.INPUT, state.OUTPUT), (self.input, self.output))
+            self.assertIsNone(process.comfy_queue())
+
+            (saved, updates), _ = self.menu(["running", "yes"])
+            self.assertEqual(saved, self.env.read_bytes())
+            self.assertTrue(folders.apply_setup_config(updates, None))
+            process.check_comfy_workspace()
+            self.assertEqual((state.INPUT, state.OUTPUT), (self.input, alternate))
+            self.assertEqual(
+                jobs.matching_render_path(image, content), alternate / image["filename"]
+            )
+            with patch.dict(os.environ):
+                for key in updates:
+                    os.environ.pop(key)
+                setup_host.setup(self.setup_args(source), self.host, preview=True)
+            self.assertFalse(state.COMFY_FOLDERS.exists())
+
+    def test_missing_upscaler_only_blocks_jobs_that_use_it(self):
+        source = self.layout()
+        with self.server(source, extras=True):
+            self.configure(source)
+            setup_host.setup(self.setup_args(source), self.host)
+        saved = state.WORKFLOW.read_bytes()
+        args = self.setup_args(
+            source,
+            repairs=Namespace(
+                works=workflow_works,
+                expected=True,
+                chosen=None,
+                tagger_works=lambda: True,
+            ),
+        )
+        with self.server(source):
+            progress = Mock(tr=lambda key: key)
+            basic = models.load_workflow()
+            switch = hires_node(basic, HIRES_SWITCH)
+            self.assertIs(get_widget(switch, "switch"), False)
+            self.render_basic(basic)
+            self.assertFalse(upscale_loaders(basic))
+            self.assertTrue(workflow_works(basic))
+            self.assertEqual(
+                set(setup_host.setup(args, self.host, preview=True).failures),
+                {"Upscaler", "WDTagger"},
+            )
+
+            hires = models.load_workflow()
+            set_widget(hires_node(hires, HIRES_SWITCH), "switch", True)
+            explicit = {
+                "1": {
+                    "class_type": "UpscaleModelLoader",
+                    "inputs": {"model_name": "synthetic-upscaler.pth"},
+                }
+            }
+            custom = models.load_workflow()
+            # Use another switch ID, so this is outside the recognized branch.
+            switch = hires_node(custom, HIRES_SWITCH)
+            switch["id"] = 1008
+            for link in custom["links"]:
+                for slot in (1, 3):
+                    if link[slot] == HIRES_SWITCH:
+                        link[slot] = switch["id"]
+            for workflow in (hires, explicit, custom):
+                with self.assertRaisesRegex(ComfyError, "setup_desktop_option"):
+                    models.use_available_models(workflow, progress)
+        self.assertEqual(state.WORKFLOW.read_bytes(), saved)
+
+    def test_telegram_desktop_status_and_tagger_guidance(self):
+        source = self.layout()
+        self.configure(source)
+        for language in LANGUAGES:
+            group = Mock(tr=lambda key, **values: translate(language, key, **values))
+            status_text, keyboard = Panels.status_view(group)
+            self.assertEqual(status_text, group.tr(desktop.OPEN_DESKTOP))
+            self.assertEqual(
+                [item["callback_data"] for row in keyboard for item in row],
+                ["power:refresh"],
+            )
+            group.desktop_power_notice = lambda: Panels.desktop_power_notice(group)
+            self.assertEqual(Panels.launch_view(group), (status_text, []))
+
+        with self.server(source):
+            args = self.setup_args(source)
+            args.upscale = False
+            plan = setup_host.setup(args, self.host)
+            group.image_id.return_value = "fixture-image"
+            group.is_jobs_topic.return_value = False
+            group.room_of.return_value = None
+            group.handle_topic_input.return_value = False
+            message = {"chat": {"id": -123}, "from": {"id": 12}, "message_id": 34}
+            for language in LANGUAGES:
+                with patch.object(messages, "telegram_request") as request:
+                    messages.Messages.handle_message(group, message, None)
+                expected = translate(
+                    language, "setup_desktop_option", option=desktop.DESKTOP_TAGGER
+                )
+                self.assertEqual(request.call_args.args[2]["text"], expected)
+            offers = Mock()
+            offers.follows_restart.return_value = False
+            offers.offers = {"fixture": Namespace(restart=None)}
+            offers.offer.return_value = "fixture"
+            start = Namespace(quiet=True, restart=None, choice=0)
+            Offers.show_offer(offers, start, plan)
+            offers.show_choice.assert_called_once_with("fixture", 0)
+
+    def render_basic(self, workflow):
+        shim = self.host / "fixture-cli.py"
+        shim.write_text(CLI_CLIENT)
+        popen = subprocess.Popen
+
+        def run_cli(argv, **kwargs):
+            self.assertEqual(
+                argv[:4], ["fixture-cli", "--skip-prompt", "--here", "run"]
+            )
+            self.assertEqual(argv[argv.index("--port") + 1], self.port)
+            self.assertEqual(kwargs["cwd"], self.host)
+            return popen([sys.executable, shim, *argv[3:]], **kwargs)
+
+        progress = Mock(on_workflow=None)
+        with (
+            patch.object(state, "COMFY_CLI", "fixture-cli"),
+            patch.object(process.subprocess, "Popen", side_effect=run_cli) as cli,
+        ):
+            with self.assertRaisesRegex(ComfyError, desktop.OPEN_DESKTOP):
+                process.comfy("--json", "launch")
+            ((image, _),) = jobs.render(workflow, progress)
+            self.assertEqual(
+                jobs.fetch_render_image(image, progress), b"fake generated image"
+            )
+            cli.assert_called_once()
 
     def test_setup_and_first_basic_render_with_missing_extras(self):
         source = self.layout()
@@ -454,7 +716,10 @@ class DesktopTest(unittest.TestCase):
             for name, error in plan.failures.items():
                 key, values = failure_reason(error)
                 self.assertEqual(key, "setup_desktop_option")
-                self.assertEqual(values["option"], name)
+                self.assertEqual(
+                    values["option"],
+                    desktop.DESKTOP_TAGGER if name == "WDTagger" else name,
+                )
                 self.assertIn("Desktop", translate("en", key, **values))
 
             setup_host.setup(args, self.host)
@@ -467,30 +732,7 @@ class DesktopTest(unittest.TestCase):
             self.assertEqual(upscale_loaders(workflow), [])
             self.assertFalse(state.TAG_WORKFLOW.exists())
 
-            shim = self.host / "fixture-cli.py"
-            shim.write_text(CLI_CLIENT)
-            popen = subprocess.Popen
-
-            def run_cli(argv, **kwargs):
-                self.assertEqual(
-                    argv[:4], ["fixture-cli", "--skip-prompt", "--here", "run"]
-                )
-                self.assertEqual(argv[argv.index("--port") + 1], self.port)
-                self.assertEqual(kwargs["cwd"], self.host)
-                return popen([sys.executable, shim, *argv[3:]], **kwargs)
-
-            progress = Mock(on_workflow=None)
-            with (
-                patch.object(state, "COMFY_CLI", "fixture-cli"),
-                patch.object(process.subprocess, "Popen", side_effect=run_cli) as cli,
-            ):
-                with self.assertRaisesRegex(ComfyError, desktop.OPEN_DESKTOP):
-                    process.comfy("--json", "launch")
-                ((image, _),) = jobs.render(workflow, progress)
-                self.assertEqual(
-                    jobs.fetch_render_image(image, progress), b"fake generated image"
-                )
-                cli.assert_called_once()
+            self.render_basic(workflow)
 
             self.assertEqual(state.INPUT, self.input)
             self.assertEqual(state.OUTPUT, self.output)

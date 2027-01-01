@@ -12,6 +12,7 @@ from dotenv import set_key
 from dotenv.main import DotEnv
 from dotenv.parser import parse_stream
 
+from app.comfy.desktop import FOLDER_SETTING, SETTING
 from app.storage.files import SetupError, atomic_new, keeps_settings, replace_env
 
 
@@ -61,7 +62,7 @@ def write_env(path, original, updates, *, before_replace=None):
                 if binding.key is not None
             ]
             if platform.system() == "Windows" and any(
-                key.upper() in {"COMFYUI_DIR", "COMFYUI_PORT", "COMFYUI_DESKTOP"}
+                key.upper() in {"COMFYUI_DIR", "COMFYUI_PORT", SETTING, FOLDER_SETTING}
                 and key != key.upper()
                 for key, _ in bindings
             ):

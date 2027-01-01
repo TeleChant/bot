@@ -1,5 +1,6 @@
 """Choose a local ComfyUI from the host terminal."""
 
+import json
 import logging
 import math
 import os
@@ -28,13 +29,14 @@ from app.comfy.comfy_launch import (
     running_workspaces,
 )
 from app.comfy.desktop import (
+    FOLDER_SETTING,
     OPEN_DESKTOP,
     SETTING,
     DesktopError,
     desktop_folder,
-    desktop_workspace,
     node_options,
     running_desktop,
+    selection_folders,
 )
 from app.host import live as host_live
 from app.host import setup_layout as layout
@@ -995,7 +997,9 @@ def choose_comfy(
     current_desktop = os.environ.get(SETTING) == "1" or desktop_folder(current)
     problem = None
     if not setup and not revisit and current_desktop:
-        if os.environ.get(SETTING) == "1":
+        if os.environ.get(SETTING) == "1" and selection_folders(
+            os.environ.get(FOLDER_SETTING), current, port
+        ):
             return original, None
         problem = OPEN_DESKTOP
     elif not setup and not revisit:
@@ -1053,7 +1057,7 @@ def choose_comfy(
 
     def installable():
         return (
-            not desktop_workspace(default)
+            not desktop_folder(default)
             and not default.is_symlink()
             and (not default.exists() or install_marker(default).is_file())
         )
@@ -1344,17 +1348,19 @@ def choose_comfy(
 
             confirmed = True
             updates = {}
-            if (desktop and not configured) or (
-                moved and (choice != "new" or configured)
-            ):
+            if desktop or (moved and (choice != "new" or configured)):
                 updates[DIR] = str(workspace.resolve())
             if desktop or selected_port != port:
                 updates[PORT] = selected_port
 
-            if desktop and os.environ.get(SETTING) != "1":
+            if desktop:
                 updates[SETTING] = "1"
+                updates[FOLDER_SETTING] = json.dumps(
+                    [updates[DIR], str(selected_port), *map(str, desktop.folders)]
+                )
             elif not desktop and os.environ.get(SETTING) == "1":
                 updates[SETTING] = "0"
+                updates[FOLDER_SETTING] = ""
 
             def validate_selection():
                 try:

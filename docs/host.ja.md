@@ -133,7 +133,7 @@ telechant install
 
 初回セットアップや `telechant setup` で指定できます。手動インストール版や Portable を自分で設定する場合は、`~/TeleChant/.env` を編集します。
 
-ComfyUI Desktop で起動し、端末で **起動中の ComfyUI** を選びます。旧バンドル版と Desktop の管理ビルドに対応します。TeleChant はそのインスタンスが報告する入出力フォルダーとモデル候補を使います。ポートが変わった場合は、`telechant setup` で起動中の項目を選び直してください。
+ComfyUI Desktop で起動し、端末で **起動中の ComfyUI** を選びます。旧バンドル版と Desktop の管理ビルドに対応します。TeleChant はそのインスタンスが報告する入出力フォルダーとモデル候補を使います。ポートまたは入出力フォルダーが変わった場合は、`telechant setup` で起動中の項目を選び直してください。
 
 | 設定 | 説明 |
 |---|---|

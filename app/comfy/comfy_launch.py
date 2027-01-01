@@ -384,16 +384,15 @@ def folders_path(path, port):
 
 def known_folders(path, workspace, args, port=DEFAULT_PORT, *, desktop=False):
     """Return the folders that ComfyUI last reported for the same setup, or its own."""
+    if desktop:
+        unknown = path.parent / "unverified-desktop-folders"
+        return unknown / "input", unknown / "output"
     try:
         saved = json.loads(folders_path(path, port).read_text(encoding="utf-8"))
         if saved["for"] == [str(workspace), *args]:
             return Path(saved["input"]), Path(saved["output"])
     except (OSError, KeyError, TypeError, ValueError):
         pass
-    if desktop:
-        # Until Desktop reports its folders, keep image lookups away from its source.
-        unknown = path.parent / "unverified-desktop-folders"
-        return unknown / "input", unknown / "output"
     return comfy_folders(workspace, args)
 
 

@@ -7,7 +7,7 @@ from zlib import crc32
 
 from app.comfy import state
 from app.comfy.api import ComfyError, request_json
-from app.comfy.desktop import DesktopError, node_options
+from app.comfy.desktop import DesktopError, node_options, without_inactive_hires
 from app.comfy.folders import verify_desktop
 from app.workflow.canvas import TUNE_RESULT, graph_nodes
 from app.workflow.upscale import (
@@ -111,6 +111,10 @@ def use_available_models(workflow, progress):
         set_widget(loaders[0], "ckpt_name", checkpoint)
         note("model_replaced", missing[0], checkpoint)
     if upscalers is not None:
+        if state.desktop_mode() and set(models).difference(upscalers):
+            plain = without_inactive_hires(workflow)
+            if plain is not workflow:
+                workflow.update(plain)
         if not tuned:
             for node in upscale_loaders(workflow, include_custom_outputs=True):
                 chosen = get_widget(node, "model_name")

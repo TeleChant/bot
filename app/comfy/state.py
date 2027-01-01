@@ -17,7 +17,7 @@ from app.comfy.comfy_launch import (
     known_folders,
     parse_launch_args,
 )
-from app.comfy.desktop import SETTING, desktop_folder, desktop_workspace
+from app.comfy.desktop import FOLDER_SETTING, SETTING, desktop_folder, selection_folders
 from app.paths import HOME
 from app.setup.releases import find_program
 from app.storage.data_files import DATA
@@ -27,7 +27,8 @@ from app.workflow.workflow_defaults import TAGGER_WORKFLOW, WORKFLOW as WORKFLOW
 def load_bot_env(path):
     global EXTERNAL_COMFY, EXTERNAL_TOKEN
     EXTERNAL_COMFY = any(
-        key in os.environ for key in ("COMFYUI_DIR", "COMFYUI_PORT", SETTING)
+        key in os.environ
+        for key in ("COMFYUI_DIR", "COMFYUI_PORT", SETTING, FOLDER_SETTING)
     )
     key = "TELEGRAM_BOT_TOKEN"
     EXTERNAL_TOKEN = bool(os.environ.get(key, "").strip())
@@ -72,11 +73,19 @@ def desktop_mode():
     return (
         desktop_selected()
         or COMFY_DIR == _REGISTERED_DESKTOP
-        or desktop_workspace(COMFY_DIR)
+        or desktop_folder(COMFY_DIR)
     )
 
 
-INPUT, OUTPUT = known_folders(
+INPUT, OUTPUT = (
+    selection_folders(
+        os.environ.get(FOLDER_SETTING),
+        COMFY_DIR,
+        os.environ.get("COMFYUI_PORT", COMFY_PORT),
+    )
+    if desktop_selected()
+    else None
+) or known_folders(
     COMFY_FOLDERS, COMFY_DIR, COMFY_ARGS, COMFY_PORT, desktop=desktop_mode()
 )
 COMFY_RUNNING = False

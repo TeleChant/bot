@@ -182,7 +182,9 @@ def find_repair(path, loaders, models, works, missing):
     return find_model_repair(path, data, usable, known, default, works)
 
 
-def find_model_repair(path, data, usable, known, default, works):
+def find_model_repair(
+    path, data, usable, known, default, works, *, inactive_hires=None
+):
     """Find a workflow repair using the available model names."""
 
     def choices(kind):
@@ -209,6 +211,8 @@ def find_model_repair(path, data, usable, known, default, works):
         )
     else:
         names = workflow_models(workflow)
+        if inactive_hires is not None:
+            names["upscaler"] = workflow_models(inactive_hires(workflow))["upscaler"]
         gone = [
             (kind, name)
             for kind, folder in (

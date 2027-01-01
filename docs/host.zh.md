@@ -133,7 +133,7 @@ telechant install
 
 第一次設定或 `telechant setup` 會處理。手動安裝版或 Portable 要自行設定時，請修改 `~/TeleChant/.env`。
 
-請開啟 ComfyUI Desktop，並在終端機選擇對應的**正在執行的 ComfyUI**。支援舊版內建的 ComfyUI 及新版 Desktop 管理的版本。TeleChant 使用該執行個體回報的輸入和輸出資料夾及模型選項。如果連接埠改了，請執行 `telechant setup` 重新選擇執行中的項目。
+請開啟 ComfyUI Desktop，並在終端機選擇對應的**正在執行的 ComfyUI**。支援舊版內建的 ComfyUI 及新版 Desktop 管理的版本。TeleChant 使用該執行個體回報的輸入和輸出資料夾及模型選項。如果連接埠、輸入或輸出資料夾變更，請執行 `telechant setup` 重新確認執行中的項目。
 
 | 設定 | 說明 |
 |---|---|

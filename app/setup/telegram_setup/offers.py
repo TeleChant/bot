@@ -272,7 +272,7 @@ class Offers:
         missing = [option for option in plan.options.values() if not option.installed]
         hidden = start.quiet and all(
             option.error is not None
-            and not isinstance(option.error, TaggerWorkflowError)
+            and not isinstance(option.error, (DesktopError, TaggerWorkflowError))
             for option in missing
         )
         restart = None

@@ -257,27 +257,38 @@ class Panels:
     # bot status 房間
 
     def status_view(self):
+        desktop = state.desktop_mode()
         queue, jobs = comfy_queue(), self.idle.pending_render()
         if queue is None:
-            text = self.tr("booting" if self.booting or jobs else "offline")
+            key = (
+                "comfy_desktop_start"
+                if desktop
+                else "booting" if self.booting or jobs else "offline"
+            )
+            text = self.tr(key)
         elif queue or jobs:
             text = self.tr("busy", jobs=jobs)
-        elif not self.idle.shows_stop_time():
+        elif desktop or not self.idle.shows_stop_time():
             text = self.tr("external")
         else:
             closing = time.localtime(
                 time.time() + self.idle.deadline - time.monotonic()
             )
             text = self.tr("idle", time=time.strftime("%H:%M", closing))
-        if state.GPU_NOTICE is not None:
+        if desktop and queue is not None:
+            text += "\n" + self.tr("host_comfy_desktop_writes")
+        elif not desktop and state.GPU_NOTICE is not None:
             text += "\n" + self.tr(state.GPU_NOTICE)
-        return text, [
-            [
-                button(self.tr("power_on"), "power:on"),
-                button(self.tr("power_off"), "power:off"),
-            ],
-            [button(self.tr("refresh"), "power:refresh")],
-        ]
+        keyboard = [[button(self.tr("refresh"), "power:refresh")]]
+        if not desktop:
+            keyboard.insert(
+                0,
+                [
+                    button(self.tr("power_on"), "power:on"),
+                    button(self.tr("power_off"), "power:off"),
+                ],
+            )
+        return text, keyboard
 
     def show_status(self, *, activating=False):
         with self.status_lock:

@@ -6,6 +6,7 @@ import logging
 from app.chat.bot.panel_messages import is_filter_error
 from app.chat.panels import FILTER_CARD_LIMIT, FilterInput, FilterProbe
 from app.chat.text import split_text
+from app.comfy.desktop import DESKTOP_TAGGER
 from app.comfy.tagger import tagger_readiness, verify_tagger
 from app.messaging.telegram_api import button, force_reply, target
 from app.messaging.telegram_api import request as telegram_request
@@ -44,7 +45,7 @@ class Filtering:
 
         def notice(key):
             if key == "setup_desktop_option":
-                return self.tr(key, option="WDTagger + PreviewAny")
+                return self.tr(key, option=DESKTOP_TAGGER)
             return self.tr(key)
 
         text = "\n".join(

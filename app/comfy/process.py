@@ -172,21 +172,18 @@ def comfy_queue():
         return None
     if not state.COMFY_RUNNING:
         state.COMFY_RUNNING = True
-        if instance is None:
-            use_comfy_folders()
-        else:
-            use_comfy_folders(instance)
+        use_comfy_folders()
     return busy
 
 
 def ensure_comfy():
     if state.desktop_mode():
         try:
-            instance = verify_desktop()
+            verify_desktop()
         except ComfyError:
             state.COMFY_RUNNING = False
             raise
-        use_comfy_folders(instance)
+        use_comfy_folders()
         state.COMFY_RUNNING = True
         return
     if comfy_queue() is not None:

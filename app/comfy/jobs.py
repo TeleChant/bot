@@ -15,6 +15,8 @@ from urllib.request import urlopen
 
 from app.comfy import state
 from app.comfy.api import ComfyError, comfy_json, job_path_id, post_comfy, request_json
+from app.comfy.desktop import DesktopError
+from app.comfy.folders import verify_desktop
 from app.comfy.models import use_available_models
 from app.comfy.process import SavedJobExpired, check_comfy_workspace, comfy, start_comfy
 from app.storage.output_folders import safe_path
@@ -246,8 +248,7 @@ def fetch_render_image(image, progress):
     query = urlencode({key: image[key] for key in ("filename", "subfolder", "type")})
 
     def download_image(timeout, deadline):
-        if state.desktop_mode():
-            check_comfy_workspace()
+        instance = verify_desktop() if state.desktop_mode() else None
         with urlopen(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/view?{query}",
             timeout=timeout,
@@ -263,7 +264,12 @@ def fetch_render_image(image, progress):
                 data.write(chunk)
             if length is not None and data.tell() != int(length):
                 raise OSError("Incomplete ComfyUI image response")
-            return data.getvalue()
+        if instance is not None:
+            try:
+                instance.verify()
+            except DesktopError as error:
+                raise ComfyError(str(error)) from None
+        return data.getvalue()
 
     return retry_image_request(download_image, progress)
 
@@ -279,6 +285,8 @@ def matching_render_path(image, content):
     if image["type"] != "output":
         return None
     try:
+        if state.desktop_mode():
+            check_comfy_workspace()
         path = safe_path(state.OUTPUT, render_image_name(image))
         if path is not None and path.is_file() and path.stat().st_size == len(content):
             with path.open("rb") as file:
@@ -288,7 +296,7 @@ def matching_render_path(image, content):
                     for index in range(0, len(view), 65536)
                 ) and not file.read(1):
                     return path
-    except OSError:
+    except (ComfyError, OSError):
         pass
     return None
 
