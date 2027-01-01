@@ -4,6 +4,7 @@ import logging
 from urllib.error import HTTPError
 
 from app.chat.group_join import start_reply
+from app.chat.jobs_topic import display_text
 from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
@@ -56,6 +57,8 @@ class Messages:
         user_id = message.get("from", {}).get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
         thread_id = message.get("message_thread_id")
+        if self.is_jobs_topic(thread_id):
+            return
         if not (text or image):
             return
         reply = start_reply(message) if command == "/start" else reply_target(message)
@@ -196,8 +199,28 @@ class Messages:
             elif room == STATUS:
                 self.show_status()
             else:
+                original = None
+                chat = message["chat"]
+                if (
+                    self.jobs_topics is not None
+                    and self.initialized
+                    and chat["id"] == self.chat_id
+                    and chat.get("is_forum") is True
+                    and not any(
+                        message.get(key)
+                        for key in (
+                            "sender_chat",
+                            "forward_origin",
+                            "is_automatic_forward",
+                            "via_bot",
+                        )
+                    )
+                    and positive_id(user_id)
+                    and not message["from"].get("is_bot")
+                ):
+                    original = display_text(text)
                 self.generate_from_message(
-                    reply, text, thread_id, submitter_id(message)
+                    reply, text, thread_id, submitter_id(message), original=original
                 )
         except (
             FileNotFoundError,
@@ -212,13 +235,17 @@ class Messages:
                 self.api, "sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
 
-    def generate_from_message(self, reply, text, thread_id, owner):
+    def generate_from_message(self, reply, text, thread_id, owner, *, original=None):
         workflow = load_workflow()
         settings, topic_size = self.generation_settings_for(thread_id)
         try:
             self.apply_generation_settings(workflow, thread_id, settings, topic_size)
             self.queue_render(
-                reply, build_workflow(workflow, text), fresh_prompt=True, owner=owner
+                reply,
+                build_workflow(workflow, text),
+                fresh_prompt=True,
+                owner=owner,
+                display_prompt=original,
             )
         except WorkflowStructureError:
             diagnostic = generation_diagnostic(

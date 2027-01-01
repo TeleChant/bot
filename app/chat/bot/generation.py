@@ -103,6 +103,7 @@ class Generation:
         return (
             type(thread_id) is int
             and thread_id > 1
+            and not self.is_jobs_topic(thread_id)
             and self.topic_sessions.available
             and thread_id not in self.topic_sessions.sessions
             and all(room["thread"] != thread_id for room in self.rooms.values())

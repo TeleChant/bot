@@ -17,6 +17,7 @@ from PIL import Image
 
 from app.chat.covers import KEEP_SECONDS, cover_owner
 from app.chat.delivery import LeaveReply, PreparedImage, PreparedReply
+from app.chat.jobs_topic import display_text
 from app.chat.photos import send_original, send_photo
 from app.chat.progress import Progress, SubmissionCheckpointUnavailable
 from app.chat.saved_jobs import MAX_AGE, check_image, preserve_receipts, reusable
@@ -152,6 +153,7 @@ class Jobs:
         spoiler=False,
         owner=None,
         detail=False,
+        display_prompt=None,
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -182,6 +184,7 @@ class Jobs:
             spoiler=spoiler,
             owner=owner,
             detail=detail,
+            display_prompt=display_prompt,
         )
         return True
 
@@ -195,7 +198,7 @@ class Jobs:
             job = partial(job, detail=True)
         self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
 
-    def queue_job(self, reply, job, argument, **submission):
+    def queue_job(self, reply, job, argument, *, display_prompt=None, **submission):
         waiting = self.idle.pending_render()
         text = self.tr("waiting", count=waiting) if waiting else self.tr("received")
         progress = Progress(self.api, reply, text, self.tr, **submission)
@@ -217,11 +220,14 @@ class Jobs:
                     if kind == "image"
                     else []
                 ),
+                display_prompt=display_prompt,
             )
             progress.keep(saved)
-        self.submit_job(reply, job, argument, progress)
+        self.submit_job(reply, job, argument, progress, display_prompt=display_prompt)
 
-    def submit_job(self, reply, job, argument, progress, *, restored=False):
+    def submit_job(
+        self, reply, job, argument, progress, *, restored=False, display_prompt=None
+    ):
         if restored and progress.saved is not None:
             progress.expires_at = progress.saved.data["queued_at"] + MAX_AGE
         retrying = progress.needs_recovery
@@ -256,6 +262,8 @@ class Jobs:
                     if not future.done():
                         future.set_result(None)
                     return
+                if progress.jobs_topic is not None:
+                    progress.jobs_topic.started(progress)
                 try:
                     result = self.prepare_job(
                         reply,
@@ -275,6 +283,8 @@ class Jobs:
                 except ObserveJob:
                     return True
                 finally:
+                    if progress.jobs_topic is not None:
+                        progress.jobs_topic.leave(progress)
                     self.delivery.finish_render(future)
 
             def schedule_prepare(**options):
@@ -399,6 +409,26 @@ class Jobs:
                     stop_preparing()
 
             self.idle.track(future, prepared)
+            if self.jobs_topics is not None and not (
+                restored and saved is not None and saved.confirmed_delivery()
+            ):
+                data = saved.data if restored and saved is not None else None
+                if data is not None and data["kind"] == "image":
+                    display_prompt = display_text(data.get("display_prompt"))
+                self.jobs_topics.admit(
+                    self,
+                    progress,
+                    future,
+                    waiting=data is None
+                    or (
+                        data["stage"] == "queued"
+                        and not (data["prompt_id"] or data["result"])
+                    ),
+                    restored=restored,
+                    prompt=display_prompt,
+                    stopping=lambda: self.delivery.ending
+                    or self.delivery.stop_requested(),
+                )
             if restored and progress.original_prompt_id and self.recovery is not None:
                 start_observation()
             else:
@@ -586,6 +616,8 @@ class Jobs:
                     continue
                 progress.needs_recovery = False
                 progress.saved.remove()
+                if progress.jobs_topic is not None:
+                    progress.jobs_topic.leave(progress, terminal=True)
                 progress.show(self.tr("saved_job_expired"), final=True)
             if future.done() and (progress.closed or 0) <= recent:
                 del self.running[key]
@@ -717,6 +749,8 @@ class Jobs:
         # Recheck the captured job after the authorization request.
         if not self.cancellable(future, progress):
             return
+        if progress.jobs_topic is not None:
+            progress.jobs_topic.leave(progress, terminal=True)
         pending = future.cancel()
         progress.cancel(self.transfer_file if self.transfers is not None else None)
         if pending or progress.needs_recovery:

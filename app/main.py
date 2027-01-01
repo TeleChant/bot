@@ -21,6 +21,7 @@ from app.chat.group_access import FILE as GROUP_ACCESS_FILE
 from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
+from app.chat.jobs_topic import JobsTopics
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
 from app.chat.shared_prompts import SharedPrompts
@@ -592,6 +593,8 @@ def _poll_bot(
     graceful = False
     workers.callback(acknowledge_updates)
     saved_jobs = SavedJobs(state.DATA / "jobs")
+    jobs_topics = JobsTopics(api, state.DATA, telegram_request)
+    workers.callback(jobs_topics.close)
 
     workers.callback(log_retained_jobs)
     # Leaves after the jobs that can still send photos.
@@ -628,6 +631,7 @@ def _poll_bot(
         group.update_member_tag = access.tag
         group.saved_jobs = saved_jobs
         group.recovery = recovery
+        group.jobs_topics = jobs_topics
         return group
 
     enabled_before = has_enabled_groups(state.ROOMS_FILE)
@@ -649,6 +653,7 @@ def _poll_bot(
         group = groups[chat_id] = create_group(chat_id)
         if group.initialized and comfy_configured():
             group.initialize_generation_settings()
+    jobs_topics.start(groups.values())
 
     def activate(group, message, *, retry=False, progress_id=None):
         nonlocal enabled_before, first_activation
@@ -792,6 +797,7 @@ def _poll_bot(
     online = retrying = False
     telegram_offline = False
     recovering = ()
+    jobs_topics_restored = False
     recovered_updates = set()
     membership = {}
     command_worker = None
@@ -958,6 +964,11 @@ def _poll_bot(
                     ),
                 )
                 recovering.pop(0)
+            if not jobs_topics_restored:
+                # Load the known system thread IDs before routing forum updates.
+                jobs_topics.ready.wait()
+                jobs_topics.finish_restore()
+                jobs_topics_restored = True
             poll_timeout = min(
                 (
                     min(
@@ -996,6 +1007,8 @@ def _poll_bot(
                     item for item in recovered_updates if item >= offset
                 }
             retrying = False
+            if telegram_offline:
+                jobs_topics.refresh()
             telegram_offline = False
             status.offline(False)
         except PollInterrupted:

@@ -53,6 +53,7 @@ class Bot(
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
         self.recovery = None
+        self.jobs_topics = None
         self.transfers = transfers
         self.delivery = delivery
         self.shared_prompts = shared_prompts
@@ -116,3 +117,8 @@ class Bot(
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
+
+    def is_jobs_topic(self, thread_id):
+        return self.jobs_topics is not None and self.jobs_topics.owns_topic(
+            self.chat_id, thread_id
+        )
