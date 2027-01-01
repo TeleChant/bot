@@ -373,8 +373,9 @@ class GroupJoinTest(SetupCase):
             909 if link_first else 910, text="/start@qa_bot setup"
         )
         events = (link, join) if link_first else (join, link)
-        for event in events:
-            self.dispatch(event)
+        self.dispatch(events[0])
+        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909])
+        self.dispatch(events[1])
         self.assertEqual(len(self.texts()), 1)
         self.assertEqual(len(self.methods("getChat")), 2)
         self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
@@ -535,6 +536,119 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(len(self.methods("sendMessage")), 2)
         self.assertEqual(len(self.methods("getChat")), 2)
         self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
+
+    def check_unconfirmed_notice_pair(self, *, link_first):
+        cases = (
+            ("accepted then timed out", (TimeoutError(),), None),
+            ("server unavailable", (503,), None),
+            (
+                "unsent twice during lookup cooldown",
+                (RequestNotSent(),) * 2,
+                "cooldown",
+            ),
+            ("lookup timeout and lost notice response", (TimeoutError(),), "timeout"),
+        )
+        self.member["can_manage_topics"] = False
+        for name, failures, lookup in cases:
+            with self.subTest(failure=name):
+                self.membership_file.unlink(missing_ok=True)
+                self.restart_join()
+                self.calls.clear()
+                cooldown = lookup == "cooldown"
+                if cooldown:
+                    self.fail_progress["getChatMember"] = 429
+                join = self.membership(910 if link_first else 909)
+                link = self.message_update(
+                    909 if link_first else 910, text="/start@qa_bot setup"
+                )
+                first, second = (link, join) if link_first else (join, link)
+                request = self.join.request
+                send_failures = iter(failures)
+
+                def fail_first_sends(api, method, fields, **options):
+                    if method == "getChat" and lookup == "timeout":
+                        self.fail_progress[method] = TimeoutError(
+                            "synthetic lookup timeout"
+                        )
+                    if method == "sendMessage":
+                        failure = next(send_failures, None)
+                        if isinstance(failure, TimeoutError):
+                            request(api, method, fields, **options)
+                            raise failure
+                        if failure is not None:
+                            self.fail_progress[method] = failure
+                    return request(api, method, fields, **options)
+
+                with (
+                    patch.object(self.join, "request", fail_first_sends),
+                    patch.object(self.join, "can_show_link", return_value=False),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    self.dispatch(first)
+                    attempts = self.methods("sendMessage")
+                    self.assertEqual(len(attempts), len(failures))
+                    self.assertTrue(all(fields == attempts[0] for fields in attempts))
+                    self.assertFalse(self.membership_file.exists())
+                    self.dispatch(second)
+                    self.assertEqual(self.methods("sendMessage"), attempts)
+                    self.assertFalse(self.join.membership.notices)
+                    self.assertFalse(self.membership_file.exists())
+                    lookups = 1 if cooldown else 2
+                    self.assertEqual(len(self.methods("getChat")), lookups)
+
+                    self.dispatch(self.message_update(911, text="/start@qa_bot setup"))
+                    self.assertEqual(
+                        self.methods("sendMessage"), [*attempts, attempts[0]]
+                    )
+                    self.assertEqual(
+                        len(self.methods("getChat")),
+                        lookups if cooldown else lookups + 1,
+                    )
+                    self.assertEqual(
+                        json.loads(self.membership_file.read_bytes()), [911]
+                    )
+
+    def test_link_then_join_share_one_unconfirmed_notice(self):
+        self.check_unconfirmed_notice_pair(link_first=True)
+
+    def test_join_then_link_share_one_unconfirmed_notice(self):
+        self.check_unconfirmed_notice_pair(link_first=False)
+
+    def test_busy_notice_shares_localized_group_retry_guidance_in_both_orders(self):
+        for language in translations.LANGUAGES:
+            for link_first in (False, True):
+                with self.subTest(language=language, link_first=link_first):
+                    self.languages.choose(OWNER["id"], language)
+                    self.membership_file.unlink(missing_ok=True)
+                    self.restart_join()
+                    self.calls.clear()
+                    join = self.membership(910 if link_first else 909)
+                    link = self.message_update(
+                        909 if link_first else 910, text="/start@qa_bot setup"
+                    )
+                    with patch.object(
+                        self.route, "installs_elsewhere", return_value=True
+                    ):
+                        for event in (link, join) if link_first else (join, link):
+                            self.dispatch(event)
+
+                    (notice,) = self.methods("sendMessage")
+                    check = translate(language, "group_join_check")
+                    guidance = translate(language, "group_join_group_retry")
+                    self.assertIn(guidance, notice["text"].splitlines())
+                    self.assertEqual(notice["text"].count(check), 1)
+                    self.assertEqual(notice["text"].count("/start"), 1)
+                    (row,) = notice["reply_markup"]["inline_keyboard"]
+                    self.assertEqual(
+                        row,
+                        [
+                            {
+                                "text": check,
+                                "callback_data": f"group-join:recheck:{language}",
+                            }
+                        ],
+                    )
+                    self.assertIsNone(self.route.job)
 
     def test_receipt_save_failure_preserves_live_deduplication_and_explicit_retry(self):
         self.member["can_delete_messages"] = False

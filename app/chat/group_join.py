@@ -120,6 +120,13 @@ class JoinResult:
     retry_at: float = 0
 
 
+@dataclass(frozen=True)
+class JoinNotice:
+    signature: tuple
+    source: str
+    confirmed: bool
+
+
 class GroupJoin:
     def __init__(
         self,
@@ -296,14 +303,19 @@ class GroupJoin:
         group = self.groups.get(chat_id) or self.create(chat_id)
         language = self.group_language(group, actor, language)
         tr = partial(translate, language)
+        status = "group_busy" if result.status == "busy" else result.status
         text = (
             "\n".join(tr(key) for key in result.missing)
             if result.missing
-            else tr(f"group_join_{result.status}")
+            else tr(f"group_join_{status}")
         )
         if result.missing and not manual and self.can_show_link():
             text += "\n" + tr("group_join_continue", link=join_link(self.username))
-        elif result.missing or manual or result.status in ("retry", "unmanageable"):
+        elif (
+            result.missing
+            or manual
+            or result.status in ("busy", "retry", "unmanageable")
+        ):
             text += "\n" + tr("group_join_group_retry")
         rows = (
             []
@@ -335,21 +347,18 @@ class GroupJoin:
 
     def join_notice(self, update_id, actor, result, source):
         # An explicit link still checks current requirements before reusing a notice.
-        notice = (result.status, result.missing, result.retry_at)
-        previous = self.join_notices.get(result.chat_id)
-        if previous == (notice, "manual" if source == "link" else "link"):
-            if result.retry_at:
-                # This pair shared a cooldown notice. A fresh link can ask again.
-                self.join_notices.pop(result.chat_id)
-            elif source == "manual":
-                self.join_notices[result.chat_id] = (notice, source)
+        signature = (result.status, result.missing, result.retry_at)
+        previous = self.join_notices.pop(result.chat_id, None)
+        if previous and previous.signature == signature and previous.source != source:
+            confirmed = previous.confirmed
         else:
-            if not self.group_result(actor, result, manual=source == "manual"):
-                return
-            if result.joined or result.retry_at or source == "manual":
-                self.join_notices[result.chat_id] = (notice, source)
-        # Ready groups use pending setup and saved rooms as their replay boundary.
-        if positive_id(update_id):
+            confirmed = self.group_result(actor, result, manual=source == "manual")
+            if result.joined or result.status == "retry" or source == "manual":
+                # Unconfirmed outcomes only suppress the opposite entry in this process.
+                self.join_notices[result.chat_id] = JoinNotice(
+                    signature, source, confirmed
+                )
+        if confirmed and positive_id(update_id):
             self.membership.confirm_notice(update_id)
 
     def start_from_group(self, update_id, chat_id, actor):
