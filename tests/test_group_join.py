@@ -584,13 +584,15 @@ class GroupJoinTest(SetupCase):
 
     def test_effective_leave_and_rejoin_are_independent_of_the_first_result(self):
         self.chat["is_forum"] = False
-        self.dispatch(self.membership(old={"status": "kicked"}))
+        self.dispatch(self.membership(old={"status": "kicked"}, date=1798840800))
+        self.assertTrue(self.receipt_data()["pairs"])
         left = self.membership(
             51,
             old=self.member,
             new={"status": "restricted", "is_member": False},
         )
         self.dispatch(left)
+        self.assertEqual(self.receipt_data()["pairs"], [])
         self.dispatch(
             self.membership(52, old=left["my_chat_member"]["new_chat_member"])
         )
@@ -946,6 +948,137 @@ class GroupJoinTest(SetupCase):
             **{"from": link_actor},
         )
         return (link, join) if link_first else (join, link)
+
+    def recheck_unresolved_pair(self, original, *, link_first):
+        self.dispatch(original)
+        (notice,) = self.methods("sendMessage")
+        self.assertIn(
+            translate("zh-Hant", "group_join_delete_messages"), notice["text"]
+        )
+        message_id = 1000 + len(self.calls)
+        callback = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        pair = self.assert_pair_record(link_first, "delivered")
+        self.join.membership.acknowledge(910)
+
+        self.member = dict(RIGHTS, can_manage_topics=False)
+        self.group_recheck(data=callback, message_id=message_id)
+        (edit,) = self.methods("editMessageText")
+        self.assertEqual(edit["message_id"], message_id)
+        self.assertIn(translate("zh-Hant", "group_join_manage_topics"), edit["text"])
+        self.assertNotIn(
+            translate("zh-Hant", "group_join_delete_messages"), edit["text"]
+        )
+        self.assertEqual(self.methods("sendMessage"), [notice])
+        self.assertIsNone(self.route.job)
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+        return {"data": callback, "message_id": message_id}
+
+    def test_unresolved_recheck_preserves_the_original_pair(self):
+        for link_first in (True, False):
+            for ready in (True, False):
+                with self.subTest(link_first=link_first, ready=ready):
+                    self.reset_pair_case()
+                    original, partner = self.same_add_updates(link_first)
+                    partner["update_id"] = 913
+                    if link_first:
+                        partner["my_chat_member"]["date"] -= 1
+                    button = self.recheck_unresolved_pair(
+                        original, link_first=link_first
+                    )
+                    if link_first:
+                        self.restart_join()
+                    self.member["can_manage_topics"] = ready
+
+                    calls = self.calls.copy()
+                    self.dispatch(partner)
+                    self.dispatch(partner)
+                    self.assertEqual(self.calls, calls)
+                    self.assertIsNone(self.route.job)
+                    self.assertFalse(self.topics)
+                    self.assertEqual(
+                        self.receipt_data(), {"notices": [913], "pairs": []}
+                    )
+
+                    self.member = RIGHTS.copy()
+                    if link_first:
+                        self.group_recheck(**button)
+                    else:
+                        self.dispatch(
+                            self.message_update(
+                                914, text="/start@qa_bot setup", date=1798840801
+                            )
+                        )
+                    self.assertIsNotNone(self.route.job)
+                    self.tick_after_job()
+                    self.assert_activated()
+
+    def test_recheck_preserves_pair_across_restart_before_activation(self):
+        for link_first in (True, False):
+            with self.subTest(link_first=link_first):
+                self.reset_pair_case()
+                original, partner = self.same_add_updates(link_first)
+                if link_first:
+                    partner["my_chat_member"]["date"] -= 1
+                button = self.recheck_unresolved_pair(original, link_first=link_first)
+                pair = self.assert_pair_record(link_first, "delivered")
+
+                self.member = RIGHTS.copy()
+                self.group_recheck(**button)
+                job = self.route.job
+                self.assertIsNotNone(job)
+                self.assertFalse(self.join.active(CHAT))
+                self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+
+                self.member["can_manage_topics"] = False
+                self.group_recheck(**button)
+                self.assertIs(self.route.job, job)
+                self.assertEqual(
+                    self.methods("editMessageText")[-1]["text"],
+                    translate("zh-Hant", "group_join_started"),
+                )
+                self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+
+                # Drop the in-memory setup before its result is applied.
+                job[2].result(timeout=3)
+                self.route.job = None
+                self.restart_join()
+                self.assertFalse(self.join.active(CHAT))
+                self.assertFalse(self.route.pending(CHAT))
+                self.member = RIGHTS.copy()
+                calls = self.calls.copy()
+                self.dispatch(partner)
+                self.assertEqual(self.calls, calls)
+                self.assertIsNone(self.route.job)
+                self.assertEqual(self.receipt_data(), {"notices": [910], "pairs": []})
+
+                self.group_recheck(**button)
+                self.assertIsNotNone(self.route.job)
+                self.tick_after_job()
+                self.assert_activated()
+
+    def test_recheck_of_initialized_group_clears_pair_even_if_the_edit_fails(self):
+        self.member["can_delete_messages"] = False
+        original, partner = self.same_add_updates(link_first=True)
+        button = self.recheck_unresolved_pair(original, link_first=True)
+        pair = self.assert_pair_record(True, "delivered")
+
+        self.member = RIGHTS.copy()
+        self.group_recheck(**button)
+        self.tick_after_job()
+        self.assert_activated()
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": [pair]})
+
+        self.fail_progress["editMessageText"] = TimeoutError()
+        with self.assertLogs(level="WARNING"):
+            self.group_recheck(**button)
+        self.assertIsNone(self.route.job)
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
+
+        self.restart_join()
+        calls = self.calls.copy()
+        self.dispatch(partner)
+        self.assertEqual(self.calls, calls)
+        self.assertIsNone(self.route.job)
 
     def test_earlier_membership_pairs_with_acknowledged_lookup_notice(self):
         for gap in (0, 1, JOIN_NOTICE_WINDOW, JOIN_NOTICE_WINDOW + 1):

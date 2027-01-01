@@ -966,6 +966,8 @@ class GroupJoin:
                 feedback = None
                 self.note_join(result, actor, "link")
                 result = self.start(result, actor)
+                if self.active(result.chat_id):
+                    self.clear_notice(result.chat_id)
             if feedback:
                 group = self.groups.get(result.chat_id) or self.create(result.chat_id)
                 fields["text"] = translate(
@@ -976,16 +978,12 @@ class GroupJoin:
             except LOOKUP_ERRORS as error:
                 self.lookup_failed(error)
             if not feedback:
-                if (
-                    self.group_result(
-                        actor,
-                        result,
-                        message_id=message["message_id"],
-                        language=language,
-                    )
-                    is NoticeDelivery.DELIVERED
-                ):
-                    self.clear_notice(result.chat_id)
+                self.group_result(
+                    actor,
+                    result,
+                    message_id=message["message_id"],
+                    language=language,
+                )
             return True
         message = update.get("message")
         if message and "chat_shared" in message:
