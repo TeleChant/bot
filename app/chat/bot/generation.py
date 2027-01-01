@@ -122,16 +122,24 @@ class Generation:
         )
 
     def generation_workflow(self, thread_id=None):
-        return self.apply_generation_settings(load_workflow(), thread_id)
+        workflow = load_workflow()
+        settings, topic_size = self.generation_settings_for(thread_id)
+        return self.apply_generation_settings(workflow, thread_id, settings, topic_size)
 
-    def apply_generation_settings(self, workflow, thread_id):
+    def generation_settings_for(self, thread_id):
         overrides = self.topic_overrides(thread_id)
         settings = {**self.generation_settings, **overrides}
+        topic_size = {
+            key: overrides[key] for key in ("resolution", "scale") if key in overrides
+        }
+        return settings, topic_size
+
+    def apply_generation_settings(self, workflow, thread_id, settings, topic_size):
         model, _ = self.upscale_selection(thread_id)
         fill_settings(workflow, settings, model)
-        if "resolution" in overrides or "scale" in overrides:
-            width, height = overrides.get("resolution", workflow_size(workflow)[:2])
-            scale = overrides.get("scale", get_scale(workflow))
+        if topic_size:
+            width, height = topic_size.get("resolution", workflow_size(workflow)[:2])
+            scale = topic_size.get("scale", get_scale(workflow))
             set_size(workflow, width, height, scale)
         return workflow
 

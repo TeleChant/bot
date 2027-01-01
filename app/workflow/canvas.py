@@ -20,13 +20,25 @@ def hires_node(workflow, node_id):
 
 def canvas_sources(workflow):
     nodes = {node["id"]: node for node in workflow["nodes"]}
-    links = {link[0]: link[1] for link in workflow["links"]}
+    links = {link[0]: link for link in workflow["links"]}
 
     def source(node, name):
-        slot = next(
-            (slot for slot in node.get("inputs", ()) if slot["name"] == name), None
+        index, slot = next(
+            (index, slot)
+            for index, slot in enumerate(node["inputs"])
+            if slot["name"] == name
         )
-        return nodes.get(links.get(slot.get("link"))) if slot is not None else None
+        link_id = slot["link"]
+        if link_id is None:
+            return None
+        indexed_id, source_id, _, target_id, target_slot, *_ = links[link_id]
+        if (
+            type(link_id) is not type(indexed_id)
+            or target_id != node["id"]
+            or target_slot != index
+        ):
+            raise ValueError("Invalid canvas input link")
+        return nodes[source_id]
 
     return source
 

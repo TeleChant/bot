@@ -30,17 +30,38 @@ MODEL_FAMILIES = {
     },
     "workflow_structure_sd3": {"CLIPTextEncodeSD3", "ModelSamplingSD3"},
 }
+# Recognition lists can include custom nodes. Only these built-in names are public.
 SAFE_TYPES = {
-    *ALTERNATIVES,
-    *(kind for kinds in ALTERNATIVES.values() for kind in kinds),
-    *(kind for kinds in MODEL_FAMILIES.values() for kind in kinds),
+    "KSampler",
+    "KSamplerAdvanced",
+    "SamplerCustom",
+    "SamplerCustomAdvanced",
+    "CheckpointLoaderSimple",
+    "CheckpointLoader",
+    "unCLIPCheckpointLoader",
+    "DiffusersLoader",
+    "UNETLoader",
+    "CLIPLoader",
+    "DualCLIPLoader",
+    "TripleCLIPLoader",
+    "VAELoader",
+    "EmptyLatentImage",
+    "EmptySD3LatentImage",
+    "EmptyFlux2LatentImage",
+    "ImageScale",
     "CLIPTextEncode",
     "CLIPTextEncodeSDXL",
+    "CLIPTextEncodeFlux",
+    "CLIPTextEncodeSD3",
     "ConditioningCombine",
     "ConditioningConcat",
     "ConditioningSetArea",
     "ConditioningSetMask",
     "ConditioningZeroOut",
+    "FluxGuidance",
+    "FluxDisableGuidance",
+    "ModelSamplingFlux",
+    "ModelSamplingSD3",
     "Reroute",
 }
 
@@ -67,7 +88,7 @@ def node_list(labels, tr, limit):
     return ", ".join(visible)
 
 
-def generation_diagnostic(workflow, tr):
+def generation_diagnostic(workflow, tr, *, needs_image_scale):
     if not isinstance(workflow.get("nodes"), list) or not isinstance(
         workflow.get("links"), list
     ):
@@ -79,6 +100,8 @@ def generation_diagnostic(workflow, tr):
         return [node_label(node, tr) for node in matches]
 
     for kind, alternatives in ALTERNATIVES.items():
+        if kind == "ImageScale" and not needs_image_scale:
+            continue
         matches = main_nodes(workflow, kind)
         if len(matches) > 1:
             findings.append(

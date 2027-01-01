@@ -213,13 +213,18 @@ class Messages:
 
     def generate_from_message(self, reply, text, thread_id, owner):
         workflow = load_workflow()
+        settings, topic_size = self.generation_settings_for(thread_id)
         try:
-            self.apply_generation_settings(workflow, thread_id)
+            self.apply_generation_settings(workflow, thread_id, settings, topic_size)
             self.queue_render(
                 reply, build_workflow(workflow, text), fresh_prompt=True, owner=owner
             )
         except WorkflowStructureError:
-            diagnostic = generation_diagnostic(workflow, self.tr)
+            diagnostic = generation_diagnostic(
+                workflow,
+                self.tr,
+                needs_image_scale="size" in settings or bool(topic_size),
+            )
             if not diagnostic:
                 raise
             telegram_request(self.api, "sendMessage", {**reply, "text": diagnostic})

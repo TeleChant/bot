@@ -78,6 +78,13 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
         workflow = self.canvas
         sampler = find_node(workflow, "KSampler")
         other_sampler = {**deepcopy(sampler), "id": 60}
+        for index, slot in enumerate(other_sampler["inputs"]):
+            if slot["link"] is not None and slot["name"] != "negative":
+                edge = next(
+                    link for link in workflow["links"] if link[0] == slot["link"]
+                )
+                slot["link"] = 1000 + index
+                workflow["links"].append([slot["link"], *edge[1:3], 60, index, edge[5]])
         next(slot for slot in other_sampler["inputs"] if slot["name"] == "negative")[
             "link"
         ] = None
@@ -86,6 +93,14 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
             type="UNETLoader", widgets_values=["/synthetic/model.safetensors"]
         )
         workflow["nodes"].append({"id": 40, "type": "DualCLIPLoader"})
+        workflow["nodes"].append(
+            {
+                "id": 43,
+                "type": "UnetLoaderGGUF",
+                "title": "/synthetic/gguf/title",
+                "widgets_values": ["/synthetic/model.gguf"],
+            }
+        )
         nodes = {node["id"]: node for node in workflow["nodes"]}
         nodes[5].update(type="FluxGuidance", title="/synthetic/host/title")
         nodes[7].update(type="/synthetic/untrusted-class")
@@ -107,7 +122,7 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
                     tr(
                         "workflow_structure_alternative",
                         kind="CheckpointLoaderSimple",
-                        nodes="UNETLoader #4, DualCLIPLoader #40",
+                        nodes="UNETLoader #4, DualCLIPLoader #40, #43",
                     ),
                     tr(
                         "workflow_structure_conditioning",
@@ -131,7 +146,133 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
                 ):
                     self.assertIn(line, reply)
                 self.assertNotIn("/synthetic", reply)
+                self.assertNotIn("UnetLoaderGGUF", reply)
                 self.assertNotIn("synthetic prompt", reply)
+
+    def test_broken_prompt_topology_uses_generic_failure(self):
+        for problem in (
+            "missing inputs",
+            "missing slot",
+            "missing link",
+            "unknown link",
+            "invalid link type",
+            "missing source",
+            "wrong destination",
+        ):
+            for mixed in (False, True):
+                with self.subTest(problem=problem, mixed=mixed):
+                    workflow = deepcopy(self.canvas)
+                    sampler = find_node(workflow, "KSampler")
+                    slots = sampler["inputs"]
+                    negative = next(
+                        slot for slot in slots if slot["name"] == "negative"
+                    )
+                    edge = next(
+                        link
+                        for link in workflow["links"]
+                        if link[0] == negative["link"]
+                    )
+                    if problem == "missing inputs":
+                        del sampler["inputs"]
+                    elif problem == "missing slot":
+                        slots.remove(negative)
+                    elif problem == "missing link":
+                        del negative["link"]
+                    elif problem == "unknown link":
+                        negative["link"] = 9999
+                    elif problem == "invalid link type":
+                        negative["link"] = float(negative["link"])
+                    elif problem == "missing source":
+                        edge[1] = 9999
+                    elif problem == "wrong destination":
+                        edge[3] = 105
+                    if mixed:
+                        find_node(workflow, "CheckpointLoaderSimple")[
+                            "type"
+                        ] = "UNETLoader"
+                        next(slot for slot in slots if slot["name"] == "positive")[
+                            "link"
+                        ] = None
+                    self.write(workflow)
+                    self.send.reset_mock()
+                    self.prompt()
+                    self.assertEqual(
+                        self.failure_reply(), self.group.tr("workflow_failed")
+                    )
+
+    def test_image_scale_diagnostic_follows_effective_size_settings(self):
+        omit_example_hires(self.canvas)
+        self.canvas["nodes"].remove(find_node(self.canvas, "ImageScale"))
+        self.canvas["links"] = [
+            link for link in self.canvas["links"] if link[1] != 11 and link[3] != 11
+        ] + [[11, 8, 0, 9, 0, "IMAGE"]]
+        find_node(self.canvas, "VAEDecode")["outputs"][0]["links"] = [11]
+        self.write(self.canvas)
+        self.prompt()
+        self.queue.assert_called_once()
+        self.send.assert_not_called()
+        self.queue.reset_mock()
+
+        img2img = deepcopy(self.canvas)
+        img2img["nodes"].remove(find_node(img2img, "EmptyLatentImage"))
+        img2img["nodes"].extend(
+            [
+                {
+                    "id": 10,
+                    "type": "VAEEncode",
+                    "inputs": [
+                        {"name": "pixels", "link": 30},
+                        {"name": "vae", "link": 31},
+                    ],
+                    "outputs": [{"name": "LATENT", "type": "LATENT", "links": [9]}],
+                },
+                {
+                    "id": 50,
+                    "type": "LoadImage",
+                    "widgets_values": ["synthetic.png"],
+                    "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [30]}],
+                },
+            ]
+        )
+        img2img["links"].extend([[30, 50, 0, 10, 0, "IMAGE"], [31, 4, 2, 10, 1, "VAE"]])
+        find_node(img2img, "CheckpointLoaderSimple")["outputs"][2]["links"].append(31)
+        self.write(img2img)
+        self.prompt()
+        self.queue.assert_called_once()
+        self.send.assert_not_called()
+        self.queue.reset_mock()
+
+        sampler = find_node(self.canvas, "KSampler")
+        next(slot for slot in sampler["inputs"] if slot["name"] == "positive")[
+            "link"
+        ] = None
+        self.write(self.canvas)
+        for group, topic in (
+            ({}, {}),
+            ({"size": [512, 512, 768, 768]}, {}),
+            ({}, {"resolution": [768, 1024]}),
+            ({}, {"scale": 2}),
+        ):
+            with self.subTest(group=group, topic=topic):
+                self.send.reset_mock()
+                self.group.generation_settings.pop("size", None)
+                self.group.generation_settings.update(group)
+                self.group.topic_settings["42"] = {"values": topic}
+                self.prompt()
+                reply = self.failure_reply()
+                self.assertIn(
+                    self.group.tr(
+                        "workflow_structure_unlinked",
+                        side="positive",
+                        nodes="KSampler #6",
+                    ),
+                    reply,
+                )
+                self.assertEqual(
+                    self.group.tr("workflow_structure_missing", kind="ImageScale")
+                    in reply,
+                    bool(group or topic),
+                )
 
     def test_sd3_and_nonstructural_failures(self):
         find_node(self.canvas, "EmptyLatentImage")["type"] = "EmptySD3LatentImage"
