@@ -586,6 +586,8 @@ def _poll_bot(
                 logging.warning(
                     "Could not acknowledge Telegram updates (%s)", type(error).__name__
                 )
+            else:
+                saved_jobs.acknowledge(offset)
 
     graceful = False
     workers.callback(acknowledge_updates)
@@ -835,6 +837,7 @@ def _poll_bot(
     while True:
         if stopping.is_set():
             break
+        saved_jobs.expire_completed()
         try:
             if online:
                 access.tick()
@@ -921,7 +924,11 @@ def _poll_bot(
                 logging.info("Connected to Telegram as @%s", profile["username"])
                 online = True
                 recovering = list(saved_jobs.read())
-                recovered_updates = {saved.data["update_id"] for saved in recovering}
+                recovered_updates = {
+                    saved.data["update_id"]
+                    for saved in recovering
+                    if saved.data["update_id"] is not None
+                }
                 if recovering:
                     with delivery.changed:
                         delivery.restoring = True
@@ -930,6 +937,10 @@ def _poll_bot(
                 registration.open(profile["username"])
             while recovering:
                 saved = recovering[0]
+                if saved.data["update_id"] is not None and saved.confirmed_delivery():
+                    saved.complete()
+                    recovering.pop(0)
+                    continue
                 restore_job(
                     saved,
                     groups.get(saved.data["reply"]["chat_id"]),
@@ -975,6 +986,11 @@ def _poll_bot(
                 # The old connection may be dead. A new one can take longer.
                 timeout=5 if outage is not None and not retrying else 35,
             )["result"]
+            saved_jobs.acknowledge(offset)
+            if offset:
+                recovered_updates = {
+                    item for item in recovered_updates if item >= offset
+                }
             retrying = False
             telegram_offline = False
             status.offline(False)
@@ -1064,7 +1080,6 @@ def _poll_bot(
             offset = update_id + 1
         # Telegram defaults to a maximum of 100 updates per call.
         if len(updates) < 100 and not stopping.is_set():
-            recovered_updates.clear()
             # Final progress edits use the polling thread so replies can keep sending.
             edit = delivery.poll_done(outage, poll_started)
             # A recovery Future may finish after the first scan for this outage.

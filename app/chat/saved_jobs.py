@@ -11,7 +11,7 @@ from copy import deepcopy
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -190,8 +190,9 @@ class SavedJob:
     # A signal can come at any time, so this is not an Event, which has a lock.
     leaving = False
 
-    def __init__(self, path, data, *, persisted=True):
+    def __init__(self, path, data, *, persisted=True, store=None):
         self.path, self.data = path, data
+        self.store = store
         self.queued_on_disk = persisted and data["stage"] == "queued"
         self.lock = RLock()
         self.done = False
@@ -257,6 +258,24 @@ class SavedJob:
             self.done = True
             if remove(self.path):
                 self.queued_on_disk = False
+
+    def confirmed_delivery(self):
+        if self.data["stage"] != "rendered":
+            return False
+        result = self.result()
+        if result.text is not None:
+            return result.message_id is not None
+        return (
+            not result.unavailable
+            and result.total > 0
+            and result.sent_count == result.total
+        )
+
+    def complete(self):
+        if self.store is None:
+            self.remove()
+        else:
+            self.store.complete(self)
 
     def cover(self, message_id, covered):
         """Keep the choice for a sent photo, because its edit can still wait."""
@@ -364,6 +383,44 @@ class SavedJobs:
         self.folder = folder
         self.order = time.time_ns()
         self.update_id = None
+        self.lock = Lock()
+        self.acknowledged_offset = 0
+        self.awaiting_ack = {}
+
+    def complete(self, record):
+        # A successful poll can arrive on either side of the last receipt.
+        with self.lock, record.lock:
+            if record.done or SavedJob.leaving:
+                return
+            update_id = record.data["update_id"]
+            if (
+                update_id is not None
+                and update_id >= self.acknowledged_offset
+                and time.time() - record.data["queued_at"] < MAX_AGE
+                and record.confirmed_delivery()
+            ):
+                record.done = True
+                self.awaiting_ack[record.path] = record
+            else:
+                record.remove()
+
+    def acknowledge(self, offset):
+        if not offset:
+            return
+        with self.lock:
+            self.acknowledged_offset = max(self.acknowledged_offset, offset)
+            for path, record in list(self.awaiting_ack.items()):
+                if record.data["update_id"] < offset:
+                    record.remove()
+                    del self.awaiting_ack[path]
+
+    def expire_completed(self):
+        with self.lock:
+            now = time.time()
+            for path, record in list(self.awaiting_ack.items()):
+                if now - record.data["queued_at"] >= MAX_AGE:
+                    record.remove()
+                    del self.awaiting_ack[path]
 
     def count(self):
         try:
@@ -397,6 +454,7 @@ class SavedJobs:
                 fixed_models=False,
             ),
             persisted=False,
+            store=self,
         )
         record.save()
         return record
@@ -416,7 +474,9 @@ class SavedJobs:
                     path.lstat().st_mode
                 ):
                     raise ValueError
-                record = SavedJob(path, json.loads(path.read_text(encoding="utf-8")))
+                record = SavedJob(
+                    path, json.loads(path.read_text(encoding="utf-8")), store=self
+                )
                 validate(record)
             except (
                 OSError,

@@ -16,7 +16,7 @@ from urllib.request import urlopen
 from app.comfy import state
 from app.comfy.api import ComfyError, comfy_json, job_path_id, post_comfy, request_json
 from app.comfy.models import use_available_models
-from app.comfy.process import check_comfy_workspace, comfy, start_comfy
+from app.comfy.process import SavedJobExpired, check_comfy_workspace, comfy, start_comfy
 from app.storage.output_folders import safe_path
 from app.workflow.upscale import upscale_names
 
@@ -138,6 +138,7 @@ def run_workflow(workflow, progress):
             target=watch_history, args=(progress, stop, finished), daemon=True
         )
         watcher.start()
+        expired = False
         try:
             envelope = comfy(
                 "run",
@@ -156,18 +157,22 @@ def run_workflow(workflow, progress):
                 timeout=state.TIMEOUT,
                 progress=progress,
             )
+        except SavedJobExpired:
+            expired = True
+            raise
         except (RuntimeError, ValueError):
             if not finished:
                 raise
         finally:
             stop.set()
             watcher.join()
-            # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
             prompt_id = progress.prompt_id
             progress.prompt_id = progress.process = None
-            progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
-            post_comfy("free", {"unload_models": True, "free_memory": True})
-            progress.check()
+            if not expired:
+                # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
+                progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
+                post_comfy("free", {"unload_models": True, "free_memory": True})
+                progress.check()
     if finished:
         return history_result(prompt_id, finished)
     if not envelope["ok"]:

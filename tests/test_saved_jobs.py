@@ -39,6 +39,8 @@ from app.chat.panels import STATUS
 from app.chat.progress import Progress, SubmissionCheckpointUnavailable
 from app.comfy import api as comfy_api, jobs as comfy_jobs, state
 from app.comfy.idle import IdleTimer
+from app.comfy import process as comfy_process
+from app.comfy.process import SavedJobExpired
 from app.host.run_log import PrivateFile, run_log
 from app.host.status_file import publish_status
 from app.host.status_screen import StatusScreen
@@ -1142,15 +1144,8 @@ class SavedJobSavingTest(unittest.TestCase):
         group.tr = lambda key: key
         group.delivery = None
         group.covers = SimpleNamespace(add_photo=lambda *_: None)
-        progress = SimpleNamespace(
-            saved=self.job,
-            check=lambda: None,
-            begin_send=lambda: None,
-            show=lambda *_: None,
-            cover=None,
-            owner=None,
-        )
-        with patch.object(bot_jobs, "status", Status()):
+        progress = Progress(group.api, reply(1), "ready", group.tr, restored=self.job)
+        with patch.object(bot_jobs, "status", Status()), patch.object(progress, "show"):
             group.deliver(reply(1), progress, result, **options)
 
     def test_forced_exit_saves_confirmed_text_receipt(self):
@@ -1282,6 +1277,315 @@ class SavedJobsTest(unittest.TestCase):
                 if child.poll() is None:
                     kill_tree(child)
 
+    def test_delivered_update_survives_stop_before_acknowledgement(self):
+        for final_ack in (False, True):
+            with self.subTest(final_ack=final_ack):
+                session = self.session()
+                update = {"update_id": 910}
+                dispatched = []
+                receipt_ids = []
+
+                def dispatch(item, groups, *_):
+                    dispatched.append(item["update_id"])
+                    group = groups[GROUP]
+                    group.queue_job(
+                        reply(81), group.render_and_reply, workflow(81), owner=7
+                    )
+                    return True
+
+                upload = session.upload
+
+                def record_upload(*args, **kwargs):
+                    receipt = upload(*args, **kwargs)
+                    receipt_ids.append(receipt["result"]["message_id"])
+                    return receipt
+
+                def stop_before_ack(fields):
+                    if not fields["offset"]:
+                        return [update]
+                    self.assertEqual(fields["offset"], 911)
+                    wait_for(lambda: not session.idle.pending())
+                    raise main.StopPolling
+
+                session.upload = record_upload
+                session.on_poll = stop_before_ack
+                session.poll(dispatch)
+                (saved,) = session.store.read()
+                self.assertEqual(saved.data["update_id"], 910)
+                self.assertEqual(saved.data["version"], 1)
+                self.assertEqual(receipt_ids, [saved.result().images[0].message_id])
+                for image in session.output.rglob("*.png"):
+                    image.unlink()
+                session.requests.clear()
+                acknowledged = []
+                empty_poll = False
+
+                def resume(fields):
+                    nonlocal empty_poll
+                    if not fields["offset"]:
+                        self.assertTrue(saved.path.exists())
+                        if not empty_poll:
+                            empty_poll = True
+                            return []
+                        return [update]
+                    self.assertEqual(fields["offset"], 911)
+                    if final_ack:
+                        session.stop()
+                        raise main.StopPolling
+                    if not acknowledged:
+                        self.assertTrue(saved.path.exists())
+                        acknowledged.append(fields["offset"])
+                        return []
+                    self.assertFalse(saved.path.exists())
+                    return session.finish(fields)
+
+                request = session.request
+
+                def track_final_ack(api, method, fields, *args, **kwargs):
+                    if method == "getUpdates" and fields.get("limit"):
+                        if final_ack:
+                            self.assertEqual(acknowledged, [])
+                            self.assertTrue(saved.path.exists())
+                            acknowledged.append(fields["offset"])
+                    return request(api, method, fields, *args, **kwargs)
+
+                session.request = track_final_ack
+                session.on_poll = resume
+                with patch.object(
+                    session, "fetch", side_effect=AssertionError
+                ) as fetch:
+                    session.poll(dispatch)
+                fetch.assert_not_called()
+                self.assertEqual(dispatched, [910])
+                self.assertEqual(session.renders, [81])
+                self.assertEqual(len(receipt_ids), 1)
+                self.assertEqual(acknowledged, [911])
+                self.assertFalse(saved.path.exists())
+
+    def test_acknowledgement_before_delivery_cleans_up_on_completion(self):
+        session = self.session()
+        uploading, release = threading.Event(), threading.Event()
+        acknowledged = []
+
+        def dispatch(_, groups, *_args):
+            group = groups[GROUP]
+            group.queue_job(reply(81), group.render_and_reply, workflow(81), owner=7)
+            return True
+
+        def upload(*_):
+            uploading.set()
+            self.assertTrue(release.wait(5))
+
+        def poll(fields):
+            if not fields["offset"]:
+                return [{"update_id": 910}]
+            self.assertEqual(fields["offset"], 911)
+            if not acknowledged:
+                self.assertTrue(uploading.wait(5))
+                self.assertEqual(len(list(session.store.folder.glob("*.json"))), 1)
+                acknowledged.append(fields["offset"])
+                return []
+            release.set()
+            wait_for(lambda: not session.idle.pending())
+            self.assertEqual(list(session.store.read()), [])
+            raise main.StopPolling
+
+        session.on_upload = upload
+        session.on_poll = poll
+        session.poll(dispatch)
+        self.assertEqual(acknowledged, [911])
+        self.assertEqual(session.renders, [81])
+        self.assertEqual(session.receipts, [(81, 0, GROUP, 11, False)])
+        self.assertEqual(list(session.store.read()), [])
+
+    def test_confirmed_records_expire_without_offset_advancing(self):
+        session = self.session()
+        now = time.time()
+        deadline = now + 10
+        expired = session.rendered(
+            91, sent=777, update_id=930, queued_at=now - saved_jobs.MAX_AGE
+        )
+        retained = session.rendered(
+            92, sent=778, update_id=931, queued_at=deadline - saved_jobs.MAX_AGE
+        )
+        offsets = []
+
+        def poll(fields):
+            offsets.append(fields["offset"])
+            self.assertFalse(expired.path.exists())
+            if len(offsets) == 1:
+                self.assertTrue(retained.path.exists())
+                clock.return_value = deadline
+                return []
+            self.assertFalse(retained.path.exists())
+            raise main.StopPolling
+
+        session.on_poll = poll
+        with patch.object(saved_jobs, "time", wraps=time) as fake_time:
+            clock = fake_time.time
+            clock.return_value = now
+            session.poll()
+
+        self.assertEqual(offsets, [0, 0])
+        self.assertEqual(session.renders, [])
+        self.assertEqual(session.receipts, [])
+
+    def test_recovered_jobs_expire_while_offline_updates_drain(self):
+        session = self.session()
+        now = time.time()
+        expired_at = now - saved_jobs.MAX_AGE + 10
+        session.seed(82, queued_at=expired_at)
+        session.rendered(83, queued_at=expired_at)
+        session.seed(84, queued_at=now)
+        session.rendered(85, queued_at=now)
+        clock = [now]
+
+        def poll(fields):
+            if session.delivery.restoring:
+                self.assertEqual(session.renders, [])
+                self.assertEqual(session.receipts, [])
+                clock[0] = now + 20
+                return []
+            return session.finish(fields)
+
+        session.on_poll = poll
+        with patch.object(time, "time", side_effect=lambda: clock[0]):
+            session.poll()
+        self.assertEqual(clock[0], now + 20)
+        self.assertEqual(session.renders, [84])
+        self.assertCountEqual(
+            session.receipts, [(84, 0, GROUP, 11, False), (85, 0, GROUP, 11, False)]
+        )
+        self.assertCountEqual(
+            [
+                fields["message_id"]
+                for method, fields in session.requests
+                if method == "editMessageText"
+                and fields["text"] == translate("en", "saved_job_expired")
+            ],
+            [182, 183],
+        )
+        self.assertEqual(list(session.store.read()), [])
+
+    def test_recovered_job_expires_at_engine_launch(self):
+        session = self.session()
+        now = time.time()
+        saved = session.seed(82, queued_at=now - saved_jobs.MAX_AGE + 10)
+        progress = Progress("fixture", reply(82), "ready", str, restored=saved)
+        progress.expires_at = now + 10
+        clock = [now]
+
+        def acquire_launch_lock():
+            clock[0] = now + 20
+
+        with (
+            patch.object(time, "time", side_effect=lambda: clock[0]),
+            patch.object(progress, "show"),
+            patch.multiple(
+                comfy_jobs,
+                start_comfy=lambda _: None,
+                use_available_models=lambda *_: None,
+                check_comfy_workspace=lambda: None,
+            ),
+            patch.multiple(state, COMFY_CLI="fixture-cli", DATA=session.root),
+            patch.object(comfy_process, "comfy_cli_environment", return_value={}),
+            patch.object(comfy_process, "_cli_lock") as launch_lock,
+            patch.object(comfy_process.subprocess, "Popen") as submit,
+            patch.object(comfy_jobs, "post_comfy") as engine_request,
+        ):
+            launch_lock.__enter__.side_effect = acquire_launch_lock
+            with self.assertRaises(SavedJobExpired):
+                comfy_jobs.run_workflow(workflow(82), progress)
+        submit.assert_not_called()
+        engine_request.assert_not_called()
+
+    def test_recovered_photo_expires_during_uploading_edit(self):
+        session = self.session()
+        now = time.time()
+        clock = [now]
+        session.rendered(83, queued_at=now - saved_jobs.MAX_AGE + 10)
+        session.rendered(84, queued_at=now)
+        request = session.request
+
+        def advance_clock(api, method, fields, *args, **kwargs):
+            if (
+                method == "editMessageText"
+                and fields["message_id"] == 183
+                and fields["text"] == translate("en", "uploading")
+            ):
+                clock[0] = now + 20
+            return request(api, method, fields, *args, **kwargs)
+
+        session.request = advance_clock
+        with patch.object(time, "time", side_effect=lambda: clock[0]):
+            session.poll()
+        self.assertEqual(clock[0], now + 20)
+        self.assertEqual(session.renders, [])
+        self.assertEqual(session.receipts, [(84, 0, GROUP, 11, False)])
+        self.assertIn(
+            (183, translate("en", "saved_job_expired")),
+            [
+                (fields["message_id"], fields["text"])
+                for method, fields in session.requests
+                if method == "editMessageText"
+            ],
+        )
+        self.assertEqual(list(session.store.read()), [])
+
+    def test_cancel_at_photo_upload_boundary_stops_only_undispatched_work(self):
+        for dispatched in (False, True):
+            with self.subTest(dispatched=dispatched):
+                session = self.session()
+                cancelled = session.rendered(83)
+                session.rendered(84)
+                waiting, release = threading.Event(), threading.Event()
+                request = session.request
+                answered = []
+
+                def hold():
+                    waiting.set()
+                    self.assertTrue(release.wait(5))
+
+                def hold_edit(api, method, fields, *args, **kwargs):
+                    if (
+                        not dispatched
+                        and method == "editMessageText"
+                        and fields["message_id"] == 183
+                        and fields["text"] == translate("en", "uploading")
+                    ):
+                        hold()
+                    result = request(api, method, fields, *args, **kwargs)
+                    if method == "answerCallbackQuery":
+                        answered.append(fields)
+                        release.set()
+                    return result
+
+                def hold_upload(number, _index):
+                    if dispatched and number == 83:
+                        hold()
+
+                def poll(fields):
+                    if not fields["offset"]:
+                        if session.delivery.restoring:
+                            return []
+                        self.assertTrue(waiting.wait(5))
+                        return [callback(910, "cancel", 183, thread=11)]
+                    return session.finish(fields)
+
+                session.request = hold_edit
+                session.on_upload = hold_upload
+                session.on_poll = poll
+                session.poll()
+                self.assertEqual(answered, [{"callback_query_id": "910"}])
+                self.assertEqual(session.renders, [])
+                self.assertEqual(
+                    session.receipts,
+                    [(83, 0, GROUP, 11, False)] * dispatched
+                    + [(84, 0, GROUP, 11, False)],
+                )
+                self.assertFalse(cancelled.path.exists())
+                self.assertEqual(list(session.store.read()), [])
+
     def test_first_ctrl_c_during_cancel_answer_still_cancels(self):
         session = self.session()
         job = session.rendered(61)
@@ -1308,6 +1612,9 @@ class SavedJobsTest(unittest.TestCase):
         render = session.render
         session.render = lambda graph, progress: render(
             workflow(graph["6"]["inputs"]["seed"]), progress
+        )
+        session.on_poll = lambda fields: (
+            session.finish(fields) if fields["offset"] else [{"update_id": 82}]
         )
         session.poll()
         self.assertEqual(session.receipts, [(37, 0, TUNE_GROUP, 11, False)])
@@ -1490,6 +1797,9 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertTrue(records[0].result().images[0].message_id)
                 self.assertEqual(records[2].data["interruptions"], int(mode == "kill"))
                 self.assertEqual(records[2].data["argument"]["1"]["inputs"]["seed"], 3)
+                session.on_poll = lambda fields: (
+                    session.finish(fields) if fields["offset"] else [{"update_id": 2}]
+                )
                 session.poll()
                 self.assertEqual(session.renders, [4])
                 self.assertEqual(session.interrupts, [])
@@ -1840,7 +2150,7 @@ class SavedJobsTest(unittest.TestCase):
         )
         self.assertEqual(list(session.store.folder.iterdir()), [])
 
-    def test_outage_past_observation_deadline_checks_original_id_once(self):
+    def test_outage_past_observation_deadline_monitors_active_original(self):
         session = self.session()
         records = {
             number: session.seed(number, stage="running", prompt_id=f"prompt-{number}")
@@ -1858,13 +2168,14 @@ class SavedJobsTest(unittest.TestCase):
         calls = clock_shift = 0
         scan_done = threading.Event()
         running = {}
-        local_deadline = 0.5
+        local_deadline = 1.5
 
         def engine(route, *, timeout):
             self.assertGreater(timeout, 0)
             if route == "queue":
+                queued = [70] if session.delivery.drained_outage else records
                 return {
-                    "queue_running": [[0, f"prompt-{n}"] for n in records],
+                    "queue_running": [[0, f"prompt-{n}"] for n in queued],
                     "queue_pending": [],
                 }
             prompt_id = route.removeprefix("history/")
@@ -1880,6 +2191,8 @@ class SavedJobsTest(unittest.TestCase):
             self.assertFalse(future.done())
             self.assertTrue(progress.cover.covered)
             self.assertEqual(progress.original_prompt_id, "prompt-70")
+            if after.count(prompt_id) == 1:
+                return {}
             return {
                 prompt_id: {
                     "status": {"status_str": "success", "completed": True},
@@ -1957,7 +2270,9 @@ class SavedJobsTest(unittest.TestCase):
         self.assertCountEqual(
             initial, ["prompt-70", "prompt-71", "prompt-72", "prompt-73"]
         )
-        self.assertCountEqual(after, ["prompt-70", "prompt-73"])
+        self.assertCountEqual(
+            after, ["prompt-70", "prompt-70", "prompt-73", "prompt-73"]
+        )
         self.assertTrue(scan_done.is_set())
         self.assertEqual(session.renders, [])
         self.assertEqual(session.receipts, [(70, 0, GROUP, 11, True)])

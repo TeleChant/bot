@@ -445,5 +445,5 @@ class Delivery:
         with self.changed:
             self.pending.remove(job)
         if progress.saved is not None and not progress.needs_recovery:
-            progress.saved.remove()
+            progress.saved.complete()
         job.complete()

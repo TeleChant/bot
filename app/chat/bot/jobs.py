@@ -38,7 +38,7 @@ from app.comfy.models import (
     restore_hires_upscalers,
     use_current_upscalers,
 )
-from app.comfy.process import start_comfy
+from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
 from app.messaging.errors import RequestNotSent
 from app.messaging.limits import TELEGRAM_TEXT_LIMIT
@@ -222,6 +222,8 @@ class Jobs:
         self.submit_job(reply, job, argument, progress)
 
     def submit_job(self, reply, job, argument, progress, *, restored=False):
+        if restored and progress.saved is not None:
+            progress.expires_at = progress.saved.data["queued_at"] + MAX_AGE
         retrying = progress.needs_recovery
         if retrying:
             with progress.message_lock:
@@ -322,7 +324,7 @@ class Jobs:
                         )
 
                 def observe(*, waiting=False, retry_delay=0):
-                    nonlocal observed_outage
+                    nonlocal deadline, observed_outage
                     wait_for_poll()
                     if stopping() or future.cancelled():
                         progress.observing = False
@@ -338,18 +340,17 @@ class Jobs:
                             now = time.monotonic()
                             age_left = expires - time.time()
                             drained_outage = self.delivery.drained_outage
-                            check_deadline = min(deadline, now + age_left)
-                            if now >= deadline and drained_outage != observed_outage:
-                                # Polling drained the offline actions after this
-                                # observation ran out of time. Check the same ID once.
-                                check_deadline = now + min(state.TIMEOUT, age_left)
+                            if drained_outage != observed_outage:
+                                # Give the original ID one observation window per drain.
+                                deadline = now + min(state.TIMEOUT, age_left)
+                            deadline = min(deadline, now + age_left)
                             active = False
                             try:
-                                if now < check_deadline:
+                                if now < deadline:
                                     observed_outage = drained_outage
                                     progress.observed_outage = drained_outage
                                     history, active = observe_history(
-                                        prompt_id, check_deadline
+                                        prompt_id, deadline
                                     )
                             except (HTTPException, OSError) as error:
                                 if isinstance(error, HTTPError):
@@ -443,6 +444,7 @@ class Jobs:
 
         def work():
             progress.check()
+            progress.check_age()
             data = saved.data
             if (
                 recovering
@@ -514,7 +516,7 @@ class Jobs:
         except RECOVERY_ERRORS:
             if result is not None:
                 result.release()
-        except Cancelled:
+        except (Cancelled, SavedJobExpired):
             if result is not None:
                 result.release()
             raise
@@ -846,7 +848,7 @@ class Jobs:
             progress.reviewing_output = True
             try:
                 tags = tag_image(name, policy.threshold, progress)
-            except Cancelled:
+            except (Cancelled, SavedJobExpired):
                 raise
             except Exception as error:
                 logging.warning(
@@ -932,6 +934,7 @@ class Jobs:
             progress.check()
             if not proceed():
                 raise LeaveReply
+            progress.check_age()
 
         if result.text is not None:
             next_send()
@@ -1113,6 +1116,8 @@ class Jobs:
             raise
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
+        except SavedJobExpired:
+            progress.show(self.tr("saved_job_expired"), final=True)
         except ComfyError as error:
             status.failed("job_failed" if error.values else str(error))
             text = self.tr(str(error), **error.values)

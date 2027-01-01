@@ -11,6 +11,7 @@ from uuid import uuid4
 from app.chat.covers import JobState, cover_button
 from app.comfy.api import cancel_job
 from app.comfy.jobs import Cancelled
+from app.comfy.process import SavedJobExpired
 from app.messaging.telegram_api import button
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
@@ -48,6 +49,7 @@ class Progress:
         self.message_lock = threading.Lock()  # Only one thread edits the message.
         self.owner = owner
         self.saved = restored
+        self.expires_at = None
         self.reviewing_output = False
         self.submission_started = False
         self.needs_recovery = False
@@ -168,6 +170,10 @@ class Progress:
         if self.cancelled or self.cancel_wanted:
             raise Cancelled
 
+    def check_age(self):
+        if self.expires_at is not None and time.time() >= self.expires_at:
+            raise SavedJobExpired
+
     def begin_send(self):
         with self.send_lock:
             self.check()
@@ -284,11 +290,13 @@ class Progress:
             self.show(text)
 
     def on_workflow(self, workflow):
+        self.check_age()
         if self.reviewing_output:
             return
         self.check()
         if self.saved is not None and self.saved.data["stage"] == "queued":
             if not self.saved.checkpoint_submission(workflow):
+                self.check_age()
                 raise SubmissionCheckpointUnavailable
         self.check()
         self.submission_started = True

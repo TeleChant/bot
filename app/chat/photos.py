@@ -86,6 +86,8 @@ def send_photo(
     if progress is not None:
         progress.begin_send()
         progress.show(tr("uploading"))
+        progress.check()
+        progress.check_age()
     options = (
         {}
         if connect_limit is None
