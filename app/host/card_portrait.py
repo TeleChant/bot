@@ -98,7 +98,7 @@ class CardPortrait:
             return None
         try:
             return self.frame(sheet, seconds, pixels, runs)
-        except (IndexError, KeyError, TypeError, ValueError):
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             self.sheet = False
             return None
 
