@@ -2,6 +2,7 @@
 
 import json
 import logging
+import stat
 import time
 from dataclasses import dataclass, replace
 from functools import partial
@@ -10,6 +11,7 @@ from urllib.error import HTTPError
 
 from app.messaging.telegram_api import button, reply_target, target, telegram_error
 from app.messaging.topic_sessions import positive_id
+from app.storage.files import write_json
 from app.translations import LANGUAGES, translate
 
 GROUP_REQUEST_ID = 51952
@@ -45,6 +47,69 @@ def absent(member):
     )
 
 
+def membership_presence(member, bot_id):
+    if isinstance(member, dict):
+        user = member.get("user")
+        if not isinstance(user, dict):
+            return None
+        user_id = user.get("id")
+        if not positive_id(user_id) or user_id != bot_id:
+            return None
+        status = member.get("status")
+        if status in ABSENT_STATUSES:
+            return False
+        if status in (*ADMIN_STATUSES, "member"):
+            return True
+        if status == "restricted" and type(member.get("is_member")) is bool:
+            return member["is_member"]
+    return None
+
+
+class MembershipReceipts:
+    """Remember confirmed notices until Telegram acknowledges their updates."""
+
+    def __init__(self, path):
+        self.path = path
+        self.notices = set()
+        self.seen = set()
+        if path is not None:
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    items = json.loads(path.read_bytes())
+                    if isinstance(items, list):
+                        self.notices = {item for item in items if positive_id(item)}
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError, RecursionError) as error:
+                self.log_error(error)
+
+    @staticmethod
+    def log_error(error):
+        logging.warning(
+            "Could not store group join receipts (%s)", type(error).__name__
+        )
+
+    def save(self):
+        if self.path is not None:
+            try:
+                write_json(self.path, sorted(self.notices))
+            except OSError as error:
+                self.log_error(error)
+
+    def confirm_notice(self, update_id):
+        self.notices.add(update_id)
+        self.save()
+
+    def acknowledge(self, offset):
+        if not offset:
+            return
+        self.seen = {item for item in self.seen if item >= offset}
+        remaining = {item for item in self.notices if item >= offset}
+        if remaining != self.notices:
+            self.notices = remaining
+            self.save()
+
+
 @dataclass(frozen=True)
 class JoinResult:
     status: str
@@ -67,6 +132,7 @@ class GroupJoin:
         menu,
         languages,
         access=None,
+        membership_file=None,
     ):
         self.api = api
         self.request = request
@@ -80,6 +146,9 @@ class GroupJoin:
         self.menu = menu
         self.languages = languages
         self.access = access
+        self.membership = MembershipReceipts(membership_file)
+        self.live_joins = set()
+        self.join_notices = {}
 
     def active(self, chat_id):
         group = self.groups.get(chat_id)
@@ -119,12 +188,14 @@ class GroupJoin:
                     self.retry_at = max(self.retry_at, time.monotonic() + delay)
         logging.warning("Could not check group requirements (%s)", type(error).__name__)
 
-    def requirements(self, chat, actor):
+    def requirements(self, chat, actor, *, require_membership=False):
         chat_id = chat["id"]
         if chat["type"] not in GROUP_TYPES:
             return JoinResult("unmanageable")
         member = self.lookup("getChatMember", chat_id, user_id=self.bot_id)
         missing_bot = absent(member)
+        if missing_bot and require_membership:
+            return JoinResult("missing", ("group_join_add",))
         try:
             admin = self.lookup("getChatMember", chat_id, user_id=actor["id"])
         except HTTPError as error:
@@ -165,7 +236,7 @@ class GroupJoin:
             self.access.sources.setdefault(result.chat_id, source)
             self.access.close_window("group joined")
 
-    def assess(self, chat_id, actor):
+    def assess(self, chat_id, actor, *, require_membership=False):
         if not group_id(chat_id) or not human(actor):
             return JoinResult("unmanageable", chat_id=chat_id)
         if time.monotonic() < self.retry_at:
@@ -180,7 +251,10 @@ class GroupJoin:
             if not chat:
                 return JoinResult("missing", ("group_join_add",), chat_id)
             chat_id = chat["id"]
-            return replace(self.requirements(chat, actor), chat_id=chat_id)
+            return replace(
+                self.requirements(chat, actor, require_membership=require_membership),
+                chat_id=chat_id,
+            )
         except LOOKUP_ERRORS as error:
             self.lookup_failed(error)
             return JoinResult("retry", chat_id=chat_id)
@@ -195,7 +269,7 @@ class GroupJoin:
             return result
         if not self.active(chat_id):
             if self.setup.installs_elsewhere(chat_id):
-                return JoinResult("busy", chat_id=chat_id)
+                return replace(result, status="busy")
             group = self.groups.get(chat_id) or self.create(chat_id)
             group.bot_id = self.bot_id
             message = {"chat": {"id": chat_id}, "from": actor, "text": "/start"}
@@ -210,26 +284,21 @@ class GroupJoin:
             return group.language
         return language
 
-    def group_result(self, actor, result, *, message_id=None, language=None):
+    def group_result(
+        self, actor, result, *, message_id=None, language=None, manual=False
+    ):
         chat_id = result.chat_id
         group = self.groups.get(chat_id) or self.create(chat_id)
         language = self.group_language(group, actor, language)
         tr = partial(translate, language)
         text = (
-            "\n".join(
-                [
-                    *(tr(key) for key in result.missing),
-                    (
-                        tr("group_join_continue", link=join_link(self.username))
-                        if self.can_show_link()
-                        else tr("group_join_again")
-                    ),
-                ]
-            )
+            "\n".join(tr(key) for key in result.missing)
             if result.missing
             else tr(f"group_join_{result.status}")
         )
-        if result.status in ("retry", "unmanageable"):
+        if result.missing and not manual and self.can_show_link():
+            text += "\n" + tr("group_join_continue", link=join_link(self.username))
+        elif result.missing or manual or result.status in ("retry", "unmanageable"):
             text += "\n" + tr("group_join_group_retry")
         rows = (
             []
@@ -253,6 +322,22 @@ class GroupJoin:
                 )
         except LOOKUP_ERRORS as error:
             self.lookup_failed(error)
+            return False
+        return True
+
+    def join_notice(self, actor, result, source):
+        # An explicit link still checks current requirements before reusing a notice.
+        notice = (result.status, result.missing)
+        previous = self.join_notices.get(result.chat_id)
+        if previous == (notice, "manual" if source == "link" else "link"):
+            if source == "manual":
+                self.join_notices[result.chat_id] = (notice, source)
+            return True
+        if self.group_result(actor, result, manual=source == "manual"):
+            if result.joined or source == "manual":
+                self.join_notices[result.chat_id] = (notice, source)
+            return True
+        return False
 
     def start_from_group(self, chat_id, actor):
         if self.active(chat_id) or not human(actor):
@@ -260,13 +345,62 @@ class GroupJoin:
         result = self.assess(chat_id, actor)
         self.note_join(result, actor, "link")
         result = self.start(result, actor)
+        if result.status == "started":
+            self.join_notices.pop(result.chat_id, None)
         if result.status == "unmanageable":
             return False
         if result.status in ("missing", "retry", "busy") and not self.setup.pending(
             result.chat_id
         ):
-            self.group_result(actor, result)
+            self.join_notice(actor, result, "link")
         return True
+
+    def handle_membership(self, update_id, change):
+        if not positive_id(update_id) or not isinstance(change, dict):
+            return
+        chat = change.get("chat")
+        if not isinstance(chat, dict) or chat.get("type") not in GROUP_TYPES:
+            return
+        chat_id = chat.get("id")
+        if not group_id(chat_id) or update_id in self.membership.seen:
+            return
+        before = membership_presence(change.get("old_chat_member"), self.bot_id)
+        after = membership_presence(change.get("new_chat_member"), self.bot_id)
+        if before is None or after is None or before == after:
+            return
+        actor = change.get("from")
+        if not isinstance(actor, dict) or not positive_id(actor.get("id")):
+            return
+        self.membership.seen.add(update_id)
+        if not after:
+            self.live_joins.discard(chat_id)
+            self.join_notices.pop(chat_id, None)
+            return
+        if chat_id in self.live_joins:
+            return
+        self.live_joins.add(chat_id)
+        if (
+            update_id in self.membership.notices
+            or not human(actor)
+            or self.active(chat_id)
+            or self.setup.pending(chat_id)
+        ):
+            return
+        result = self.assess(chat_id, actor, require_membership=True)
+        if (
+            (not result.joined and result.status != "retry")
+            or self.active(result.chat_id)
+            or self.setup.pending(result.chat_id)
+        ):
+            return
+        self.note_join(result, actor, "manual")
+        result = self.start(result, actor)
+        if result.status in ("missing", "busy", "retry") and self.join_notice(
+            actor, result, "manual"
+        ):
+            # A confirmed notice has its own replay boundary. Ready groups use
+            # the existing pending setup and saved rooms as theirs.
+            self.membership.confirm_notice(update_id)
 
     def shared_update(self, message):
         shared, chat = message["chat_shared"], message["chat"]
@@ -453,6 +587,9 @@ class GroupJoin:
         )
 
     def handle_update(self, update):
+        if "my_chat_member" in update:
+            self.handle_membership(update.get("update_id"), update["my_chat_member"])
+            return True
         if query := update.get("callback_query"):
             message = query.get("message") or {}
             chat = message.get("chat") or {}
@@ -488,9 +625,10 @@ class GroupJoin:
             except LOOKUP_ERRORS as error:
                 self.lookup_failed(error)
             if not feedback:
-                self.group_result(
+                if self.group_result(
                     actor, result, message_id=message["message_id"], language=language
-                )
+                ):
+                    self.join_notices.pop(result.chat_id, None)
             return True
         message = update.get("message")
         if message and "chat_shared" in message:

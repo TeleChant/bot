@@ -589,6 +589,7 @@ def _poll_bot(
                 )
             else:
                 saved_jobs.acknowledge(offset)
+                group_join.membership.acknowledge(offset)
 
     graceful = False
     workers.callback(acknowledge_updates)
@@ -914,6 +915,8 @@ def _poll_bot(
                     menu=private_prompts.menu,
                     languages=registration.languages,
                     access=access,
+                    membership_file=state.DATA
+                    / f"group-join.{profile['id']}.local.json",
                 )
                 private_prompts.group_join = group_join
                 queue_commands(command_updates)
@@ -996,12 +999,13 @@ def _poll_bot(
                         private_prompts.access_animation.poll_timeout(),
                         2 if outage is not None or delivery.final_edits else 25,
                     ),
-                    "allowed_updates": ["message", "callback_query"],
+                    "allowed_updates": ["message", "callback_query", "my_chat_member"],
                 },
                 # The old connection may be dead. A new one can take longer.
                 timeout=5 if outage is not None and not retrying else 35,
             )["result"]
             saved_jobs.acknowledge(offset)
+            group_join.membership.acknowledge(offset)
             if offset:
                 recovered_updates = {
                     item for item in recovered_updates if item >= offset

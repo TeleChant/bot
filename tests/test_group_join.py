@@ -57,18 +57,8 @@ class GroupJoinTest(SetupCase):
         self.languages.choose(OWNER["id"], "zh-Hant")
         self.private.languages = self.languages
         self.route.initial_language = self.languages.for_group
-        self.join = GroupJoin(
-            "api",
-            telegram_api.request,
-            "qa_bot",
-            BOT_ID,
-            self.groups,
-            self.create_group,
-            self.route,
-            menu=self.private.menu,
-            languages=self.languages,
-        )
-        self.private.group_join = self.join
+        self.membership_file = self.root / "group-join.42.local.json"
+        self.restart_join()
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(Bot, "open_rooms", OPEN_ROOMS))
@@ -80,6 +70,21 @@ class GroupJoinTest(SetupCase):
             )
         )
         stack.enter_context(patch.object(bot_panels, "comfy_queue", return_value=None))
+
+    def restart_join(self):
+        self.join = GroupJoin(
+            "api",
+            telegram_api.request,
+            "qa_bot",
+            BOT_ID,
+            self.groups,
+            self.create_group,
+            self.route,
+            menu=self.private.menu,
+            languages=self.languages,
+            membership_file=self.membership_file,
+        )
+        self.private.group_join = self.join
 
     def create_group(self, chat_id):
         return Bot("api", chat_id, comfy_idle.IdleTimer(15), None, SimpleQueue())
@@ -131,6 +136,26 @@ class GroupJoinTest(SetupCase):
             }
         )
 
+    def membership(self, update_id=50, *, old=None, new=None, actor=OWNER, chat=None):
+        if old is None:
+            old = {"status": "left"}
+        if new is None:
+            new = self.member
+        user = {"id": BOT_ID, "is_bot": True, "first_name": "QA"}
+        return {
+            "update_id": update_id,
+            "my_chat_member": {
+                "chat": self.chat.copy() if chat is None else chat,
+                "from": actor,
+                "old_chat_member": (
+                    {"user": user.copy(), **old} if isinstance(old, dict) else old
+                ),
+                "new_chat_member": (
+                    {"user": user.copy(), **new} if isinstance(new, dict) else new
+                ),
+            },
+        }
+
     def share(self, actor=OWNER, request_id=GROUP_REQUEST_ID):
         self.message(
             chat={"id": actor["id"], "type": "private"},
@@ -167,6 +192,233 @@ class GroupJoinTest(SetupCase):
             }
         )
 
+    def test_manual_join_starts_setup_and_preserves_an_enabled_group_on_replay(self):
+        event = self.membership()
+        self.dispatch(event)
+        job = self.route.job
+        self.dispatch(event)
+        self.assertIs(self.route.job, job)
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.tick_after_job()
+        self.assert_activated()
+
+        saved = group_rooms_file(CHAT).read_bytes()
+        self.groups[CHAT] = self.create_group(CHAT)
+        self.restart_join()
+        self.calls.clear()
+        self.dispatch(event)
+        self.dispatch(self.membership(51))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(group_rooms_file(CHAT).read_bytes(), saved)
+
+    def test_manual_join_checks_topics_and_rights_and_replays_no_known_notice(self):
+        self.chat["is_forum"] = False
+        self.member = {"status": "member"}
+        for index, language in enumerate(translations.LANGUAGES):
+            with self.subTest(language=language):
+                update_id = 50 + 4 * index
+                if index:
+                    self.dispatch(
+                        self.membership(
+                            update_id - 1, old=self.member, new={"status": "left"}
+                        )
+                    )
+                self.languages.choose(OWNER["id"], language)
+                event = self.membership(update_id)
+                self.dispatch(event)
+                notice = self.methods("sendMessage")[-1]
+                self.assertEqual(
+                    notice["text"].splitlines(),
+                    [
+                        translate(language, key)
+                        for key in (
+                            "group_join_topics",
+                            "group_join_manage_topics",
+                            "group_join_delete_messages",
+                            "group_join_group_retry",
+                        )
+                    ],
+                )
+                self.assertEqual(
+                    notice["reply_markup"]["inline_keyboard"][0][0],
+                    {
+                        "text": translate(language, "group_join_check"),
+                        "callback_data": f"group-join:recheck:{language}",
+                    },
+                )
+                self.assertEqual(notice["text"].count("/start"), 1)
+                calls = len(self.calls)
+                self.dispatch(event)
+                self.dispatch(self.membership(update_id + 1))
+                self.restart_join()
+                self.dispatch(event)
+                self.dispatch(self.membership(update_id + 2))
+                self.assertEqual(len(self.calls), calls)
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.topics)
+        self.join.membership.acknowledge(update_id + 3)
+        self.assertEqual(self.membership_file.read_text(encoding="utf-8"), "[]")
+
+        self.chat["is_forum"] = True
+        self.member = RIGHTS.copy()
+        self.group_recheck(
+            data=notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        )
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_plain_start_can_continue_after_missing_rights_are_fixed(self):
+        self.member["can_delete_messages"] = False
+        self.dispatch(self.membership())
+        self.assertIsNone(self.route.job)
+        self.member = RIGHTS.copy()
+        self.message(text="/start")
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_only_a_genuine_group_join_by_a_verified_person_is_checked(self):
+        missing_new = self.membership(63)
+        del missing_new["my_chat_member"]["new_chat_member"]["user"]
+        missing_old = self.membership(64)
+        del missing_old["my_chat_member"]["old_chat_member"]["user"]
+        for event in (
+            self.membership(50, old={"status": "member"}),
+            self.membership(51, old={"status": "restricted", "is_member": True}),
+            self.membership(52, old={"status": "restricted"}),
+            self.membership(53, new={"status": "unknown"}),
+            self.membership(54, new=[]),
+            self.membership(55, chat={"type": "channel", "id": CHAT}),
+            self.membership(56, chat={"type": "private", "id": 7}),
+            self.membership(57, chat={"type": "group", "id": "-101"}),
+            self.membership(
+                58, actor={"id": 7, "is_bot": True}, chat={**self.chat, "id": -102}
+            ),
+            self.membership(59, actor=[]),
+            self.membership(60, new={"status": "member", "user": {"id": 10}}),
+            missing_new,
+            missing_old,
+        ):
+            self.dispatch(event)
+        self.assertEqual(self.calls, [])
+        self.dispatch(self.membership(65, actor={"id": 10}))
+        self.dispatch(self.membership(66))
+        self.dispatch(self.membership(67, old=self.member, new={"status": "left"}))
+        self.anonymous = True
+        self.dispatch(self.membership(68))
+        self.assertEqual(len(self.methods("getChat")), 2)
+        self.assertEqual(self.texts(), [])
+        self.assertIsNone(self.route.job)
+
+    def test_manual_join_with_temporary_lookup_failure_posts_one_retry_notice(self):
+        self.fail_progress["getChat"] = 429
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(self.membership())
+        (notice,) = self.methods("sendMessage")
+        self.assertEqual(
+            notice["text"].splitlines(),
+            [
+                translate("zh-Hant", "group_join_retry"),
+                translate("zh-Hant", "group_join_group_retry"),
+            ],
+        )
+        check = notice["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(check["text"], translate("zh-Hant", "group_join_check"))
+        self.assertIsNone(self.route.job)
+        self.assertFalse(self.topics)
+
+        self.clock += 10
+        self.dispatch(self.membership(51))
+        self.route.tick()
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertEqual(len(self.methods("sendMessage")), 1)
+        self.group_recheck(data=check["callback_data"])
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_manual_join_stays_quiet_when_current_bot_membership_is_absent(self):
+        event = self.membership()
+        self.member = {"status": "left"}
+        self.dispatch(event)
+        self.assertEqual(
+            self.methods("getChatMember"), [{"chat_id": CHAT, "user_id": BOT_ID}]
+        )
+        self.assertFalse(self.texts())
+        self.assertIsNone(self.route.job)
+
+    def test_effective_leave_and_rejoin_are_independent_of_the_first_result(self):
+        self.chat["is_forum"] = False
+        self.dispatch(self.membership(old={"status": "kicked"}))
+        left = self.membership(
+            51,
+            old=self.member,
+            new={"status": "restricted", "is_member": False},
+        )
+        self.dispatch(left)
+        self.dispatch(
+            self.membership(52, old=left["my_chat_member"]["new_chat_member"])
+        )
+        self.dispatch(left)
+        self.dispatch(self.membership())
+        self.assertEqual(len(self.methods("getChat")), 2)
+        self.assertEqual(len(self.texts()), 2)
+
+    def test_missing_notice_is_reused_by_the_setup_link_in_either_order(self):
+        self.member["can_manage_topics"] = False
+        self.message(text="/start@qa_bot setup")
+        self.dispatch(self.membership())
+        self.assertEqual(len(self.texts()), 1)
+        self.assertEqual(len(self.methods("getChat")), 2)
+
+        self.dispatch(self.membership(51, old=self.member, new={"status": "left"}))
+        self.dispatch(self.membership(52))
+        self.message(text="/start@qa_bot setup")
+        self.assertEqual(len(self.texts()), 2)
+        self.assertEqual(len(self.methods("getChat")), 4)
+        self.member = RIGHTS.copy()
+        self.message(text="/start@qa_bot setup")
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_selection_and_setup_link_preserve_pending_manual_setup(self):
+        self.share()
+        job = self.route.job
+        self.dispatch(self.membership())
+        self.message(text="/start@qa_bot setup")
+        self.assertIs(self.route.job, job)
+        self.assertEqual(len(self.methods("getChat")), 2)
+        self.tick_after_job()
+        self.assert_activated()
+
+    def test_notice_failure_does_not_schedule_another_automatic_check(self):
+        self.chat["is_forum"] = False
+        self.fail_progress["sendMessage"] = TimeoutError()
+        event = self.membership()
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(event)
+        self.route.tick()
+        self.dispatch(event)
+        self.dispatch(self.membership(51))
+        self.assertEqual(len(self.methods("sendMessage")), 1)
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertFalse(self.membership_file.exists())
+
+    def test_receipt_save_failure_preserves_live_deduplication_and_explicit_retry(self):
+        self.member["can_delete_messages"] = False
+        event = self.membership()
+        with (
+            patch("app.chat.group_join.write_json", side_effect=OSError),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.dispatch(event)
+        self.dispatch(event)
+        self.route.tick()
+        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertEqual(len(self.texts()), 1)
+        self.member = RIGHTS.copy()
+        self.group_recheck()
+        self.tick_after_job()
+        self.assert_activated()
+
     def test_group_button_updates_the_notice_and_continues(self):
         self.chat["is_forum"] = False
         self.message(text="/start@qa_bot setup")
@@ -193,6 +445,27 @@ class GroupJoinTest(SetupCase):
         self.group_recheck()
         self.tick_after_job()
         self.assert_activated()
+
+    def test_group_link_shows_one_retry_instruction_with_or_without_add_link(self):
+        self.chat["is_forum"] = False
+        for link_visible, instruction in (
+            (
+                True,
+                translate("zh-Hant", "group_join_continue", link=join_link("qa_bot")),
+            ),
+            (False, translate("zh-Hant", "group_join_group_retry")),
+        ):
+            with self.subTest(link_visible=link_visible):
+                with patch.object(
+                    self.join, "can_show_link", return_value=link_visible
+                ):
+                    self.message(text="/start@qa_bot setup")
+                text = self.methods("sendMessage")[-1]["text"]
+                self.assertEqual(
+                    text.splitlines(),
+                    [translate("zh-Hant", "group_join_topics"), instruction],
+                )
+                self.assertEqual(text.count("/start"), 1)
 
     def test_group_button_checks_current_administrator(self):
         actor = {"id": 10, "language_code": "ja"}
@@ -264,6 +537,7 @@ class GroupJoinTest(SetupCase):
         actor = {"id": 10}
         self.admins.add((CHAT, actor["id"]))
         for action in (
+            lambda: self.dispatch(self.membership(actor=actor)),
             lambda: self.message(text="/start@qa_bot setup", **{"from": actor}),
             lambda: self.group_recheck(actor),
             lambda: self.message(text="/start", **{"from": actor}),
