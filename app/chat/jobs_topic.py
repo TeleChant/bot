@@ -18,10 +18,16 @@ from app.storage.files import write_json
 
 # Treat ambiguous path-like text conservatively. Quoted paths can include spaces.
 PATH_START = r"(?:file:/{1,3}|[a-z]:[/\\]|\\\\|//|~[/\\]|\.{1,2}[/\\]|/|\\)"
+# After a word, a single quote needs an immediate path prefix or relative
+# component. Searching farther ahead can pair a possessive with a later path.
+SINGLE_QUOTE_BOUNDARY = (
+    rf"""(?:(?<!\w)|(?='(?:{PATH_START}|[^\s'",;<>/\\]+[/\\](?=[^'\s]))))"""
+)
 QUOTED_PATH = "|".join(
-    rf"{quote}(?:{PATH_START}|[^{quote}\n/\\]*[^{quote}\s/\\][/\\](?=[^{quote}\s]))"
+    rf"{boundary}{quote}"
+    rf"(?:{PATH_START}|[^{quote}\n/\\]*[^{quote}\s/\\][/\\](?=[^{quote}\s]))"
     rf"[^{quote}\n]*{quote}"
-    for quote in ("'", '"')
+    for quote, boundary in (("'", SINGLE_QUOTE_BOUNDARY), ('"', ""))
 )
 PATH = re.compile(
     r"""(</(?:b|i|u|s|a|code|pre|span|strong|em|blockquote)>)"""

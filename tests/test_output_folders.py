@@ -188,6 +188,8 @@ class OutputFolderTest(unittest.TestCase):
             if topic is not None:
                 message["reply_to_message"] = {
                     "message_id": thread,
+                    "date": 1,
+                    "chat": message["chat"],
                     "forum_topic_created": {"name": topic},
                 }
         count = len(self.photos)

@@ -447,13 +447,21 @@ class JobsTopicTest(unittest.TestCase):
 
     def test_quoted_paths_are_redacted_only_from_display(self):
         s = self.session
-        paths = [
-            """'/Users/fixture/Folder "B"/Private.png'""",
-            '''"fixture models/canary's folder/Private.png"''',
+        cases = [
+            ("<b>portrait</b>", """'/Users/fixture/Folder "B"/Private.png'"""),
+            ("<b>portrait</b>", '''"fixture models/canary's folder/Private.png"'''),
+            (
+                "cat's portrait",
+                '''"/Users/fixture/Director's SyntheticCanary Cabinet/Photo.png"''',
+            ),
+            (
+                "artist's sketch",
+                r'''"C:\Fixture\O'Brien, studio; notes.png"''',
+            ),
         ]
         prompts = [
-            f"{i} <b>portrait</b>, {path}, red / blue clouds"
-            for i, path in enumerate(paths)
+            f"{i} {prose}, {path}, red / blue clouds"
+            for i, (prose, path) in enumerate(cases)
         ]
         jobs = [s.send_prompt(A, 11, prompt) for prompt in prompts]
         release = threading.Event()
@@ -462,7 +470,8 @@ class JobsTopicTest(unittest.TestCase):
         def steps():
             yield jobs
             expected = [
-                f"{i} <b>portrait</b>, …, red / blue clouds" for i in range(len(jobs))
+                f"{i} {prose}, …, red / blue clouds"
+                for i, (prose, _) in enumerate(cases)
             ]
             wait_for(
                 lambda: s.texts(A)
@@ -478,6 +487,9 @@ class JobsTopicTest(unittest.TestCase):
                 '"B"',
                 "canary",
                 "Private.png",
+                "SyntheticCanary",
+                "O'Brien",
+                "notes.png",
             ):
                 self.assertNotIn(fragment, self.index_path(A).read_text())
             self.assertTrue(all("parse_mode" not in post for post in s.posts(A)))
@@ -937,3 +949,24 @@ class JobsTopicTest(unittest.TestCase):
         )
         self.assertEqual(display_text("red / blue"), "red / blue")
         self.assertLessEqual(len(display_text("🌱" * 5000).encode("utf-16-le")), 2800)
+
+    def test_single_quote_distinguishes_possessives_and_paths(self):
+        for raw, expected in (
+            (
+                "A cat's portrait and the dogs' toys",
+                "A cat's portrait and the dogs' toys",
+            ),
+            (
+                """A cat's portrait, 'relative/My "Photo", studio; notes.png', clouds""",
+                "A cat's portrait, …, clouds",
+            ),
+            (
+                """The dogs' toys,"/tmp/O'Brien, studio; notes.png", clouds""",
+                "The dogs' toys,…, clouds",
+            ),
+            ("portrait'/tmp/hidden photo.png'clouds", "portrait…clouds"),
+            ("portrait'folder/hidden photo.png'clouds", "portrait…clouds"),
+            ("""portrait"fixture models/hidden photo.png"clouds""", "portrait…clouds"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(display_text(raw), expected)
