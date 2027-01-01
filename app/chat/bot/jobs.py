@@ -50,6 +50,7 @@ from app.messaging.telegram_api import (
     target,
 )
 from app.messaging.telegram_api import request as telegram_request
+from app.messaging.topic_sessions import positive_id
 from app.status import status
 from app.storage.output_folders import (
     IMAGE_CODE,
@@ -414,8 +415,17 @@ class Jobs:
                 restored and saved is not None and saved.confirmed_delivery()
             ):
                 data = saved.data if restored and saved is not None else None
-                if data is not None and data["kind"] == "image":
-                    display_prompt = display_text(data.get("display_prompt"))
+                if data is not None:
+                    display_prompt = None
+                    source = data["reply"]
+                    if (
+                        data["kind"] == "image"
+                        and positive_id(data["owner"])
+                        and source["chat_id"] == self.chat_id
+                        and source["reply_parameters"].get("chat_id", self.chat_id)
+                        == self.chat_id
+                    ):
+                        display_prompt = display_text(data.get("display_prompt"))
                 self.jobs_topics.admit(
                     self,
                     progress,

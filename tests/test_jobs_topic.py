@@ -14,7 +14,6 @@ from app.comfy import state
 from app.messaging.topic_sessions import forum_message_link
 from app.translations import CATALOGS, translate
 from app.workflow.canvas import prompt_node
-from app.workflow.prompts import tidy_prompt
 from app.workflow.workflow_defaults import get_widget
 from tests.fake_telegram import ForumMessages
 from tests.test_saved_jobs import Session, error, wait_for, workflow
@@ -97,7 +96,7 @@ class ForumSession(Session):
     def texts(self, chat):
         return [post["text"] for post in self.posts(chat)]
 
-    def send_prompt(self, chat, thread, text, **extra):
+    def send_prompt(self, chat, thread, text, /, **extra):
         message = self.forum.add(chat, thread, sender=7, text=text, date=1, **extra)
         return {"update_id": message["message_id"], "message": message}
 
@@ -160,17 +159,18 @@ class JobsTopicTest(unittest.TestCase):
             },
         }
 
-    def set_prompt_canaries(self):
+    def set_prompt_canaries(self, shared="host-shared-canary"):
         settings = self.root / f"rooms.{A}.json"
         data = json.loads(settings.read_text())
         data.update(
+            chat_id=A,
             forced_prompts={"positive": "group-forced-canary"},
             default_negative="default-negative-canary",
             topic_names={"11": "Synthetic source"},
         )
         settings.write_text(json.dumps(data))
         SharedPrompts(self.root / "forced-prompts.local.json").save_forced_prompts(
-            {"positive": "host-shared-canary"}
+            {"positive": shared}
         )
 
     def test_interleaving_frozen_notices_cancel_render_and_delivery(self):
@@ -179,14 +179,11 @@ class JobsTopicTest(unittest.TestCase):
         started, first, middle, sending, foreign_tail = (
             threading.Event() for _ in range(5)
         )
+        public = 'A1 <b>portrait</b>, "/fixture/group/photo.png", clouds'
         jobs = [
             s.send_prompt(chat, topic, prompt)
             for chat, topic, prompt in (
-                (
-                    A,
-                    11,
-                    'A1 <b>portrait</b>, "/Users/fixture/private folder/photo.png", clouds',
-                ),
+                (A, 11, public),
                 (B, 11, "B1 landscape"),
                 (A, 12, "A2 watercolor"),
                 (B, 12, "B2 charcoal"),
@@ -225,7 +222,7 @@ class JobsTopicTest(unittest.TestCase):
             self.assertTrue(started.wait(8))
             yield jobs[1:]
             expected = [
-                "Job from Synthetic source",
+                f"Job from Synthetic source\n\n{public}",
                 notice(1),
                 "Job from Topic #12\n\nA2 watercolor",
                 notice(2),
@@ -249,7 +246,7 @@ class JobsTopicTest(unittest.TestCase):
             self.assertNotIn("B1 landscape", "\n".join(s.texts(A)))
             self.assertNotIn("A1", "\n".join(s.texts(B)))
             direct = next(s.store.read())
-            self.assertNotIn("display_prompt", direct.data)
+            self.assertEqual(direct.data["display_prompt"], public)
             card = s.posts(A)[0]
             self.assertNotIn("parse_mode", card)
             original = s.progress_for(a1)
@@ -396,6 +393,10 @@ class JobsTopicTest(unittest.TestCase):
             rooms={"foreign saved room": {"thread": 12}},
         )
         settings.write_text(json.dumps(data))
+        settings_b = self.root / f"rooms.{B}.json"
+        data_b = json.loads(settings_b.read_text())
+        data_b["topic_names"] = {"11": "unscoped saved title"}
+        settings_b.write_text(json.dumps(data_b))
         release = threading.Event()
         s.on_render = lambda _: release.wait(8)
 
@@ -414,11 +415,24 @@ class JobsTopicTest(unittest.TestCase):
                 A, 13, "cross chat", reply_to_message=source(B, 13, "foreign reply")
             ),
             s.send_prompt(
-                A, 14, "cross topic", reply_to_message=source(A, 13, "other thread")
+                A,
+                14,
+                "cross topic",
+                reply_to_message={
+                    **source(A, 13, "other thread"),
+                    "message_thread_id": 14,
+                },
             ),
             s.send_prompt(
-                A, 15, "same topic", reply_to_message=source(A, 15, "Local title")
+                A, 15, "same topic", reply_to_message=source(A, 15, "Local / title")
             ),
+            s.send_prompt(
+                A,
+                16,
+                "missing group",
+                reply_to_message={**source(A, 16, "unscoped reply"), "chat": {}},
+            ),
+            s.send_prompt(B, 11, "second group"),
         ]
 
         def steps():
@@ -430,128 +444,175 @@ class JobsTopicTest(unittest.TestCase):
                     "Job from Topic #12\n\nsettings room",
                     "Job from Topic #13\n\ncross chat",
                     "Job from Topic #14\n\ncross topic",
-                    "Job from Local title\n\nsame topic",
+                    "Job from Local / title\n\nsame topic",
+                    "Job from Topic #16\n\nmissing group",
                 ]
             )
+            wait_for(lambda: "Job from Topic #11\n\nsecond group" in s.texts(B))
             self.assertEqual(
-                json.loads(settings.read_text())["topic_names"], {"15": "Local title"}
+                json.loads(settings.read_text())["topic_names"], {"15": "Local / title"}
             )
             release.set()
-            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
+            wait_for(
+                lambda: len(s.receipts) == len(jobs) and not (s.posts(A) or s.posts(B))
+            )
 
         try:
             self.poll(steps())
         finally:
             release.set()
 
-    def test_paths_omit_only_the_preview_before_and_after_restart(self):
+    def test_verified_group_text_and_progress_survive_restart(self):
         s = self.session
-        settings = self.root / f"rooms.{A}.json"
-        data = json.loads(settings.read_text())
-        data["topic_names"] = {"11": "Synthetic source"}
-        settings.write_text(json.dumps(data))
-        safe = "<b>Artist's portrait</b>, '90s palette; red / blue, 16/9, f/1.8"
-        prompts = [
-            "Fixture render gate",
-            "portrait, /tmp/team, draft.png",
-            "C:/fixture/team; draft.png",
-            "portrait, /tmp/team.png, draft.png, clouds",
-            "肖像「素材/O'Brien, studio.png」青空",
-            r"""artist's sketch, ＂C:\Fixture\O'Brien, studio; notes.png＂""",
-            "'90s portrait, Director's, studio; reference folder/notes.png, clouds",
-            safe,
-        ]
-        expected = [prompts[0]] + [None] * (len(prompts) - 2) + [safe]
-        jobs = [s.send_prompt(A, 11, prompt) for prompt in prompts]
-        originals = {}
-        release = threading.Event()
-        s.on_render = lambda _: wait_for(
-            lambda: release.is_set() or s.delivery.stop_requested()
+        original = "<b>肖像</b>於2027/01/01夜景，16/9, f/1.8, 1/125 s, /fixture/group/photo.png"
+        self.set_prompt_canaries(shared=original)
+        direct = s.send_prompt(A, 11, original)
+        host_only = s.send_prompt(A, 11, "synthetic landscape")
+        private = s.send_prompt(7, None, original, chat={"id": 7, "type": "private"})
+        foreign = s.send_prompt(B, 11, original)
+        forwarded = s.send_prompt(
+            A,
+            11,
+            original,
+            forward_origin={
+                "type": "channel",
+                "chat": foreign["message"]["chat"],
+                "message_id": foreign["message"]["message_id"],
+            },
         )
+        unverified = [
+            forwarded,
+            s.send_prompt(A, 11, original, forward_origin={"type": "hidden_user"}),
+            s.send_prompt(A, 11, original, is_automatic_forward=True),
+            s.send_prompt(A, 11, original, via_bot={"id": 42, "is_bot": True}),
+            s.send_prompt(A, 11, original, is_from_offline=True),
+            s.send_prompt(A, 11, original, sender_chat={"id": A}),
+            s.send_prompt(A, 11, original, **{"from": {"id": 42, "is_bot": True}}),
+            s.send_prompt(A, 11, original, **{"from": {"id": 7}}),
+            s.send_prompt(A, 11, original, **{"from": None}),
+        ]
+        accepted = [direct, host_only, *unverified]
+        expected = [original, "synthetic landscape", *([None] * len(unverified))]
+        progress_ids = {}
+        release = threading.Event()
 
-        def assert_display(expected):
+        def dispatch(update, groups, *args):
+            if update is direct:
+                groups[A].renderer.submit(
+                    wait_for, lambda: release.is_set() or s.delivery.stop_requested()
+                )
+            return updates.handle_update(update, groups, *args)
+
+        def assert_display():
+            heading = "Job from Synthetic source"
             wait_for(
                 lambda: s.texts(A)
-                == [
-                    "Job from Synthetic source" + (f"\n\n{text}" if text else "")
-                    for text in expected
-                ]
+                == [heading + (f"\n\n{text}" if text else "") for text in expected]
             )
+            self.assertFalse(s.posts(B) or s.posts(7))
             records = list(s.store.read())
-            self.assertEqual(len(records), len(expected))
-            for text, record, card in zip(expected, records, s.posts(A)):
-                if text is None:
+            self.assertEqual(len(records), len(accepted))
+            for update, preview, record, card in zip(
+                accepted, expected, records, s.posts(A)
+            ):
+                if preview is None:
                     self.assertNotIn("display_prompt", record.data)
                 else:
-                    self.assertEqual(record.data["display_prompt"], text)
-                reply = record.data["reply"]
-                source_id = reply["reply_parameters"]["message_id"]
-                self.assertEqual(reply["message_thread_id"], 11)
-                self.assertEqual(record.data["progress_id"], originals[source_id])
+                    self.assertEqual(record.data["display_prompt"], preview)
+                message_id = update["message"]["message_id"]
+                self.assertEqual(
+                    record.data["reply"],
+                    {
+                        "chat_id": A,
+                        "message_thread_id": 11,
+                        "reply_parameters": {"message_id": message_id},
+                    },
+                )
+                self.assertEqual(record.data["progress_id"], progress_ids[message_id])
                 self.assertEqual(
                     card["reply_markup"]["inline_keyboard"],
                     [
                         [
                             {
                                 "text": translate("en", "jobs_topic_progress"),
-                                "url": forum_message_link(A, 11, originals[source_id]),
+                                "url": forum_message_link(
+                                    A, 11, progress_ids[message_id]
+                                ),
                             }
                         ]
                     ],
                 )
-            index = self.index(A)
-            self.assertEqual(set(index), {"chat_id", "thread", "jobs"})
-            self.assertEqual(index["chat_id"], A)
-            self.assertEqual(index["thread"], s.topics[A])
-            self.assertEqual(
-                set(index["jobs"]),
-                {r.path.stem.split("-", 1)[1] for r in records},
-            )
-            for entry in index["jobs"].values():
-                self.assertEqual(set(entry), {"card", "notice", "wait", "waiting"})
-                self.assertIs(type(entry["waiting"]), bool)
-                for key in ("card", "notice", "wait"):
-                    self.assertTrue(entry[key] is None or type(entry[key]) is int)
-            self.assertTrue(all("parse_mode" not in post for post in s.posts(A)))
+                self.assertNotIn("parse_mode", card)
 
         def steps():
-            yield jobs
-            for job in jobs:
-                originals[job["message"]["message_id"]] = s.progress_for(job)[
+            yield [direct, host_only, private, *unverified]
+            for update in accepted:
+                progress_ids[update["message"]["message_id"]] = s.progress_for(update)[
                     "message_id"
                 ]
-            assert_display(expected)
-            wait_for(lambda: len(s.generated) == 1)
+            assert_display()
             s.stop()
             release.set()
             yield []
 
         try:
-            self.poll(steps())
+            self.poll(steps(), dispatch)
         finally:
             release.set()
 
-        remaining = list(s.store.read())
-        expected_by_message = {
-            job["message"]["message_id"]: display
-            for job, display in zip(jobs, expected)
-        }
-        remaining_display = [
-            expected_by_message[record.data["reply"]["reply_parameters"]["message_id"]]
-            for record in remaining
-        ]
-        self.assertIn(remaining_display, (expected, expected[1:]))
-
         def restart():
-            assert_display(remaining_display)
+            assert_display()
             yield []
-            wait_for(lambda: len(s.receipts) == len(jobs) and not s.posts(A))
+            wait_for(lambda: len(s.receipts) == len(accepted) and not s.posts(A))
 
         self.poll(restart())
-        self.assertEqual(
-            [positive for positive, _ in s.generated],
-            [tidy_prompt(prompt) for prompt in prompts],
+        self.assertEqual(s.renders, [job["message"]["message_id"] for job in accepted])
+        self.assertIn(original, s.generated[1][0])
+        self.assertIn("synthetic landscape", s.generated[1][0])
+        self.assertIn("default-negative-canary", s.generated[0][1])
+
+    def test_photo_tagging_keeps_its_source_and_progress_link(self):
+        s = self.session
+        s.settings(A, tag_threshold=0.45)
+        message = s.forum.add(
+            A,
+            11,
+            sender=7,
+            date=1,
+            caption="photo caption /fixture/portrait.png",
+            photo=[{"file_id": "synthetic-photo"}],
         )
+        update = {"update_id": message["message_id"], "message": message}
+        release = threading.Event()
+
+        def dispatch(update, groups, *args):
+            groups[A].renderer.submit(release.wait, 6)
+            return updates.handle_update(update, groups, *args)
+
+        def steps():
+            yield [update]
+            wait_for(lambda: s.texts(A) == ["Job from Topic #11"])
+            (record,) = s.store.read()
+            self.assertEqual(record.data["kind"], "tags")
+            self.assertNotIn("display_prompt", record.data)
+            progress = s.progress_for(update)
+            self.assertEqual(
+                s.posts(A)[0]["reply_markup"]["inline_keyboard"][0][0]["url"],
+                forum_message_link(A, 11, progress["message_id"]),
+            )
+            release.set()
+            wait_for(lambda: s.receipts and not s.posts(A))
+            self.assertEqual(
+                s.receipts, [(message["message_id"], "tags", A, 11, False)]
+            )
+
+        try:
+            with patch(
+                "app.chat.bot.messages.tag_workflow_configured", return_value=True
+            ):
+                self.poll(steps(), dispatch)
+        finally:
+            release.set()
 
     def test_restore_repairs_a_missing_card_suffix_and_relinks_progress(self):
         s = self.session
@@ -559,7 +620,11 @@ class JobsTopicTest(unittest.TestCase):
             s.seed(21, group=A, display_prompt="first prompt"),
             s.seed(22, group=A, thread=12),
             s.seed(23, group=A, thread=13, display_prompt={"malformed": "never show"}),
+            s.seed(24, group=A, thread=14, display_prompt="foreign reply text"),
         ]
+        foreign_reply = records[-1].data["reply"]
+        foreign_reply["reply_parameters"]["chat_id"] = B
+        records[-1].save(reply=foreign_reply)
         s.topics[A] = 970
         progress = [
             s.forum.add(A, record.data["reply"]["message_thread_id"], date=1)[
@@ -602,6 +667,7 @@ class JobsTopicTest(unittest.TestCase):
                         translate("en", "jobs_topic_wait", count=4),
                         "Job from Topic #12",
                         "Job from Topic #13",
+                        "Job from Topic #14",
                     ]
                 )
 
@@ -985,82 +1051,7 @@ class JobsTopicTest(unittest.TestCase):
             values = {catalog[f"jobs_topic_{key}"] for catalog in CATALOGS.values()}
             self.assertGreaterEqual(len(values), 3)
 
-    def test_display_path_detection(self):
-        for raw in (
-            "/tmp/team, draft.png",
-            "C:/fixture/team; draft.png",
-            "portrait, /tmp/team.png, draft.png, clouds",
-            "肖像「素材/O'Brien, studio.png」青空",
-            "/etc",
-            "portrait, file:///tmp/reference, clouds",
-            r"C:\Fixture Folder\reference",
-            r"portrait, \\fixture\share\reference, clouds",
-            "//fixture/share/reference",
-            "~/Fixture Folder/reference",
-            "~fixture/reference",
-            "./reference",
-            r"..\reference",
-            "portrait, drafts/reference/canary, clouds",
-            r"drafts\reference",
-            "assets/portrait.png",
-            "assets/.gitignore",
-            "assets/revision.123",
-            "assets/1.23",
-            "assets/fixture revision2.123",
-            "2027/01/01/private.png",
-            "Windows/macOS/Linux/private.png",
-            "Android/iOS/private.png",
-            "3.10/3.13/private.png",
-            "artist's sketch, assets/O'Brien, studio; notes.png, clouds",
-            "'90s portrait, Director's, studio; reference folder/notes.png, clouds",
-            "portrait, Director’s folder/ O’Brien, studio; notes.png, clouds",
-            """A cat's portrait, 'relative/My "Photo", studio; notes.png', clouds""",
-            """portrait, 'folder 「label」/image with space.png', clouds""",
-            """The dogs' toys,"/tmp/O'Brien, studio; notes.png", clouds""",
-            "portrait'/tmp/hidden photo'clouds",
-            "portrait'folder/hidden photo.png'clouds",
-            'portrait"fixture models/hidden photo.png"clouds',
-            "肖像‘/tmp/Director’s, studio; sketch.png’青空",
-            "portrait＇Director＇s folder/synthetic-notes.png＇clouds",
-            "portrait『C:/Fixture/O’Brien, studio.png』clouds",
-            "參考：＂/tmp/花, 桜.png＂、青空",
-            r"portrait, « \\fixture\share\O'Brien, studio; notes.png », clouds",
-            "<b>肖像</b>「素材/O'Brien, studio.png」青空",
-            "portrait, ‘/tmp/Director’s, studio; sketch.png, clouds",
-            "first line\nrelative folder/notes.png\nclouds",
-            "a" * 1500 + " /tmp/reference",
-            "a" * 8300 + " /tmp/reference",
-            "portrait, .\u200b./reference",
-        ):
-            with self.subTest(raw=raw[:100], length=len(raw)):
-                self.assertIsNone(display_text(raw))
-
-    def test_safe_display_text(self):
-        for raw in (
-            "16:9",
-            "16/9",
-            "3:2",
-            "f/1.8",
-            "1/125 s",
-            "ISO 100",
-            "red / blue",
-            "Windows/macOS/Linux",
-            "Linux/Unix",
-            "OS/2",
-            "<b>literal</b>, <em>portrait</em>",
-            "A cat's portrait and the dogs' toys",
-            "'90s portrait, it’s warm; don’t crop",
-            "“紅 / 藍”, 「portrait, clouds」",
-            "背景用「紅 / 藍」和« une phrase »",
-            "red/blue and green/yellow",
-            "red/blue with a 2.8 aperture",
-            'portrait, 1/2.3" sensor, 50mm F/2.8',
-            "Android/iOS software comparison, Python 3.10/3.13",
-            "Portrait at 2027/01/01, red / blue",
-            """<b>Artist's sketch</b>, '90s color; red / blue, 16/9, f/1.8, 1/125 s, ISO 100. Linux/Unix.""",
-        ):
-            with self.subTest(raw=raw):
-                self.assertEqual(display_text(raw), raw)
+    def test_display_text_formatting_and_bound(self):
         self.assertEqual(
             display_text("  sky\r\ncloud\r\t\x00\u200b blue  "), "sky\ncloud\n\t blue"
         )

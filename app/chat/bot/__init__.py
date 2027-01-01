@@ -89,7 +89,9 @@ class Bot(
         self.default_negative = saved.get("default_negative")
         self.generation_settings = saved.get("generation_settings", {})
         self.topic_settings = saved.get("topic_settings") or {}
-        topic_names = saved.get("topic_names") if local_settings else None
+        topic_names = (
+            saved.get("topic_names") if saved.get("chat_id") == chat_id else None
+        )
         self.topic_names = {int(key): name for key, name in (topic_names or {}).items()}
         self.topic_inputs = {}
         self.filter_inputs = {}

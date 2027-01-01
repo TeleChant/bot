@@ -69,6 +69,8 @@ Jobs submitted before the switch will still finish and be delivered. While chat-
 
 The first queued or restored job in an enabled forum group opens its **Jobs** topic when Telegram allows topic creation. Cards show that group’s active jobs in queue order. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use a card’s progress button to return to the original topic, or use `/jobs` in a source topic to list its active jobs.
 
+Cards preview the original prompt when it comes from a verified message the user sent directly in that group.
+
 Telegram can accept a new topic or message even if the Bot loses the response. The Bot records each create attempt before sending it. If the result is unknown, including after an interruption before the response can be saved, the Bot keeps the attempt on record and skips that create on restart. A topic with an unknown ID cannot be recognized as the Jobs topic. An unidentified topic or neutral placeholder may need manual removal. A placeholder whose ID was never saved contains only the Jobs label.
 
 Telegram limits message deletion to 48 hours. After that window, the Bot tries to replace known old cards and notices with the Jobs label and remove their buttons. If Telegram also refuses the edit, the old post may remain until a group admin removes it or permissions return and new work, a reconnect, or a restart triggers another cleanup. When a queued job is restored, the Bot uses its saved wait count. If no count was saved for that job, its notice stays absent.

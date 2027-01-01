@@ -16,33 +16,6 @@ from app.messaging.telegram_api import telegram_error
 from app.messaging.topic_sessions import forum_link, forum_message_link
 from app.storage.files import write_json
 
-# Look for filesystem syntax without trying to determine where a filename ends.
-# Skip literal closing tags and common slash notation before checking relative paths.
-# A relative forward slash needs another separator or a filename-like component.
-PATH = re.compile(
-    r"""
-    </[a-z][\w:-]*\s*>
-    | (?<![\w/\\]) (?:windows|macos|linux|unix|android|ios)
-      (?:/(?:windows|macos|linux|unix|android|ios))+ (?![\w/\\]|\.\w)
-    | (?<![\w./\\])
-      (?: f/\d+(?:\.\d+)? | \d+(?:\.\d+)*(?:/\d+(?:\.\d+)*)+ | os/2 )
-      (?![\w/\\]|\.\w)
-    | (?P<path>
-        (?<!\w) (?:file:/+|[a-z]:[/\\]|~[\w.-]*[/\\]|\.{1,2}[/\\]|[/\\]{2})
-      | (?<![\w/\\]) [/\\] (?=[^\s<>/\\])
-      | (?<=[^\s/\\]) \\ (?=[^\s<>])
-      | (?<=[^\s/\\]) /
-        (?: [^\s/\\<>]+ [/\\] (?=[^\s<>/\\])
-          | \d+\.\d
-          # A standalone decimal later in the text is not filename evidence.
-          | [^/\\\r\n<>]*?
-            (?: (?<!\d) \.\w | \.(?!\d)\w | (?<!\w) [^\W\d]\w* \.\d )
-        )
-    )
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
 INTENT = 0
@@ -51,20 +24,15 @@ RETRY_DELAYS = (0, 2, 10)
 ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, CancelledError)
 
 
-def contains_path(text):
-    return any(match.lastgroup == "path" for match in PATH.finditer(text))
-
-
 def display_text(value, limit=1400):
-    if not isinstance(value, str) or contains_path(value):
+    """Format already scoped text for a plain Telegram message."""
+    if not isinstance(value, str):
         return None
     plain = "".join(
         char
         for char in value.replace("\r\n", "\n").replace("\r", "\n")
         if char in "\n\t" or (unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
     )
-    if plain != value and contains_path(plain):
-        return None
     # Telegram measures entities in UTF-16. Leave room for labels and links.
     return (
         plain.strip().encode("utf-16-le")[: 2 * limit].decode("utf-16-le", "ignore")

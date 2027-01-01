@@ -54,7 +54,8 @@ class Messages:
             self.start_panel_pending = False
 
     def handle_message(self, message, command, *, start_progress_id=None):
-        user_id = message.get("from", {}).get("id")
+        sender = message.get("from") or {}
+        user_id = sender.get("id")
         text, image = message.get("text", "").strip(), self.image_id(message)
         thread_id = message.get("message_thread_id")
         if self.is_jobs_topic(thread_id):
@@ -205,18 +206,28 @@ class Messages:
                     self.jobs_topics is not None
                     and self.initialized
                     and chat["id"] == self.chat_id
+                    and chat.get("type") in ("group", "supergroup")
                     and chat.get("is_forum") is True
+                    and positive_id(message.get("message_id"))
+                    and positive_id(user_id)
+                    and sender.get("is_bot") is False
                     and not any(
                         message.get(key)
                         for key in (
-                            "sender_chat",
-                            "forward_origin",
                             "is_automatic_forward",
-                            "via_bot",
+                            "is_from_offline",
                         )
                     )
-                    and positive_id(user_id)
-                    and not message["from"].get("is_bot")
+                    and not any(
+                        key in message
+                        for key in (
+                            "sender_chat",
+                            "forward_origin",
+                            "via_bot",
+                            "sender_business_bot",
+                            "business_connection_id",
+                        )
+                    )
                 ):
                     original = display_text(text)
                 self.generate_from_message(
