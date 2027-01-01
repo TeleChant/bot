@@ -53,6 +53,11 @@ class DetectionTest(unittest.TestCase):
         for name in ("AMD Radeon RX 6800/6800 XT / 6900 XT", "Iris Xe Graphics"):
             self.assertEqual(gpus.clean_name(name, "intel"), name)
 
+    def test_gpu_names_hide_unprefixed_windows_and_multisegment_paths(self):
+        for name in (r"Intel drivers\cache", "Intel drivers/cache/item"):
+            self.assertEqual(gpus.clean_name(name, "intel"), "Intel")
+        self.assertEqual(gpus.clean_name("Arc A770/A750", "intel"), "Arc A770/A750")
+
     def test_nvidia_query_formats(self):
         args = [
             "/trusted/nvidia-smi",

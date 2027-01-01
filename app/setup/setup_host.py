@@ -281,6 +281,7 @@ def _setup(args, root, *, asset_root, preview, progress):
     confirmed = args.yes
     cpu_flag = False
     selected_gpu = None
+    resumed_gpu = None
     # Set device overrides on ComfyUI's children without loading .env globally.
     device_env = {
         key: value
@@ -297,6 +298,13 @@ def _setup(args, root, *, asset_root, preview, progress):
         launch_options["env"] = env | device_env
     gpu_card = None
     gpu_result = None
+
+    def use_gpu_for_checks(card):
+        if not overridden:
+            # Leave the saved selection alone while checking the requested card.
+            launch_options["env"] = os.environ.copy() | {
+                gpus.VISIBILITY[card.vendor]: card.id
+            }
 
     def check_start():
         if tracker is not None:
@@ -460,14 +468,8 @@ def _setup(args, root, *, asset_root, preview, progress):
                 f"Cannot rebuild {venv} because it is a link. Move it aside, then retry setup."
             )
         if restore and gpu_card is not None:
-            if not preview:
-                if gpu_overridden:
-                    say(translate(system_language(), "gpu_overridden"))
-                save_gpu(gpu_result, gpu_card, explicit=True)
-            elif not overridden:
-                launch_options["env"] = os.environ.copy() | {
-                    gpus.VISIBILITY[gpu_card.vendor]: gpu_card.id
-                }
+            resumed_gpu = gpu_result, gpu_card
+            use_gpu_for_checks(gpu_card)
         if (
             restore
             and (workspace / "main.py").is_file()
@@ -637,6 +639,7 @@ def _setup(args, root, *, asset_root, preview, progress):
             if tracker is not None:
                 tracker.engine_done = True
 
+    save_after_confirm = False
     if gpu_id is not None and gpu_card is None and not preview:
         # ComfyUI is installed already, but the card can still be changed.
         gpu_result = gpus.query_gpus(system)
@@ -644,9 +647,8 @@ def _setup(args, root, *, asset_root, preview, progress):
         installed_vendor = gpu_selection.installed_backend(workspace, flags, build=True)
         if installed_vendor is not None and gpu_card.vendor != installed_vendor:
             raise SetupError(translate(system_language(), "gpu_reinstall"))
-        if overridden:
-            say(translate(system_language(), "gpu_overridden"))
-        save_gpu(gpu_result, gpu_card, explicit=True)
+        save_after_confirm = True
+        use_gpu_for_checks(gpu_card)
 
     python, cwd, process_env, catalog = inspect_workspace(
         workspace, flags, port, data=place, **launch_options
@@ -967,6 +969,10 @@ def _setup(args, root, *, asset_root, preview, progress):
         )
 
     confirm(selected, confirmed)
+    if save_after_confirm:
+        if overridden:
+            say(translate(system_language(), "gpu_overridden"))
+        save_gpu(gpu_result, gpu_card, explicit=True)
     prepare_data(place)
     saved_workflow = original_workflow
 
@@ -1024,6 +1030,10 @@ def _setup(args, root, *, asset_root, preview, progress):
                     tracker.failures[name] = tracker.current, monotonic()
                     tracker.finish_step("failed")
     check_install_stop()
+    if resumed_gpu is not None and not failures:
+        if overridden:
+            say(translate(system_language(), "gpu_overridden"))
+        save_gpu(*resumed_gpu, explicit=True)
     say(
         "Host setup complete. Supply TELEGRAM_BOT_TOKEN in .env if needed, then start TeleChant."
     )

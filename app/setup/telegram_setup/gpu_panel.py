@@ -235,7 +235,8 @@ class GPUPanels:
             or not message.get("date")
             or not group.accepts_gpu_panel(message)
             or not group.tuning.own_message(message)
-            or not group.is_admin(query["from"].get("id"))
+            # When Telegram cannot answer, the page may still be left afterwards.
+            or group.admin_status(query["from"].get("id")) is False
         ):
             return
         scope = (group.chat_id, message["message_id"])

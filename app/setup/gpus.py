@@ -97,7 +97,7 @@ def clean_name(name, vendor):
     name = tidy_name("".join(c for c in name if category(c)[0] != "C"))
     # Host-reported names are also displayed in Telegram.
     if re.search(
-        r"(?<!\w)(?:[A-Za-z]:[\\/]|(?:\.{1,2}|~)[\\/]|/{1,2}[^\s/])|\\\\|"
+        r"\\|(?<!\w)(?:[A-Za-z]:/|(?:\.{1,2}|~)?/{1,2}[^\s/])|[^\s/]/[^\s/]+/[^\s/]|"
         r"[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|GPU-[0-9a-f]{16}",
         name,

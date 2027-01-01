@@ -697,6 +697,55 @@ class TelegramSetupTest(SetupCase):
             self.assertIn(group.tr("gpu_no_id"), show.call_args.kwargs["text"])
             self.assertIn(group.tr("gpu_clear_failed"), show.call_args.kwargs["text"])
 
+    def test_gpu_return_revokes_buttons_when_telegram_cannot_confirm_admin(self):
+        group = self.create_group(-101)
+        group.initialized = True
+        self.groups[-101] = group
+        group.record_panel(29, "settings", (123,))
+        back = group.launch_entry()
+        result = gpus.GPUResult(
+            (gpus.GPU("nvidia", "RTX 3060"), gpus.GPU("amd", "Radeon"))
+        )
+        self.route.gpu_settings["offer"] = ((-101, 123), 7, self.clock + 30, result)
+        keyboard = [
+            [{"callback_data": "launch-gpu:offer:g0"}],
+            [{"callback_data": "launch-gpu:offer:r"}],
+            [back],
+        ]
+
+        def press(prefix, action):
+            self.confirm(
+                prefix,
+                panel=123,
+                action=action,
+                **{
+                    "from": {"id": 42},
+                    "message_thread_id": 29,
+                    "reply_markup": {"inline_keyboard": keyboard},
+                },
+            )
+
+        with (
+            patch("platform.system", return_value="Linux"),
+            patch.object(state, "EXTERNAL_COMFY", False),
+            patch.object(gpus, "query_gpus") as scan,
+            patch.object(gpus, "remember_choice") as save,
+        ):
+            with patch.object(group, "admin_status", return_value=False):
+                press("launch:-65", "menu")
+            self.assertIn("offer", self.route.gpu_settings)
+            with patch("app.chat.bot.rooms.telegram_request", side_effect=TimeoutError):
+                press("launch:-65", "menu")
+            self.assertNotIn("offer", self.route.gpu_settings)
+            for action in ("g0", "r"):
+                press("launch-gpu:offer", action)
+                self.assertEqual(
+                    self.methods("answerCallbackQuery")[-1]["text"],
+                    group.tr("setup_expired"),
+                )
+            scan.assert_not_called()
+            save.assert_not_called()
+
     def test_install_options_list_other_cards_below_the_automatic_choice(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)

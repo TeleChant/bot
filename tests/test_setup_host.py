@@ -288,10 +288,49 @@ class HostSetupTest(unittest.TestCase):
 
             query.return_value = gpus.GPUResult((cards.cards[2],))
             self.args.gpu = replacement
+            previous = choice.read_bytes()
             self.apply(preview=True)
             self.assertEqual(marker.read_bytes(), receipt)
-            self.assertEqual(gpus.read_choice(self.project).id, identifier)
+            self.assertEqual(choice.read_bytes(), previous)
             install.assert_not_called()
+
+            confirm.side_effect = SetupError("cancelled")
+            with self.assertRaisesRegex(SetupError, "cancelled"):
+                self.apply()
+            confirm.side_effect = None
+            install.assert_not_called()
+            self.assertEqual(choice.read_bytes(), previous)
+            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.apply()
+            self.assertEqual(install.call_args.args[1], "nvidia")
+            self.assertEqual(choice.read_bytes(), previous)
+
+            self.workspace.mkdir()
+            (self.workspace / "main.py").touch()
+            self.existing_checkpoint()
+
+            def check_start(*args, env, **kwargs):
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], replacement)
+                self.assertEqual(choice.read_bytes(), previous)
+
+            with (
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[setup_engine.COMFY_SOURCE, setup_engine.COMFY_COMMIT],
+                ),
+                patch.object(
+                    setup_host,
+                    "check_workspace_start",
+                    side_effect=SetupError("check failed"),
+                ) as check,
+                self.assertRaisesRegex(SetupError, "check failed"),
+            ):
+                self.apply()
+            self.assertEqual(
+                check.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], replacement
+            )
+            self.assertEqual(choice.read_bytes(), previous)
             for launcher, instruction in (
                 ("telechant", "telechant setup"),
                 (None, "uv run --locked --no-dev bot.py --setup"),
@@ -299,17 +338,39 @@ class HostSetupTest(unittest.TestCase):
                 with (
                     self.subTest(launcher=launcher),
                     patch("app.paths.COMMAND", launcher),
+                    patch.object(
+                        setup_host,
+                        "git_value",
+                        side_effect=[
+                            setup_engine.COMFY_SOURCE,
+                            setup_engine.COMFY_COMMIT,
+                        ],
+                    ),
+                    patch.object(
+                        setup_host, "check_workspace_start", side_effect=check_start
+                    ),
                     patch.object(gpus, "remember_choice", side_effect=PermissionError),
                     patch.object(setup_host, "say") as say,
-                    self.assertRaisesRegex(SetupError, "interrupted"),
+                    self.inspected(),
                 ):
                     self.apply()
                 say.assert_any_call(
                     translate("en", "gpu_save_failed_install", command=instruction)
                 )
-            with self.assertRaisesRegex(SetupError, "interrupted"):
+                self.assertEqual(choice.read_bytes(), previous)
+                marker.write_bytes(receipt)
+            with (
+                patch.object(
+                    setup_host,
+                    "git_value",
+                    side_effect=[setup_engine.COMFY_SOURCE, setup_engine.COMFY_COMMIT],
+                ),
+                patch.object(
+                    setup_host, "check_workspace_start", side_effect=check_start
+                ),
+                self.inspected(),
+            ):
                 self.apply()
-            self.assertEqual(install.call_args.args[1], "nvidia")
             self.assertEqual(gpus.read_choice(self.project).id, replacement)
 
     def test_complete_gpu_installs_preserve_configured_workspace_and_env_bytes(self):
@@ -415,21 +476,52 @@ class HostSetupTest(unittest.TestCase):
             "nvidia", "RTX 3060", id="GPU-11111111-1111-1111-1111-111111111111"
         )
         gpus.remember_choice(self.project, gpus.GPUResult((previous, card)), previous)
+        path = self.project / gpus.GPU_FILE
+        original = path.read_bytes()
         self.args.gpu = card.id
         self.args.backend = None
+
+        def inspect(*args, env, **kwargs):
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], card.id)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)
+            self.assertEqual(path.read_bytes(), original)
+            return self.inspection()
+
+        def confirm(*args):
+            self.assertEqual(path.read_bytes(), original)
+
         with (
             patch.object(setup_host.platform, "system", return_value="Linux"),
             patch.object(gpus, "query_gpus", return_value=gpus.GPUResult((card,))),
             patch.object(
                 setup_host.gpu_selection,
                 "installed_backend",
-                side_effect=["amd", "nvidia"],
+                side_effect=["amd", "nvidia", "nvidia", "nvidia"],
             ),
-            self.inspected(),
+            patch.object(
+                setup_host, "inspect_workspace", side_effect=SetupError("check failed")
+            ) as inspection,
+            patch.object(
+                setup_host, "confirm", side_effect=SetupError("cancelled")
+            ) as confirmation,
+            patch("builtins.print"),
         ):
             with self.assertRaisesRegex(SetupError, "reinstall"):
                 self.apply()
-            self.assertEqual(gpus.read_choice(self.project).id, previous.id)
+            inspection.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+            with self.assertRaisesRegex(SetupError, "check failed"):
+                self.apply()
+            self.assertEqual(
+                inspection.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], card.id
+            )
+            confirmation.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+            inspection.side_effect = inspect
+            with self.assertRaisesRegex(SetupError, "cancelled"):
+                self.apply()
+            self.assertEqual(path.read_bytes(), original)
+            confirmation.side_effect = confirm
             self.apply()
         self.assertEqual(gpus.read_choice(self.project).id, card.id)
 
