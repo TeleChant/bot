@@ -505,15 +505,18 @@ class DesktopTest(unittest.TestCase):
 
         def inspect(page, decision):
             self.assertFalse(self.env.exists())
-            lines = page.small_confirmation(120, 30)
+            with patch.object(comfy_screen.Path, "home", return_value=self.root):
+                lines = page.small_confirmation(120, 30)
             for path in (
                 self.base,
                 self.base / "user",
                 self.input,
                 self.output,
             ):
-                self.assertIn(str(path), lines)
-            self.assertIn(f"{source} ({self.port})", lines)
+                self.assertIn(str(Path("~") / path.relative_to(self.root)), lines)
+            shortened_source = Path("~") / source.relative_to(self.root)
+            self.assertIn(f"{shortened_source} ({self.port})", lines)
+            self.assertNotIn(str(self.root), "\n".join(lines))
             for key in (
                 "host_comfy_desktop_base",
                 "host_comfy_desktop_user",
@@ -531,6 +534,7 @@ class DesktopTest(unittest.TestCase):
         with self.server(source):
             result, _ = self.menu(["running", lambda page: inspect(page, False), False])
             self.assertFalse(result)
+            self.assertFalse(self.env.exists())
             with patch.object(comfy_screen, "write_env", side_effect=OSError):
                 result, _ = self.menu(
                     ["running", lambda page: inspect(page, "yes"), False]
