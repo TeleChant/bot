@@ -6,10 +6,12 @@ from urllib.error import HTTPError
 from app.chat.group_join import start_reply
 from app.chat.jobs_topic import display_text
 from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
+from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, load_workflow, selected_upscaler
-from app.comfy.tagger import tag_workflow_configured
+from app.comfy.desktop import DESKTOP_TAGGER
+from app.comfy.tagger import tag_workflow_configured, tagger_readiness
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
@@ -125,15 +127,17 @@ class Messages:
                 return
             if image:
                 if not tag_workflow_configured():
+                    if state.desktop_mode():
+                        key = tagger_readiness() or "setup_desktop_tagger_workflow"
+                        notice = self.tr(key, option=DESKTOP_TAGGER)
+                    else:
+                        notice = self.tr(
+                            "tagger_disabled", command=host_command("install")
+                        )
                     telegram_request(
                         self.api,
                         "sendMessage",
-                        {
-                            **reply,
-                            "text": self.tr(
-                                "tagger_disabled", command=host_command("install")
-                            ),
-                        },
+                        {**reply, "text": notice},
                     )
                 elif room not in (None, TAGGER):
                     telegram_request(

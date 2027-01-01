@@ -9,6 +9,8 @@ from PIL import Image
 
 from app.comfy import state
 from app.comfy.api import ComfyError, request_json, tagger_loaded
+from app.comfy.desktop import DESKTOP_TAGGER, DesktopError, tagger_available
+from app.comfy.folders import verify_desktop
 from app.comfy.jobs import run_workflow
 from app.comfy.models import load_workflow
 from app.comfy.process import start_comfy
@@ -40,8 +42,20 @@ def tag_workflow_configured():
 
 def tagger_readiness():
     """Check the workflow and the registered nodes without starting ComfyUI."""
+    if state.desktop_mode():
+        try:
+            if not tagger_available(verify_desktop().catalog()):
+                return "setup_desktop_option"
+        except (ComfyError, DesktopError) as error:
+            return str(error)
     if not tag_workflow_configured():
-        return "filter_requires_tagger"
+        return (
+            "setup_desktop_tagger_workflow"
+            if state.desktop_mode()
+            else "filter_requires_tagger"
+        )
+    if state.desktop_mode():
+        return None
     try:
         for name in ("WDTagger", "PreviewAny"):
             if not request_json(
@@ -107,10 +121,20 @@ def describe(data, threshold, progress):
     """Generate image tags using the optional WDTagger node."""
     path = None
     start_comfy(progress)
+    input_dir = state.INPUT
+    if state.desktop_mode():
+        instance = verify_desktop()
+        try:
+            available = tagger_available(instance.catalog())
+        except DesktopError as error:
+            raise ComfyError(str(error)) from None
+        if not available:
+            raise ComfyError("setup_desktop_option", option=DESKTOP_TAGGER)
+        input_dir = instance.folders[0]
     try:
         # ComfyUI opens the image in another process, including on Windows.
         with tempfile.NamedTemporaryFile(
-            dir=state.INPUT, prefix="telegram-", suffix=".png", delete=False
+            dir=input_dir, prefix="telegram-", suffix=".png", delete=False
         ) as file:
             path = Path(file.name)
             file.write(data)
@@ -133,12 +157,16 @@ def tag_image(name, threshold, progress):
     try:
         result = run_workflow(workflow, progress)
     except (RuntimeError, ValueError) as error:
-        if isinstance(error, ComfyError) and str(error) == "comfy_other_workspace":
+        if state.desktop_mode() or (
+            isinstance(error, ComfyError) and str(error) == "comfy_other_workspace"
+        ):
             raise
         if tagger_loaded() is False:  # It was installed while ComfyUI was running.
             raise ComfyError("tagger_not_loaded") from None
         raise
     prompt_id = result["prompt_id"]
+    if state.desktop_mode():
+        verify_desktop()
     history = request_json(
         f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}"
     )

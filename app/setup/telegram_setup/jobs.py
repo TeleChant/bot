@@ -6,6 +6,7 @@ from argparse import Namespace
 from queue import Empty
 from urllib.error import HTTPError
 
+from app.comfy import state
 from app.comfy.tagger import tag_workflow_configured
 from app.setup.engine import GPUChoiceRequired, GPUUnavailable
 from app.setup.install_progress import install_stopping
@@ -192,7 +193,9 @@ class SetupJobs:
                         "Could not report installation progress",
                         extra={"notice": False},
                     )
-        return result, self.look_at_engine() if installed else None
+        return result, (
+            self.look_at_engine() if installed and not state.desktop_mode() else None
+        )
 
     def look_at_engine(self):
         """Return the need for a restart, as in StartRequest.restart."""

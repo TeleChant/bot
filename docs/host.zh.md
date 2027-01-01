@@ -87,6 +87,7 @@ uv run --locked --no-dev bot.py
   - 生成的圖片，以及辨認圖片位置用的 `TeleChant-Location.txt`，都放在 `output/TeleChant/`。
   - 主人同意後安裝的模型。
   - 主人同意安裝圖片轉標籤時，會加入 `telechant_wd_tagger` 節點，並在 ComfyUI 的 Python 環境安裝它需要的套件。
+- 原始碼、套件、模型及節點由 Desktop 管理。請自行開啟及關閉 Desktop，並在 Desktop 裡選擇顯示卡。
 - 上次安裝沒有完成、資料夾裡已有環境時，支援 Python 3.10 到 3.14。版本不合時會停下，並說明要移除哪個資料夾。
 - Windows 請用 [Windows Terminal](https://aka.ms/terminal) 開啟，才會顯示角色動畫。舊的主控台視窗使用文字版畫面，請依提示輸入編號並貼上 token。
 - 在 Windows 使用 [WSL](https://learn.microsoft.com/windows/wsl/install) 時，開啟 WSL 的終端機，執行 macOS、Linux、WSL 的安裝指令。目前只在 Linux 測試過安裝，還沒有在 WSL 裡測試，也沒有確認 WSL 能使用顯示卡。
@@ -97,6 +98,8 @@ uv run --locked --no-dev bot.py
 ## 安裝與補裝
 
 只有 [Bot 主人](groups.zh.md#bot-主人)能從 Telegram 安裝，而且必須是該群組的管理員。
+
+請在 Desktop 的模型或自訂節點管理器準備相容的檢查點，視需要加上放大模型或相容的 WDTagger 和 PreviewAny，再送出 `/start` 重新檢查。TeleChant 會使用現有選項準備自己的工作流程。基本圖片生成只需要檢查點。
 
 | 項目 | 大小 |
 |---|---|
@@ -128,18 +131,20 @@ telechant install
 
 ## 設定 ComfyUI 的位置
 
-第一次設定或 `telechant setup` 會處理。要手動設定時，在 `~/TeleChant/.env` 填寫：
+第一次設定或 `telechant setup` 會處理。手動安裝版或 Portable 要自行設定時，請修改 `~/TeleChant/.env`。
+
+請開啟 ComfyUI Desktop，並在終端機選擇對應的**正在執行的 ComfyUI**。支援舊版內建的 ComfyUI 及新版 Desktop 管理的版本。TeleChant 使用該執行個體回報的輸入和輸出資料夾及模型選項。如果連接埠、輸入或輸出資料夾變更，請執行 `telechant setup` 重新確認執行中的項目。
 
 | 設定 | 說明 |
 |---|---|
 | `COMFYUI_DIR` | ComfyUI 的資料夾。沒有設定時，新安裝會放在 `~/TeleChant/ComfyUI/`。[Windows Portable](https://docs.comfy.org/installation/comfyui_portable_windows) 可以填套件根目錄或內層的 `ComfyUI` |
-| `COMFYUI_PORT` | 連接埠，預設 `8188`。ComfyUI Desktop 預設使用 `8000`，手動安裝與 Portable 通常使用 `8188` |
+| `COMFYUI_PORT` | 連接埠，預設 `8188`。選擇 Desktop 時會儲存實際使用的連接埠 |
 | `COMFY_LAUNCH_ARGS` | 啟動 ComfyUI 時的參數 |
 
 - 位置或連接埠由外部環境變數指定時，請從該處更改。
 - TeleChant 使用 [Comfy CLI](https://docs.comfy.org/comfy-cli/reference) 將工作送到這台電腦的 ComfyUI（`127.0.0.1`）。已經啟動的 ComfyUI 可以直接使用。
 - 啟動時先找 ComfyUI 資料夾裡的 `.venv` 或 `venv`，再找已啟用的 ComfyUI 環境。Windows Portable 會檢查內建 Python 支援的顯示卡，並用它啟動。
-- 圖片的輸入與輸出資料夾，使用執行中 ComfyUI 回報的位置，關閉後沿用。第一次回報前依啟動參數判斷。手動啟動 ComfyUI 並指定這些資料夾時，請用絕對路徑。
+- 圖片的輸入與輸出資料夾，使用執行中 ComfyUI 回報的位置，關閉後沿用。手動安裝版或 Portable 第一次回報前依啟動參數判斷。手動啟動 ComfyUI 並指定這些資料夾時，請用絕對路徑。
 
 **啟動方案**：Telegram 群組建立者與管理員可從 `/start` 的 **ComfyUI 啟動方案**選擇自動、Apple Silicon 的 Mac，或 Linux／Windows 的 AMD 或 NVIDIA。所有群組共用這項設定，手動啟動與自動啟動都會採用。只有已登記的 TeleChant Bot 主人可以按 **🔌 啟動**。
 

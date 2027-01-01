@@ -16,6 +16,7 @@ from app.comfy.comfy_launch import (
     load_profile,
     save_profile,
 )
+from app.comfy.folders import verify_desktop
 from app.comfy.models import load_workflow
 from app.comfy.process import comfy_queue, ensure_comfy, stop_comfy
 from app.comfy.tagger import get_threshold
@@ -256,27 +257,38 @@ class Panels:
     # bot status 房間
 
     def status_view(self):
+        desktop = state.desktop_mode()
         queue, jobs = comfy_queue(), self.idle.pending_render()
         if queue is None:
-            text = self.tr("booting" if self.booting or jobs else "offline")
+            key = (
+                "comfy_desktop_start"
+                if desktop
+                else "booting" if self.booting or jobs else "offline"
+            )
+            text = self.tr(key)
         elif queue or jobs:
             text = self.tr("busy", jobs=jobs)
-        elif not self.idle.shows_stop_time():
+        elif desktop or not self.idle.shows_stop_time():
             text = self.tr("external")
         else:
             closing = time.localtime(
                 time.time() + self.idle.deadline - time.monotonic()
             )
             text = self.tr("idle", time=time.strftime("%H:%M", closing))
-        if state.GPU_NOTICE is not None:
+        if desktop and queue is not None:
+            text += "\n" + self.tr("host_comfy_desktop_writes")
+        elif not desktop and state.GPU_NOTICE is not None:
             text += "\n" + self.tr(state.GPU_NOTICE)
-        return text, [
-            [
-                button(self.tr("power_on"), "power:on"),
-                button(self.tr("power_off"), "power:off"),
-            ],
-            [button(self.tr("refresh"), "power:refresh")],
-        ]
+        keyboard = [[button(self.tr("refresh"), "power:refresh")]]
+        if not desktop:
+            keyboard.insert(
+                0,
+                [
+                    button(self.tr("power_on"), "power:on"),
+                    button(self.tr("power_off"), "power:off"),
+                ],
+            )
+        return text, keyboard
 
     def show_status(self, *, activating=False):
         with self.status_lock:
@@ -304,7 +316,16 @@ class Panels:
     def launch_entry(self, prefix=""):
         return button(self.tr("launch_title"), f"{prefix}launch:{self.chat_id:x}:menu")
 
+    def desktop_power_notice(self):
+        try:
+            verify_desktop()
+        except ComfyError as error:
+            return self.tr(str(error))
+        return self.tr("host_comfy_desktop_writes")
+
     def launch_view(self, error=None, *, prefix=""):
+        if state.desktop_mode():
+            return self.desktop_power_notice(), []
         try:
             selected = load_profile(state.COMFY_PROFILE)
         except LaunchError as problem:
@@ -344,6 +365,9 @@ class Panels:
         if not self.is_admin(query["from"].get("id")):
             return
         error = None
+        if state.desktop_mode():
+            self.edit(query["message"]["message_id"], *self.launch_view(prefix=prefix))
+            return
         if value in host_profiles(platform.system(), platform.machine()):
             try:
                 save_profile(state.COMFY_PROFILE, value)
@@ -369,7 +393,9 @@ class Panels:
             self.booting = False
 
     def handle_power(self, value):
-        if value == "on" and comfy_queue() is None and not self.booting:
+        if state.desktop_mode() and value in {"on", "off"}:
+            self.send_room(STATUS, {"text": self.desktop_power_notice()})
+        elif value == "on" and comfy_queue() is None and not self.booting:
             self.booting = True
             self.idle.jobs.append(self.renderer.submit(self.boot))
         elif value == "off":

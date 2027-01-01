@@ -54,7 +54,9 @@ telechant
 
 已經有 ComfyUI 就先開著，會出現在清單上。**測試階段非常建議使用你自己的 ComfyUI，不會刪除你的輸出圖片、模型與工作流。**
 
-沒有就選「安裝新的 ComfyUI」，需要 Git 時會先問你要不要下載。目前還不能選 ComfyUI Desktop。
+沒有就選「安裝新的 ComfyUI」，需要 Git 時會先問你要不要下載。
+
+使用 ComfyUI Desktop 時，請先開啟 Desktop，等 ComfyUI 啟動後選擇對應的**正在執行的 ComfyUI**。請自行開啟和關閉 Desktop，並在 Desktop 裡管理模型及自訂節點。
 
 ### 3. 貼上 Bot token
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from app.comfy import state
 from app.comfy.api import request_json
+from app.comfy.models import desktop_options
 from app.messaging.limits import TELEGRAM_TEXT_LIMIT
 
 SETTINGS, STATUS, NEGATIVE, TAGGER = "settings", "bot status", "negative", "wd tagger"
@@ -64,14 +65,19 @@ FILTER_CARD_LIMIT = TELEGRAM_TEXT_LIMIT - 96
 
 def all_samplers():
     """常用的排前面，其餘照 ComfyUI 的順序；ComfyUI 沒開時只有常用的。"""
-    try:
-        info = request_json(
-            f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/KSampler",
-            timeout=5,
-        )
-        names = info["KSampler"]["input"]["required"]["sampler_name"][0]
-    except (OSError, KeyError, ValueError):
-        return SAMPLERS, False
+    if state.desktop_mode():
+        names = desktop_options("KSampler", "sampler_name")
+        if not names:
+            return SAMPLERS, False
+    else:
+        try:
+            info = request_json(
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/KSampler",
+                timeout=5,
+            )
+            names = info["KSampler"]["input"]["required"]["sampler_name"][0]
+        except (OSError, KeyError, ValueError):
+            return SAMPLERS, False
     return [n for n in SAMPLERS if n in names] + [
         n for n in names if n not in SAMPLERS
     ], True

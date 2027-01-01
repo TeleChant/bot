@@ -7,6 +7,8 @@ from zlib import crc32
 
 from app.comfy import state
 from app.comfy.api import ComfyError, request_json
+from app.comfy.desktop import DesktopError, node_options, without_inactive_hires
+from app.comfy.folders import verify_desktop
 from app.workflow.canvas import TUNE_RESULT, graph_nodes
 from app.workflow.upscale import (
     apply_upscalers,
@@ -28,9 +30,10 @@ def load_workflow(path=None):
     return json.loads((path or state.WORKFLOW).read_text(encoding="utf-8"))
 
 
-def used_nodes(graph, name):
-    """Return the nodes of one kind that lead to a saved image."""
-    pending, seen = graph_nodes(graph, "SaveImage"), set()
+def used_nodes(graph, name, outputs=("SaveImage",)):
+    """Return the nodes of one kind that feed the requested output types."""
+    pending = [key for kind in outputs for key in graph_nodes(graph, kind)]
+    seen = set()
     while pending:
         key = pending.pop()
         if key in seen or key not in graph:
@@ -85,12 +88,27 @@ def use_available_models(workflow, progress):
             for node in used_nodes(workflow, "CheckpointLoaderSimple")
         ]
     checkpoints = online_checkpoints() if names else None
-    models = upscale_names(workflow)
+    desktop = state.desktop_mode()
+
+    def required_upscalers():
+        required = set(upscale_names(workflow))
+        if desktop and not canvas:
+            required.update(
+                node["inputs"]["model_name"]
+                for node in used_nodes(
+                    workflow, "UpscaleModelLoader", ("PreviewImage",)
+                )
+            )
+        return required
+
+    models = required_upscalers()
     upscalers = online_upscalers() if models else None
     progress.check()  # A press on Cancel comes before any problem with a model.
     missing = [
         name for name in names if checkpoints is not None and name not in checkpoints
     ]
+    if missing and desktop and not checkpoints:
+        raise ComfyError("setup_desktop_models")
     if missing and tuned:
         raise ComfyError("source_model_missing", model=short_name(str(missing[0])))
     notes = []
@@ -107,17 +125,40 @@ def use_available_models(workflow, progress):
         set_widget(loaders[0], "ckpt_name", checkpoint)
         note("model_replaced", missing[0], checkpoint)
     if upscalers is not None:
+        retained = set()
+        if desktop and set(upscale_names(workflow)).difference(upscalers):
+            plain = without_inactive_hires(workflow)
+            if plain is not workflow:
+                if not canvas:
+                    # A consumer outside the optional branch can keep its loader.
+                    retained.update(
+                        name
+                        for key, name in upscale_assignments(workflow).items()
+                        if key in plain
+                    )
+                workflow.clear()
+                workflow.update(plain)
         if not tuned:
             for node in upscale_loaders(workflow, include_custom_outputs=True):
                 chosen = get_widget(node, "model_name")
                 if chosen in upscalers:
                     continue
+                if desktop and chosen != UPSCALER_PLACEHOLDER:
+                    continue
                 default = host_upscalers.get(node["id"])
                 if default not in upscalers:
+                    if desktop:
+                        raise ComfyError(
+                            "setup_desktop_option", option=progress.tr("setup_upscaler")
+                        )
                     raise ComfyError("host_upscaler_missing", model=short_name(chosen))
                 set_widget(node, "model_name", default)
                 note("upscaler_replaced", chosen, default)
-        if not set(upscale_names(workflow)).issubset(upscalers):
+        if not (required_upscalers() | retained).issubset(upscalers):
+            if desktop:
+                raise ComfyError(
+                    "setup_desktop_option", option=progress.tr("setup_upscaler")
+                )
             raise ComfyError("upscale_model_missing")
     if notes:  # The check of a finished image must not clear them.
         progress.note = "\n".join(notes)
@@ -169,7 +210,16 @@ def host_upscaler():
         return None
 
 
+def desktop_options(node, field):
+    try:
+        return node_options(verify_desktop().catalog(), node, field)
+    except (ComfyError, DesktopError):
+        return None
+
+
 def online_checkpoints():
+    if state.desktop_mode():
+        return desktop_options("CheckpointLoaderSimple", "ckpt_name")
     try:
         info = request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/CheckpointLoaderSimple",
@@ -188,6 +238,8 @@ def online_checkpoints():
 def checkpoints():
     """代號：模型檔名。按鈕資料上限 64 bytes，檔名可能太長，所以用代號。"""
     names = online_checkpoints()
+    if names is None and state.desktop_mode():
+        return {}
     if names is None:
         names = sorted(
             str(path.relative_to(state.CHECKPOINTS))
@@ -207,6 +259,8 @@ def checkpoints():
 
 
 def online_upscalers():
+    if state.desktop_mode():
+        return desktop_options("UpscaleModelLoader", "model_name")
     try:
         info = request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/UpscaleModelLoader",

@@ -7,8 +7,10 @@ from copy import deepcopy
 from http.client import HTTPException
 
 from app.comfy import state
-from app.comfy.api import request_json
+from app.comfy.api import ComfyError, request_json
 from app.comfy.comfy_launch import LaunchError, interpreter, names_workspace
+from app.comfy.desktop import DesktopError, node_options, tagger_available
+from app.comfy.folders import verify_desktop
 from app.comfy.models import load_workflow
 from app.comfy.tagger import (
     startup_model_catalog,
@@ -19,6 +21,7 @@ from app.messaging.topic_sessions import positive_id
 from app.paths import command
 from app.setup.assets import missing_file
 from app.setup.engine import install_marker
+from app.setup.first_start import saved_host_language
 from app.translations import DEFAULT_LANGUAGE, translate
 from app.workflow.canvas import HIRES_SWITCH, hires_node
 from app.workflow.upscale import dynamic_upscaler, upscale_names
@@ -85,15 +88,26 @@ def startup_issues(stage=None):
     """Return the problems of the host. A first setup lacks some parts as expected."""
     required, optional = [], []
     installed = (state.COMFY_DIR / "main.py").is_file()
+    desktop = state.desktop_mode()
+    catalog = None
+    if desktop:
+        language = saved_host_language(state.DATA / "owner.local.json")
+        try:
+            catalog = verify_desktop().catalog()
+        except (ComfyError, DesktopError) as error:
+            required.append(translate(language, str(error)))
+        else:
+            if not node_options(catalog, "CheckpointLoaderSimple", "ckpt_name"):
+                required.append(translate(language, "setup_desktop_models"))
     if not state.COMFY_CLI:
         required.append(
             "comfy-cli executable missing. Run uv sync --locked in TeleChant and start from that environment."
         )
-    if not installed and (stage is None or workspace_gone()):
+    if not desktop and not installed and (stage is None or workspace_gone()):
         required.append(
             "ComfyUI workspace missing. Set COMFYUI_DIR to its workspace, or let the Bot owner send /start in a group."
         )
-    if installed and stage != "unfinished":
+    if not desktop and installed and stage != "unfinished":
         try:
             interpreter(state.COMFY_DIR, platform.system(), os.environ)
         except LaunchError:
@@ -115,8 +129,11 @@ def startup_issues(stage=None):
                 "Generation workflow is missing or unreadable. Restore workflow.local.json, or use /start to prepare the default."
             )
 
-    catalog = None
-    if installed and (workflow is not None or state.TAG_WORKFLOW.is_file()):
+    if (
+        not desktop
+        and installed
+        and (workflow is not None or state.TAG_WORKFLOW.is_file())
+    ):
         try:
             info = request_json(
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info", timeout=2
@@ -127,7 +144,8 @@ def startup_issues(stage=None):
             pass
 
     if (
-        workflow is None
+        not desktop
+        and workflow is None
         and stage is None
         and not any(
             path.is_file() and path.suffix.lower() in (".safetensors", ".ckpt")
@@ -152,7 +170,10 @@ def startup_issues(stage=None):
             known = startup_model_catalog(
                 catalog, "CheckpointLoaderSimple", "ckpt_name"
             )
-            if checkpoint == CHECKPOINT_PLACEHOLDER or (
+            if desktop:
+                if known and checkpoint not in known:
+                    required.append(translate(language, "setup_desktop_models"))
+            elif checkpoint == CHECKPOINT_PLACEHOLDER or (
                 known is not None and checkpoint not in known
             ):
                 required.append(
@@ -170,7 +191,16 @@ def startup_issues(stage=None):
             known_upscalers = startup_model_catalog(
                 catalog, "UpscaleModelLoader", "model_name"
             )
-            if not upscalers:
+            if desktop:
+                if catalog and (not known_upscalers or upscalers - known_upscalers):
+                    optional.append(
+                        translate(
+                            language,
+                            "setup_desktop_option",
+                            option=translate(language, "setup_upscaler"),
+                        )
+                    )
+            elif not upscalers:
                 if stage is None:  # Before that, /start offers it.
                     optional.append(
                         f"No hires upscaler selected. Choose one in the group settings or install one with {command('install')} --upscale."
@@ -192,9 +222,10 @@ def startup_issues(stage=None):
             )
 
         if catalog is None:
-            required.append(
-                "Workflow node registration could not be checked while the API is unavailable. Open ComfyUI and check the workflow's nodes."
-            )
+            if not desktop:
+                required.append(
+                    "Workflow node registration could not be checked while the API is unavailable. Open ComfyUI and check the workflow's nodes."
+                )
         else:
             try:
                 all_nodes = startup_node_types(workflow, catalog)
@@ -248,7 +279,13 @@ def startup_issues(stage=None):
                     "Workflow node registration could not be checked. Verify the canvas in ComfyUI and check the comfy-cli installation."
                 )
 
-    if stage is not None and missing_file(state.TAG_WORKFLOW):
+    if desktop and catalog and not tagger_available(catalog):
+        optional.append(
+            translate(language, "setup_desktop_option", option="WDTagger + PreviewAny")
+        )
+    elif desktop and catalog is None:
+        pass  # The Desktop connection diagnostic already explains how to check.
+    elif stage is not None and missing_file(state.TAG_WORKFLOW):
         pass  # Nobody chose it yet.
     elif not tag_workflow_configured():
         optional.append(

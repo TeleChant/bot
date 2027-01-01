@@ -10,6 +10,7 @@ import socket
 import sys
 import unittest
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 from weakref import WeakSet
 
@@ -128,8 +129,9 @@ def install():
         if key.startswith(("COMFY", "TELEGRAM_", "TELECHANT_")):
             del os.environ[key]
 
-    from app.comfy import comfy_launch
     import psutil
+
+    from app.comfy import comfy_launch, desktop
 
     connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
     bind, find, run = socket.socket.bind, socket.getaddrinfo, unittest.TestCase.run
@@ -186,6 +188,12 @@ def install():
     socket.socket.bind = guarded_bind
     socket.getaddrinfo = guarded_find
     comfy_launch.listener_process = guarded_listener
+
+    @wraps(desktop.registration_files)
+    def guarded_registration_files():
+        return ()  # Only synthetic Desktop registrations.
+
+    desktop.registration_files = guarded_registration_files
     psutil.process_iter = guarded_process_iter
     unittest.TestCase.run = guarded_run
     sys.addaudithook(audit)

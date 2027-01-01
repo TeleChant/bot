@@ -15,6 +15,8 @@ from urllib.request import urlopen
 
 from app.comfy import state
 from app.comfy.api import ComfyError, comfy_json, job_path_id, post_comfy, request_json
+from app.comfy.desktop import DesktopError
+from app.comfy.folders import verify_desktop
 from app.comfy.models import use_available_models
 from app.comfy.process import SavedJobExpired, check_comfy_workspace, comfy, start_comfy
 from app.storage.output_folders import safe_path
@@ -27,6 +29,8 @@ class Cancelled(Exception):
 
 def observe_history(prompt_id, deadline):
     """Check the exact job once, returning history and whether it is still active."""
+    if state.desktop_mode():
+        check_comfy_workspace()
     path = f"history/{job_path_id(prompt_id)}"
 
     def read(route):
@@ -73,11 +77,13 @@ def watch_history(progress, stop, finished):
         if not progress.prompt_id:
             continue
         try:
+            if state.desktop_mode():
+                check_comfy_workspace()
             history = request_json(
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{progress.prompt_id}",
                 timeout=5,
             )
-        except (OSError, ValueError):
+        except (ComfyError, OSError, ValueError):
             continue
         if progress.prompt_id in history:
             if stop.wait(5):  # 通知正常時 CLI 會自己結束
@@ -162,17 +168,21 @@ def run_workflow(workflow, progress):
             raise
         except (RuntimeError, ValueError):
             if not finished:
+                if state.desktop_mode():
+                    check_comfy_workspace()
                 raise
         finally:
             stop.set()
             watcher.join()
             prompt_id = progress.prompt_id
             progress.prompt_id = progress.process = None
-            if not expired:
+            if not expired and not state.desktop_mode():
                 # 每個工作結束都卸載模型、清掉節點快取，不留到下一張
                 progress.check()  # 取消會讓 CLI 中斷，這時的錯誤不算失敗
                 post_comfy("free", {"unload_models": True, "free_memory": True})
                 progress.check()
+    if state.desktop_mode():
+        check_comfy_workspace()
     if finished:
         return history_result(prompt_id, finished)
     if not envelope["ok"]:
@@ -221,6 +231,8 @@ def render(workflow, progress):
         prompt_id = result["prompt_id"]
 
         def history(timeout, _deadline):
+            if state.desktop_mode():
+                check_comfy_workspace()
             return request_json(
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/history/{prompt_id}",
                 timeout=timeout,
@@ -236,6 +248,7 @@ def fetch_render_image(image, progress):
     query = urlencode({key: image[key] for key in ("filename", "subfolder", "type")})
 
     def download_image(timeout, deadline):
+        instance = verify_desktop() if state.desktop_mode() else None
         with urlopen(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/view?{query}",
             timeout=timeout,
@@ -251,7 +264,12 @@ def fetch_render_image(image, progress):
                 data.write(chunk)
             if length is not None and data.tell() != int(length):
                 raise OSError("Incomplete ComfyUI image response")
-            return data.getvalue()
+        if instance is not None:
+            try:
+                instance.verify()
+            except DesktopError as error:
+                raise ComfyError(str(error)) from None
+        return data.getvalue()
 
     return retry_image_request(download_image, progress)
 
@@ -267,6 +285,8 @@ def matching_render_path(image, content):
     if image["type"] != "output":
         return None
     try:
+        if state.desktop_mode():
+            check_comfy_workspace()
         path = safe_path(state.OUTPUT, render_image_name(image))
         if path is not None and path.is_file() and path.stat().st_size == len(content):
             with path.open("rb") as file:
@@ -276,7 +296,7 @@ def matching_render_path(image, content):
                     for index in range(0, len(view), 65536)
                 ) and not file.read(1):
                     return path
-    except OSError:
+    except (ComfyError, OSError):
         pass
     return None
 

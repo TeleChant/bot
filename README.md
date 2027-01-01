@@ -54,7 +54,9 @@ If you leave setup partway through, run `telechant` again to resume where you le
 
 If you already have ComfyUI, keep it running so it appears in the list. **During the beta, we strongly recommend using your own ComfyUI. Your output images, models, and workflows will not be deleted.**
 
-Otherwise, choose **Install a new ComfyUI**. If Git is needed, TeleChant asks before downloading it. ComfyUI Desktop cannot be selected here yet.
+Otherwise, choose **Install a new ComfyUI**. If Git is needed, TeleChant asks before downloading it.
+
+For ComfyUI Desktop, open the Desktop app, wait for ComfyUI to start, then choose its **Running ComfyUI** entry. Open and close Desktop yourself. Prepare models and custom nodes in Desktop.
 
 ### 3. Paste your Bot token
 

@@ -9,6 +9,7 @@ from time import monotonic
 from urllib.error import URLError
 
 from app.comfy import state
+from app.comfy.desktop import DesktopError
 from app.host.run_log import installation_log
 from app.paths import command
 from app.setup.assets import AssetVerificationError
@@ -117,6 +118,8 @@ def host_setup(
 
 def failure_reason(error):
     """Return the text for an error, without details that only the host may know."""
+    if isinstance(error, DesktopError):
+        return str(error), error.values
     if isinstance(error, SetupDenied):
         return "setup_denied", {}
     if isinstance(error, SetupCliUnavailable):
