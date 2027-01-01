@@ -54,40 +54,6 @@ class DetectionTest(unittest.TestCase):
             gpus.clean_name("Iris Xe Graphics", "intel"), "Iris Xe Graphics"
         )
 
-    def test_gpu_names_hide_unprefixed_windows_and_relative_paths(self):
-        for name in (
-            r"Intel drivers\cache",
-            "Intel drivers/cache/item",
-            "Intel drivers/shader cache/item",
-            "Intel drivers/local driver data/shader cache/item",
-            "synthetic/cache",
-        ):
-            self.assertEqual(gpus.clean_name(name, "intel"), "Intel", name)
-        self.assertEqual(gpus.clean_name("Arc A770/A750", "intel"), "Arc A770/A750")
-
-    def test_gpu_names_preserve_radeon_model_lists(self):
-        for name in (
-            "AMD Radeon RX 6800/6800 XT/6900 XT",
-            "AMD Radeon RX 6600/6600 XT/6600M",
-            "AMD Radeon RX 6800/6800 XT / 6900 XT",
-            "Radeon RX 7900XT /RX 7900 XTX/ 7900 GRE",
-            "AMD Radeon RX 6850M XT/6800 S",
-        ):
-            self.assertEqual(gpus.clean_name(name, "amd"), name)
-
-    def test_gpu_model_lists_with_extra_content_fall_back_to_vendor(self):
-        model = "AMD Radeon RX 6800/6800 XT"
-        for name in (
-            f"{model}/synthetic/cache",
-            f"{model} synthetic/cache",
-            f"synthetic/shader cache/{model}",
-            f"{model} /synthetic",
-            f"{model} extra",
-            f"{model} 123456:synthetic_fixture_token",
-            f"{model} {AMD_ID}",
-        ):
-            self.assertEqual(gpus.clean_name(name, "amd"), "AMD", name)
-
     def test_nvidia_query_formats(self):
         args = [
             "/trusted/nvidia-smi",

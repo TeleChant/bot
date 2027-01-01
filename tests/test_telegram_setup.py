@@ -18,7 +18,7 @@ from app.chat import updates
 from app.chat.bot import Bot
 from app.chat.bot.rooms import Rooms, group_rooms_file
 from app.comfy import state
-from app.host.live import width
+from app.host.live import shorten, width
 from app.messaging import telegram_api
 from app.paths import ASSETS
 from app.setup.assets import AssetVerificationError
@@ -793,27 +793,99 @@ class TelegramSetupTest(SetupCase):
                         self.assertTrue(all(line not in text for line in expected))
                     start.gpu_inventory = None
 
-    def test_install_options_preserve_gpu_model_lists_and_hide_paths(self):
+    def test_windows_gpu_names_and_install_confirmation(self):
         group = self.create_group(-101)
         start = StartRequest(group, {}, {}, 7)
-        models = (
-            "AMD Radeon RX 6800/6800 XT/6900 XT",
-            "AMD Radeon RX 6600/6600 XT/6600M",
-            "AMD Radeon RX 6800/6800 XT / 6900 XT",
+        model = "AMD Radeon RX 6800/6800 XT"
+        series = "Radeon RX550/550 Series"
+        chipset = "Intel G33/G31 Express Chipset Family"
+        wddm = " (Microsoft Corporation - WDDM 1.0)"
+        cases = (
+            # PCI vendor, WMI name, expected cleaned name.
+            ("1002", model, model),
+            ("1002", f"{model}/6900 XT", f"{model}/6900 XT"),
+            (
+                "1002",
+                "AMD Radeon RX 6600/6600 XT/6600M",
+                "AMD Radeon RX 6600/6600 XT/6600M",
+            ),
+            ("1002", f"{model} / 6900 XT", f"{model} / 6900 XT"),
+            (
+                "1002",
+                "Radeon RX 7900XT /RX 7900 XTX/ 7900 GRE",
+                "Radeon RX 7900XT /RX 7900 XTX/ 7900 GRE",
+            ),
+            ("1002", "AMD Radeon RX 6850M XT/6800 S", "AMD Radeon RX 6850M XT/6800 S"),
+            ("1002", series, series),
+            ("1002", "AMD Radeon RX560 / 560 Series", "AMD Radeon RX560 / 560 Series"),
+            ("8086", "Arc A770/A750", "Arc A770/A750"),
+            ("8086", "Intel(R) G33/G31 Express Chipset Family", chipset),
+            ("8086", "Intel(R) G33/G31 Express Chipset Family" + wddm, chipset + wddm),
+            (
+                "8086",
+                "Intel G45/G43 Express Chipset Family",
+                "Intel G45/G43 Express Chipset Family",
+            ),
+            ("1002", "AMD Radeon(TM) 780M", "AMD Radeon 780M"),
+            ("8086", "Iris Xe Graphics", "Iris Xe Graphics"),
+            ("8086", r"Intel drivers\cache", "Intel"),
+            ("8086", "Intel drivers/cache/item", "Intel"),
+            ("8086", "Intel drivers/shader cache/item", "Intel"),
+            ("8086", "Intel drivers/local driver data/shader cache/item", "Intel"),
+            ("1002", "synthetic/shader cache/item", "AMD"),
+            ("1002", "synthetic/cache", "AMD"),
+            ("1002", f"{model}/synthetic/cache", "AMD"),
+            ("1002", f"{model} synthetic/cache", "AMD"),
+            ("1002", f"synthetic/shader cache/{model}", "AMD"),
+            ("1002", f"{model} /synthetic", "AMD"),
+            ("1002", f"{model} extra", "AMD"),
+            ("1002", f"{series}/synthetic/cache", "AMD"),
+            ("1002", "Radeon RX550/cache Series", "AMD"),
+            ("1002", "Radeon RX550/550 extra Series", "AMD"),
+            ("8086", f"{chipset} extra", "Intel"),
+            ("8086", f"{chipset} (synthetic - WDDM 1.0)", "Intel"),
+            ("8086", f"{chipset} (Microsoft Corporation - WDDM 1/0)", "Intel"),
+            ("8086", f"{chipset}{wddm}/synthetic/cache", "Intel"),
+            ("8086", f"{chipset}{wddm} extra", "Intel"),
+            ("8086", "Arc A770/A750" + wddm, "Intel"),
+            ("8086", series, "Intel"),
+            ("1002", "Arc A770/A750", "AMD"),
+            ("10de", chipset + wddm, "NVIDIA"),
+            ("1002", f"{model} 123456:synthetic_fixture_token", "AMD"),
+            ("1002", f"{model} GPU-0102030405060708", "AMD"),
+            ("1002", "Radeon RX 6800 GPU-0102030405060708", "AMD"),
+            ("10de", "RTX 3060 GPU-44f08ea2-3abb-7d35-2ce3-07c08f1658a5", "NVIDIA"),
+            ("8086", "Iris Xe Graphics 123456:synthetic_fixture_token", "Intel"),
         )
-        paths = (
-            "synthetic/shader cache/item",
-            "synthetic/cache",
-            f"{models[0]} synthetic/cache",
-        )
+        rows = [
+            {
+                "PNPDeviceID": rf"PCI\VEN_{pci}&DEV_1234",
+                "Name": name,
+                "Memory": 16 * GIB,
+            }
+            for pci, name, _ in cases
+        ]
+        with (
+            patch.object(gpus, "program", return_value="powershell.exe"),
+            patch.object(gpus, "run_query") as query,
+        ):
+            query.return_value.returncode = 0
+            query.return_value.stdout = json.dumps(rows).encode()
+            cards = gpus.windows_cards().cards
+
+        self.assertEqual(len(cards), len(cases))
+        for card, (_, raw, expected) in zip(cards, cases):
+            with self.subTest(wmi_name=raw):
+                self.assertEqual(card.name, expected)
+                self.assertEqual(card.memory, 16 * GIB)
+
         selected = gpus.GPU("nvidia", "RTX 3060")
         offer = replace(
             self.plan,
             gpu=selected,
+            # Feed the original names to exercise confirmation's sanitization too.
             gpu_unavailable=tuple(
-                gpus.GPU("amd", name, memory, reason="amd_windows")
-                for names, memory in ((models, 16 * GIB), (paths, None))
-                for name in names
+                replace(card, name=raw) for card, (_, raw, _) in zip(cards, cases)
             ),
         )
 
@@ -823,26 +895,25 @@ class TelegramSetupTest(SetupCase):
                     group.language = language
                     self.route.show_choice(self.route.offer(start, offer), 0)
                     text = show.call_args.kwargs["text"]
-                    names = [
-                        group.tr("gpu_memory", name=model, gb=16) for model in models
-                    ]
-                    names.extend(["AMD"] * len(paths))
-                    expected = [
-                        group.tr(
-                            "gpu_detected_unavailable",
-                            name=name,
-                            reason=group.tr("gpu_amd_windows"),
+                    expected_lines = []
+                    suffix = group.tr("gpu_memory", name="", gb=16)
+                    for card, (_, _, name) in zip(cards, cases):
+                        vendor = gpus.LABELS[card.vendor]
+                        if name != vendor and not name.startswith(vendor + " "):
+                            name = f"{vendor} {name}"
+                        expected_lines.append(
+                            group.tr(
+                                "gpu_detected_unavailable",
+                                name=shorten(name, 60 - width(suffix)) + suffix,
+                                reason=group.tr("gpu_" + card.reason),
+                            )
                         )
-                        for name in names
-                    ]
                     lines = text.splitlines()
                     selected_line = "• " + group.tr(
                         "gpu_line", name=selected.label(language)
                     )
                     first = lines.index(selected_line) + 1
-                    self.assertEqual(lines[first : first + len(expected)], expected)
-                    for path in paths:
-                        self.assertNotIn(path, text)
+                    self.assertEqual(lines[first : first + len(cases)], expected_lines)
 
     def test_installation_layout_in_all_languages(self):
         group = self.create_group(-101)

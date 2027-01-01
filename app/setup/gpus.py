@@ -65,11 +65,19 @@ ID_FORMATS = {
 PCI = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])")
 RX_MODEL = r"[0-9]{3,4}(?: ?(?:XTX|XT|GRE|M(?: ?XT)?|S))?"
 ARC_MODEL = r"[AB][0-9]{3}M?"
-GPU_MODEL_LIST = re.compile(
-    rf"(?:(?:AMD )?Radeon )?RX {RX_MODEL}(?: ?/ ?(?:RX )?{RX_MODEL})+|"
-    rf"(?:Intel )?Arc {ARC_MODEL}(?: ?/ ?(?:Arc )?{ARC_MODEL})+",
-    re.IGNORECASE | re.ASCII,
-)
+SLASH_NAMES = {
+    "amd": re.compile(
+        rf"(?:(?:AMD )?Radeon )?RX {RX_MODEL}(?: ?/ ?(?:RX )?{RX_MODEL})+|"
+        r"(?:AMD )?Radeon RX[0-9]{3,4}(?: ?/ ?[0-9]{3,4})+ Series",
+        re.IGNORECASE | re.ASCII,
+    ),
+    "intel": re.compile(
+        rf"(?:Intel )?Arc {ARC_MODEL}(?: ?/ ?(?:Arc )?{ARC_MODEL})+|"
+        r"Intel G[0-9]{2}/G[0-9]{2} Express Chipset Family"
+        r"(?: \(Microsoft Corporation - WDDM [0-9]+\.[0-9]+\))?",
+        re.IGNORECASE | re.ASCII,
+    ),
+}
 WINDOWS_QUERY = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -102,9 +110,11 @@ def tidy_name(name):
 
 def clean_name(name, vendor):
     name = tidy_name("".join(c for c in name if category(c)[0] != "C"))
-    # A slash is safe to display only when the entire name is a GPU model list.
-    if "/" in name and not GPU_MODEL_LIST.fullmatch(name):
-        return LABELS[vendor]
+    # Allow slashes only in complete model names for the detected vendor.
+    if "/" in name:
+        pattern = SLASH_NAMES.get(vendor)
+        if pattern is None or not pattern.fullmatch(name):
+            return LABELS[vendor]
     if re.search(
         r"\\|"
         r"[0-9]{5,}:[-A-Za-z0-9_]{20,}|"
