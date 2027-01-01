@@ -6,6 +6,7 @@ import logging
 from app.chat.bot.panel_messages import is_filter_error
 from app.chat.panels import FILTER_CARD_LIMIT, FilterInput, FilterProbe
 from app.chat.text import split_text
+from app.comfy.desktop import DESKTOP_TAGGER
 from app.comfy.tagger import tagger_readiness, verify_tagger
 from app.messaging.telegram_api import button, force_reply, target
 from app.messaging.telegram_api import request as telegram_request
@@ -41,17 +42,23 @@ class Filtering:
                     if self.filter_verified
                     else "filter_probe_available"
                 )
+
+        def notice(key):
+            if key == "setup_desktop_option":
+                return self.tr(key, option=DESKTOP_TAGGER)
+            return self.tr(key)
+
         text = "\n".join(
             (
                 self.tr("filter_status", mode=mode),
                 self.tr("filter_output_status", mode=output_mode),
-                self.tr(status),
+                notice(status),
                 self.tr("filter_help"),
             )
         )
         text += "\n\n" + (preview or self.tr("none"))
         if note and note != status:
-            text = self.tr(note) + "\n\n" + text
+            text = notice(note) + "\n\n" + text
         keyboard = [
             [
                 button(

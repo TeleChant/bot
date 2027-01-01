@@ -212,7 +212,13 @@ class Generation:
                 self.tr("upscale_source", value=self.tr(source)),
             )
         )
-        if models is None:
+        if state.desktop_mode() and models is None:
+            text += "\n\n" + self.tr("comfy_desktop_start")
+        elif state.desktop_mode() and (not models or set(effective).difference(models)):
+            text += "\n\n" + self.tr(
+                "setup_desktop_option", option=self.tr("setup_upscaler")
+            )
+        elif models is None:
             text += "\n\n" + self.tr("upscale_catalog_offline")
         elif effective and not set(effective).issubset(models):
             text += "\n\n" + self.tr("upscale_model_missing")

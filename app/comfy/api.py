@@ -52,6 +52,13 @@ def job_path_id(prompt_id):
 
 def cancel_job(prompt_id):
     """Cancel by ID on the Job API. Older engines can only delete queued IDs."""
+    if state.desktop_mode():
+        from app.comfy.folders import verify_desktop
+
+        try:
+            verify_desktop()
+        except ComfyError:
+            return
     try:
         path = job_path_id(prompt_id)
         request = Request(
@@ -72,6 +79,14 @@ def cancel_job(prompt_id):
 
 def tagger_loaded():
     """Return whether the running ComfyUI has the WDTagger, or None if it cannot tell."""
+    if state.desktop_mode():
+        from app.comfy.desktop import DesktopError, tagger_available
+        from app.comfy.folders import verify_desktop
+
+        try:
+            return tagger_available(verify_desktop().catalog())
+        except (ComfyError, DesktopError):
+            return None
     try:
         info = request_json(
             f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info/WDTagger",
