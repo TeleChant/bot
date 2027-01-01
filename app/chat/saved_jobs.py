@@ -198,6 +198,7 @@ class SavedJob:
         self.done = False
         self.counted_interruption = False
         self.unsaved_changes = False
+        self.rendered_on_disk = persisted and data["stage"] == "rendered"
 
     def save(self, *, receipt=False, **changes):
         """Save a job, allowing a confirmed delivery one attempt during forced exit."""
@@ -236,6 +237,7 @@ class SavedJob:
                     else:
                         self.queued_on_disk = self.data["stage"] == "queued"
                         self.unsaved_changes = False
+                        self.rendered_on_disk = self.data["stage"] == "rendered"
                         return
             except (OSError, TypeError, ValueError):
                 if SavedJob.leaving and receipt:
@@ -246,6 +248,7 @@ class SavedJob:
                 self.done = True
                 if remove(self.path, warn=False):
                     self.queued_on_disk = False
+                    self.rendered_on_disk = False
             else:
                 logging.warning(
                     "Could not save a job for restart while its file was locked"
@@ -258,6 +261,7 @@ class SavedJob:
             self.done = True
             if remove(self.path):
                 self.queued_on_disk = False
+                self.rendered_on_disk = False
 
     def confirmed_delivery(self):
         if self.data["stage"] != "rendered":
@@ -388,7 +392,7 @@ class SavedJobs:
         self.awaiting_ack = {}
 
     def complete(self, record):
-        # A successful poll can arrive on either side of the last receipt.
+        # Keep the durable result while Telegram can still replay the update.
         with self.lock, record.lock:
             if record.done or SavedJob.leaving:
                 return
@@ -397,7 +401,7 @@ class SavedJobs:
                 update_id is not None
                 and update_id >= self.acknowledged_offset
                 and time.time() - record.data["queued_at"] < MAX_AGE
-                and record.confirmed_delivery()
+                and record.rendered_on_disk
             ):
                 record.done = True
                 self.awaiting_ack[record.path] = record

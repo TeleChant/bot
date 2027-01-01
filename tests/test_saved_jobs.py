@@ -1362,7 +1362,161 @@ class SavedJobsTest(unittest.TestCase):
                 self.assertEqual(acknowledged, [911])
                 self.assertFalse(saved.path.exists())
 
-    def test_acknowledgement_before_delivery_cleans_up_on_completion(self):
+    def test_rendered_update_replays_without_a_new_submission(self):
+        cases = (
+            # Confirmed images, last output, replay uploads, needs recovery.
+            (0, "original", [0, 1], False),
+            (1, "original", [1], False),
+            (2, "original", [], False),
+            (0, "missing", [], True),
+            (1, "missing", [], True),
+            (2, "missing", [], False),
+            (0, "mismatched", [], True),
+            (1, "mismatched", [], True),
+        )
+        for confirmed, output, replay_uploads, needs_recovery in cases:
+            with self.subTest(confirmed=confirmed, output=output):
+                session = self.session()
+                update = {"update_id": 910}
+                dispatched = []
+                attempts = []
+                receipt_ids = {}
+                replaying = False
+
+                def dispatch(item, groups, *_):
+                    dispatched.append(item["update_id"])
+                    group = groups[GROUP]
+                    group.queue_image_reply(
+                        reply(1), workflow(1), group.render_and_reply, owner=7
+                    )
+                    return True
+
+                def reject_initial_upload(_, index):
+                    attempts.append(index)
+                    if not replaying and index >= confirmed:
+                        raise error(400, "photo rejected")
+
+                upload = session.upload
+
+                def record_upload(*args, **kwargs):
+                    response = upload(*args, **kwargs)
+                    receipt_ids[attempts[-1]] = response["result"]["message_id"]
+                    return response
+
+                def stop_before_ack(fields):
+                    if not fields["offset"]:
+                        return [update]
+                    self.assertEqual(fields["offset"], 911)
+                    wait_for(lambda: not session.idle.pending())
+                    raise main.StopPolling
+
+                session.on_upload = reject_initial_upload
+                session.upload = record_upload
+                session.on_poll = stop_before_ack
+                session.poll(dispatch)
+                (saved,) = session.store.read()
+                self.assertEqual(saved.data["version"], 1)
+                self.assertEqual(saved.data["update_id"], 910)
+                self.assertEqual(saved.data["stage"], "rendered")
+                self.assertIsNone(saved.data["prompt_id"])
+                self.assertEqual(attempts, [0, 1])
+                result = saved.result()
+                self.assertEqual(result.sent_count, confirmed)
+                self.assertEqual(
+                    [image.message_id for image in result.images],
+                    [receipt_ids.get(index) for index in range(2)],
+                )
+                self.assertEqual(saved.confirmed_delivery(), confirmed == 2)
+                _, last = sorted(session.output.rglob("*.png"))
+                if output == "missing":
+                    last.unlink()
+                elif output == "mismatched":
+                    session.image(last, 0)
+
+                replaying = True
+                session.requests.clear()
+                acknowledged = []
+
+                def replay(fields):
+                    if not fields["offset"]:
+                        return [update]
+                    self.assertEqual(fields["offset"], 911)
+                    wait_for(lambda: not session.idle.pending())
+                    if not acknowledged:
+                        acknowledged.append(fields["offset"])
+                        return []
+                    raise main.StopPolling
+
+                session.on_poll = replay
+                session.poll(dispatch)
+                self.assertEqual(
+                    (
+                        session.renders,
+                        attempts,
+                        [receipt[1] for receipt in session.receipts],
+                    ),
+                    (
+                        [1],
+                        [0, 1] + replay_uploads,
+                        list(range(confirmed)) + replay_uploads,
+                    ),
+                )
+                self.assertEqual(dispatched, [910])
+                self.assertEqual(acknowledged, [911])
+                self.assertEqual(
+                    [saved.data for saved in session.store.read()],
+                    [saved.data] if needs_recovery else [],
+                )
+                self.assertEqual(
+                    any(
+                        method == "editMessageText"
+                        and fields["text"] == translate("en", "job_needs_recovery")
+                        for method, fields in session.requests
+                    ),
+                    needs_recovery,
+                )
+
+    def test_completed_zero_receipt_record_expires_without_acknowledgement(self):
+        session = self.session()
+        now = time.time()
+        saved = session.rendered(81, update_id=910, queued_at=now)
+        with patch.object(saved_jobs.time, "time", return_value=now) as clock:
+            saved.complete()
+            self.assertTrue(saved.path.exists())
+            session.store.acknowledge(910)
+            self.assertTrue(saved.path.exists())
+            clock.return_value = now + saved_jobs.MAX_AGE
+            session.store.expire_completed()
+        self.assertFalse(saved.path.exists())
+
+    def test_completion_uses_the_last_successful_rendered_checkpoint(self):
+        for rendered in (False, True):
+            with self.subTest(rendered=rendered):
+                session = self.session()
+                saved = session.seed(81, kind="tags", update_id=910, stage="running")
+                result = PreparedReply(text="fixture")
+                if rendered:
+                    saved.rendered(result)
+                before = saved.path.read_bytes()
+                error = PermissionError("fixture sharing violation")
+                error.winerror = 32
+                result.message_id = 777
+                with (
+                    patch.object(Path, "replace", side_effect=error),
+                    patch.object(saved_jobs, "SAVE_ATTEMPT_DELAYS", (0,)),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    saved.rendered(result, receipt=True)
+                self.assertEqual(saved.result().message_id, 777)
+                self.assertEqual(saved.path.read_bytes(), before)
+                saved.complete()
+                self.assertEqual(saved.path.exists(), rendered)
+                if rendered:
+                    self.assertEqual(saved.path.read_bytes(), before)
+                session.store.acknowledge(911)
+                self.assertFalse(saved.path.exists())
+
+    def test_acknowledgement_before_failed_delivery_cleans_up_on_completion(self):
         session = self.session()
         uploading, release = threading.Event(), threading.Event()
         acknowledged = []
@@ -1375,6 +1529,7 @@ class SavedJobsTest(unittest.TestCase):
         def upload(*_):
             uploading.set()
             self.assertTrue(release.wait(5))
+            raise error(400, "photo rejected")
 
         def poll(fields):
             if not fields["offset"]:
@@ -1395,7 +1550,7 @@ class SavedJobsTest(unittest.TestCase):
         session.poll(dispatch)
         self.assertEqual(acknowledged, [911])
         self.assertEqual(session.renders, [81])
-        self.assertEqual(session.receipts, [(81, 0, GROUP, 11, False)])
+        self.assertEqual(session.receipts, [])
         self.assertEqual(list(session.store.read()), [])
 
     def test_confirmed_records_expire_without_offset_advancing(self):
@@ -1536,7 +1691,7 @@ class SavedJobsTest(unittest.TestCase):
         for dispatched in (False, True):
             with self.subTest(dispatched=dispatched):
                 session = self.session()
-                cancelled = session.rendered(83)
+                cancelled = session.rendered(83, update_id=909)
                 session.rendered(84)
                 waiting, release = threading.Event(), threading.Event()
                 request = session.request

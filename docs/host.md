@@ -157,7 +157,9 @@ If you’ve chosen a language in Telegram, that choice takes priority. Otherwise
 
 Stop the running Bot normally and wait for it to exit before starting it again with the same token. If the Bot crashes after processing a message but before acknowledging it to Telegram, Telegram may deliver the same message again.
 
-After a restart, the Bot resumes queued jobs and sends finished images it had yet to deliver. Job records are stored in `data/jobs/`, deleted on completion, and expire after 24 hours.
+After a restart, the Bot resumes queued jobs and tries to deliver any remaining usable images from an earlier render. If it cannot recover the original output, the job stays in **Needs recovery** and can be cancelled from its progress message.
+
+Job records are stored in `data/jobs/` and expire after 24 hours. A completed render with a saved record is kept while Telegram can still replay its update, even when no photos were delivered. A successful poll with an offset higher than the update ID lets the Bot delete the completed record.
 
 TeleChant keeps the files it creates in `~/TeleChant/data/`, including group and topic settings, workflows, and the Bot owner record. To back up or move to another computer, stop the Bot first, then copy `data/` and the `.env` file next to it.
 
