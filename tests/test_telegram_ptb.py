@@ -414,7 +414,9 @@ class PtbTransportTest(unittest.TestCase):
                     {
                         "offset": ["0"],
                         "timeout": ["25"],
-                        "allowed_updates": ['["message", "callback_query"]'],
+                        "allowed_updates": [
+                            '["message", "callback_query", "my_chat_member"]'
+                        ],
                     },
                 ),
                 (
@@ -422,7 +424,9 @@ class PtbTransportTest(unittest.TestCase):
                     {
                         "offset": ["0"],
                         "timeout": ["0"],
-                        "allowed_updates": ['["message", "callback_query"]'],
+                        "allowed_updates": [
+                            '["message", "callback_query", "my_chat_member"]'
+                        ],
                     },
                 ),
                 ("dispatch", 78),
