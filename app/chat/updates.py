@@ -1,5 +1,6 @@
 """Dispatch Telegram group messages and callback queries."""
 
+from app.chat.group_join import JoinResult
 from app.comfy.folders import comfy_configured
 from app.comfy.jobs import submitter_id
 from app.messaging.telegram_api import reply_target, target
@@ -33,7 +34,16 @@ def handle_update(
             return
         chat_id = chat["id"]
         group = groups.get(chat_id)
-        if not chat.get("is_forum"):
+        join_start = (
+            group_join is not None
+            and command == "/start"
+            and (group is None or not group.initialized)
+        )
+        check_start = join_start and (
+            message.get("sender_chat") is not None
+            or not group_join.is_setup_link(parts)
+        )
+        if not chat.get("is_forum") and not check_start:
             if command == "/start":
                 if group is None and host_setup is not None:
                     group = create_group(chat_id)
@@ -63,14 +73,26 @@ def handle_update(
                 return
             sender = message.get("from") or {}
             sender_chat = message.get("sender_chat")
-            admin = (
-                sender_chat.get("id") == chat_id
-                if sender_chat is not None
-                else group.admin_status(sender.get("id"))
-            )
+            if check_start:
+                result = group_join.assess_explicit_start(message)
+                admin = result.status != "unmanageable"
+                if admin and result.status != "ready":
+                    group_join.group_result(sender, result, manual=True, group=group)
+                    return
+            else:
+                admin = (
+                    sender_chat.get("id") == chat_id
+                    if sender_chat is not None
+                    else group.admin_status(sender.get("id"))
+                )
             if admin is not True:
-                if admin is None and group_join is not None:
-                    group_join.check_explicit_start(group, message, authorized=False)
+                if admin is None and join_start:
+                    group_join.group_result(
+                        sender,
+                        JoinResult("retry", chat_id=chat_id),
+                        manual=True,
+                        group=group,
+                    )
                     return
                 language = (
                     group.language
@@ -88,6 +110,11 @@ def handle_update(
                     {**reply_target(message), "text": translate(language, key)},
                 )
                 return
+            if join_start and not check_start:
+                result = group_join.assess_explicit_start(message, actor_verified=True)
+                if result.status != "ready":
+                    group_join.group_result(sender, result, manual=True, group=group)
+                    return
         group.bot_id = bot_id
         if command == "/jobs":
             group.show_jobs(message)
@@ -122,12 +149,6 @@ def handle_update(
                 or not comfy_configured()
             )
         ):
-            if (
-                not group.initialized
-                and group_join is not None
-                and not group_join.check_explicit_start(group, message, authorized=True)
-            ):
-                return False
             host_setup.begin(
                 group,
                 message,

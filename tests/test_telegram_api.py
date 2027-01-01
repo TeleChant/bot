@@ -164,7 +164,10 @@ class TelegramTransportTest(unittest.TestCase):
                 trace.append(("poll", fields, request.extensions["timeout"]["read"]))
                 if fields["offset"]:
                     receipt = Path(tmp) / "group-join.42.local.json"
-                    self.assertEqual(json.loads(receipt.read_bytes()), [77, 78])
+                    self.assertEqual(
+                        json.loads(receipt.read_bytes()),
+                        {"notices": [77, 78], "pairs": []},
+                    )
                 return response(
                     []
                     if fields["offset"]
@@ -226,4 +229,7 @@ class TelegramTransportTest(unittest.TestCase):
                     ("poll", {"offset": 81, "timeout": 0, "limit": 1}, 30),
                 ],
             )
-            self.assertEqual((Path(tmp) / "group-join.42.local.json").read_text(), "[]")
+            self.assertEqual(
+                json.loads((Path(tmp) / "group-join.42.local.json").read_bytes()),
+                {"notices": [], "pairs": []},
+            )

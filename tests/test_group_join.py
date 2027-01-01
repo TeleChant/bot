@@ -1,7 +1,10 @@
 import json
+from collections import deque
 from contextlib import ExitStack
+from io import BytesIO
 from queue import SimpleQueue
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from tests.patches import patch_users
@@ -192,6 +195,9 @@ class GroupJoinTest(SetupCase):
     def notices(self):
         return [text for text in self.texts() if join_link("qa_bot") in text]
 
+    def receipt_data(self):
+        return json.loads(self.membership_file.read_bytes())
+
     def assert_activated(self):
         self.assertTrue(self.groups[CHAT].initialized)
         self.assertCountEqual(self.topics.values(), [panels.SETTINGS, panels.NEGATIVE])
@@ -274,7 +280,7 @@ class GroupJoinTest(SetupCase):
         self.assertIsNone(self.route.job)
         self.assertFalse(self.topics)
         self.join.membership.acknowledge(update_id + 3)
-        self.assertEqual(self.membership_file.read_text(encoding="utf-8"), "[]")
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
 
         self.chat["is_forum"] = True
         self.member = RIGHTS.copy()
@@ -333,7 +339,7 @@ class GroupJoinTest(SetupCase):
         self.message(text="/start@QA_BOT", message_thread_id=29)
         self.assertEqual(
             [fields["user_id"] for fields in self.methods("getChatMember")],
-            [OWNER["id"], BOT_ID],
+            [BOT_ID, OWNER["id"]],
         )
         start = self.route.job[0]
         self.assertEqual(start.message["message_id"], self.message_id)
@@ -394,16 +400,73 @@ class GroupJoinTest(SetupCase):
         self.message(text="/start", **{"from": {"id": 10, "language_code": "en"}})
         self.assertEqual(self.texts(), [translate("en", "group_activation_denied")])
         self.assertEqual(
-            self.methods("getChatMember"), [{"chat_id": CHAT, "user_id": 10}]
+            [fields["user_id"] for fields in self.methods("getChatMember")],
+            [BOT_ID, 10],
         )
         self.assertIsNone(self.route.job)
 
     def test_plain_start_preserves_non_forum_help(self):
         self.chat["is_forum"] = False
         self.message(text="/start")
-        self.assertEqual(self.texts(), [translate("zh-Hant", "enable_topics")])
-        self.assertEqual(self.methods("getChatMember"), [])
+        self.assertIn(translate("zh-Hant", "group_join_topics"), self.texts()[-1])
+        self.assertEqual(
+            [fields["user_id"] for fields in self.methods("getChatMember")],
+            [BOT_ID, OWNER["id"]],
+        )
         self.assertIsNone(self.route.job)
+
+    def test_start_and_check_again_share_the_visible_admin_fallback(self):
+        for is_forum, error_code in ((True, 403), (False, 400)):
+            for verified in (True, False):
+                with self.subTest(is_forum=is_forum, verified=verified):
+                    self.chat["is_forum"] = is_forum
+                    self.member = {"status": "member"}
+                    request = self.join.request
+                    fallbacks = []
+
+                    def restricted_lookup(api, method, fields, **options):
+                        if (
+                            method == "getChatMember"
+                            and fields["user_id"] == OWNER["id"]
+                        ):
+                            raise HTTPError(
+                                "fixture", error_code, "", {}, BytesIO(b"{}")
+                            )
+                        if method == "getChatAdministrators":
+                            fallbacks.append(fields["chat_id"])
+                            return {
+                                "result": (
+                                    [{"status": "administrator", "user": OWNER}]
+                                    if verified
+                                    else []
+                                )
+                            }
+                        return request(api, method, fields, **options)
+
+                    self.calls.clear()
+                    with patch.object(self.join, "request", restricted_lookup):
+                        self.message(text="/start")
+                        self.group_recheck()
+                    self.assertEqual(fallbacks, [CHAT, CHAT])
+                    self.assertIsNone(self.route.job)
+                    if verified:
+                        plain = self.texts()[-1]
+                        recheck = self.methods("editMessageText")[-1]["text"]
+                        for key in (
+                            "group_join_manage_topics",
+                            "group_join_delete_messages",
+                        ):
+                            self.assertIn(translate("zh-Hant", key), plain)
+                            self.assertIn(translate("zh-Hant", key), recheck)
+                        topics = translate("zh-Hant", "group_join_topics")
+                        self.assertEqual(topics in plain, not is_forum)
+                        self.assertEqual(topics in recheck, not is_forum)
+                    else:
+                        self.assertEqual(
+                            self.texts(), [translate("en", "group_activation_denied")]
+                        )
+                        self.assertFalse(self.methods("editMessageText"))
+                        self.assertIn("text", self.methods("answerCallbackQuery")[-1])
 
     def test_plain_start_checks_current_forum_status_in_an_unresolved_group(self):
         group_rooms_file(CHAT).write_text(
@@ -420,8 +483,9 @@ class GroupJoinTest(SetupCase):
     def test_plain_start_shows_retry_when_a_lookup_fails(self):
         request = self.join.request
 
-        def fail_bot_lookup(api, method, fields, **options):
-            if method == "getChatMember" and fields["user_id"] == BOT_ID:
+        def fail_member_lookup(api, method, fields, **options):
+            user_id = BOT_ID if lookup == "bot" else OWNER["id"]
+            if method == "getChatMember" and fields["user_id"] == user_id:
                 self.fail_progress[method] = TimeoutError()
             return request(api, method, fields, **options)
 
@@ -430,14 +494,12 @@ class GroupJoinTest(SetupCase):
                 self.subTest(lookup=lookup),
                 self.assertLogs(level="WARNING"),
             ):
-                if lookup == "actor":
-                    self.fail_progress["getChatMember"] = TimeoutError()
                 if lookup == "chat":
                     self.fail_progress["getChat"] = TimeoutError()
                 with patch.object(
                     self.join,
                     "request",
-                    fail_bot_lookup if lookup == "bot" else request,
+                    fail_member_lookup if lookup != "chat" else request,
                 ):
                     self.message(text="/start")
                 notice = self.methods("sendMessage")[-1]
@@ -548,11 +610,11 @@ class GroupJoinTest(SetupCase):
         )
         events = (link, join) if link_first else (join, link)
         self.dispatch(events[0])
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909])
+        self.assertEqual(self.receipt_data()["notices"], [909])
         self.dispatch(events[1])
         self.assertEqual(len(self.texts()), 1)
         self.assertEqual(len(self.methods("getChat")), 2)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+        self.assertEqual(self.receipt_data()["notices"], [909, 910])
 
         for fixed in (False, True):
             if fixed:
@@ -575,34 +637,65 @@ class GroupJoinTest(SetupCase):
     def test_join_then_link_share_a_durable_notice(self):
         self.check_shared_notice_replay(link_first=False)
 
-    def test_close_event_dates_share_a_notice_after_ack_in_both_orders(self):
+    def test_confirmed_first_notice_pairs_after_restart_in_both_ack_states(self):
         self.member["can_manage_topics"] = False
         date = 1798840800
         for link_first in (False, True):
-            with self.subTest(link_first=link_first):
-                self.restart_join()
-                self.calls.clear()
-                join = self.membership(910 if link_first else 909, date=date)
-                link = self.message_update(
-                    909 if link_first else 910,
-                    text="/start@qa_bot setup",
-                    date=date + JOIN_NOTICE_WINDOW,
-                )
-                first, second = (link, join) if link_first else (join, link)
-                self.dispatch(first)
-                self.join.membership.acknowledge(910)
-                self.assertEqual(json.loads(self.membership_file.read_bytes()), [])
-                self.clock += JOIN_NOTICE_WINDOW + 1
-                self.dispatch(second)
-                self.assertEqual(len(self.methods("sendMessage")), 1)
-                self.assertEqual(len(self.methods("getChat")), 2)
-                self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
+            for acknowledged in (False, True):
+                with self.subTest(link_first=link_first, acknowledged=acknowledged):
+                    self.restart_join()
+                    self.calls.clear()
+                    join = self.membership(910 if link_first else 909, date=date)
+                    link = self.message_update(
+                        909 if link_first else 910,
+                        text="/start@qa_bot setup",
+                        date=date + JOIN_NOTICE_WINDOW,
+                    )
+                    first, second = (link, join) if link_first else (join, link)
+                    self.dispatch(first)
+                    receipts = [] if acknowledged else [909]
+                    if acknowledged:
+                        self.join.membership.acknowledge(910)
+                    self.assertEqual(
+                        self.receipt_data(),
+                        {
+                            "notices": receipts,
+                            "pairs": [
+                                {
+                                    "chat_id": CHAT,
+                                    "actor_id": OWNER["id"],
+                                    "source": "link" if link_first else "manual",
+                                    "date": (
+                                        link["message"]["date"] if link_first else date
+                                    ),
+                                    "signature": [
+                                        "missing",
+                                        ["group_join_manage_topics"],
+                                    ],
+                                }
+                            ],
+                        },
+                    )
 
-                self.restart_join()
-                self.calls.clear()
-                self.dispatch(second)
-                self.assertEqual(self.calls, [])
-                self.join.membership.acknowledge(911)
+                    self.clock += JOIN_NOTICE_WINDOW + 1
+                    self.restart_join()
+                    if not acknowledged:
+                        calls = self.calls.copy()
+                        self.dispatch(first)
+                        self.assertEqual(self.calls, calls)
+                    self.dispatch(second)
+                    self.assertEqual(len(self.methods("sendMessage")), 1)
+                    self.assertEqual(len(self.methods("getChat")), 2)
+                    self.assertEqual(
+                        self.receipt_data(), {"notices": [*receipts, 910], "pairs": []}
+                    )
+
+                    self.restart_join()
+                    self.calls.clear()
+                    self.dispatch(second)
+                    self.assertEqual(self.calls, [])
+                    self.join.membership.acknowledge(911)
+                    self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
 
     def test_acknowledged_join_does_not_consume_hour_later_link(self):
         self.member["can_manage_topics"] = False
@@ -613,18 +706,21 @@ class GroupJoinTest(SetupCase):
                 join = self.membership(909, date=1798840800)
                 if confirmed:
                     self.dispatch(join)
-                    self.assertEqual(
-                        json.loads(self.membership_file.read_bytes()), [909]
-                    )
+                    self.assertEqual(self.receipt_data()["notices"], [909])
                 else:
                     self.membership_file.unlink(missing_ok=True)
                     self.fail_progress["sendMessage"] = TimeoutError()
                     with self.assertLogs(level="WARNING"):
                         self.dispatch(join)
-                    self.assertFalse(self.membership_file.exists())
+                    self.assertFalse(self.receipt_data()["notices"])
+                    self.assertTrue(self.receipt_data()["intents"])
+                    self.assertFalse(self.receipt_data()["pairs"])
                 self.join.membership.acknowledge(910)
                 self.assertEqual(self.join.membership.notices, set())
+                self.assertNotIn("intents", self.receipt_data())
                 self.clock += 3600
+                if confirmed:
+                    self.restart_join()
                 self.dispatch(
                     self.message_update(
                         920, text="/start@qa_bot setup", date=1798844400
@@ -632,7 +728,7 @@ class GroupJoinTest(SetupCase):
                 )
                 self.assertEqual(len(self.methods("sendMessage")), 2)
                 self.assertEqual(len(self.methods("getChat")), 2)
-                self.assertEqual(json.loads(self.membership_file.read_bytes()), [920])
+                self.assertEqual(self.receipt_data()["notices"], [920])
                 self.join.membership.acknowledge(921)
 
     def test_event_date_gap_prevents_matching_even_with_no_receive_gap(self):
@@ -645,7 +741,31 @@ class GroupJoinTest(SetupCase):
             )
         )
         self.assertEqual(len(self.methods("sendMessage")), 2)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+        self.assertEqual(self.receipt_data()["notices"], [909, 910])
+
+    def test_restored_pair_requires_the_same_group_and_requirements(self):
+        self.member["can_manage_topics"] = False
+        date = 1798840800
+        self.dispatch(self.membership(909, date=date))
+        self.join.membership.acknowledge(910)
+        self.restart_join()
+
+        self.chat["id"] = -102
+        self.admins.add((-102, OWNER["id"]))
+        self.dispatch(self.message_update(910, text="/start@qa_bot setup", date=date))
+        self.assertEqual(len(self.texts(-102)), 1)
+        self.assertEqual(
+            {pair["chat_id"] for pair in self.receipt_data()["pairs"]}, {CHAT, -102}
+        )
+
+        self.chat["id"] = CHAT
+        self.member["can_manage_topics"] = True
+        self.member["can_delete_messages"] = False
+        self.dispatch(self.message_update(911, text="/start@qa_bot setup", date=date))
+        first, second = self.texts()
+        self.assertIn(translate("zh-Hant", "group_join_manage_topics"), first)
+        self.assertIn(translate("zh-Hant", "group_join_delete_messages"), second)
+        self.assertEqual(self.receipt_data()["notices"], [910, 911])
 
     def test_invalid_or_missing_event_date_uses_bounded_receive_window(self):
         self.member["can_manage_topics"] = False
@@ -665,25 +785,25 @@ class GroupJoinTest(SetupCase):
                     self.assertEqual(
                         len(self.methods("sendMessage")), 1 + (gap > JOIN_NOTICE_WINDOW)
                     )
-                    self.assertEqual(
-                        json.loads(self.membership_file.read_bytes()), [910]
-                    )
+                    self.assertEqual(self.receipt_data()["notices"], [910])
                     self.join.membership.acknowledge(911)
 
     def check_shared_cooldown_notice(self, *, link_first):
+        date = 1798840800
         link = self.message_update(
-            909 if link_first else 910, text="/start@qa_bot setup"
+            909 if link_first else 910, text="/start@qa_bot setup", date=date
         )
-        join = self.membership(910 if link_first else 909)
+        join = self.membership(910 if link_first else 909, date=date)
         first, second = (link, join) if link_first else (join, link)
         self.fail_progress["getChatMember"] = 429
         with self.assertLogs(level="WARNING"):
             self.dispatch(first)
+        self.assertEqual(self.receipt_data(), {"notices": [909], "pairs": []})
         calls = self.calls.copy()
         self.dispatch(second)
         self.assertEqual(self.calls, calls)
         self.assertEqual(len(self.texts()), 1)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+        self.assertEqual(self.receipt_data()["notices"], [909, 910])
 
         self.restart_join()
         self.dispatch(first)
@@ -721,13 +841,13 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(
             [fields["chat_id"] for fields in self.methods("sendMessage")], [CHAT, -102]
         )
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [909, 910])
+        self.assertEqual(self.receipt_data()["notices"], [909, 910])
         self.join.membership.acknowledge(910)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
+        self.assertEqual(self.receipt_data()["notices"], [910])
         self.restart_join()
         self.assertEqual(self.join.membership.notices, {910})
         self.join.membership.acknowledge(911)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [])
+        self.assertEqual(self.receipt_data()["notices"], [])
 
     def check_definitely_unsent_notice_retry(self, event):
         self.member["can_manage_topics"] = False
@@ -748,9 +868,7 @@ class GroupJoinTest(SetupCase):
         self.assertEqual(delivered, [second])
         self.assertEqual(len(self.methods("getChat")), 1)
         self.assertEqual(len(self.methods("getChatMember")), 2)
-        self.assertEqual(
-            json.loads(self.membership_file.read_bytes()), [event["update_id"]]
-        )
+        self.assertEqual(self.receipt_data()["notices"], [event["update_id"]])
         self.restart_join()
         self.calls.clear()
         self.dispatch(event)
@@ -785,7 +903,9 @@ class GroupJoinTest(SetupCase):
         self.dispatch(self.membership(51))
         self.assertEqual(len(self.methods("sendMessage")), 1)
         self.assertEqual(len(self.methods("getChat")), 1)
-        self.assertFalse(self.membership_file.exists())
+        self.assertFalse(self.receipt_data()["notices"])
+        self.assertTrue(self.receipt_data()["intents"])
+        self.assertFalse(self.receipt_data()["pairs"])
 
         self.chat["is_forum"] = True
         self.dispatch(self.message_update(52, text="/start@qa_bot setup"))
@@ -799,12 +919,222 @@ class GroupJoinTest(SetupCase):
             self.dispatch(self.message_update(909, text="/start@qa_bot setup"))
         self.assertEqual(len(self.methods("sendMessage")), 1)
         self.assertEqual(len(self.methods("getChat")), 1)
-        self.assertFalse(self.membership_file.exists())
+        self.assertFalse(self.receipt_data()["notices"])
+        self.assertTrue(self.receipt_data()["intents"])
+        self.assertFalse(self.receipt_data()["pairs"])
 
         self.dispatch(self.message_update(910, text="/start@qa_bot setup"))
         self.assertEqual(len(self.methods("sendMessage")), 2)
         self.assertEqual(len(self.methods("getChat")), 2)
-        self.assertEqual(json.loads(self.membership_file.read_bytes()), [910])
+        self.assertEqual(self.receipt_data()["notices"], [910])
+
+    def same_add_updates(self, link_first, *, link_date=1798840800, link_actor=OWNER):
+        join = self.membership(910 if link_first else 909, date=1798840800)
+        link = self.message_update(
+            909 if link_first else 910,
+            text="/start@qa_bot setup",
+            date=link_date,
+            **{"from": link_actor},
+        )
+        return (link, join) if link_first else (join, link)
+
+    def test_pending_notice_replays_original_reason_after_permissions_change(self):
+        for link_first in (False, True):
+            for lost in (False, True):
+                for phase in ("first only", "paired", "first acknowledged"):
+                    with self.subTest(link_first=link_first, lost=lost, phase=phase):
+                        self.check_pending_replay(link_first, lost, phase)
+
+    def check_pending_replay(self, link_first, lost, phase):
+        paired = phase != "first only"
+        acknowledged = phase == "first acknowledged"
+        self.membership_file.unlink(missing_ok=True)
+        self.restart_join()
+        self.calls.clear()
+        self.member["can_delete_messages"] = False
+        first, second = self.same_add_updates(link_first)
+        request = self.join.request
+        delivered = []
+        failures = deque(
+            [TimeoutError()] if lost else [RequestNotSent(), RequestNotSent()]
+        )
+        attempts = []
+
+        def send(api, method, fields, **options):
+            if method != "sendMessage":
+                return request(api, method, fields, **options)
+            attempts.append(fields)
+            failure = failures.popleft() if failures else None
+            if isinstance(failure, RequestNotSent):
+                raise failure
+            response = request(api, method, fields, **options)
+            delivered.append(response["result"]["message_id"])
+            if failure:
+                raise failure
+            return response
+
+        with patch.object(self.join, "request", send), self.assertLogs(level="WARNING"):
+            self.dispatch(first)
+            self.dispatch(first)
+            if paired:
+                self.dispatch(second)
+                self.dispatch(second)
+        if acknowledged:
+            self.join.membership.acknowledge(910)
+        self.assertEqual(len(delivered), int(lost))
+        self.assertEqual(len(attempts), 1 if lost else 2)
+        data = self.receipt_data()
+        self.assertEqual(data["notices"], [])
+        self.assertEqual(data["pairs"], [])
+        (intent,) = data["intents"]
+        updates = [910] if acknowledged else [909, 910] if paired else [909]
+        self.assertEqual(intent["updates"], updates)
+        self.assertEqual(
+            intent["signature"], ["missing", ["group_join_delete_messages"]]
+        )
+        self.assertNotIn(attempts[0]["text"], self.membership_file.read_text())
+
+        self.member["can_delete_messages"] = True
+        self.restart_join()
+        self.calls.clear()
+        with patch.object(self.join, "request", send):
+            # Either recorded ID can recover the same intent.
+            if paired:
+                self.dispatch(second)
+            if not acknowledged:
+                self.dispatch(first)
+            self.assertIsNone(self.route.job)
+            self.assertFalse(self.methods("getChat"))
+            self.dispatch(second)
+        self.assertIsNone(self.route.job)
+        self.assertEqual(len(delivered), 1 + int(lost))
+        self.assertEqual(attempts[-1], attempts[0])
+        receipts = [910] if acknowledged else [909, 910]
+        self.assertEqual(self.receipt_data(), {"notices": receipts, "pairs": []})
+        self.dispatch(
+            self.message_update(911, text="/start@qa_bot setup", date=1798840800)
+        )
+        self.assertIsNotNone(self.route.job)
+        self.tick_after_job()
+        self.groups.clear()
+        group_rooms_file(CHAT).unlink(missing_ok=True)
+
+    def test_confirmed_notice_pairs_before_ready_setup_in_both_orders(self):
+        for link_first in (False, True):
+            for acknowledged in (False, True):
+                with self.subTest(link_first=link_first, acknowledged=acknowledged):
+                    self.member["can_delete_messages"] = False
+                    self.membership_file.unlink(missing_ok=True)
+                    self.restart_join()
+                    self.calls.clear()
+                    first, second = self.same_add_updates(link_first)
+                    self.dispatch(first)
+                    if acknowledged:
+                        self.join.membership.acknowledge(910)
+                    self.restart_join()
+                    self.member["can_delete_messages"] = True
+                    if not acknowledged:
+                        self.dispatch(first)
+                    self.dispatch(second)
+                    self.assertEqual(len(self.texts()), 1)
+                    self.assertIsNone(self.route.job)
+                    self.assertEqual(
+                        self.receipt_data(),
+                        {"notices": [910] if acknowledged else [909, 910], "pairs": []},
+                    )
+
+    def test_failed_replay_shares_its_pending_intent_with_the_opposite_entrance(self):
+        for link_first in (False, True):
+            with self.subTest(link_first=link_first):
+                self.membership_file.unlink(missing_ok=True)
+                self.restart_join()
+                self.member["can_delete_messages"] = False
+                first, second = self.same_add_updates(link_first)
+                for attempt in range(2):
+                    if attempt:
+                        self.restart_join()
+                        self.member["can_delete_messages"] = True
+                    self.calls.clear()
+                    request = self.join.request
+                    sends = []
+
+                    def reject_send(api, method, fields, **options):
+                        if method == "sendMessage":
+                            sends.append(fields)
+                            raise RequestNotSent("synthetic")
+                        return request(api, method, fields, **options)
+
+                    with (
+                        patch.object(self.join, "request", reject_send),
+                        self.assertLogs(level="WARNING"),
+                    ):
+                        self.dispatch(first)
+                        if attempt:
+                            self.dispatch(second)
+                            self.dispatch(second)
+                    self.assertEqual(len(sends), 2)
+                self.assertFalse(self.calls)
+                self.assertIsNone(self.route.job)
+                self.assertEqual(self.receipt_data()["notices"], [])
+                (intent,) = self.receipt_data()["intents"]
+                self.assertEqual(intent["updates"], [909, 910])
+
+                self.restart_join()
+                self.dispatch(second)
+                self.dispatch(first)
+                self.assertEqual(len(self.texts()), 1)
+                self.assertEqual(
+                    self.receipt_data(), {"notices": [909, 910], "pairs": []}
+                )
+                self.assertIsNone(self.route.job)
+                self.dispatch(
+                    self.message_update(
+                        911, text="/start@qa_bot setup", date=1798840801
+                    )
+                )
+                self.assertIsNotNone(self.route.job)
+                self.tick_after_job()
+                self.groups.clear()
+                group_rooms_file(CHAT).unlink(missing_ok=True)
+
+    def test_initialized_group_skips_pending_membership_notice_replay(self):
+        self.member["can_delete_messages"] = False
+        event = self.membership(909, date=1798840800)
+        self.fail_progress["sendMessage"] = TimeoutError()
+        with self.assertLogs(level="WARNING"):
+            self.dispatch(event)
+        pending = self.receipt_data()
+        self.assertTrue(pending["intents"])
+
+        self.restart_join()
+        self.groups[CHAT] = self.create_group(CHAT)
+        self.groups[CHAT].initialized = True
+        self.calls.clear()
+        self.dispatch(event)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.receipt_data(), pending)
+        self.join.membership.acknowledge(910)
+        self.assertEqual(self.receipt_data(), {"notices": [], "pairs": []})
+
+    def test_ready_link_with_different_actor_or_second_starts_setup(self):
+        other_admin = {"id": 8}
+        self.admins.add((CHAT, other_admin["id"]))
+        for date, actor in ((1798840801, OWNER), (1798840800, other_admin)):
+            with self.subTest(date=date, actor=actor):
+                self.member["can_delete_messages"] = False
+                self.membership_file.unlink(missing_ok=True)
+                self.restart_join()
+                first, second = self.same_add_updates(
+                    False, link_date=date, link_actor=actor
+                )
+                self.dispatch(first)
+                self.restart_join()
+                self.member["can_delete_messages"] = True
+                self.dispatch(second)
+                self.assertIsNotNone(self.route.job)
+                self.tick_after_job()
+                self.groups.clear()
+                group_rooms_file(CHAT).unlink(missing_ok=True)
 
     def check_unconfirmed_notice_pair(self, *, link_first):
         cases = (
@@ -857,13 +1187,24 @@ class GroupJoinTest(SetupCase):
                     attempts = self.methods("sendMessage")
                     self.assertEqual(len(attempts), len(failures))
                     self.assertTrue(all(fields == attempts[0] for fields in attempts))
-                    self.assertFalse(self.membership_file.exists())
+                    self.assertFalse(self.receipt_data()["notices"])
+                    self.assertTrue(self.receipt_data()["intents"])
+                    self.assertFalse(self.receipt_data()["pairs"])
+                    calls = self.calls.copy()
+                    self.dispatch(first)
+                    self.assertEqual(self.calls, calls)
                     if name == "accepted then timed out":
                         self.join.membership.acknowledge(910)
+                        self.assertNotIn(909, self.join.membership.seen)
                     self.dispatch(second)
+                    calls = self.calls.copy()
+                    self.dispatch(second)
+                    self.assertEqual(self.calls, calls)
                     self.assertEqual(self.methods("sendMessage"), attempts)
                     self.assertFalse(self.join.membership.notices)
-                    self.assertFalse(self.membership_file.exists())
+                    self.assertFalse(self.receipt_data()["notices"])
+                    self.assertTrue(self.receipt_data()["intents"])
+                    self.assertFalse(self.receipt_data()["pairs"])
                     lookups = 1 if cooldown else 2
                     self.assertEqual(len(self.methods("getChat")), lookups)
 
@@ -875,9 +1216,7 @@ class GroupJoinTest(SetupCase):
                         len(self.methods("getChat")),
                         lookups if cooldown else lookups + 1,
                     )
-                    self.assertEqual(
-                        json.loads(self.membership_file.read_bytes()), [911]
-                    )
+                    self.assertEqual(self.receipt_data()["notices"], [911])
 
     def test_link_then_join_share_one_unconfirmed_notice(self):
         self.check_unconfirmed_notice_pair(link_first=True)
@@ -923,16 +1262,22 @@ class GroupJoinTest(SetupCase):
 
     def test_receipt_save_failure_preserves_live_deduplication_and_explicit_retry(self):
         self.member["can_delete_messages"] = False
-        event = self.membership()
+        date = 1798840800
+        link = self.message_update(909, text="/start@qa_bot setup", date=date)
+        join = self.membership(910, date=date)
         with (
             patch("app.chat.group_join.write_json", side_effect=OSError),
             self.assertLogs(level="WARNING"),
         ):
-            self.dispatch(event)
-        self.dispatch(event)
+            self.dispatch(link)
+            self.dispatch(link)
+            self.dispatch(join)
+            self.dispatch(join)
         self.route.tick()
-        self.assertEqual(len(self.methods("getChat")), 1)
+        self.assertEqual(len(self.methods("getChat")), 2)
         self.assertEqual(len(self.texts()), 1)
+        self.assertFalse(self.membership_file.exists())
+        self.assertEqual(self.join.membership.notices, {909, 910})
         self.member = RIGHTS.copy()
         self.group_recheck()
         self.tick_after_job()
