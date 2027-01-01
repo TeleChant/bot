@@ -120,7 +120,7 @@ def generation_diagnostic(workflow, tr, *, needs_image_scale):
     samplers = main_nodes(workflow, "KSampler")
     if second := hires_node(workflow, HIRES_SAMPLER):
         samplers.append(second)
-    source = canvas_sources(workflow)
+    source = canvas_sources(workflow, validate_link=True)
     for side in ("positive", "negative"):
         unlinked, indirect = [], []
         for sampler in samplers:

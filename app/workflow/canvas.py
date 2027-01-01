@@ -18,7 +18,8 @@ def hires_node(workflow, node_id):
     return next((node for node in workflow["nodes"] if node["id"] == node_id), None)
 
 
-def canvas_sources(workflow):
+def canvas_sources(workflow, *, validate_link=False):
+    """Resolve input links, with optional destination checks for diagnostics."""
     nodes = {node["id"]: node for node in workflow["nodes"]}
     links = {link[0]: link for link in workflow["links"]}
 
@@ -31,14 +32,16 @@ def canvas_sources(workflow):
         link_id = slot["link"]
         if link_id is None:
             return None
-        indexed_id, source_id, _, target_id, target_slot, *_ = links[link_id]
-        if (
-            type(link_id) is not type(indexed_id)
-            or target_id != node["id"]
-            or target_slot != index
-        ):
-            raise ValueError("Invalid canvas input link")
-        return nodes[source_id]
+        link = links[link_id]
+        if validate_link:
+            indexed_id, _, _, target_id, target_slot, *_ = link
+            if (
+                type(link_id) is not type(indexed_id)
+                or target_id != node["id"]
+                or target_slot != index
+            ):
+                raise ValueError("Invalid canvas input link")
+        return nodes[link[1]]
 
     return source
 

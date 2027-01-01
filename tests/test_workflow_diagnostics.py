@@ -12,6 +12,7 @@ from app.chat.bot import Bot, jobs, messages
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.translations import CATALOGS
+from app.workflow.settings import workflow_works
 from app.workflow.workflow_defaults import find_node, omit_example_hires
 from tests.workflows import EXAMPLES, filled_example
 
@@ -157,7 +158,6 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
             "unknown link",
             "invalid link type",
             "missing source",
-            "wrong destination",
         ):
             for mixed in (False, True):
                 with self.subTest(problem=problem, mixed=mixed):
@@ -181,11 +181,9 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
                     elif problem == "unknown link":
                         negative["link"] = 9999
                     elif problem == "invalid link type":
-                        negative["link"] = float(negative["link"])
+                        negative["link"] = str(negative["link"])
                     elif problem == "missing source":
                         edge[1] = 9999
-                    elif problem == "wrong destination":
-                        edge[3] = 105
                     if mixed:
                         find_node(workflow, "CheckpointLoaderSimple")[
                             "type"
@@ -199,6 +197,32 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(
                         self.failure_reply(), self.group.tr("workflow_failed")
                     )
+
+    def test_stale_prompt_destination_can_queue(self):
+        for field, index in (("node", 3), ("slot", 4)):
+            with self.subTest(field=field):
+                workflow = deepcopy(self.canvas)
+                sampler = find_node(workflow, "KSampler")
+                positive, negative = (
+                    next(slot for slot in sampler["inputs"] if slot["name"] == side)
+                    for side in ("positive", "negative")
+                )
+                edge = next(
+                    link for link in workflow["links"] if link[0] == negative["link"]
+                )
+                edge[index] = 9999
+                self.write(workflow)
+                self.assertTrue(workflow_works(workflow))
+                self.prompt()
+                self.queue.assert_called_once()
+                self.send.assert_not_called()
+                self.queue.reset_mock()
+
+                positive["link"] = None
+                self.write(workflow)
+                self.prompt()
+                self.assertEqual(self.failure_reply(), self.group.tr("workflow_failed"))
+                self.send.reset_mock()
 
     def test_image_scale_diagnostic_follows_effective_size_settings(self):
         omit_example_hires(self.canvas)
