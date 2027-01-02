@@ -18,6 +18,7 @@ from app.chat.panels import all_samplers
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import output_file
+from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, use_current_upscalers
 from app.messaging.telegram_api import (
     button,
@@ -725,9 +726,16 @@ class TunePanels:
             ):
                 self.answer(query, "tune_selected_missing")
                 return
+            reply = self.reply(draft)
+            if not self.group.sdxl_consent.require(
+                self.group,
+                reply,
+                submitter_id(query),
+                on_block=lambda: self.answer(query),
+            ):
+                return
             try:
                 workflow = self.workflow(draft)
-                reply = self.reply(draft)
                 model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
                 use_current_upscalers(workflow, model)
                 job = self.group.prepare_render(workflow)

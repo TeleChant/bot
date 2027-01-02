@@ -7,6 +7,7 @@ from app.chat.bot.settings_control import LEGACY_PANELS
 from app.chat.group_join import start_reply
 from app.chat.jobs_topic import display_text
 from app.chat.panels import STATUS
+from app.chat.sdxl_consent import ACTION as SDXL_AGREEMENT
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, load_workflow, selected_upscaler
@@ -194,7 +195,12 @@ class Messages:
                 ):
                     original = display_text(text)
                 self.generate_from_message(
-                    reply, text, thread_id, submitter_id(message), original=original
+                    reply,
+                    text,
+                    thread_id,
+                    submitter_id(message),
+                    original=original,
+                    resume=lambda: self.handle_message(message, command),
                 )
         except (
             FileNotFoundError,
@@ -209,7 +215,11 @@ class Messages:
                 self.api, "sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
 
-    def generate_from_message(self, reply, text, thread_id, owner, *, original=None):
+    def generate_from_message(
+        self, reply, text, thread_id, owner, *, original=None, resume=None
+    ):
+        if not self.sdxl_consent.require(self, reply, owner, resume=resume):
+            return
         workflow = load_workflow()
         settings, topic_size = self.generation_settings_for(thread_id)
         try:
@@ -239,6 +249,9 @@ class Messages:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
+        if action == SDXL_AGREEMENT:
+            self.sdxl_consent.accept(self, query, value, present=present)
+            return
         thread = message.get("message_thread_id")
         control = self.is_control_topic(thread)
         if control and thread != self.settings_thread():
@@ -407,7 +420,7 @@ class Messages:
                     {**reply_target(message), "text": self.tr(str(error))},
                 )
             else:
-                self.handle_image(action, message, path, query["from"].get("id"))
+                self.handle_image(action, message, path, submitter_id(query))
         elif action == "ask" and value in NUMBERS:
             self.request_settings_input(query["from"], value, message["message_id"])
         elif action == "lang":

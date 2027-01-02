@@ -593,9 +593,11 @@ class JobsTopicTest(unittest.TestCase):
             s.send_prompt(A, 11, original, is_automatic_forward=True),
             s.send_prompt(A, 11, original, via_bot={"id": 42, "is_bot": True}),
             s.send_prompt(A, 11, original, is_from_offline=True),
+            s.send_prompt(A, 11, original, **{"from": {"id": 7}}),
+        ]
+        unknown_requesters = [
             s.send_prompt(A, 11, original, sender_chat={"id": A}),
             s.send_prompt(A, 11, original, **{"from": {"id": 42, "is_bot": True}}),
-            s.send_prompt(A, 11, original, **{"from": {"id": 7}}),
             s.send_prompt(A, 11, original, **{"from": None}),
         ]
         accepted = [direct, host_only, *unverified]
@@ -652,7 +654,16 @@ class JobsTopicTest(unittest.TestCase):
                 self.assertNotIn("parse_mode", card)
 
         def steps():
-            yield [direct, host_only, private, *unverified]
+            yield [direct, host_only, private, *unverified, *unknown_requesters]
+            rejected = {
+                fields["reply_parameters"]["message_id"]
+                for fields in s.forum.messages.copy().values()
+                if fields.get("text") == translate("en", "sdxl_person_required")
+            }
+            self.assertEqual(
+                rejected,
+                {update["message"]["message_id"] for update in unknown_requesters},
+            )
             for update in accepted:
                 progress_ids[update["message"]["message_id"]] = s.progress_for(update)[
                     "message_id"

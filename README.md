@@ -86,7 +86,7 @@ Scan the QR code shown in your own terminal.
 
 ## Generate your first image
 
-Create a topic and send a description such as `a cat sitting by the window`. You can follow the job in its progress message. The image appears as a reply to your message. Use the buttons below it to generate another with **🎲 Generate 1 more**, make adjustments with **Tune**, upscale with **✨ High-res redraw**, or get the full-size image with **📎 Send original**.
+Create a topic and send a description such as `a cat sitting by the window`. Before your first generation, read the Bot’s attached SDXL Base 1.0 terms and tap **I agree**. The Bot then queues the prompt you sent. If you opened the terms by pressing a generation button, press that button again after agreeing. You can follow the job in its progress message. The image appears as a reply to your message. Use the buttons below it to generate another with **🎲 Generate 1 more**, make adjustments with **Tune**, upscale with **✨ High-res redraw**, or get the full-size image with **📎 Send original**.
 
 Send `/settings` in General to change the language, model, and other settings. To change just one topic, send `/topic_settings` in that topic.
 
@@ -149,3 +149,5 @@ After a restart, the Bot resumes queued jobs and sends finished images it had ye
 - [Installation and host setup](docs/host.md) — What the installer does, models, launch profiles, backups, removal, and development
 
 TeleChant’s own source is released under the [MIT license](LICENSE). See [Third-party licenses](THIRD_PARTY_LICENSES.md) for components downloaded during setup or supplied by the host owner.
+
+If you let others use the Bot with models you added or substituted, first check that each model’s license permits that use. Follow the model’s terms for providing required license information to users or obtaining their consent.

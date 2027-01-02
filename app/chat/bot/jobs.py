@@ -778,7 +778,7 @@ class Jobs:
         elif action == "original":
             # 傳檔會重試等待，放到背景才不會卡住其他按鈕
             self.transfer_file(self.reply_original, reply, path)
-        else:
+        elif self.sdxl_consent.require(self, reply, user_id):
             graph, verified, tuned = load_graph_with_base(path)
             spoiler = message.get("has_media_spoiler") is True
             model, _ = self.upscale_selection(reply.get("message_thread_id"))

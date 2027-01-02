@@ -23,6 +23,7 @@ from PIL import Image, PngImagePlugin
 from app.chat.bot import jobs as chat_jobs, messages
 from app.chat.bot.panels import Panels
 from app.chat.bot.settings_control import SettingsControl
+from app.chat.sdxl_consent import SdxlConsent
 from app.comfy import desktop, folders, jobs, models, process, state, tagger
 from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import running_workspaces
@@ -43,6 +44,7 @@ from app.workflow.workflow_defaults import (
     set_widget,
     upscale_loaders,
 )
+from tests.bot_files import agree_to_sdxl
 from tests.guard import allow_port
 from tests.process_helpers import kill_tree
 
@@ -973,6 +975,8 @@ class DesktopTest(unittest.TestCase):
         group.topic_sessions.sessions = {}
         group.image_file.return_value = path
         group.upscale_selection.return_value = (None, None)
+        agree_to_sdxl(self.data, 12)
+        group.sdxl_consent = SdxlConsent(self.data / "sdxl-consent.local.json")
         group.handle_image.side_effect = lambda *args: chat_jobs.Jobs.handle_image(
             group, *args
         )

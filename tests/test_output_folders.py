@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
@@ -58,6 +59,7 @@ class OutputFolderTest(unittest.TestCase):
         self.output.mkdir(parents=True)
         data = root / "data"
         data.mkdir()
+        agree_to_sdxl(data, ALICE)
         self.example = ASSETS / "examples"
         for name, value in {
             "ROOMS_FILE": root / "rooms.json",

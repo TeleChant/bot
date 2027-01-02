@@ -14,6 +14,7 @@ from app.comfy.api import ComfyError
 from app.translations import CATALOGS
 from app.workflow.settings import workflow_works
 from app.workflow.workflow_defaults import find_node, omit_example_hires
+from tests.bot_files import agree_to_sdxl
 from tests.workflows import EXAMPLES, filled_example
 
 
@@ -25,10 +26,12 @@ class TelegramWorkflowDiagnosticsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.path = filled_example(root)
+        agree_to_sdxl(root, 9)
         self.canvas = json.loads(self.path.read_text(encoding="utf-8"))
         stack.enter_context(
             patch.multiple(
                 state,
+                DATA=root,
                 WORKFLOW=self.path,
                 ROOMS_FILE=root / "rooms.json",
                 TAG_WORKFLOW=EXAMPLES / "image-to-text.json",

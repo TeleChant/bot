@@ -15,7 +15,7 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app.chat import shared_prompts, tuning, updates
+from app.chat import sdxl_consent, shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
 from app.chat.bot import Bot
@@ -77,6 +77,9 @@ class TuningTest(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(bot_jobs, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        for user in (self.alice, self.bob):
+            self.consent.save_agreement(user)
         workflow = filled_example(self.root)
         stack.enter_context(patch.object(state, "WORKFLOW", workflow))
         stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))
@@ -120,7 +123,9 @@ class TuningTest(unittest.TestCase):
         }
 
     def make_group(self, chat):
-        group = Bot(self.api, chat, None, None, SimpleQueue())
+        group = Bot(
+            self.api, chat, None, None, SimpleQueue(), sdxl_consent=self.consent
+        )
         group.initialized = True
         group.default_negative = "group-negative"
         group.forced_prompts = {
@@ -296,6 +301,63 @@ class TuningTest(unittest.TestCase):
                         self.assertLessEqual(
                             max(width(entry["text"]) for entry in row), 18
                         )
+
+    def test_unagreed_tune_submit_keeps_the_draft_until_manual_retry(self):
+        group = self.groups[self.chat]
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "fresh-consent.json")
+        self.write_png("source.png", graph())
+        source = self.source("source.png", ref=("12", 0, 1))
+        notice = {
+            **self.message(self.chat, self.topic, 900, self.bot_id),
+            "from": {"id": self.bot_id, "is_bot": True},
+            "date": 1,
+            "document": {
+                "file_name": "LICENSE.md",
+                "file_size": 14_109,
+                "file_unique_id": "fixture-license",
+            },
+            "reply_to_message": source,
+        }
+
+        def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            answers = [
+                call.args[1]["callback_query_id"]
+                for call in self.requests.call_args_list
+                if call.args[0].endswith("/answerCallbackQuery")
+            ]
+            self.assertEqual(answers.count(str(self.next_query)), 1)
+            self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
+            self.assertEqual(fields["message_thread_id"], self.topic)
+            notice["reply_markup"] = fields["reply_markup"]
+            return {"result": notice}
+
+        with patch.object(sdxl_consent, "upload", side_effect=upload) as send:
+            self.button(source, "tune:12:0:1")
+            send.assert_not_called()
+            panel = self.panels[-1]["message_id"]
+            draft = next(iter(group.tuning.drafts.values()))
+            self.press(panel, "submit")
+            self.press(panel, "submit")
+            send.assert_called_once()
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+
+        self.update(
+            callback_query={
+                "id": "agree",
+                "message": notice,
+                "from": {"id": self.alice, "is_bot": False},
+                "data": notice["reply_markup"]["inline_keyboard"][0][0][
+                    "callback_data"
+                ],
+            }
+        )
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.assertEqual(self.deletions, [{"chat_id": self.chat, "message_id": 900}])
+        self.press(panel, "submit")
+        self.jobs.assert_called_once()
+        self.assertNotIn(draft, group.tuning.drafts.values())
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))
@@ -541,7 +603,9 @@ class TuningTest(unittest.TestCase):
         with (patch.object(state, "TAG_WORKFLOW", tag_workflow),):
             for action in ("again", "again4", "hires"):
                 before = len(self.deliveries)
-                group.handle_image(action, source, self.root / "filter-source.png")
+                group.handle_image(
+                    action, source, self.root / "filter-source.png", self.alice
+                )
                 self.assertEqual(len(self.deliveries), before + 1)
                 self.assertEqual(
                     self.deliveries[-1]["text"], group.tr("filter_prompt_blocked")

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, PngImagePlugin
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.public_comfy import catalog_server
@@ -31,6 +32,7 @@ class UpscaleModelsTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.workflow = self.root / "workflow.json"
+        agree_to_sdxl(self.root, 9)
         self.template = comfy_models.load_workflow(
             ASSETS / "examples" / "text-to-image-hires.json"
         )
@@ -54,6 +56,7 @@ class UpscaleModelsTest(unittest.TestCase):
         stack.enter_context(
             patch.multiple(
                 state,
+                DATA=self.root,
                 WORKFLOW=self.workflow,
                 ROOMS_FILE=self.root / "rooms.json",
                 OUTPUT=self.root,
@@ -247,7 +250,7 @@ class UpscaleModelsTest(unittest.TestCase):
         meta.add_text("prompt", json.dumps(graph))
         Image.new("RGB", (16, 16)).save(path, pnginfo=meta)
         message = {"message_thread_id": 40, "chat": {"id": -101}, "message_id": 72}
-        first.handle_image("hires", message, path)
+        first.handle_image("hires", message, path, user_id=9)
         selected = self.jobs.call_args.args[2]
         self.assertTrue(selected["108"]["inputs"]["switch"])
         self.assertEqual(workflow_upscale.upscale_names(selected), ("topic.pth",))
@@ -265,7 +268,7 @@ class UpscaleModelsTest(unittest.TestCase):
         meta = PngImagePlugin.PngInfo()
         meta.add_text("prompt", json.dumps(plain))
         Image.new("RGB", (16, 16)).save(path, pnginfo=meta)
-        first.handle_image("hires", message, path)
+        first.handle_image("hires", message, path, user_id=9)
         dynamic = self.jobs.call_args.args[2]
         self.assertEqual(dynamic["101"]["inputs"]["model_name"], "models/group.pth")
         self.assertEqual(

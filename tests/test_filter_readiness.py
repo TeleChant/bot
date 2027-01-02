@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport, ForumMessages
 from tests.patches import patch_comfy_requests
 from app.chat import panels, updates
@@ -40,6 +41,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(bot_jobs, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        agree_to_sdxl(self.root, self.admin, 11)
         self.tagger = self.root / "tagger.json"
         self.catalog = set()
         self.admins = {(self.chat, self.admin), (self.other_chat, self.admin)}
@@ -48,6 +50,7 @@ class FilterReadinessTest(unittest.TestCase):
         stack.enter_context(
             patch.multiple(
                 state,
+                DATA=self.root,
                 ROOMS_FILE=self.root / "rooms.json",
                 TAG_WORKFLOW=self.tagger,
                 WORKFLOW=ASSETS / "examples/text-to-image-hires.json",

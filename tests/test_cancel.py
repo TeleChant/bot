@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_users
 from tests.workflows import filled_example
@@ -52,6 +53,7 @@ class CancelTest(unittest.TestCase):
             patch_users((bot_jobs, comfy_tagger), "start_comfy", Mock())
         )
         self.root = root
+        agree_to_sdxl(root, ALICE, BOB)
         self.admins, self.calls = {(GROUP, ADMIN), (OTHER, BOB)}, []
         self.next_id = 100
         requests = stack.enter_context(patch_comfy_requests(side_effect=self.request))
@@ -351,14 +353,23 @@ class CancelTest(unittest.TestCase):
                 self.assertIn(group.tr(notice, **details), edits[-1])
 
     def test_unknown_submitters_leave_cancelling_to_admins(self):
+        group = self.groups[GROUP]
         for sender in (
             {},
             {"from": {"id": ALICE, "is_bot": True}, "sender_chat": {"id": GROUP}},
             {"from": {"id": ALICE}, "sender_chat": {"id": -500}},
             {"from": {"id": ALICE, "is_bot": True}},
         ):
-            with self.subTest(sender=sender):
-                future, progress = self.submit(**sender)
+            with (
+                self.subTest(sender=sender),
+                patch.object(
+                    bot_messages, "tag_workflow_configured", return_value=True
+                ),
+                patch.object(group, "tagging_threshold", return_value=0.35),
+            ):
+                future, progress = self.submit(
+                    text="", photo=[{"file_id": "a"}], **sender
+                )
                 self.assertIsNotNone(self.press(progress, ALICE))
                 self.assertFalse(future.cancelled())
                 self.assertIsNone(self.press(progress, ADMIN))
