@@ -299,8 +299,10 @@ class BootstrapConfirmationTest(TerminalCase):
             tool.write_text("#!/bin/sh\n" + body, encoding="utf-8")
             tool.chmod(0o755)
 
-    def confirm_terminal(self, answer):
-        self.start(*self.command, folder=self.root, environment=self.environment)
+    def confirm_terminal(self, answer, *, command=None):
+        self.start(
+            *(command or self.command), folder=self.root, environment=self.environment
+        )
         self.read(self.prompt, seconds=4)
         self.assertIn(self.notices, self.output)
         self.assertIn("astral.sh", self.output)
@@ -326,8 +328,49 @@ class BootstrapConfirmationTest(TerminalCase):
         for answer in (b"n\n", b"\n", b"\x04"):
             with self.subTest(answer=answer):
                 self.assertEqual(self.confirm_terminal(answer), 1)
+                self.assertEqual(self.output.count(self.prompt), 1)
                 self.assertFalse(self.calls.exists())
                 self.assertFalse(self.installed.exists())
+
+    def deny_writing_prompt_to_controlling_terminal(self):
+        # Model the failed output open while keeping /dev/tty input on a real PTY.
+        source = Path(self.command[-1]).read_text(encoding="utf-8")
+        original = "show_install_confirmation >/dev/tty"
+        self.assertEqual(source.count(original), 1)
+        restricted = self.root / "restricted-install.sh"
+        restricted.write_text(
+            source.replace(original, "show_install_confirmation >/"),
+            encoding="utf-8",
+        )
+        return (*self.command[:-1], str(restricted))
+
+    def test_readable_terminal_with_no_write_access_respects_decline_once(self):
+        command = self.deny_writing_prompt_to_controlling_terminal()
+        self.assertEqual(self.confirm_terminal(b"n\n", command=command), 1)
+        self.assertEqual(self.output.count(self.prompt), 1)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.installed.exists())
+
+    def test_readable_terminal_without_visible_output_stops_before_installing(self):
+        shell, flag, pipeline, name, script = (
+            self.deny_writing_prompt_to_controlling_terminal()
+        )
+        self.start(
+            shell,
+            flag,
+            f'{pipeline} >"$TEST_CALLS.stdout" 2>"$TEST_CALLS.stderr"',
+            name,
+            script,
+            folder=self.root,
+            environment=self.environment,
+        )
+        self.assertEqual(self.ended(seconds=5), 1)
+        self.assertIn(
+            "Could not display the installation prompt",
+            self.calls.with_suffix(".stderr").read_text(encoding="utf-8"),
+        )
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.installed.exists())
 
     def test_no_controlling_terminal_installs_automatically(self):
         result = subprocess.run(
