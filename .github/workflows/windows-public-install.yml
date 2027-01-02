@@ -1,0 +1,109 @@
+name: Windows public TeleChant installation
+on:
+  push:
+    branches: ['worker/telechant-0.3.0-beta1-public-website-b718f49']
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      TELECHANT_PUBLIC_ENTRY: 'website'
+      TELECHANT_PUBLIC_SHA: 'b718f49404a0fee3dac1c200588f7c1fb39631ee'
+      TELECHANT_PUBLIC_TAG: 'v0.3.0-beta.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify and stage the public installers
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $env:TELECHANT_PUBLIC_SHA) { throw 'Unexpected release commit' }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/TeleChant/telechant-bot/releases/tags/$env:TELECHANT_PUBLIC_TAG" -TimeoutSec 60
+          if ($release.tag_name -ne $env:TELECHANT_PUBLIC_TAG -or !$release.prerelease -or $release.draft -or $release.name -ne 'TeleChant 0.3.0 beta 1') {
+              throw 'Unexpected public release'
+          }
+          $runFolder = Join-Path $env:RUNNER_TEMP 'TeleChant public install'
+          New-Item -ItemType Directory -Path $runFolder | Out-Null
+          $bootstrap = Join-Path $runFolder 'install.ps1'
+          $installer = Join-Path $runFolder 'install.py'
+          if ($env:TELECHANT_PUBLIC_ENTRY -eq 'website') {
+              $bootstrapUrl = 'https://telechant.com/install.ps1'
+              $installerUrl = 'https://telechant.com/install.py'
+              $installHome = Join-Path $env:USERPROFILE 'TeleChant'
+          } elseif ($env:TELECHANT_PUBLIC_ENTRY -eq 'tag') {
+              $raw = "https://raw.githubusercontent.com/TeleChant/telechant-bot/$env:TELECHANT_PUBLIC_TAG"
+              $bootstrapUrl = "$raw/install/install.ps1"
+              $installerUrl = "$raw/app/setup/releases.py"
+              $installHome = Join-Path $runFolder 'Installed TeleChant'
+          } else {
+              throw 'Unexpected public entry'
+          }
+          Invoke-WebRequest -UseBasicParsing -Uri $bootstrapUrl -OutFile $bootstrap -TimeoutSec 60
+          Invoke-WebRequest -UseBasicParsing -Uri $installerUrl -OutFile $installer -TimeoutSec 60
+          if ((Get-FileHash -LiteralPath $bootstrap).Hash -ne '72180da38efae0d46dabb6e7e2d43e72cdba233ffc9081d8880dad2c43bf33ec') {
+              throw 'Different PowerShell installer'
+          }
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne '8a0a8d2c6c7993c93f2736a2a64f274987f4bb969fa32630b2311f0a2fc406f1') {
+              throw 'Different Python installer'
+          }
+          @(
+              "TELECHANT_PUBLIC_INSTALL_HOME=$installHome"
+              "TELECHANT_PUBLIC_BOOTSTRAP=$bootstrap"
+              "TELECHANT_PUBLIC_INSTALLER=$installer"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          Write-Output "Verified $bootstrapUrl and $installerUrl for $parent"
+      - name: Install using public data from the selected entry
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:TELECHANT_SOURCE = $null
+          $env:TELECHANT_VERSION = $null
+          $env:TELECHANT_INSTALLER = $null
+          $env:TELECHANT_HOME = $null
+          if (Test-Path -LiteralPath $env:TELECHANT_PUBLIC_INSTALL_HOME) {
+              throw 'Expected a fresh installation directory'
+          }
+          if ($env:TELECHANT_PUBLIC_ENTRY -eq 'website') {
+              irm https://telechant.com/install.ps1 | iex
+          } else {
+              $env:TELECHANT_HOME = $env:TELECHANT_PUBLIC_INSTALL_HOME
+              $env:TELECHANT_INSTALLER = $env:TELECHANT_PUBLIC_INSTALLER
+              Get-Content -LiteralPath $env:TELECHANT_PUBLIC_BOOTSTRAP -Raw | Invoke-Expression
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Installation returned $LASTEXITCODE" }
+          $output = (@(telechant --version) -join "`n").Trim()
+          if ($LASTEXITCODE -ne 0 -or $output -ne '0.3.0 beta 1') { throw "Unexpected launcher output: $output" }
+          Write-Output "Public install selected $output under PowerShell $($PSVersionTable.PSVersion)"
+      - name: Verify the installed release from a new PowerShell 7 process
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $launcher = Join-Path $env:USERPROFILE '.local\bin\telechant.cmd'
+          $output = (@(& $launcher --version) -join "`n").Trim()
+          if ($LASTEXITCODE -ne 0 -or $output -ne '0.3.0 beta 1') { throw "Unexpected launcher output: $output" }
+          $current = (Get-Content -Raw -LiteralPath (Join-Path $env:TELECHANT_PUBLIC_INSTALL_HOME 'current')).Trim()
+          if ($current -ne '0.3.0b1') { throw "Unexpected selected version: $current" }
+          $installed = Join-Path $env:TELECHANT_PUBLIC_INSTALL_HOME "versions\$current"
+          $marker = Get-Content -Raw -LiteralPath (Join-Path $installed '.complete') | ConvertFrom-Json
+          if ($marker.version -ne $current -or $marker.tag -ne $env:TELECHANT_PUBLIC_TAG) {
+              throw 'Unexpected installation marker'
+          }
+          # These digests are from the tagged Git blobs and the public codeload archive.
+          $releaseHashes = @{
+              'pyproject.toml' = '3927be62f35d91ef54df1ed0038ac16679aea32753f0b15a7381ab65a2401a76'
+              'uv.lock' = '4da2ab8d8556e1dc2fe3ef6c76abc092357d1cbfcdc3560b022434bc79374aa5'
+              'THIRD_PARTY_LICENSES.md' = 'e787ab30c55c613dbd10aa16e6fffdab8117258df54550d40070e0bc100e980d'
+              'app/licenses/sdxl-LICENSE.md' = '19b6998b569b53ac1fc2158a8a3202c8699a9a4605b47075715d9c96be7fb6d0'
+          }
+          foreach ($file in $releaseHashes.Keys) {
+              $expected = $releaseHashes[$file]
+              $observed = (Get-FileHash -LiteralPath (Join-Path $installed $file)).Hash
+              if ($observed -ne $expected) { throw "Different installed $file" }
+              Write-Output "$file installed SHA-256 $observed matches the public release"
+          }
+          Write-Output "Verified installed $output, $($marker.tag), and the release files under PowerShell $($PSVersionTable.PSVersion)"
