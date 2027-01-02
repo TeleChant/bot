@@ -80,6 +80,7 @@ class UpscaleModelsTest(unittest.TestCase):
             group = self.groups[chat] = self.load(chat)
             group.initialized = True
             group.rooms = {panels.SETTINGS: {"thread": 17}}
+            group.panel_messages[17, "settings"] = (72,)
             group.initialize_generation_settings()
             group.save_rooms()
 

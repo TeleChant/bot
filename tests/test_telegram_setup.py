@@ -93,7 +93,9 @@ class SetupCase(unittest.TestCase):
             patch.object(
                 Bot,
                 "open_rooms",
-                lambda group: group.rooms.update(settings={"thread": 55}),
+                lambda group, message: (
+                    group.rooms.update(settings={"thread": 55}) or True
+                ),
             ),
             patch.object(setup_jobs, "host_setup", self.setup_host),
             patch.object(setup_jobs.time, "monotonic", lambda: self.clock),
@@ -1723,7 +1725,6 @@ class TelegramSetupTest(SetupCase):
         with (
             patch.object(Bot, "open_rooms", Rooms.open_rooms),
             patch.object(Bot, "status_view", return_value=("Status", [])),
-            patch("app.chat.bot.rooms.tag_workflow_configured", return_value=False),
             patch.object(telegram_api, "_active_transport", FakeTransport(telegram)),
         ):
             for chat, code in ((-102, 403), (-103, 429)):
@@ -1771,11 +1772,12 @@ class TelegramSetupTest(SetupCase):
                     )
 
             group = self.create_group(-104)
+            self.admins.add((-104, 8))
             self.fail_progress["sendMessage"] = first_panel_error(
                 "api/sendMessage", 400
             )
             with self.assertRaises(HTTPError) as raised:
-                group.open_rooms()
+                group.open_rooms({"chat": {"id": -104}, "from": {"id": 8}})
             with raised.exception as error:
                 self.assertEqual(error.code, 400)
                 self.assertEqual(json.load(error)["description"], "test panel failure")

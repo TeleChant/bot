@@ -1,18 +1,15 @@
 """Manage group rooms, permissions, and topic locations."""
 
-import io
 import json
 import logging
 from http.client import HTTPException
 from urllib.error import HTTPError
 
 from app.chat.commands import queue_commands
-from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER
+from app.chat.panels import NEGATIVE, SETTINGS, STATUS
 from app.comfy import state
 from app.comfy.api import ComfyError
-from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import request as telegram_request
-from app.messaging.telegram_api import telegram_error
 from app.messaging.topic_sessions import positive_id
 from app.storage.output_folders import topic_folder, topic_number
 
@@ -108,6 +105,11 @@ class Rooms:
                 {
                     "chat_id": self.chat_id,
                     "rooms": self.rooms,
+                    **(
+                        {"settings_control": self.settings_control}
+                        if self.settings_control
+                        else {}
+                    ),
                     "panel_messages": [
                         [thread, kind, ids]
                         for (thread, kind), ids in self.panel_messages.items()
@@ -159,36 +161,13 @@ class Rooms:
         else:
             self.start_progress_id = message_id
 
-    def open_rooms(self):
-        for name, kind, show in (
-            (SETTINGS, "settings", self.show_settings),
-            (STATUS, "status", self.show_status),
-            (NEGATIVE, "negative", self.show_negative),
-            (TAGGER, "threshold", self.show_threshold),
-        ):
-            if name == TAGGER and not tag_workflow_configured():
-                continue
-            if name in self.rooms:
-                room = self.rooms[name]
-                if name == STATUS:
-                    if not room.get("panel"):
-                        show(activating=True)
-                    continue
-                if self.initialized or self.panel_ids(room["thread"], kind):
-                    continue
-            elif name == STATUS:
-                self.rooms[STATUS] = {"thread": None}  # 群組的 General，訊息不帶話題 ID
-            else:
-                self.create_room(name)
-            show(activating=True)
-            self.unpin(name)
-
-    def create_room(self, name):
-        topic = telegram_request(
-            self.api, "createForumTopic", {"chat_id": self.chat_id, "name": name}
-        )["result"]
-        self.rooms[name] = {"thread": topic["message_thread_id"]}
-        self.save_rooms()
+    def open_rooms(self, message):
+        if not self.open_settings(message, activating=True):
+            return False
+        status = self.rooms.setdefault(STATUS, {"thread": None})
+        if not status.get("panel"):
+            self.show_status(activating=True)
+        return True
 
     def room_target(self, name):
         thread = self.rooms[name]["thread"]
@@ -197,130 +176,13 @@ class Rooms:
             **({"message_thread_id": thread} if thread else {}),
         }
 
-    def send_room(self, name, fields, *, timeout=30, preserve_error=False):
-        def send():
-            return telegram_request(
-                self.api,
-                "sendMessage",
-                {**self.room_target(name), **fields},
-                timeout=timeout,
-            )["result"]
-
-        try:
-            return send()
-        except HTTPError as error:
-            if error.code != 400:
-                raise
-            if preserve_error:
-                # Inspect a copy so the caller can still read the response body.
-                with error:
-                    buffer = io.BytesIO(error.read())
-                response = HTTPError(
-                    error.url, error.code, error.msg, error.headers, buffer
-                )
-                description, _ = telegram_error(response)
-                buffer.seek(0)
-            else:
-                response = error
-                description, _ = telegram_error(error)
-            if "thread not found" not in description or not self.rooms[name]["thread"]:
-                if preserve_error:
-                    raise response from None
-                raise
-            if preserve_error:
-                response.close()
-            self.forget_panel_topic(self.rooms[name]["thread"])
-        self.create_room(name)
-        sent = send()
-        self.unpin(name)
-        return sent
-
-    def unpin(self, name):
-        """新房間的選單不要留在釘選列。"""
-        thread = self.rooms[name]["thread"]
-        if not thread:
-            return
-        try:
-            telegram_request(
-                self.api,
-                "unpinAllForumTopicMessages",
-                {
-                    "chat_id": self.chat_id,
-                    "message_thread_id": thread,
-                },
-            )
-        except OSError as error:  # 沒有釘選權限時不影響使用
-            logging.warning(
-                "Could not unpin topic messages (%s)",
-                getattr(error, "code", type(error).__name__),
-            )
-
-    def remember(self, message_id, *, own=False):
-        """記下 settings 房間的訊息，下次傳新選單時刪掉。"""
-        messages = self.rooms[SETTINGS].setdefault("messages", [])
-        if own:
-            self.own_settings_messages.add(message_id)
-        if message_id not in messages:
-            messages.append(message_id)
-            try:
-                self.save_rooms()
-            except OSError as error:
-                messages.pop()
-                logging.warning(
-                    "Could not track settings messages for chat %s (%s)",
-                    self.chat_id,
-                    type(error).__name__,
-                )
-
-    def forget_settings_messages(self, *ids):
-        messages = self.rooms[SETTINGS].get("messages", [])
-        remaining = [message_id for message_id in messages if message_id not in ids]
-        if remaining != messages:
-            messages[:] = remaining
-            self.save_panel_messages()
-
-    def clear_settings(self, *, replaced=(), current=()):
-        messages = self.rooms[SETTINGS].get("messages", [])
-        thread = self.rooms[SETTINGS]["thread"]
-        protected = set(current)
-        protected.update(
-            message_id
-            for (destination, _), ids in self.panel_messages.items()
-            if destination == thread
-            for message_id in ids
-        )
-        protected.update(
-            prompt
-            for _, _, prompt, destination in self.asking.values()
-            if destination == thread
-        )
-        obsolete = [
-            message_id
-            for message_id in messages
-            if positive_id(message_id)
-            and message_id not in protected
-            and message_id not in replaced
-        ]
-        messages[:] = [
-            message_id
-            for message_id in messages
-            if message_id in protected and message_id not in replaced
-        ]
-        own = self.own_settings_messages.intersection(obsolete)
-        self.own_settings_messages.intersection_update(messages)
-        before = [
-            message_id
-            for message_id in self.rooms[SETTINGS].pop("refused", [])
-            if message_id not in protected
-        ]
-        self.discard(
-            [message_id for message_id in obsolete if message_id not in own],
-            bot_ids=own,
-        )
-        if before:
-            # The permission to delete can come back later. Try these on their own,
-            # because one refused message fails the whole request.
-            self.discard(before)
+    def send_room(self, name, fields, *, timeout=30):
+        return telegram_request(
+            self.api,
+            "sendMessage",
+            {**self.room_target(name), **fields},
+            timeout=timeout,
+        )["result"]
 
     def room_of(self, message):
         thread = message.get("message_thread_id")

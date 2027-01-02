@@ -1,4 +1,5 @@
 import html
+import io
 import re
 import tempfile
 import unittest
@@ -7,6 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from PIL import Image
 
@@ -70,6 +72,7 @@ class FilterReadinessTest(unittest.TestCase):
                 panels.SETTINGS: {"thread": 17},
                 panels.TAGGER: {"thread": 27},
             }
+            group.panel_messages[17, "settings"] = (self.panel,)
             group.save_generation_settings(content_filter_terms=["cat"])
 
     def load(self, chat=-101):
@@ -90,7 +93,23 @@ class FilterReadinessTest(unittest.TestCase):
         thread = 17
         user = user or self.admin
         if action is None:
-            message = forum.add(group.chat_id, thread, sender=user, text=text)
+            if text == "/settings":
+                if group.current_panel(thread, "settings") == self.panel:
+                    group.panel_messages.pop((thread, "settings"))
+                # Command updates are delivered to the Bot independently of displayed cards.
+                message = {
+                    "message_id": 50,
+                    "chat": {
+                        "id": group.chat_id,
+                        "type": "supergroup",
+                        "is_forum": True,
+                    },
+                    "from": {"id": user},
+                    "message_thread_id": thread,
+                    "text": text,
+                }
+            else:
+                message = forum.add(group.chat_id, thread, sender=user, text=text)
             if reply_to:
                 message["reply_to_message"] = reply_to
             update = {"message": message}
@@ -98,6 +117,28 @@ class FilterReadinessTest(unittest.TestCase):
             panel = group.current_panel(thread, "settings")
             message = forum.messages[group.chat_id, panel]
             data = f"filter:{group.chat_id:x}:{action}"
+            if (
+                action == "menu"
+                and message["reply_markup"]["inline_keyboard"][0][0].get(
+                    "callback_data"
+                )
+                == "menu:main"
+            ):
+                updates.handle_update(
+                    {
+                        "callback_query": {
+                            "id": "settings",
+                            "from": {"id": user},
+                            "message": message,
+                            "data": "menu:main",
+                        }
+                    },
+                    {group.chat_id: group},
+                    self.load,
+                    self.api,
+                    "TestBot",
+                    9,
+                )
             self.assertIn(
                 data,
                 [
@@ -160,7 +201,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.forum_update(forum, group, action="image-on")
         self.forum_update(forum, group, text="/settings", user=11)
         current = group.current_panel(17, "settings")
-        self.assertNotEqual(panel, current)
+        self.assertEqual(panel, current)
         future.set_result(None)
         group.tick_filter_probe()
         self.assertTrue(group.filter_output_enabled())
@@ -168,6 +209,83 @@ class FilterReadinessTest(unittest.TestCase):
             group.tr("filter_probe_ready"), forum.messages[self.chat, current]["text"]
         )
         self.assertEqual(forum.ids(self.chat, 17), {current, *cards})
+
+    def test_replaced_filter_panel_rejects_old_inputs_and_completed_probe(self):
+        forum = ForumMessages(self.request)
+        self.requests.side_effect = forum
+        group = self.group
+        self.admins.add((self.chat, 11))
+        self.write_tagger_workflow()
+        self.catalog.update(("WDTagger", "PreviewAny"))
+
+        self.forum_update(forum, group, text="/settings")
+        self.forum_update(forum, group, action="menu")
+        self.forum_update(forum, group, action="edit")
+        (old_prompt,) = group.panel_ids(17, "filter_prompts")
+        original = forum.messages[self.chat, old_prompt]
+        future = Future()
+        self.executor.submit.return_value = future
+        self.forum_update(forum, group, action="image-on")
+        old_panel = group.current_panel(17, "settings")
+        del forum.messages[self.chat, old_panel]
+
+        def request(url, fields=None, **kwargs):
+            if url.endswith("/editMessageText") and fields["message_id"] == old_panel:
+                raise HTTPError(
+                    url,
+                    400,
+                    "missing panel",
+                    {},
+                    io.BytesIO(
+                        b'{"description":"Bad Request: message to edit not found"}'
+                    ),
+                )
+            return forum(url, fields, **kwargs)
+
+        self.requests.side_effect = request
+        self.forum_update(forum, group, text="/settings", user=11)
+        new_panel = group.current_panel(17, "settings")
+        self.assertNotEqual(old_panel, new_panel)
+        new_view = forum.messages[self.chat, new_panel].copy()
+        future.set_result(None)
+        group.tick_filter_probe()
+        self.assertEqual(forum.messages[self.chat, new_panel], new_view)
+        self.assertFalse(group.filter_output_enabled())
+        rejected = self.forum_update(forum, group, text="stale rule", reply_to=original)
+        self.assertEqual(group.generation_settings["content_filter_terms"], ["cat"])
+        self.assertIn((self.chat, rejected["message_id"]), forum.messages)
+
+        self.forum_update(forum, group, action="menu", user=11)
+        self.forum_update(forum, group, action="edit", user=11)
+        (fresh_prompt,) = group.panel_ids(17, "filter_prompts")
+        self.forum_update(forum, group, action="edit")
+        newer_prompt = group.panel_ids(17, "filter_prompts")[-1]
+        self.forum_update(
+            forum,
+            group,
+            text="new rule",
+            reply_to=forum.messages[self.chat, newer_prompt],
+        )
+        self.forum_update(
+            forum,
+            group,
+            text="older rule",
+            reply_to=forum.messages[self.chat, fresh_prompt],
+            user=11,
+        )
+        self.assertEqual(
+            self.load().generation_settings["content_filter_terms"], ["new rule"]
+        )
+        self.assertEqual(group.generation_settings["content_filter_revision"], 1)
+        self.executor.submit.assert_called_once()
+        self.assertIn((self.chat, rejected["message_id"]), forum.messages)
+
+        fresh_probe = Future()
+        self.executor.submit.return_value = fresh_probe
+        self.forum_update(forum, group, action="image-on", user=11)
+        fresh_probe.set_result(None)
+        group.tick_filter_probe()
+        self.assertTrue(self.load().filter_output_enabled())
 
     def test_filter_errors_clear_on_next_input_success_restart_and_back(self):
         forum = ForumMessages(self.request)
@@ -196,7 +314,7 @@ class FilterReadinessTest(unittest.TestCase):
 
         self.forum_update(forum, group, text="/settings", user=11)
         current = group.current_panel(17, "settings")
-        self.assertNotEqual(panel, current)
+        self.assertEqual(panel, current)
         self.forum_update(forum, group, text="dog", reply_to=prompt)
         self.assertEqual(group.generation_settings["content_filter_terms"], ["dog"])
         self.assertEqual(forum.ids(self.chat, 17), {current})

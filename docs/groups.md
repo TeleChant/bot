@@ -21,6 +21,14 @@ Telegram group administration and TeleChant Bot ownership are independent roles.
 
 Each group only needs to be activated once and has its own control topics, image generation settings, and tag settings. Use `/settings` to change the group language. ComfyUI, the job queue, and manual starts and stops are shared by all groups.
 
+## Settings and retired topics
+
+New groups use one **Settings** topic for group generation settings, the group default negative prompt, and WD Tagger. When a shared Channel is bound, new job cards appear there and the Bot skips creating a **Jobs** topic. Any existing **Jobs** history remains available.
+
+In an existing group, send `/settings` and check that it opens the Settings panel. If a shared Channel is bound, also check for **Join queue channel** below the Bot’s host status panel in General.
+
+The Bot leaves retired topics for group admins to manage. Admins can close the old `negative` and `wd tagger` topics manually. Close a retired **Jobs** topic only while the shared Channel is in use. Closing a topic keeps its history. Deleting it also removes its history.
+
 ## Who can use the Bot
 
 Any group member who can use the Bot can send jobs to your ComfyUI, using your GPU and the shared queue. TeleChant relies on Telegram’s allowlist to limit access to specific people.
@@ -101,7 +109,7 @@ Known limits
 
 ## Content filter
 
-Admins open **Content filter** from the panel in the `settings` topic. Send a normal text message in that topic to refresh the panel. Start from the [sample blocklist](../app/examples/content-filter.txt), then add the terms you want to block. Tap **Show blocked terms** to see and copy the full list. Each group has its own list and tag threshold. Each job uses the rules in effect when it joined the queue.
+Send `/settings` to open the group’s Settings topic. If it was deleted, a group admin can send `/settings` in General to recreate it. If it is closed, reopen it in Telegram. Admins can open **Content filter** from the **Settings** page. Start from the [sample blocklist](../app/examples/content-filter.txt), then add the terms you want to block. Tap **Show blocked terms** to see and copy the full list. Each group has its own list and tag threshold. Each job uses the rules in effect when it joined the queue.
 
 - **Prompt filtering** checks the actual positive prompt before generation, including Telegram input, tuning input, and required terms.
 - **Generated-image review** checks the tags on each finished image. First [install image to tags](images.md#turn-images-into-text), then tap **Check WDTagger and enable image review**. The Bot enables review after its test succeeds.

@@ -22,6 +22,7 @@ from PIL import Image, PngImagePlugin
 
 from app.chat.bot import jobs as chat_jobs, messages
 from app.chat.bot.panels import Panels
+from app.chat.bot.settings_control import SettingsControl
 from app.comfy import desktop, folders, jobs, models, process, state, tagger
 from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import running_workspaces
@@ -910,6 +911,11 @@ class DesktopTest(unittest.TestCase):
             args.upscale = False
             plan = setup_host.setup(args, self.host)
             group.image_id.return_value = "fixture-image"
+            group.is_control_topic.return_value = False
+            group.is_settings_reply.return_value = False
+            group.tagger_unavailable.side_effect = (
+                lambda: SettingsControl.tagger_unavailable(group)
+            )
             group.is_jobs_topic.return_value = False
             group.room_of.return_value = None
             group.handle_topic_input.return_value = False
@@ -964,6 +970,7 @@ class DesktopTest(unittest.TestCase):
         path = self.output / "saved.png"
         submitted = []
         group = Mock(tr=lambda key, **values: translate("en", key, **values))
+        group.is_control_topic.return_value = False
         group.topic_sessions.sessions = {}
         group.image_file.return_value = path
         group.upscale_selection.return_value = (None, None)

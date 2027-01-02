@@ -709,7 +709,7 @@ def _poll_bot(
                     first_activation = group.chat_id
                 group.refresh_commands()
                 access.activated(group)
-            if group.rooms:
+            if group.rooms or group.settings_control.get("creating"):
                 groups[group.chat_id] = group
             if group.initialized and not initialized and channels is not None:
                 if sum(other.initialized for other in groups.values()) == 2:

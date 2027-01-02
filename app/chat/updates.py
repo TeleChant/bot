@@ -30,10 +30,25 @@ def handle_update(
         )
         if separator and addressed.casefold() != username.casefold():
             return
-        if command in ("/chat", "/jobs"):
-            return
         chat_id = chat["id"]
         group = groups.get(chat_id)
+        if group is not None and chat.get("is_forum") is True:
+            group.bot_id = bot_id
+            if group.settings_control.get("creating"):
+                if "forum_topic_created" in message and group.note_settings_creation(
+                    message
+                ):
+                    return False
+                if "forum_topic_created" in (message.get("reply_to_message") or {}):
+                    group.note_settings_creation(message, in_reply=True)
+            if (
+                command in ("/chat", "/jobs")
+                and group.initialized
+                and not group.is_jobs_topic(message.get("message_thread_id"))
+            ):
+                group.redirect_legacy_activity(message)
+        if command in ("/chat", "/jobs"):
+            return
         join_start = (
             group_join is not None
             and command == "/start"
@@ -68,7 +83,11 @@ def handle_update(
             if command != "/start":
                 return
             group = create_group(chat_id)
+        group.bot_id = bot_id
         if not group.initialized:
+            if command == "/settings" and group.settings_control.get("creating"):
+                group.handle_message(message, command)
+                return False
             if command != "/start":
                 return
             sender = message.get("from") or {}
@@ -115,9 +134,15 @@ def handle_update(
                 if result.status != "ready":
                     group_join.group_result(sender, result, manual=True, group=group)
                     return
-        group.bot_id = bot_id
         thread_id = message.get("message_thread_id")
         if group.is_jobs_topic(thread_id):
+            return False
+        if group.initialized and (
+            command == "/settings" or group.is_control_topic(thread_id)
+        ):
+            group.handle_message(message, command)
+            return False
+        if group.initialized and group.is_settings_reply(message):
             return False
         if group.is_unresolved_topic(thread_id):
             if command == "/topic_settings":
@@ -127,7 +152,7 @@ def handle_update(
                     {**target(message), "text": group.tr("topic_session_unavailable")},
                 )
             return False
-        if group.initialized:  # Nothing is stored before the host approves a group.
+        if group.initialized and not group.is_control_topic(thread_id):
             group.note_topic_name(message)
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
             if text and not command:
@@ -174,7 +199,7 @@ def handle_update(
             return False
         already_started = group.initialized and not group.start_panel_pending
         group.handle_message(message, command)
-        if group.rooms:
+        if group.rooms or group.settings_control.get("creating"):
             groups[chat_id] = group
         if command == "/start" and host_setup is not None:
             host_setup.offer_options(
@@ -195,6 +220,10 @@ def handle_update(
                 return
             group.bot_id = bot_id
             action = query.get("data", "").partition(":")[0]
+            thread_id = message.get("message_thread_id")
+            if group.is_control_topic(thread_id):
+                group.handle_callback(query)
+                return False
             if action == "launch-gpu" and host_setup is not None:
                 host_setup.handle_gpu_settings(group, query)
                 return False
@@ -206,7 +235,6 @@ def handle_update(
             ):
                 group.handle_callback(query)
                 return False
-            thread_id = message.get("message_thread_id")
             if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
                 group.handle_callback(query)  # Only shows a notice.
                 return False

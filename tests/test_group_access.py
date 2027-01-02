@@ -243,7 +243,6 @@ class GroupAccessTest(unittest.TestCase):
             patch.object(main, "comfy_configured", return_value=False),
             patch("app.chat.updates.comfy_configured", return_value=True),
             patch("app.chat.bot.panels.comfy_queue", return_value=None),
-            patch("app.chat.bot.rooms.tag_workflow_configured", return_value=False),
             patch.object(
                 state, "WORKFLOW", ASSETS / "examples/text-to-image-hires.json"
             ),

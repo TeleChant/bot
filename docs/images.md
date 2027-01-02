@@ -8,10 +8,10 @@
 |---|---|---|---|
 | Forced prompts for all groups | Bot owner | Send `/start` in a private chat with the Bot | Every group, before other prompts |
 | Group forced prompts | Group owners and admins | Send `/start` in a private chat with the Bot and select the group | That group, after the prompts for all groups |
-| Default negative prompt | Group owners and admins | The group’s `negative` topic | Regular generation, regeneration, and high-res redraws |
+| Default negative prompt | Group owners and admins | **Settings → Group default negative prompt** | Regular generation, regeneration, and high-res redraws |
 
 - Forced prompts can be positive or negative. They apply to regular generation, regeneration, high-res redraws, and tuning. Forced negative terms come before the default negative prompt.
-- Reply to the edit message to save, or reply with `-` to clear it. Send `-` to clear the default negative prompt too. When it is first set up, the default negative prompt comes from the current workflow.
+- Reply to the edit message to save, or reply with `-` to clear it. To change the group default, choose **Edit** or **Clear** and reply to the Bot’s request. When it is first set up, the default negative prompt comes from the current workflow.
 - The forced negative prompt for all groups defaults to `NSFW` and applies even when there is no owner. The owner can reply with `-` to disable it, and it stays off after a restart.
 - Group admins see that forced terms are in use. Their contents are hidden from admins and can’t be edited by them.
 - The Bot omits prompt metadata from both previews and original images sent to groups.
@@ -64,9 +64,9 @@ The first time the Bot verifies a generated image on disk, it creates two small 
 
 ## Turn images into text
 
-Send an image to the group’s `wd tagger` topic or a topic you created. The Bot replies with tags you can use to generate images. Adjust the tag threshold in the `wd tagger` topic.
+In **Settings → WD Tagger**, choose **Tag an image** and reply to the Bot’s request with your image. You can still send images directly in a topic you created. Group admins can adjust the tag threshold on the WD Tagger page.
 
-**Install** — The Bot owner sends `/start` in the group, selects **Image to tags**, and installs it. Then send `/settings` to create the topic. You can also run the following command on the host.
+**Install** — The Bot owner sends `/start` in the group, selects **Image to tags**, and installs it. Then send `/settings` and open **WD Tagger**. You can also run the following command on the host.
 
 ```sh
 telechant install --tagger

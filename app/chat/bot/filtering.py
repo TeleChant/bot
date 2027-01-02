@@ -32,7 +32,11 @@ class Filtering:
             preview = preview[:1400] + "…"
         mode = self.tr("on" if enabled else "off")
         output_mode = self.tr("on" if output_enabled else "off")
-        if self.filter_probe is not None:
+        probe = self.filter_probe
+        checking = probe is not None and self.filter_panel_current(
+            probe.destination, probe.panel, probe.revision
+        )
+        if checking:
             status = "filter_probe_running"
         else:
             status = tagger_readiness()
@@ -67,12 +71,8 @@ class Filtering:
                 )
             ]
         ]
-        if output_enabled or self.filter_probe is not None:
-            label = (
-                "filter_probe_cancel"
-                if self.filter_probe is not None
-                else "filter_output_turn_off"
-            )
+        if output_enabled or checking:
+            label = "filter_probe_cancel" if checking else "filter_output_turn_off"
             keyboard.append([button(self.tr(label), scope + "image-off")])
         elif status in ("filter_probe_ready", "filter_probe_available"):
             keyboard.append(
@@ -141,21 +141,40 @@ class Filtering:
             bot_ids=(*discarded, *(error[0] for error in errors)),
         )
 
+    def forget_filter_prompts(self, thread):
+        prompts = self.panel_messages.pop((thread, "filter_prompts"), ())
+        for prompt in prompts:
+            self.filter_inputs.pop(prompt, None)
+        if prompts:
+            self.save_panel_messages()
+
+    def filter_panel_current(self, destination, panel, revision):
+        return (
+            self.settings_panel_current(destination, panel)
+            and self.generation_settings.get("content_filter_revision", 0) == revision
+        )
+
     def handle_filter_callback(self, query, data):
         scope, _, action = data.partition(":")
         message = query["message"]
         user = query["from"]
         user_id = user.get("id")
+        destination, panel = message.get("message_thread_id"), message["message_id"]
+        revision = self.generation_settings.get("content_filter_revision", 0)
         if (
             scope != f"{self.chat_id:x}"
             or message.get("chat", {}).get("id") != self.chat_id
             or not self.tuning.own_message(message)
             or not self.is_admin(user_id)
+            or not self.filter_panel_current(destination, panel, revision)
         ):
             return
-        destination = message.get("message_thread_id")
-        if action in ("on", "off", "image-on", "image-off", "edit"):
-            self.cancel_number_input(user_id)
+        probe = self.filter_probe
+        if probe is not None and not self.filter_panel_current(
+            probe.destination, probe.panel, probe.revision
+        ):
+            self.filter_probe = None
+            probe.future.cancel()
         if action == "back":
             try:
                 self.edit(message["message_id"], *self.settings_view())
@@ -180,12 +199,14 @@ class Filtering:
                 timeout=5,
             )["result"]
             prompt = self.sent_panel_id(result, destination)
+            self.record_settings_prompt(prompt)
+            if not self.filter_panel_current(destination, panel, revision):
+                return
             self.clean_filter_messages(destination, owner=user_id, orphaned=True)
+            if not self.filter_panel_current(destination, panel, revision):
+                return
             self.filter_inputs[prompt] = FilterInput(
-                user_id,
-                destination,
-                message["message_id"],
-                self.generation_settings.get("content_filter_revision", 0),
+                user_id, destination, panel, revision
             )
             self.record_panel(
                 destination,
@@ -228,14 +249,19 @@ class Filtering:
                         or not 0.05 <= threshold <= 1
                     ):
                         note = "filter_requires_tagger"
-                    else:
+                    elif (
+                        self.is_admin(user_id)
+                        and self.filter_probe is None
+                        and not self.filter_output_enabled()
+                        and self.filter_panel_current(destination, panel, revision)
+                    ):
                         future = self.renderer.submit(verify_tagger, threshold)
                         self.idle.jobs.append(future)
                         self.filter_probe = FilterProbe(
                             user_id,
                             message["message_id"],
                             destination,
-                            self.generation_settings.get("content_filter_revision", 0),
+                            revision,
                             future,
                         )
         elif action == "image-off":
@@ -247,7 +273,9 @@ class Filtering:
         elif action not in ("menu", "image-on"):
             return
         try:
-            self.edit(message["message_id"], *self.filter_view(note))
+            fields = self.filter_view(note)
+            if self.filter_panel_current(destination, panel, revision):
+                self.edit(panel, *fields)
         finally:
             if action == "menu":
                 self.clean_filter_messages(destination, orphaned=True)
@@ -256,29 +284,34 @@ class Filtering:
         probe = self.filter_probe
         if probe is None or not probe.future.done():
             return
-        self.filter_probe = None
+        note = None
         try:
             probe.future.result()
         except Exception as error:
-            self.filter_verified = False
             logging.warning("Output tagger check failed (%s)", type(error).__name__)
             note = "filter_probe_failed"
-        else:
-            if probe.revision != self.generation_settings.get(
-                "content_filter_revision", 0
-            ) or not self.is_admin(probe.owner):
-                note = "filter_probe_stale"
-            else:
-                self.filter_verified = True
-                note = (
-                    None
-                    if self.save_generation_settings(content_filter_output_enabled=True)
-                    else "settings_save_failed"
-                )
-        self.edit(
-            self.current_panel(probe.destination, "settings", probe.panel),
-            *self.filter_view(note),
-        )
+        if self.filter_probe is not probe:
+            return
+        admin = self.is_admin(probe.owner)
+        if self.filter_probe is not probe:
+            return
+        self.filter_probe = None
+        if not self.filter_panel_current(
+            probe.destination, probe.panel, probe.revision
+        ):
+            return
+        if not admin:
+            note = "filter_probe_stale"
+        self.filter_verified = note is None
+        if self.filter_verified and not self.save_generation_settings(
+            content_filter_output_enabled=True
+        ):
+            note = "settings_save_failed"
+        fields = self.filter_view(note)
+        if self.filter_probe is None and self.filter_panel_current(
+            probe.destination, probe.panel, probe.revision
+        ):
+            self.edit(probe.panel, *fields)
 
     def has_split_filter_term(self, terms):
         """Find a term too long for one card, or the pasted parts of a saved one."""
@@ -348,6 +381,7 @@ class Filtering:
             or message.get("from", {}).get("id") != pending.owner
             or message.get("message_thread_id") != pending.destination
             or message.get("sender_chat")
+            or "external_reply" in message
             or not self.is_admin(pending.owner)
         ):
             self.tuning.send(reply, "topic_input_denied")
@@ -355,6 +389,11 @@ class Filtering:
         destination = pending.destination
         reply_id = self.setting_message_id(message, destination)
         revision = self.generation_settings.get("content_filter_revision", 0)
+        if self.filter_inputs.get(
+            prompt_id
+        ) is not pending or not self.settings_panel_current(destination, pending.panel):
+            self.tuning.send(reply, "filter_input_stale")
+            return True
         if revision != pending.revision:
             self.show_filter_error(message, self.tr("filter_input_stale"))
             return True
@@ -378,17 +417,13 @@ class Filtering:
             return True
 
         def current_revision():
-            return (
-                self.generation_settings.get("content_filter_revision") == revision + 1
-            )
+            return self.filter_panel_current(destination, pending.panel, revision + 1)
 
         def confirmed_panel():
             heading, keyboard = self.filter_view("filter_saved")
             return {
                 "chat_id": self.chat_id,
-                "message_id": self.current_panel(
-                    destination, "settings", pending.panel
-                ),
+                "message_id": pending.panel,
                 "text": heading,
                 "reply_markup": {"inline_keyboard": keyboard},
             }
@@ -396,14 +431,19 @@ class Filtering:
         def replace_confirmation():
             if current_revision():
                 fields = confirmed_panel()
-                del fields["message_id"]
-                self.replace_panel("settings", target(message), fields)
+                if current_revision():
+                    del fields["message_id"]
+                    replacement = self.replace_panel(
+                        "settings", target(message), fields
+                    )
+                    if replacement is not None and replacement != pending.panel:
+                        self.forget_filter_prompts(destination)
 
+        self.clean_filter_messages(destination, owner=pending.owner, reply_id=reply_id)
         self.tuning.request(
             "editMessageText",
-            confirmed_panel,
+            confirmed_panel(),
             valid=current_revision,
             failure=replace_confirmation,
         )
-        self.clean_filter_messages(destination, owner=pending.owner, reply_id=reply_id)
         return True
