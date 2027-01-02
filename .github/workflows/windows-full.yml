@@ -1,0 +1,34 @@
+name: Windows full suite
+on:
+  push:
+    branches: ['worker/telechant-sdxl-default-ci-ea76cce']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy: {fail-fast: false, matrix: {python: ['3.10', '3.13']}}
+    name: windows ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 2}
+      - name: Verify source commit and license bytes
+        shell: pwsh
+        run: |
+          $parent = (git rev-parse 'HEAD^').Trim()
+          $changed = @(git diff --name-only 'HEAD^' HEAD)
+          if ($parent -ne 'ea76cce927464617120cebc3e44d6a196cbd15d6' -or $changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/windows-full.yml') {
+            throw 'The workflow commit must contain only the workflow above the reviewed source.'
+          }
+          $file = Get-Item -LiteralPath 'app/licenses/sdxl-LICENSE.md'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+          if ($file.Length -ne 14109 -or $hash -ne '19b6998b569b53ac1fc2158a8a3202c8699a9a4605b47075715d9c96be7fb6d0') {
+            throw 'The checked-out English license bytes differ from upstream.'
+          }
+          Write-Host "Source: $parent. English license: $($file.Length) bytes, SHA-256 $hash."
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: {python-version: '${{ matrix.python }}'}
+      - run: uv sync --locked
+      - {name: Terminal, run: 'uv run --locked --with pywinpty==3.1.2 --with pyte==0.8.2 python -m unittest tests.test_windows_terminal -v'}
+      - {name: Full, if: always(), run: 'uv run --locked python -m unittest discover -v'}
