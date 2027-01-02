@@ -7,6 +7,7 @@ from app.chat.bot.settings_control import LEGACY_PANELS
 from app.chat.group_join import start_reply
 from app.chat.jobs_topic import display_text
 from app.chat.panels import STATUS
+from app.chat.sdxl_consent import ACTION as SDXL_AGREEMENT
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, load_workflow, selected_upscaler
@@ -14,8 +15,10 @@ from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
+from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow.diagnostics import generation_diagnostic
+from app.workflow.default_source import is_shipped_workflow, stock_checkpoint
 from app.workflow.prompts import build_workflow
 from app.workflow.settings import NUMBERS, get_scale, set_size, workflow_size
 from app.workflow.workflow_defaults import WorkflowStructureError
@@ -211,6 +214,7 @@ class Messages:
 
     def generate_from_message(self, reply, text, thread_id, owner, *, original=None):
         workflow = load_workflow()
+        shipped = is_shipped_workflow(workflow)
         settings, topic_size = self.generation_settings_for(thread_id)
         try:
             self.apply_generation_settings(workflow, thread_id, settings, topic_size)
@@ -220,6 +224,7 @@ class Messages:
                 fresh_prompt=True,
                 owner=owner,
                 display_prompt=original,
+                require_sdxl=shipped and stock_checkpoint(workflow) == CHECKPOINT.name,
             )
         except WorkflowStructureError:
             diagnostic = generation_diagnostic(
@@ -239,6 +244,9 @@ class Messages:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
+        if action == SDXL_AGREEMENT:
+            self.sdxl_consent.accept(self, query, value, present=present)
+            return
         thread = message.get("message_thread_id")
         control = self.is_control_topic(thread)
         if control and thread != self.settings_thread():
@@ -407,7 +415,7 @@ class Messages:
                     {**reply_target(message), "text": self.tr(str(error))},
                 )
             else:
-                self.handle_image(action, message, path, query["from"].get("id"))
+                self.handle_image(action, message, path, submitter_id(query))
         elif action == "ask" and value in NUMBERS:
             self.request_settings_input(query["from"], value, message["message_id"])
         elif action == "lang":

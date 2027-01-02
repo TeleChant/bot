@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -15,7 +16,7 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app.chat import shared_prompts, tuning, updates
+from app.chat import sdxl_consent, shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
 from app.chat.bot import Bot
@@ -27,6 +28,7 @@ from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.host.live import width
 from app.messaging import telegram_api, topic_sessions
+from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
@@ -296,6 +298,84 @@ class TuningTest(unittest.TestCase):
                         self.assertLessEqual(
                             max(width(entry["text"]) for entry in row), 18
                         )
+
+    def assert_stock_tune_requires_agreement(self, source, panel):
+        group = self.groups[self.chat]
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        before = self.messages[panel].copy()
+        draft = next(iter(group.tuning.drafts.values()))
+        notice = {
+            **self.message(self.chat, self.topic, 900, self.bot_id),
+            "from": {"id": self.bot_id, "is_bot": True},
+            "date": 1,
+            "document": {
+                "file_name": "LICENSE.md",
+                "file_size": 14_109,
+                "file_unique_id": "fixture-license",
+            },
+            "reply_to_message": source,
+        }
+
+        def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
+            self.assertEqual(fields["message_thread_id"], self.topic)
+            notice["reply_markup"] = fields["reply_markup"]
+            return {"result": notice}
+
+        with patch.object(sdxl_consent, "upload", side_effect=upload) as send:
+            self.press(panel, "submit")
+            self.press(panel, "submit")
+        send.assert_called_once()
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.assertEqual(self.messages[panel], before)
+        data = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.update(
+            callback_query={
+                "id": "agree",
+                "message": notice,
+                "from": {"id": self.alice, "is_bot": False},
+                "data": data,
+            }
+        )
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.press(panel, "submit")
+        self.jobs.assert_called_once()
+        self.assertNotIn(draft, group.tuning.drafts.values())
+
+    def test_stock_source_sdxl_tune_preserves_draft_until_manual_retry(self):
+        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
+        shutil.copyfile(fixture, self.root / "stock.png")
+        source = self.source("stock.png", ref=("9", 0, 1))
+        self.button(source, "tune:9:0:1")
+        self.assert_stock_tune_requires_agreement(source, self.panels[-1]["message_id"])
+
+    def test_stock_defaults_sdxl_tune_preserves_draft_until_manual_retry(self):
+        original = json.loads(state.WORKFLOW.read_bytes())
+        workflow_defaults.fill_models(original, checkpoint=CHECKPOINT.name)
+        state.WORKFLOW.write_text(json.dumps(original), encoding="utf-8")
+        self.write_png("blank.png", None)
+        source = self.source("blank.png", native=False)
+        self.reply(source, "/tune@TestBot")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "defaults")
+        self.enter(panel, "positive", "synthetic test")
+        self.enter(panel, "negative", "-")
+        self.assert_stock_tune_requires_agreement(source, panel)
+
+    def test_stock_source_tune_with_another_checkpoint_needs_no_agreement(self):
+        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
+        shutil.copyfile(fixture, self.root / "stock.png")
+        source = self.source("stock.png", ref=("9", 0, 1))
+        self.button(source, "tune:9:0:1")
+        panel = self.panels[-1]["message_id"]
+        self.press(panel, "menu:ckpt_name")
+        self.press(panel, "pick:ab123456")
+        with patch.object(sdxl_consent, "upload") as upload:
+            self.press(panel, "submit")
+        upload.assert_not_called()
+        self.jobs.assert_called_once()
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))
