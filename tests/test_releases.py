@@ -20,6 +20,7 @@ import tests
 from app import cli
 from app.paths import PROJECT
 from app.setup import releases, update
+from tests.terminal import TerminalCase
 
 FAKE_UV = """
 import os, pathlib, shlex, sys
@@ -244,6 +245,163 @@ needs_installer = unittest.skipUnless(
 )
 
 
+class BootstrapConfirmationTest(TerminalCase):
+    prompt = "Continue with TeleChant installation? [y/N]"
+    notices = (
+        "https://github.com/TeleChant/telechant-bot/blob/main/THIRD_PARTY_LICENSES.md"
+    )
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.calls = self.root / "calls"
+        self.installed = self.root / "installed"
+        self.command = (
+            "/bin/sh",
+            "-c",
+            'unset TELECHANT_INSTALLER; cat "$1" | /bin/sh',
+            "install",
+            str(PROJECT / "install/install.sh"),
+        )
+        self.environment = {
+            "HOME": str(self.root),
+            "PATH": os.pathsep.join((str(self.root), os.defpath)),
+            "TELECHANT_HOME": str(self.root / "install-target"),
+            "TEST_CALLS": str(self.calls),
+            "TEST_SCRATCH": str(self.root / "scratch"),
+            "TEST_MANAGED_PYTHON": str(self.root / "managed-python"),
+            "TEST_INSTALLED": str(self.installed),
+        }
+        tools = {
+            "mktemp": (
+                'printf "mktemp\n" >> "$TEST_CALLS"\n'
+                'mkdir "$TEST_SCRATCH" && printf "%s\n" "$TEST_SCRATCH"\n'
+            ),
+            "curl": (
+                'printf "curl %s\n" "$*" >> "$TEST_CALLS"\n'
+                ': > "$TEST_SCRATCH/install.py"\n'
+            ),
+            "uv": (
+                'printf "uv %s\n" "$*" >> "$TEST_CALLS"\n'
+                'case "$2" in\n'
+                "    install) exit 0 ;;\n"
+                '    find) printf "%s\n" "$TEST_MANAGED_PYTHON" ;;\n'
+                "    *) exit 99 ;;\n"
+                "esac\n"
+            ),
+            "managed-python": (
+                'printf "installer\n" >> "$TEST_CALLS"\n' ': > "$TEST_INSTALLED"\n'
+            ),
+        }
+        for name, body in tools.items():
+            tool = self.root / name
+            tool.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            tool.chmod(0o755)
+
+    def confirm_terminal(self, answer, *, command=None):
+        self.start(
+            *(command or self.command), folder=self.root, environment=self.environment
+        )
+        self.read(self.prompt, seconds=4)
+        self.assertIn(self.notices, self.output)
+        self.assertIn("astral.sh", self.output)
+        self.assertIn("telechant.com", self.output)
+        self.assertFalse(self.calls.exists())
+        self.type(answer)
+        return self.ended(seconds=5)
+
+    def assert_bootstrapped(self):
+        mktemp, curl, install, find, installer = self.calls.read_text().splitlines()
+        self.assertEqual(mktemp, "mktemp")
+        self.assertIn("https://telechant.com/install.py", curl)
+        self.assertEqual(install, "uv python install --no-config 3.13")
+        self.assertEqual(find, "uv python find --no-config --no-project --system 3.13")
+        self.assertEqual(installer, "installer")
+        self.assertTrue(self.installed.is_file())
+
+    def test_acceptance_reads_terminal_with_script_on_stdin(self):
+        self.assertEqual(self.confirm_terminal(b"y\n"), 0)
+        self.assert_bootstrapped()
+
+    def test_declining_empty_and_eof_stop_before_side_effects(self):
+        for answer in (b"n\n", b"\n", b"\x04"):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.confirm_terminal(answer), 1)
+                self.assertEqual(self.output.count(self.prompt), 1)
+                self.assertFalse(self.calls.exists())
+                self.assertFalse(self.installed.exists())
+
+    def restrict_terminal_open(self, original, replacement):
+        # Simulate a failed open without losing the real controlling terminal.
+        source = Path(self.command[-1]).read_text(encoding="utf-8")
+        self.assertEqual(source.count(original), 1)
+        restricted = self.root / "restricted-install.sh"
+        restricted.write_text(
+            source.replace(original, replacement),
+            encoding="utf-8",
+        )
+        return (*self.command[:-1], str(restricted))
+
+    def test_readable_terminal_with_no_write_access_respects_decline_once(self):
+        command = self.restrict_terminal_open(
+            "show_install_confirmation >/dev/tty", "show_install_confirmation >/"
+        )
+        self.assertEqual(self.confirm_terminal(b"n\n", command=command), 1)
+        self.assertEqual(self.output.count(self.prompt), 1)
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.installed.exists())
+
+    def assert_terminal_failure_stops_installation(self, command, message):
+        shell, flag, pipeline, name, script = command
+        self.start(
+            shell,
+            flag,
+            f'{pipeline} >"$TEST_CALLS.stdout" 2>"$TEST_CALLS.stderr"',
+            name,
+            script,
+            folder=self.root,
+            environment=self.environment,
+        )
+        self.assertEqual(self.ended(seconds=5), 1)
+        self.assertIn(
+            message,
+            self.calls.with_suffix(".stderr").read_text(encoding="utf-8"),
+        )
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.installed.exists())
+
+    def test_readable_terminal_without_visible_output_stops_before_installing(self):
+        command = self.restrict_terminal_open(
+            "show_install_confirmation >/dev/tty", "show_install_confirmation >/"
+        )
+        self.assert_terminal_failure_stops_installation(
+            command, "Could not display the installation prompt"
+        )
+
+    def test_attached_terminal_with_unreadable_input_stops_before_installing(self):
+        command = self.restrict_terminal_open("3</dev/tty", "3</dev/null/no-terminal")
+        self.assert_terminal_failure_stops_installation(
+            command, "Could not read installation confirmation"
+        )
+
+    def test_no_controlling_terminal_installs_automatically(self):
+        result = subprocess.run(
+            self.command,
+            env=self.environment,
+            cwd=self.root,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(self.prompt, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assert_bootstrapped()
+
+
 @unittest.skipIf(os.name == "nt", "The integration fixture uses a POSIX fake uv.")
 class InstallTest(unittest.TestCase):
     def setUp(self):
@@ -347,6 +505,7 @@ class InstallTest(unittest.TestCase):
             env={**self.env, **overrides},
             cwd=cwd or self.root,
             stdin=subprocess.DEVNULL,
+            start_new_session=True,
             encoding="utf-8",
             capture_output=True,
             timeout=30,
@@ -1170,7 +1329,6 @@ sys.exit(releases.main())
         sh = shutil.which("dash") or shutil.which("sh")
         script = PROJECT / "install/install.sh"
         self.assertEqual(self.execute([sh, "-n", script]).returncode, 0)
-        self.assertNotRegex(script.read_text(), r"\bread\b|/dev/tty")
         self.assertEqual(
             self.execute(
                 [sh, script], TELECHANT_INSTALLER="https://example.invalid/install.py"
