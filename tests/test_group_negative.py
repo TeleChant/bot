@@ -517,6 +517,9 @@ class GroupNegativeTest(unittest.TestCase):
             {"text": ".", "is_topic_message": False},
             {"forum_topic_edited": {"name": "Settings"}},
             {"pinned_message": {"text": "."}},
+            {"checklist_tasks_added": {"tasks": [{"id": 1, "text": "Task"}]}},
+            {"checklist_tasks_done": {"marked_as_done_task_ids": [1]}},
+            {"caption": ".", "reply_to_checklist_task_id": 1},
             {"text": "/chat"},
             {"text": "/jobs"},
             {"text": "/start"},
@@ -668,16 +671,50 @@ class GroupNegativeTest(unittest.TestCase):
         forum = self.use_forum()
         group, other = self.groups.values()
         chat, thread = group.chat_id, group.settings_thread()
-        for field, source_type in (
-            ("reply_to_message", "input"),
-            ("external_reply", "panel"),
-            ("forward_origin", "panel"),
-            ("external_reply", "foreign"),
-            ("forward_origin", "idless"),
-            ("reply_to_message", "unrelated"),
-            ("reply_to_message", "other_topic"),
+        text_reply = {"text": "reference"}
+        for field, source_type, content in (
+            ("reply_to_message", "input", text_reply),
+            (
+                "reply_to_message",
+                "input",
+                {
+                    "checklist": {
+                        "title": "Synthetic list",
+                        "tasks": [{"id": 1, "text": "Task"}],
+                    }
+                },
+            ),
+            (
+                "reply_to_message",
+                "panel",
+                {"story": {"id": 5, "chat": {"id": chat, "type": "supergroup"}}},
+            ),
+            (
+                "reply_to_message",
+                "input",
+                {
+                    "rich_message": {
+                        "blocks": [{"type": "paragraph", "text": "Reference"}]
+                    }
+                },
+            ),
+            ("reply_to_message", "input", {"widget": {"html": "<p>Reference</p>"}}),
+            (
+                "reply_to_message",
+                "input",
+                {
+                    "live_photo": {"file_id": "fixture-live-photo"},
+                    "photo": [{"file_id": "fixture-photo"}],
+                },
+            ),
+            ("external_reply", "panel", text_reply),
+            ("forward_origin", "panel", text_reply),
+            ("external_reply", "foreign", text_reply),
+            ("forward_origin", "idless", text_reply),
+            ("reply_to_message", "unrelated", text_reply),
+            ("reply_to_message", "other_topic", text_reply),
         ):
-            with self.subTest(field=field, source=source_type):
+            with self.subTest(field=field, source=source_type, content=content):
                 self.forum_message(forum, chat, thread, "/settings")
                 forum.deleted.clear()
                 panel = self.settings_panel(forum, group)
@@ -728,7 +765,7 @@ class GroupNegativeTest(unittest.TestCase):
                         chat,
                         destination,
                         sender=12,
-                        text="reference",
+                        **content,
                         **{field: source},
                     )
                     if source_type == "other_topic":
@@ -751,6 +788,19 @@ class GroupNegativeTest(unittest.TestCase):
                     expected.remove(source["message_id"])
                     self.assertIn((chat, source["message_id"]), forum.messages)
                 if source_type != "other_topic":
+                    replacement = group.current_panel(thread, "settings")
+                    self.assertGreater(replacement, new_id)
+                    restarted = self.open_group(chat)
+                    self.assertEqual(
+                        restarted.current_panel(thread, "settings"), replacement
+                    )
+                    self.assertIn(
+                        (thread, new_id),
+                        [
+                            tuple(ref[:2])
+                            for ref in restarted.settings_control["activity_refs"]
+                        ],
+                    )
                     expected.add(new_id)
                     self.assertIn((chat, new_id), forum.deleted)
                 if source_type not in ("idless", "other_topic"):
