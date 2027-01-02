@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, PngImagePlugin
 
+import tests  # noqa: F401  Install the test guard.
 from app.setup.assets import CHECKPOINT
 from app.workflow.canvas import (
     BASE_PROMPT,
