@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from tests.test_setup_choice import ChoiceCase, Later
 from tests.test_telegram_setup import INSTALLED, plan
@@ -56,7 +57,7 @@ class World:
             return saved, (), (((saved["pid"], 1.0),), ())
         return None
 
-    def stop_owned(self, saved, *, expected=None):
+    def stop_owned(self, saved, targets, *, require_listener):
         self.test.assertEqual(self.state, "idle")
         self.test.assertEqual(saved, self.ownership_record())
         self.test.assertTrue(self.owned)
@@ -99,7 +100,8 @@ class RestartCase(ChoiceCase):
                 "restart_settings_match",
                 side_effect=lambda saved, **kwargs: not self.world.changed,
             ),
-            patch.object(comfy_process, "stop_owned_comfy", self.world.stop_owned),
+            patch.object(comfy_process, "owned_stop_targets", return_value=[Mock()]),
+            patch.object(comfy_process, "stop_comfy_processes", self.world.stop_owned),
             patch.object(comfy_process, "ensure_comfy", self.world.ensure_comfy),
             patch.object(time, "sleep", lambda seconds: None),
             patch.object(restarts, "file_lock", lambda *a, **k: nullcontext()),
@@ -389,7 +391,9 @@ class EngineTest(unittest.TestCase):
             ) as address,
             patch.object(comfy_process, "engine_state") as engine,
             patch.object(comfy_process, "tagger_loaded") as tagger,
-            patch.object(comfy_process, "stop_owned_comfy", return_value=True) as stop,
+            patch.object(
+                comfy_process, "stop_comfy_processes", return_value=True
+            ) as stop,
             patch.object(comfy_process, "ensure_comfy") as start,
         ):
             cases = (
@@ -478,10 +482,8 @@ class EngineTest(unittest.TestCase):
                     )
                     stop.assert_called_once_with(
                         active.return_value,
-                        expected=(
-                            ((11, 4.0), (12, 5.0)),
-                            tuple(targets.return_value[0].cmdline.return_value),
-                        ),
+                        targets.return_value,
+                        require_listener=True,
                     )
                     start.assert_called_once_with()
 
@@ -719,6 +721,119 @@ class EngineTest(unittest.TestCase):
                         reused_child,
                     ):
                         process.terminate.assert_not_called()
+
+    def test_automatic_restart_reads_queue_last_on_verified_targets(self):
+        port = "49271"
+        saved = {"pid": 12, "started": 5.0, "port": port, "settings": "known"}
+        owner = Mock(pid=12, **{"create_time.return_value": 5.0})
+        listener = Mock(pid=11, **{"create_time.return_value": 4.0})
+        targets = [listener, owner]
+
+        for event, outcome in (
+            ("job during ownership lookup", "busy"),
+            ("job during tagger lookup", "busy"),
+            ("queue 503", "unknown"),
+            ("tagger 503", "unknown"),
+            ("tagger loaded", "ready"),
+            ("listener gone", "external"),
+            ("idle", "ready"),
+        ):
+            with self.subTest(event=event):
+                committed = busy = launched = False
+                final_steps = []
+
+                def commit():
+                    nonlocal committed
+                    committed = True
+                    return True
+
+                def answering(pid):
+                    nonlocal busy
+                    if committed:
+                        final_steps.append("identity")
+                        busy = event == "job during ownership lookup"
+                    return targets
+
+                def command():
+                    if committed:
+                        final_steps.append("argv")
+                    return ["python", "main.py"]
+
+                def request(url, *, timeout):
+                    nonlocal busy
+                    if url.endswith("/queue"):
+                        if owner.terminate.called:
+                            raise ConnectionRefusedError
+                        if committed:
+                            final_steps.append("queue")
+                            if event == "queue 503":
+                                raise HTTPError(url, 503, "Unavailable", {}, None)
+                        return {
+                            "queue_running": [],
+                            "queue_pending": [[1]] if busy else [],
+                        }
+                    self.assertTrue(url.endswith("/object_info/WDTagger"), url)
+                    if committed and not launched:
+                        final_steps.append("tagger")
+                        if event == "job during tagger lookup":
+                            busy = True
+                        elif event == "tagger 503":
+                            raise HTTPError(url, 503, "Unavailable", {}, None)
+                        elif event == "tagger loaded":
+                            return {"WDTagger": {}}
+                    return {"WDTagger": {}} if launched else {}
+
+                def signal_listener():
+                    final_steps.append("signal")
+                    if event == "listener gone":
+                        raise comfy_process.psutil.NoSuchProcess(listener.pid)
+
+                def ensure_comfy():
+                    nonlocal launched
+                    launched = True
+
+                listener.cmdline.side_effect = command
+                listener.terminate.reset_mock(side_effect=True)
+                listener.terminate.side_effect = signal_listener
+                owner.terminate.reset_mock()
+                with (
+                    patch.object(state, "COMFY_PORT", port),
+                    patch.object(
+                        comfy_process, "active_process_record", return_value=saved
+                    ),
+                    patch.object(
+                        comfy_process, "answering_processes", side_effect=answering
+                    ),
+                    patch.object(comfy_process, "restart_blocker", return_value=None),
+                    patch.object(comfy_process, "select_launch"),
+                    patch.object(comfy_process, "request_json", side_effect=request),
+                    patch.object(comfy_api, "request_json", side_effect=request),
+                    patch.object(comfy_process, "process_started", return_value=None),
+                    patch.object(
+                        comfy_process.psutil, "wait_procs", return_value=(targets, [])
+                    ),
+                    patch.object(
+                        comfy_process, "ensure_comfy", side_effect=ensure_comfy
+                    ),
+                ):
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, commit), outcome
+                    )
+                self.assertEqual(
+                    final_steps[:4], ["identity", "argv", "tagger", "queue"]
+                )
+                if event in ("idle", "listener gone"):
+                    self.assertEqual(final_steps[4:], ["signal"])
+                    listener.terminate.assert_called_once_with()
+                else:
+                    self.assertEqual(final_steps[4:], [])
+                    listener.terminate.assert_not_called()
+                if event == "idle":
+                    owner.terminate.assert_called_once_with()
+                    self.assertTrue(launched)
+                else:
+                    owner.terminate.assert_not_called()
+                    self.assertFalse(launched)
 
     def test_portable_restart_matches_its_direct_command_without_manager(self):
         root = self.record.parent.resolve()

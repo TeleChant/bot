@@ -447,21 +447,35 @@ def stop_comfy(busy=False, *, require_idle=False):
     logging.info("Stopped ComfyUI")
 
 
-def stop_owned_comfy(saved, *, expected=None, timeout=10, log_failure=logging.error):
-    """Stop the listening process and its launchers, then wait for their exit."""
+def owned_stop_targets(saved, *, expected=None):
     if state.desktop_mode():
-        return False
+        return []
     if expected is not None and saved != active_process_record():
-        return False
+        return []
     pid = saved["pid"]
     try:
         targets = answering_processes(pid)
         if not targets or targets[-1].create_time() != saved["started"]:
-            return False
+            return []
         if expected is not None and restart_observation(targets) != expected:
-            return False
+            return []
     except (psutil.Error, OSError, TypeError, ValueError):
+        return []
+    return targets
+
+
+def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
+    """Stop the listening process and its launchers, then wait for their exit."""
+    if not (targets := owned_stop_targets(saved)):
         return False
+    return stop_comfy_processes(
+        saved, targets, timeout=timeout, log_failure=log_failure
+    )
+
+
+def stop_comfy_processes(
+    saved, targets, *, timeout=10, log_failure=logging.error, require_listener=False
+):
     try:
         signalled = False
         # psutil rechecks each process's identity when sending the signal.
@@ -470,12 +484,14 @@ def stop_owned_comfy(saved, *, expected=None, timeout=10, log_failure=logging.er
                 target.terminate()
                 signalled = True
             except psutil.NoSuchProcess:
-                pass
+                if require_listener and not signalled:
+                    return False
         if not signalled:
             return False
         _, alive = psutil.wait_procs(targets, timeout=timeout)
         if alive or (
-            process_started(pid) == saved["started"] and answering_processes(pid)
+            process_started(saved["pid"]) == saved["started"]
+            and answering_processes(saved["pid"])
         ):
             log_failure("ComfyUI did not stop in time")
             raise ComfyError("stop_failed")
@@ -851,11 +867,13 @@ def owned_restart_target():
     return None
 
 
-def restart_readiness():
+def restart_readiness(*, queue_last=False):
+    loaded = tagger_loaded() if queue_last else None
     engine_status = engine_state()
     if engine_status != "idle":
         return "ready" if engine_status == "off" else engine_status
-    loaded = tagger_loaded()
+    if not queue_last:
+        loaded = tagger_loaded()
     if loaded is None:
         return "unknown"
     if loaded:
@@ -903,11 +921,14 @@ def restart_comfy(allowed, commit):
         return outcome
     if not commit():
         return "unknown"
-    if outcome := restart_readiness():
-        return outcome
     with status.doing("start"):
         logging.info("Restarting ComfyUI")
-        if not stop_owned_comfy(saved, expected=expected):
+        if not (targets := owned_stop_targets(saved, expected=expected)):
+            return "external"
+        # Read the queue after all other probes, then signal this verified chain.
+        if outcome := restart_readiness(queue_last=True):
+            return outcome
+        if not stop_comfy_processes(saved, targets, require_listener=True):
             return "external"
         deadline = time.monotonic() + 30
         while engine_state() != "off":  # Another one cannot use its port before that.
