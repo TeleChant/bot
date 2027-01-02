@@ -19,7 +19,7 @@ from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import output_file
 from app.comfy.jobs import submitter_id
-from app.comfy.models import checkpoints, load_workflow, use_current_upscalers
+from app.comfy.models import checkpoints, use_current_upscalers
 from app.messaging.telegram_api import (
     button,
     fit_button_rows,
@@ -30,7 +30,6 @@ from app.messaging.telegram_api import (
 )
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import TopicSession, forum_message_link
-from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES, translate
 from app.workflow.canvas import (
     HIRES_RESIZE,
@@ -41,7 +40,6 @@ from app.workflow.canvas import (
     load_graph_with_base,
     prompt_node,
 )
-from app.workflow.default_source import is_shipped_image, is_shipped_workflow
 from app.workflow.prompts import apply_group_prompts
 from app.workflow.settings import get_scale, set_size, workflow_size
 from app.workflow.tune_graph import FIELDS as TUNE_FIELDS
@@ -683,29 +681,6 @@ class TunePanels:
             return True
         return False
 
-    def uses_shipped_sdxl(self, draft, path):
-        if draft.values["ckpt_name"] != CHECKPOINT.name:
-            return False
-        try:
-            if draft.source is not None:
-                graph, base, _ = load_graph_with_base(path)
-                return is_shipped_image(path, graph) and draft.source == inspect_output(
-                    graph, base, None, self.selected_exists
-                )
-            return is_shipped_workflow(load_workflow()) and is_shipped_workflow(
-                draft.template, rendered=True
-            )
-        except (
-            AttributeError,
-            OSError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValueError,
-            StopIteration,
-        ):
-            return False
-
     def callback(self, query, data, session):
         self.prune()
         message = query["message"]
@@ -745,16 +720,22 @@ class TunePanels:
             ):
                 self.answer(query, "tune_incomplete")
                 return
-            path = output_file(draft.image_name)
-            if path is None or (
+            if output_file(draft.image_name) is None or (
                 draft.source is not None
                 and not self.selected_exists(draft.source.selected_image)
             ):
                 self.answer(query, "tune_selected_missing")
                 return
+            reply = self.reply(draft)
+            if not self.group.sdxl_consent.require(
+                self.group,
+                reply,
+                submitter_id(query),
+                on_block=lambda: self.answer(query),
+            ):
+                return
             try:
                 workflow = self.workflow(draft)
-                reply = self.reply(draft)
                 model, _ = self.group.upscale_selection(reply.get("message_thread_id"))
                 use_current_upscalers(workflow, model)
                 job = self.group.prepare_render(workflow)
@@ -770,13 +751,6 @@ class TunePanels:
                 StopIteration,
             ):
                 self.answer(query, "workflow_failed")
-                return
-            if self.uses_shipped_sdxl(
-                draft, path
-            ) and not self.group.sdxl_consent.require(
-                self.group, reply, submitter_id(query)
-            ):
-                self.answer(query)
                 return
             if not self.close(token, draft, submitted=True):
                 self.answer(query, "tune_stale")

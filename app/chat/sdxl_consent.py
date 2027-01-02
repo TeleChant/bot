@@ -5,6 +5,7 @@ import json
 import re
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException
 from threading import Lock
@@ -80,6 +81,7 @@ def telegram_feedback(group, method, fields):
 class Notice:
     token: str
     created: float
+    resume: Callable[[], None] | None = None
     message_id: int | None = None
     document_id: str | None = None
     uncertain: bool = False
@@ -149,13 +151,15 @@ class SdxlConsent:
         except (OSError, ValueError):
             return False
 
-    def require(self, group, reply, owner):
+    def require(self, group, reply, owner, *, on_block=None, resume=None):
         """Return true only if the verified requester already accepted the terms."""
 
         def feedback(key):
             telegram_feedback(group, "sendMessage", {**reply, "text": group.tr(key)})
 
         if not positive_id(owner):
+            if on_block is not None:
+                on_block()
             feedback("sdxl_person_required")
             return False
         destination = route(reply["chat_id"], reply.get("message_thread_id"))
@@ -166,15 +170,15 @@ class SdxlConsent:
             if self._has_agreement(owner):
                 return True
             previous = self.notices.get(key)
-            if previous is not None and (
+            waiting = previous is not None and (
                 not previous.uncertain
                 or previous.message_id is not None
                 or previous.retried
-            ):
-                return False
+            )
             notice = None
             if (
-                positive_id(group.bot_id)
+                not waiting
+                and positive_id(group.bot_id)
                 and positive_id(original)
                 and (previous is not None or len(self.notices) < MAX_NOTICES)
             ):
@@ -182,8 +186,13 @@ class SdxlConsent:
                 notice = self.notices[key] = Notice(
                     uuid4().hex,
                     previous.created if previous is not None else time.monotonic(),
+                    resume=previous.resume if previous is not None else resume,
                     retried=previous is not None,
                 )
+        if on_block is not None:
+            on_block()
+        if waiting:
+            return False
         if notice is None:
             feedback("sdxl_notice_retry")
             return False
@@ -212,13 +221,16 @@ class SdxlConsent:
             return False
         data = f"{ACTION}:{notice.token}"
         uncertain = True
+        caption = (
+            "sdxl_prompt_agreement" if notice.resume is not None else "sdxl_agreement"
+        )
         try:
             sent = upload(
                 group.api,
                 "sendDocument",
                 {
                     **reply,
-                    "caption": group.tr("sdxl_agreement"),
+                    "caption": group.tr(caption),
                     "reply_markup": {
                         "inline_keyboard": [[button(group.tr("sdxl_agree"), data)]]
                     },
@@ -300,7 +312,7 @@ class SdxlConsent:
         user, message = query["from"], query["message"]
         owner = user.get("id")
         destination = message_route(message)
-        text, delete = "sdxl_notice_stale", None
+        text, delete, resume = "sdxl_notice_stale", None, None
         with self.lock:
             self.prune()
             if (
@@ -332,7 +344,12 @@ class SdxlConsent:
                             except (OSError, ValueError):
                                 text = "sdxl_agreement_retry"
                             else:
-                                text = "sdxl_agreement_saved"
+                                resume, notice.resume = notice.resume, None
+                                text = (
+                                    "sdxl_prompt_agreement_saved"
+                                    if resume is not None
+                                    else "sdxl_agreement_saved"
+                                )
                                 if not notice.deleting:
                                     notice.deleting = True
                                     notice.delete_attempts += 1
@@ -343,5 +360,9 @@ class SdxlConsent:
             "answerCallbackQuery",
             {"callback_query_id": query["id"], "text": group.tr(text)},
         )
-        if delete is not None:
-            self.delete_notice(group, *delete)
+        try:
+            if resume is not None:
+                resume()
+        finally:
+            if delete is not None:
+                self.delete_notice(group, *delete)

@@ -15,10 +15,8 @@ from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
-from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow.diagnostics import generation_diagnostic
-from app.workflow.default_source import is_shipped_workflow, stock_checkpoint
 from app.workflow.prompts import build_workflow
 from app.workflow.settings import NUMBERS, get_scale, set_size, workflow_size
 from app.workflow.workflow_defaults import WorkflowStructureError
@@ -197,7 +195,12 @@ class Messages:
                 ):
                     original = display_text(text)
                 self.generate_from_message(
-                    reply, text, thread_id, submitter_id(message), original=original
+                    reply,
+                    text,
+                    thread_id,
+                    submitter_id(message),
+                    original=original,
+                    resume=lambda: self.handle_message(message, command),
                 )
         except (
             FileNotFoundError,
@@ -212,9 +215,12 @@ class Messages:
                 self.api, "sendMessage", {**reply, "text": self.tr("workflow_failed")}
             )
 
-    def generate_from_message(self, reply, text, thread_id, owner, *, original=None):
+    def generate_from_message(
+        self, reply, text, thread_id, owner, *, original=None, resume=None
+    ):
+        if not self.sdxl_consent.require(self, reply, owner, resume=resume):
+            return
         workflow = load_workflow()
-        shipped = is_shipped_workflow(workflow)
         settings, topic_size = self.generation_settings_for(thread_id)
         try:
             self.apply_generation_settings(workflow, thread_id, settings, topic_size)
@@ -224,7 +230,6 @@ class Messages:
                 fresh_prompt=True,
                 owner=owner,
                 display_prompt=original,
-                require_sdxl=shipped and stock_checkpoint(workflow) == CHECKPOINT.name,
             )
         except WorkflowStructureError:
             diagnostic = generation_diagnostic(

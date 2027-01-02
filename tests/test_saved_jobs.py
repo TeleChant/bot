@@ -25,6 +25,7 @@ from urllib.error import HTTPError
 import tests
 import psutil
 from PIL import Image, PngImagePlugin
+from tests.bot_files import agree_to_sdxl
 from tests.process_helpers import kill_tree, send_ctrl_c, watch_ctrl_c
 from tests.test_tuning import graph as tune_graph
 
@@ -96,6 +97,7 @@ def wait_for(check):
 class Session:
     def __init__(self, root):
         self.root = root
+        agree_to_sdxl(root, 7)
         self.store = saved_jobs.SavedJobs(root / "jobs")
         self.output = root / "output"
         (self.output / "TeleChant").mkdir(parents=True, exist_ok=True)

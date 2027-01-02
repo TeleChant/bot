@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 
 from PIL import Image, PngImagePlugin
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport, ForumMessages
 from tests.patches import patch_comfy_requests, patch_settings_checkpoints
 from tests.workflows import filled_example
@@ -46,6 +47,8 @@ class GroupNegativeTest(unittest.TestCase):
         stack.enter_context(patch.object(comfy_tagger, "start_comfy"))
         directory = stack.enter_context(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
+        agree_to_sdxl(self.root, self.admin, 11)
+        stack.enter_context(patch.object(state, "DATA", self.root))
         self.template = self.root / "workflow.json"
         workflow = comfy_models.load_workflow(filled_example(self.root))
         workflow_defaults.set_widget(

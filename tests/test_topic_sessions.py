@@ -9,6 +9,7 @@ from queue import SimpleQueue
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
@@ -33,6 +34,8 @@ class TemporaryTopicTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        agree_to_sdxl(self.root, self.alice, self.member)
+        stack.enter_context(patch.object(state, "DATA", self.root))
         work = filled_example(self.root)
         stack.enter_context(patch.object(state, "ROOMS_FILE", self.root / "rooms.json"))
         stack.enter_context(patch.object(state, "WORKFLOW", work))

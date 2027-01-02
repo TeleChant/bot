@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl
 import httpx
 from PIL import Image, PngImagePlugin
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
@@ -32,9 +33,11 @@ class SpoilerTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        agree_to_sdxl(self.root, ADMIN, MEMBER)
         for name, value in {
             "WORKFLOW": filled_example(self.root),
             "TAG_WORKFLOW": Path("no-tagger.json"),
+            "DATA": self.root,
             "ROOMS_FILE": self.root / "rooms.json",
             "OUTPUT": self.root,
         }.items():

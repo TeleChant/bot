@@ -18,6 +18,7 @@ from PIL import Image, PngImagePlugin
 from app.chat import sdxl_consent, updates
 from app.chat.bot import Bot
 from app.chat.bot import jobs as bot_jobs
+from app.chat.bot import messages as bot_messages
 from app.chat.saved_jobs import SavedJobs
 from app.comfy import state
 from app.messaging import telegram_api
@@ -25,6 +26,7 @@ from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow.workflow_defaults import fill_models, find_node, get_widget
 from tests.fake_telegram import FakeTransport, ForumMessages
+from tests.test_tuning import graph as image_graph
 from tests.workflows import filled_example
 
 
@@ -149,7 +151,7 @@ class SdxlConsentTest(unittest.TestCase):
             original = self.prompt()
             notice = self.uploads[-1]
             self.assertEqual(
-                notice["caption"], self.groups[self.chat].tr("sdxl_agreement")
+                notice["caption"], self.groups[self.chat].tr("sdxl_prompt_agreement")
             )
             self.assertEqual(notice["message_thread_id"], self.thread)
             self.assertEqual(notice["chat"], original["chat"])
@@ -211,7 +213,12 @@ class SdxlConsentTest(unittest.TestCase):
         )
         self.assertEqual(self.forum.deleted, {(self.chat, notice["message_id"])})
         self.assertIn((self.chat, original["message_id"]), self.forum.messages)
-        self.renderer.submit.assert_not_called()
+        self.renderer.submit.assert_called_once()
+        _, reply, _, progress = self.renderer.submit.call_args.args
+        self.assertEqual(
+            reply["reply_parameters"]["message_id"], original["message_id"]
+        )
+        self.assertEqual(progress.owner, self.alice)
 
         self.store = sdxl_consent.SdxlConsent(self.store.path)
         self.groups = {chat: self.group(chat) for chat in self.groups}
@@ -222,8 +229,8 @@ class SdxlConsentTest(unittest.TestCase):
         self.prompt(chat=self.other_chat)
         self.prompt(user=self.bob, chat=self.other_chat)
         self.prompt(sender_chat={"id": self.chat})
-        self.assertEqual(self.renderer.submit.call_count, 1)
-        self.assertEqual(len(list(self.jobs.read())), 1)
+        self.assertEqual(self.renderer.submit.call_count, 2)
+        self.assertEqual(len(list(self.jobs.read())), 2)
         self.assertEqual(len(self.uploads), len(LANGUAGES) + 1)
 
     def test_saved_agreement_retries_cleanup_only_for_the_same_requester_and_notice(
@@ -294,8 +301,8 @@ class SdxlConsentTest(unittest.TestCase):
                 )
                 self.assertIn((self.chat, original["message_id"]), self.forum.messages)
         self.assertEqual(len(self.uploads), 3)
-        self.renderer.submit.assert_not_called()
-        self.assertEqual(list(self.jobs.read()), [])
+        self.assertEqual(self.renderer.submit.call_count, 3)
+        self.assertEqual(len(list(self.jobs.read())), 3)
 
     def test_unknown_upload_requires_original_document_and_never_submits(self):
         image = self.image_buttons()
@@ -426,16 +433,11 @@ class SdxlConsentTest(unittest.TestCase):
         self.renderer.submit.assert_not_called()
         self.assertEqual(self.store.path.read_text(encoding="utf-8"), "broken")
 
-    def image_buttons(self, *, with_canvas=True):
+    def image_buttons(self):
         path = self.root / "sample.png"
-        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
-        # The fixture contains a synthetic PNG with a public CLI preview of the stock graph.
-        with Image.open(fixture) as stock:
-            metadata = PngImagePlugin.PngInfo()
-            metadata.add_text("prompt", stock.info["prompt"])
-            if with_canvas:
-                metadata.add_text("workflow", stock.info["workflow"])
-            stock.save(path, pnginfo=metadata)
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("prompt", json.dumps(image_graph()))
+        Image.new("RGB", (8, 8)).save(path, pnginfo=metadata)
         lookup = patch.object(Bot, "image_file", return_value=path)
         lookup.start()
         self.addCleanup(lookup.stop)
@@ -447,19 +449,26 @@ class SdxlConsentTest(unittest.TestCase):
                 "inline_keyboard": [
                     [
                         telegram_api.button(action, f"{action}:sample.png")
-                        for action in ("again", "again4", "hires")
+                        for action in ("again", "again4", "hires", "original")
                     ]
                 ]
             },
         )
 
-    def test_stock_image_actions_block_once_and_retry_after_agreement(self):
+    def test_api_only_image_actions_block_once_and_retry_after_agreement(self):
         image = self.image_buttons()
-        for action in ("again4", "again", "hires"):
-            self.press(image, data=f"{action}:sample.png")
+        with patch.object(self.groups[self.chat], "transfer_file") as transfer:
+            self.press(image, data="original:sample.png")
+        transfer.assert_called_once()
+        self.assertEqual(self.uploads, [])
+        with patch.object(bot_jobs, "load_graph_with_base") as load_graph:
+            for action in ("again4", "again", "hires"):
+                self.press(image, data=f"{action}:sample.png")
+        load_graph.assert_not_called()
         self.renderer.submit.assert_not_called()
         self.assertEqual(list(self.jobs.read()), [])
         [notice] = self.uploads
+        self.assertEqual(notice["caption"], self.groups[self.chat].tr("sdxl_agreement"))
         self.press(notice)
         self.renderer.submit.assert_not_called()
         self.assertEqual(self.forum.deleted, {(self.chat, notice["message_id"])})
@@ -472,27 +481,41 @@ class SdxlConsentTest(unittest.TestCase):
         self.assertEqual(len(self.uploads), 1)
         self.start.assert_not_called()
 
-    def test_api_only_png_keeps_original_behavior(self):
-        image = self.image_buttons(with_canvas=False)
-        self.press(image, data="again4:sample.png")
-        self.assertEqual(self.renderer.submit.call_count, 4)
-        self.assertEqual(self.uploads, [])
-
-    def test_shipped_workflow_with_other_checkpoint_needs_no_agreement(self):
-        self.groups[self.chat].generation_settings["ckpt_name"] = "other.safetensors"
-        self.prompt()
+    def test_custom_workflow_with_other_checkpoint_waits_for_agreement(self):
+        group = self.groups[self.chat]
+        group.generation_settings["ckpt_name"] = "other.safetensors"
+        workflow = json.loads(self.template.read_bytes())
+        find_node(workflow, "VAEDecode")["type"] = "CustomDecode"
+        self.template.write_text(json.dumps(workflow), encoding="utf-8")
+        with patch.object(bot_messages, "load_workflow") as load_workflow:
+            original = self.prompt()
+        load_workflow.assert_not_called()
+        [notice] = self.uploads
+        self.renderer.submit.assert_not_called()
+        self.assertEqual(list(self.jobs.read()), [])
+        self.press(notice)
+        self.press(notice)
         self.renderer.submit.assert_called_once()
+        self.assertIn((self.chat, original["message_id"]), self.forum.messages)
+        self.assertEqual(len(list(self.jobs.read())), 1)
         queued = self.renderer.submit.call_args.args[2]
         self.assertEqual(
             get_widget(find_node(queued, "CheckpointLoaderSimple"), "ckpt_name"),
             "other.safetensors",
         )
-        self.assertEqual(self.uploads, [])
+        self.assertEqual(find_node(queued, "CustomDecode")["type"], "CustomDecode")
+        self.assertEqual(self.uploads, [notice])
 
-    def test_custom_template_uses_original_behavior_even_with_builtin_checkpoint(self):
-        workflow = json.loads(self.template.read_bytes())
-        find_node(workflow, "VAEDecode")["type"] = "CustomDecode"
-        self.template.write_text(json.dumps(workflow), encoding="utf-8")
-        self.prompt()
+    def test_wd_tagger_does_not_ask_for_agreement(self):
+        self.groups[self.chat].generation_settings["tag_threshold"] = 0.35
+        with patch.object(bot_messages, "tag_workflow_configured", return_value=True):
+            image = self.forum.add(
+                self.chat, self.thread, sender=self.bob, photo=[{"file_id": "fixture"}]
+            )
+            self.dispatch(message=image)
         self.renderer.submit.assert_called_once()
+        self.assertEqual(
+            self.renderer.submit.call_args.args[0],
+            self.groups[self.chat].describe_and_reply,
+        )
         self.assertEqual(self.uploads, [])

@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 
 from PIL import Image
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from app.chat import panels, updates
@@ -23,8 +24,10 @@ from app.chat.bot import jobs as bot_jobs
 from app.comfy import idle as comfy_idle
 from app.comfy import process as comfy_process
 from app.comfy import state
+from app.comfy.models import load_workflow
 from app.messaging import telegram_api
 from app.paths import ASSETS
+from app.workflow.prompts import build_workflow
 
 API = "https://telegram.test/api"
 GROUP, OTHER, TOPIC = -101, -102, 33
@@ -38,6 +41,7 @@ class CoverTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        agree_to_sdxl(self.root, ALICE)
         workflow = ASSETS / "examples" / "text-to-image-hires.json"
         self.paths = []
         for number in range(3):
@@ -47,6 +51,7 @@ class CoverTest(unittest.TestCase):
         self.count, self.rendering, self.render_gate = 1, *self.gate()
         self.sending, self.send_gate = self.gate()
         for name, value in {
+            "DATA": self.root,
             "ROOMS_FILE": self.root / "rooms.json",
             "WORKFLOW": workflow,
             "TAG_WORKFLOW": Path("no-tagger.json"),
@@ -377,7 +382,18 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(self.covered(), [True])
 
         self.messages.clear()
-        self.submit(sender_chat={"id": GROUP})[0].result(5)
+        # Older admitted work may still complete without a verified submitter.
+        group = self.groups[GROUP]
+        group.queue_render(
+            {
+                "chat_id": GROUP,
+                "message_thread_id": TOPIC,
+                "reply_parameters": {"message_id": 5},
+            },
+            build_workflow(load_workflow(), "a cat"),
+            fresh_prompt=True,
+        )
+        group.running[max(group.running)][0].result(5)
         photo = self.photos()[0]["message_id"]
         self.assertEqual(self.press(photo, ALICE), denied)
         self.assertIsNone(self.press(photo, ADMIN))

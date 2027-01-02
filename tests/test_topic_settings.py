@@ -5,6 +5,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import Mock, patch
 
+from tests.bot_files import agree_to_sdxl
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests, patch_settings_checkpoints
 from tests.workflows import filled_example
@@ -34,6 +35,8 @@ class TopicSettingsTest(unittest.TestCase):
         stack = ExitStack()
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        agree_to_sdxl(self.root, self.admin)
+        stack.enter_context(patch.object(state, "DATA", self.root))
         self.workflow = filled_example(self.root)
         stack.enter_context(patch.object(state, "WORKFLOW", self.workflow))
         stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))

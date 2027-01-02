@@ -1,6 +1,5 @@
 import io
 import json
-import shutil
 import tempfile
 import time
 import unittest
@@ -28,7 +27,6 @@ from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.host.live import width
 from app.messaging import telegram_api, topic_sessions
-from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
@@ -79,6 +77,9 @@ class TuningTest(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(bot_jobs, "start_comfy"))
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        for user in (self.alice, self.bob):
+            self.consent.save_agreement(user)
         workflow = filled_example(self.root)
         stack.enter_context(patch.object(state, "WORKFLOW", workflow))
         stack.enter_context(patch.object(state, "TAG_WORKFLOW", Path("no-tagger.json")))
@@ -122,7 +123,9 @@ class TuningTest(unittest.TestCase):
         }
 
     def make_group(self, chat):
-        group = Bot(self.api, chat, None, None, SimpleQueue())
+        group = Bot(
+            self.api, chat, None, None, SimpleQueue(), sdxl_consent=self.consent
+        )
         group.initialized = True
         group.default_negative = "group-negative"
         group.forced_prompts = {
@@ -299,11 +302,11 @@ class TuningTest(unittest.TestCase):
                             max(width(entry["text"]) for entry in row), 18
                         )
 
-    def assert_stock_tune_requires_agreement(self, source, panel):
+    def test_unagreed_tune_submit_keeps_the_draft_until_manual_retry(self):
         group = self.groups[self.chat]
-        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
-        before = self.messages[panel].copy()
-        draft = next(iter(group.tuning.drafts.values()))
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "fresh-consent.json")
+        self.write_png("source.png", graph())
+        source = self.source("source.png", ref=("12", 0, 1))
         notice = {
             **self.message(self.chat, self.topic, 900, self.bot_id),
             "from": {"id": self.bot_id, "is_bot": True},
@@ -317,90 +320,44 @@ class TuningTest(unittest.TestCase):
         }
 
         def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            answers = [
+                call.args[1]["callback_query_id"]
+                for call in self.requests.call_args_list
+                if call.args[0].endswith("/answerCallbackQuery")
+            ]
+            self.assertEqual(answers.count(str(self.next_query)), 1)
             self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
             self.assertEqual(fields["message_thread_id"], self.topic)
             notice["reply_markup"] = fields["reply_markup"]
             return {"result": notice}
 
         with patch.object(sdxl_consent, "upload", side_effect=upload) as send:
+            self.button(source, "tune:12:0:1")
+            send.assert_not_called()
+            panel = self.panels[-1]["message_id"]
+            draft = next(iter(group.tuning.drafts.values()))
             self.press(panel, "submit")
             self.press(panel, "submit")
-        send.assert_called_once()
+            send.assert_called_once()
         self.jobs.assert_not_called()
         self.assertIn(draft, group.tuning.drafts.values())
-        self.assertEqual(self.messages[panel], before)
-        data = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+
         self.update(
             callback_query={
                 "id": "agree",
                 "message": notice,
                 "from": {"id": self.alice, "is_bot": False},
-                "data": data,
+                "data": notice["reply_markup"]["inline_keyboard"][0][0][
+                    "callback_data"
+                ],
             }
         )
         self.jobs.assert_not_called()
         self.assertIn(draft, group.tuning.drafts.values())
+        self.assertEqual(self.deletions, [{"chat_id": self.chat, "message_id": 900}])
         self.press(panel, "submit")
         self.jobs.assert_called_once()
         self.assertNotIn(draft, group.tuning.drafts.values())
-
-    def test_stock_source_sdxl_tune_preserves_draft_until_manual_retry(self):
-        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
-        shutil.copyfile(fixture, self.root / "stock.png")
-        source = self.source("stock.png", ref=("9", 0, 1))
-        self.button(source, "tune:9:0:1")
-        self.assert_stock_tune_requires_agreement(source, self.panels[-1]["message_id"])
-
-    def test_replaced_stock_image_does_not_change_custom_tune_draft_origin(self):
-        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
-        path = self.root / "source.png"
-        with Image.open(fixture) as image:
-            canvas = json.loads(image.info["workflow"])
-            prompt = json.loads(image.info["prompt"])
-            workflow_defaults.set_widget(
-                workflow_defaults.find_node(canvas, "KSampler"), "scheduler", "normal"
-            )
-            prompt["6"]["inputs"]["scheduler"] = "normal"
-            info = PngImagePlugin.PngInfo()
-            info.add_text("workflow", json.dumps(canvas))
-            info.add_text("prompt", json.dumps(prompt))
-            image.save(path, pnginfo=info)
-        self.button(self.source(path.name, ref=("9", 0, 1)), "tune:9:0:1")
-
-        shutil.copyfile(fixture, path)
-        with patch.object(sdxl_consent, "upload") as upload:
-            self.press(self.panels[-1]["message_id"], "submit")
-
-        upload.assert_not_called()
-        self.jobs.assert_called_once()
-        workflow = self.jobs.call_args.args[2]
-        self.assertEqual(workflow["6"]["inputs"]["scheduler"], "normal")
-
-    def test_stock_defaults_sdxl_tune_preserves_draft_until_manual_retry(self):
-        original = json.loads(state.WORKFLOW.read_bytes())
-        workflow_defaults.fill_models(original, checkpoint=CHECKPOINT.name)
-        state.WORKFLOW.write_text(json.dumps(original), encoding="utf-8")
-        self.write_png("blank.png", None)
-        source = self.source("blank.png", native=False)
-        self.reply(source, "/tune@TestBot")
-        panel = self.panels[-1]["message_id"]
-        self.press(panel, "defaults")
-        self.enter(panel, "positive", "synthetic test")
-        self.enter(panel, "negative", "-")
-        self.assert_stock_tune_requires_agreement(source, panel)
-
-    def test_stock_source_tune_with_another_checkpoint_needs_no_agreement(self):
-        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
-        shutil.copyfile(fixture, self.root / "stock.png")
-        source = self.source("stock.png", ref=("9", 0, 1))
-        self.button(source, "tune:9:0:1")
-        panel = self.panels[-1]["message_id"]
-        self.press(panel, "menu:ckpt_name")
-        self.press(panel, "pick:ab123456")
-        with patch.object(sdxl_consent, "upload") as upload:
-            self.press(panel, "submit")
-        upload.assert_not_called()
-        self.jobs.assert_called_once()
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))
@@ -646,7 +603,9 @@ class TuningTest(unittest.TestCase):
         with (patch.object(state, "TAG_WORKFLOW", tag_workflow),):
             for action in ("again", "again4", "hires"):
                 before = len(self.deliveries)
-                group.handle_image(action, source, self.root / "filter-source.png")
+                group.handle_image(
+                    action, source, self.root / "filter-source.png", self.alice
+                )
                 self.assertEqual(len(self.deliveries), before + 1)
                 self.assertEqual(
                     self.deliveries[-1]["text"], group.tr("filter_prompt_blocked")

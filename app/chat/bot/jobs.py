@@ -49,7 +49,6 @@ from app.messaging.telegram_api import (
 )
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
-from app.setup.assets import CHECKPOINT
 from app.status import status
 from app.storage.output_folders import (
     IMAGE_CODE,
@@ -61,7 +60,6 @@ from app.storage.output_folders import (
 )
 from app.workflow.canvas import HIRES_SWITCH, graph_nodes, load_graph_with_base
 from app.workflow.content_filter import ContentFilter, normalize_term
-from app.workflow.default_source import is_shipped_image, stock_checkpoint
 from app.workflow.prompts import (
     apply_group_prompts,
     positive_prompts,
@@ -155,7 +153,6 @@ class Jobs:
         owner=None,
         detail=False,
         display_prompt=None,
-        require_sdxl=False,
     ):
         """Queue a job. The image is also hidden if the current default says so."""
         template = workflow if "nodes" in workflow else None
@@ -177,8 +174,6 @@ class Jobs:
             job = self.prepare_render(workflow)
         except ComfyError as error:
             self.tuning.send(reply, str(error))
-            return False
-        if require_sdxl and not self.sdxl_consent.require(self, reply, owner):
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
         self.queue_image_reply(
@@ -783,11 +778,8 @@ class Jobs:
         elif action == "original":
             # 傳檔會重試等待，放到背景才不會卡住其他按鈕
             self.transfer_file(self.reply_original, reply, path)
-        else:
+        elif self.sdxl_consent.require(self, reply, user_id):
             graph, verified, tuned = load_graph_with_base(path)
-            require_sdxl = stock_checkpoint(
-                graph
-            ) == CHECKPOINT.name and is_shipped_image(path, graph)
             spoiler = message.get("has_media_spoiler") is True
             model, _ = self.upscale_selection(reply.get("message_thread_id"))
             if action == "hires":
@@ -828,7 +820,6 @@ class Jobs:
                     spoiler=spoiler,
                     owner=user_id,
                     detail=True,
-                    require_sdxl=require_sdxl,
                 )
             else:
                 try:
@@ -837,7 +828,7 @@ class Jobs:
                     text = self.tr(str(error))
                     telegram_request(self.api, "sendMessage", {**reply, "text": text})
                     return
-                for index in range(4 if action == "again4" else 1):
+                for _ in range(4 if action == "again4" else 1):
                     if (
                         self.queue_render(
                             reply,
@@ -845,7 +836,6 @@ class Jobs:
                             verified_positive=verified,
                             spoiler=spoiler,
                             owner=user_id,
-                            require_sdxl=require_sdxl and index == 0,
                         )
                         is False
                     ):
