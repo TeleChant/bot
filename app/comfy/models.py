@@ -1,6 +1,7 @@
 """Discover available ComfyUI models and resolve workflow model choices."""
 
 import json
+from copy import deepcopy
 from hashlib import blake2s
 from http.client import HTTPException
 from zlib import crc32
@@ -9,6 +10,7 @@ from app.comfy import state
 from app.comfy.api import ComfyError, request_json
 from app.comfy.desktop import DesktopError, node_options, without_inactive_hires
 from app.comfy.folders import verify_desktop
+from app.comfy.process import preview_workflow
 from app.workflow.canvas import TUNE_RESULT, graph_nodes
 from app.workflow.checkpoint_use import (
     CHECKPOINT_LOADERS,
@@ -74,6 +76,45 @@ def uses_builtin_checkpoint_in_custom_output(workflow):
     except (HTTPException, OSError, AttributeError, ValueError, DesktopError):
         return False
     return bool(outputs) and uses_builtin_checkpoint(workflow, outputs)
+
+
+def uses_builtin_checkpoint_in_native_subgraph(workflow):
+    """Check a native checkpoint subgraph using the public, non-submitting preview."""
+    definitions = workflow.get("definitions")
+    if not isinstance(definitions, dict) or "nodes" not in workflow:
+        return False
+    subgraphs = definitions.get("subgraphs")
+    if not isinstance(subgraphs, list) or not subgraphs:
+        return False
+    try:
+        definition_types = {definition["id"] for definition in subgraphs}
+        root_types = {node["type"] for node in workflow["nodes"]}
+        if not root_types & definition_types:
+            return False
+        # Only expand checkpoint subgraphs and TeleChant's standard image pipeline.
+        if root_types - SHIPPED_NODES - CHECKPOINT_LOADERS - definition_types:
+            return False
+        if any(
+            node["type"] not in CHECKPOINT_LOADERS | definition_types
+            for definition in subgraphs
+            for node in definition["nodes"]
+        ):
+            return False
+
+        preview_input = deepcopy(workflow)
+        for node in preview_input["nodes"]:
+            if node["type"] == "CLIPTextEncode":
+                set_widget(node, "text", "")
+        graph = preview_workflow(preview_input)
+        # Linked or custom switches can select a branch only at execution time.
+        if any(
+            type(graph[key]["inputs"].get("switch")) is not bool
+            for key in graph_nodes(graph, "ComfySwitchNode")
+        ):
+            return False
+        return uses_builtin_checkpoint(graph)
+    except (AttributeError, DesktopError, ComfyError, KeyError, TypeError, ValueError):
+        return False
 
 
 def host_models():

@@ -40,6 +40,7 @@ from app.comfy.models import (
     restore_hires_upscalers,
     use_current_upscalers,
     uses_builtin_checkpoint_in_custom_output,
+    uses_builtin_checkpoint_in_native_subgraph,
 )
 from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
@@ -215,7 +216,11 @@ class Jobs:
 
     def checkpoint_allowed(self, reply, workflow, owner, *, resolved=False):
         uses_builtin = uses_builtin_checkpoint(workflow) or (
-            resolved and uses_builtin_checkpoint_in_custom_output(workflow)
+            resolved
+            and (
+                uses_builtin_checkpoint_in_custom_output(workflow)
+                or uses_builtin_checkpoint_in_native_subgraph(workflow)
+            )
         )
         return not uses_builtin or self.sdxl_consent.require(self, reply, owner)
 

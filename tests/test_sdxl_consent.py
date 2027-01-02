@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 from queue import SimpleQueue
 from types import SimpleNamespace
@@ -503,6 +504,82 @@ class SdxlConsentTest(unittest.TestCase):
         self.start.assert_not_called()
         self.assertEqual(result.images[0].message_id, 2001)
         self.assertEqual(saved.result().images[0].message_id, 2001)
+
+    def test_native_checkpoint_subgraph_is_checked_without_submitting_preview_graph(
+        self,
+    ):
+        workflow = json.loads(self.template.read_bytes())
+        loader = find_node(workflow, "CheckpointLoaderSimple")
+        set_widget(loader, "ckpt_name", "ordinary.safetensors")
+        subgraph_type = "bf77cb60-c635-41a4-860e-aac798eb7305"
+        nested_loader = deepcopy(loader)
+        set_widget(nested_loader, "ckpt_name", CHECKPOINT.name)
+        workflow["definitions"] = {
+            "subgraphs": [{"id": subgraph_type, "nodes": [nested_loader]}]
+        }
+        sampler = find_node(workflow, "KSampler")
+        slot = next(slot for slot in sampler["inputs"] if slot["name"] == "model")
+        edge = next(link for link in workflow["links"] if link[0] == slot["link"])
+        edge[1] = 901
+        workflow["nodes"].append({"id": 901, "type": subgraph_type, "inputs": []})
+        self.template.write_text(json.dumps(workflow), encoding="utf-8")
+        self.prompt()
+        self.assertEqual(self.uploads, [])
+        self.renderer.submit.assert_called_once()
+        self.start.assert_not_called()
+
+        flattened = graph()
+        flattened["901:4"] = node("CheckpointLoaderSimple", ckpt_name=CHECKPOINT.name)
+        flattened["6"]["inputs"]["model"] = ["901:4", 0]
+        actual_submissions = []
+
+        def submit(*args, **kwargs):
+            actual_submissions.append(json.loads(args[2].read_bytes()))
+            raise comfy_jobs.Cancelled
+
+        with (
+            patch.multiple(
+                comfy_jobs,
+                start_comfy=Mock(),
+                check_comfy_workspace=Mock(),
+                watch_history=Mock(),
+                post_comfy=Mock(),
+                comfy=Mock(side_effect=submit),
+            ),
+            patch.object(
+                models,
+                "online_checkpoints",
+                return_value=["ordinary.safetensors", CHECKPOINT.name],
+            ),
+            patch.object(models, "online_upscalers", return_value=["upscale.pth"]),
+            patch.object(models, "preview_workflow", return_value=flattened) as preview,
+            patch.object(state, "desktop_mode", return_value=False),
+        ):
+            job, reply, canvas, progress = self.renderer.submit.call_args.args
+            job(reply, canvas, progress)
+            self.assertEqual(actual_submissions, [])
+            self.assertEqual(len(self.uploads), 1)
+            self.press(self.uploads[0])
+            self.prompt()
+            job, reply, canvas, progress = self.renderer.submit.call_args.args
+            job(reply, canvas, progress)
+        [submitted] = actual_submissions
+        self.assertEqual(submitted, canvas)
+        self.assertIn("definitions", submitted)
+        self.assertEqual(
+            submitted["definitions"]["subgraphs"][0]["nodes"][0]["widgets_values"][0],
+            CHECKPOINT.name,
+        )
+        self.assertEqual(preview.call_count, 2)
+        for call in preview.call_args_list:
+            self.assertTrue(
+                all(
+                    node["widgets_values"][0] == ""
+                    for node in call.args[0]["nodes"]
+                    if node["type"] == "CLIPTextEncode"
+                )
+            )
+        self.assertIn("synthetic fixture", json.dumps(submitted))
 
     def test_custom_output_is_checked_when_the_engine_identifies_it(self):
         source = graph()
