@@ -21,6 +21,14 @@ Telegram group administration and TeleChant Bot ownership are independent roles.
 
 Each group only needs to be activated once and has its own control topics, image generation settings, and tag settings. Use `/settings` to change the group language. ComfyUI, the job queue, and manual starts and stops are shared by all groups.
 
+## Settings and retired topics
+
+New groups use one **Settings** topic for group generation settings, the group default negative prompt, and WD Tagger. When a shared Channel is bound, new job cards appear there and the Bot skips creating a **Jobs** topic. Any existing **Jobs** history remains available.
+
+In an existing group, send `/settings` and check that it opens the Settings panel. If a shared Channel is bound, also check for **Join queue channel** below the Bot’s host status panel in General.
+
+The Bot leaves retired topics for group admins to manage. Admins can close the old `negative` and `wd tagger` topics manually. Close a retired **Jobs** topic only while the shared Channel is in use. Closing a topic keeps its history. Deleting it also removes its history.
+
 ## Who can use the Bot
 
 Any group member who can use the Bot can send jobs to your ComfyUI, using your GPU and the shared queue. TeleChant relies on Telegram’s allowlist to limit access to specific people.
