@@ -308,6 +308,7 @@ class TextColumnsTest(unittest.TestCase):
             ("👍🏽", 2),
             ("🇹🇼", 2),
             ("1️⃣", 2),
+            ("1\u20e3", 2),
             ("✈️", 2),
         ):
             with self.subTest(cluster=cluster):
@@ -315,19 +316,28 @@ class TextColumnsTest(unittest.TestCase):
                 self.assertEqual(live.shorten(text, 4 + columns), "中あ…")
                 self.assertEqual(live.shorten(text, 5 + columns), f"中あ{cluster}…")
 
-        self.assertEqual(
-            live.display_name(
-                "\x1b]0;title\x07\x1b]8;;https://example.invalid\x1b\\✈️\x1b]8;;\x1b\\"
-            ),
-            "✈️",
-        )
-
         styled = "\x1b[31me\x1b[0m\u0301中"
+        self.assertEqual(live.shorten(styled, 3), styled)
         self.assertEqual(live.shorten(styled, 2), "e\u0301…")
-        self.assertEqual(
-            live.display_name("\u202e\x1b[31me\u0301👍🏽\x1b[0m\n\x00"),
-            "é👍🏽",
-        )
+
+    def test_display_name_removes_terminal_controls_and_standalone_marks(self):
+        for name, text, expected in (
+            (
+                "SGR and invisible controls",
+                "\u202e\x1b[31me\u0301👍🏽\x1b[0m\n\x00",
+                "é👍🏽",
+            ),
+            ("BEL-terminated title", "\x1b]0;title\x07Visible", "Visible"),
+            (
+                "ST-terminated hyperlink",
+                "\x1b]8;;https://example.invalid\x1b\\✈️\x1b]8;;\x1b\\",
+                "✈️",
+            ),
+            ("C1 CSI", "\x9b31mVisible\x9b0m", "Visible"),
+            ("standalone combining mark", "\u0301", ""),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(live.display_name(text), expected)
 
     def test_wrapping_keeps_graphemes_and_fits_the_window(self):
         from app.setup import comfy_screen
@@ -339,6 +349,7 @@ class TextColumnsTest(unittest.TestCase):
         )
         self.assertEqual(list(live.wrapped("aa bbbb", 4, words=None)), ["aa", "bbbb"])
         self.assertEqual(list(live.wrapped("aa 中日", 5, words=None)), ["aa 中", "日"])
+        self.assertEqual(list(live.wrapped("aa 中日", 5, words=True)), ["aa", "中日"])
         self.assertEqual(
             list(comfy_screen.wrapped("甲乙 。丙", 5)), ["甲", "乙 。", "丙"]
         )
@@ -362,6 +373,13 @@ class TextColumnsTest(unittest.TestCase):
             r"/workspaces/👨\u200d👩\u200d👧\u200d👦/Comfy\u200dUI (9000)",
             page.text_frame(80, 24, plain=True),
         )
+        graphical = "".join(
+            live.CONTROL.sub("", span)
+            for line in page(0, 80, 24).lines
+            for _, span in live.parts(line)
+        )
+        self.assertIn(r"Comfy\u200dUI", graphical)
+        self.assertIn("9000", graphical)
 
     def test_comfy_menu_distinguishes_invisible_path_characters(self):
         from app.setup import comfy_screen
@@ -461,6 +479,9 @@ class DrawingTest(TerminalCase):
             sys.executable,
             "-c",
             PROGRAM + textwrap.dedent("""
+                import threading
+
+                stdout, stderr = sys.stdout, sys.stderr
                 watched = (signal.SIGTSTP, signal.SIGQUIT)
                 before = [signal.getsignal(number) for number in watched]
                 drawing = live.Live(sys.stdout, frame).start()
@@ -468,9 +489,10 @@ class DrawingTest(TerminalCase):
                 stop_keys = drawing.stop_keys
 
                 def interrupt_once():
-                    drawing.stop_keys = stop_keys
                     stop_keys()
-                    raise KeyboardInterrupt
+                    if threading.current_thread() is threading.main_thread():
+                        drawing.stop_keys = stop_keys
+                        raise KeyboardInterrupt
 
                 drawing.stop_keys = interrupt_once
                 try:
@@ -479,8 +501,12 @@ class DrawingTest(TerminalCase):
                     drawing.close()
                 else:
                     raise AssertionError("First close was not interrupted")
-                drawing.thread.join(1)
-                assert [signal.getsignal(number) for number in watched] == before
+                assert not drawing.thread.is_alive(), "drawing thread still running"
+                assert sys.stdout is stdout, "stdout was not restored"
+                assert sys.stderr is stderr, "stderr was not restored"
+                assert [signal.getsignal(number) for number in watched] == before, (
+                    "signal handlers were not restored"
+                )
                 print("restored signal handlers", flush=True)
             """),
         )
@@ -488,6 +514,19 @@ class DrawingTest(TerminalCase):
         self.type(b"\n")
         self.assertEqual(self.ended(), 0, self.output)
         self.assertIn("restored signal handlers", self.assert_clean_history())
+
+    def test_process_exit_restores_the_terminal(self):
+        for ending, code, message in (
+            ("raise SystemExit(0)", 0, None),
+            ("raise RuntimeError('problem')", 1, "RuntimeError: problem"),
+        ):
+            with self.subTest(ending=ending):
+                self.start_drawing(ending + "\n")
+                self.type(b"\n")
+                self.assertEqual(self.ended(), code)
+                history = self.assert_clean_history()
+                if message:
+                    self.assertIn(message, history)
 
     def test_ctrl_c_restores_the_terminal(self):
         self.start_drawing("")
