@@ -10,6 +10,7 @@ from app.chat.bot.messages import Messages
 from app.chat.bot.panel_messages import PanelMessages, load_panel_messages
 from app.chat.bot.panels import Panels
 from app.chat.bot.rooms import Rooms, group_rooms_file, rooms_initialized
+from app.chat.bot.settings_control import SettingsControl, load_settings_control
 from app.chat.bot.topic_input import TopicInputs
 from app.chat.bot.topic_panel import TopicPanel
 from app.chat.covers import CoverUpdates
@@ -24,6 +25,7 @@ class Bot(
     Messages,
     Jobs,
     Panels,
+    SettingsControl,
     TopicInputs,
     TopicPanel,
     Filtering,
@@ -48,7 +50,8 @@ class Bot(
         self.api = api
         self.chat_id = chat_id
         self.idle = idle
-        self.asking = {}
+        self.settings_inputs = {}
+        self.settings_lock = threading.RLock()
         self.booting = False
         self.running = {}  # 進度訊息 ID：（Future, Progress）
         self.renderer = renderer
@@ -63,7 +66,6 @@ class Bot(
         self.status_lock = threading.RLock()
         self.discard_after = 0
         self.pending_discards = {}
-        self.own_settings_messages = set()
         self.status_snapshot = None
         self.status_missing = None
         self.status_recover_after = 0
@@ -89,6 +91,7 @@ class Bot(
             if not isinstance(refused, list) or not all(map(positive_id, refused)):
                 del room["refused"]
         self.panel_messages = load_panel_messages(saved, chat_id)
+        self.settings_control = load_settings_control(saved) if local_settings else {}
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})
         self.default_negative = saved.get("default_negative")

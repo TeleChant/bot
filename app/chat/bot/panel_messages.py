@@ -272,7 +272,7 @@ class PanelMessages:
             for fields in cards:
                 payload = {**place, **fields}
                 result = (
-                    self.send_room(room, fields, timeout=5, preserve_error=activating)
+                    self.send_room(room, fields, timeout=5)
                     if room is not None
                     else telegram_request(self.api, "sendMessage", payload, timeout=5)[
                         "result"
@@ -327,8 +327,6 @@ class PanelMessages:
                 return
         elif kind == "status":
             self.rooms[STATUS]["panel"] = sent[0]
-        if room == SETTINGS and self.rooms[SETTINGS].get("messages"):
-            self.clear_settings(replaced=(*old, *ids), current=sent)
         if kind != "status" or thread is not None:
             self.record_panel(thread, kind, (*sent, *retain))
         if kind == "started":

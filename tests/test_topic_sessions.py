@@ -196,13 +196,18 @@ class TemporaryTopicTest(unittest.TestCase):
     ):
         group = self.groups[self.chat]
         other = self.groups[self.other_chat]
-        panel_id = self.next_message
-        heading, keyboard = group.settings_view()
-        self.messages[self.chat, panel_id] = {
-            **self.make_message(self.chat, self.source, self.bot_id, panel_id),
-            "text": heading,
-            "reply_markup": {"inline_keyboard": keyboard},
-        }
+        thread = group.settings_thread()
+        self.say("/settings", thread=thread)
+        panel_id = group.current_panel(thread, "settings")
+        self.update(
+            callback_query={
+                "id": "settings",
+                "from": {"id": self.alice},
+                "message": self.messages[self.chat, panel_id],
+                "data": "menu:main",
+            }
+        )
+        heading = self.messages[self.chat, panel_id]["text"]
 
         def click(action, user=self.alice):
             panel = self.messages[self.chat, panel_id]
@@ -233,17 +238,19 @@ class TemporaryTopicTest(unittest.TestCase):
         )
         click("edit")
         prompt = self.next_message
-        self.say("bad member change", user=self.member, prompt=prompt)
+        self.say("bad member change", thread=thread, user=self.member, prompt=prompt)
         self.assertNotIn("content_filter_terms", group.generation_settings)
         with patch.object(group, "save_rooms", side_effect=PermissionError):
-            self.say("first rule", prompt=prompt)
+            self.say("first rule", thread=thread, prompt=prompt)
         self.assertNotIn("content_filter_terms", group.generation_settings)
-        self.say("# same example format\nfirst rule, 後製字樣", prompt=prompt)
+        self.say(
+            "# same example format\nfirst rule, 後製字樣", thread=thread, prompt=prompt
+        )
         self.assertEqual(
             group.generation_settings["content_filter_terms"],
             ["first rule", "後製字樣"],
         )
-        self.say("stale replacement", prompt=prompt)
+        self.say("stale replacement", thread=thread, prompt=prompt)
         self.assertEqual(
             group.generation_settings["content_filter_terms"],
             ["first rule", "後製字樣"],

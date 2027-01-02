@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from queue import SimpleQueue
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from app.comfy import models as comfy_models
 from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.messaging import telegram_api
+from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
 from app.workflow import settings as workflow_settings
@@ -30,6 +32,8 @@ from app.workflow import workflow_defaults
 
 class GroupNegativeTest(unittest.TestCase):
     admin = 8
+    chat = -1000000000101
+    other_chat = -1000000000102
     settings_topic = 17
     negative_topic = 22
     tagger_topic = 27
@@ -76,9 +80,10 @@ class GroupNegativeTest(unittest.TestCase):
                 telegram_api, "_active_transport", FakeTransport(self.requests)
             )
         )
+        self.admins = {(self.chat, self.admin), (self.other_chat, self.admin)}
         self.jobs = stack.enter_context(patch.object(Bot, "queue_job"))
         self.groups = {}
-        for chat_id, suffix in ((-101, "a"), (-102, "b")):
+        for chat_id, suffix in ((self.chat, "a"), (self.other_chat, "b")):
             group_rooms_file(chat_id).write_text(
                 json.dumps(
                     {
@@ -103,7 +108,11 @@ class GroupNegativeTest(unittest.TestCase):
 
     def request(self, url, fields, **kwargs):
         if url.endswith("/getChatMember"):
-            status = "administrator" if fields["user_id"] == self.admin else "member"
+            status = (
+                "administrator"
+                if (fields["chat_id"], fields["user_id"]) in self.admins
+                else "member"
+            )
             return {"result": {"status": status}}
         if url.endswith("/createForumTopic"):
             return {"result": {"message_thread_id": 100 + self.requests.call_count}}
@@ -118,8 +127,14 @@ class GroupNegativeTest(unittest.TestCase):
         callback=None,
         photo=None,
         user=admin,
-        message_id=42,
+        message_id=None,
     ):
+        if message_id is None:
+            message_id = (
+                self.groups[chat_id].current_panel(thread, "settings")
+                if callback
+                else None
+            ) or 42
         message = {
             "chat": {"id": chat_id, "type": "supergroup", "is_forum": True},
             "message_id": message_id,
@@ -131,6 +146,7 @@ class GroupNegativeTest(unittest.TestCase):
                 message["photo"] = [{"file_id": photo}]
             update = {"message": {**message, "text": text}}
         else:
+            message["from"] = {"id": 9, "is_bot": True}
             message["reply_markup"] = {
                 "inline_keyboard": [[{"callback_data": callback}]]
             }
@@ -142,7 +158,9 @@ class GroupNegativeTest(unittest.TestCase):
                     "data": callback,
                 }
             }
-        updates.handle_update(update, self.groups, self.open_group, self.api, "TestBot")
+        updates.handle_update(
+            update, self.groups, self.open_group, self.api, "TestBot", 9
+        )
 
     def use_forum(self):
         forum = ForumMessages(self.request)
@@ -184,152 +202,361 @@ class GroupNegativeTest(unittest.TestCase):
             9,
         )
 
-    def test_repeated_setting_messages_replace_only_their_panels(self):
+    def settings_panel(self, forum, group):
+        return forum.messages[
+            group.chat_id, group.current_panel(group.settings_thread(), "settings")
+        ]
+
+    def open_page(self, forum, group, page, user=admin):
+        self.forum_message(
+            forum, group.chat_id, group.settings_thread(), "/settings", user
+        )
+        self.forum_click(self.settings_panel(forum, group), f"menu:{page}", user)
+
+    def send_reply(
+        self, forum, group, user, prompt, *, text="", photo=None, thread=None
+    ):
+        reply = forum.add(
+            group.chat_id,
+            group.settings_thread() if thread is None else thread,
+            sender=user,
+            text=text,
+            reply_to_message=prompt.copy(),
+            **({"photo": [{"file_id": photo}]} if photo else {}),
+        )
+        self.deliver(reply)
+        return reply
+
+    def deliver(self, message):
+        updates.handle_update(
+            {"message": message}, self.groups, self.open_group, self.api, "TestBot", 9
+        )
+
+    def requested_prompt(self, forum, group, user, action):
+        self.forum_click(self.settings_panel(forum, group), action, user)
+        return forum.messages[group.chat_id, group.settings_inputs[user].prompt].copy()
+
+    def test_repeated_settings_preserve_history_and_redirect_known_old_panels(self):
         forum = self.use_forum()
         group, other = self.groups.values()
         chat = group.chat_id
-        custom = self.image_topic
-        self.forum_message(forum, other.chat_id, custom, "/settings")
-        self.forum_message(forum, chat, custom + 1, "/settings")
-        settings_photo = forum.add(
-            chat, self.settings_topic, photo=[{"file_id": "photo"}], sender=8
-        )
-        updates.handle_update(
-            {"message": settings_photo},
-            self.groups,
-            self.open_group,
-            self.api,
-            "TestBot",
-            9,
-        )
-        self.assertIn((chat, settings_photo["message_id"]), forum.deleted)
-        picture = forum.add(
+        old = forum.add(
             chat,
-            self.settings_topic,
-            document={"file_id": "image-file", "mime_type": "image/png"},
-            sender=8,
+            self.negative_topic,
+            text="Former negative panel",
+            reply_markup={"inline_keyboard": [[{"callback_data": "negative:show"}]]},
         )
-        updates.handle_update(
-            {"message": picture}, self.groups, self.open_group, self.api, "TestBot", 9
+        group.record_panel(self.negative_topic, "negative", (old["message_id"],))
+        replay = old.copy()
+        user_topic = forum.add(
+            chat, self.image_topic, forum_topic_created={"name": panels.SETTINGS}
         )
-        self.assertIn((chat, picture["message_id"]), forum.deleted)
-        refreshed = self.forum_message(forum, chat, self.settings_topic, "refresh")
-        self.assertIn((chat, refreshed), forum.deleted)
-        untouched = [
-            (other.chat_id, other.current_panel(custom, "settings")),
-            (chat, group.current_panel(custom + 1, "settings")),
-            (chat, self.forum_message(forum, chat, custom, "a drawing of a cat")),
-            (chat, forum.add(chat, custom, text="Progress")["message_id"]),
-            (chat, forum.add(chat, custom, photo=[{"file_id": "image"}])["message_id"]),
-            (
-                chat,
-                self.forum_message(
-                    forum, chat, self.negative_topic, "not authorized", user=10
-                ),
-            ),
-            (chat, self.forum_message(forum, chat, self.tagger_topic, "0.52", user=10)),
-            (chat, self.forum_message(forum, chat, custom, "/settings", user=10)),
-            (chat, self.forum_message(forum, chat, custom, "/start", user=10)),
-        ]
-        triggers = []
-        general = []
-        with patch.object(Bot, "status_view", return_value=("Online", [])):
-            for index in range(3):
-                general.append(self.forum_message(forum, chat, None, f"Hi {index}"))
-                for thread, value in (
-                    (custom, "/settings"),
-                    (self.settings_topic, "/settings"),
-                    (self.negative_topic, f"negative {index}"),
-                    (self.tagger_topic, "5" if index == 2 else "0.5"),
-                    (custom, "/start"),
-                ):
-                    triggers.append(self.forum_message(forum, chat, thread, value))
-            current = group.current_panel(None, "status")
-            with patch.object(Bot, "status_view", return_value=("Busy", [])):
-                group.refresh_status()
-            self.assertEqual(forum.messages[chat, current]["text"], "Busy")
-        self.assertEqual(forum.ids(chat, None), {*general, current})
-        self.assertTrue(all((chat, trigger) in forum.deleted for trigger in triggers))
-        for thread, kinds in (
-            (custom, ("settings", "started")),
-            (self.settings_topic, ("settings",)),
-            (self.negative_topic, ("negative",)),
-            (self.tagger_topic, ("threshold",)),
-        ):
-            current = {group.current_panel(thread, kind) for kind in kinds}
-            remaining = {key[1] for key in untouched if key[0] == chat}
-            self.assertEqual(forum.ids(chat, thread) - remaining, current)
-            self.assertTrue(
-                all(
-                    "reply_parameters" not in forum.messages[chat, mid]
-                    for mid in current
+        history = []
+        self.requests.reset_mock()
+        for thread in (self.settings_topic, self.negative_topic, self.tagger_topic):
+            picture = forum.add(
+                chat, thread, photo=[{"file_id": "untouched"}], sender=8
+            )
+            self.deliver(picture)
+            history.extend(
+                (
+                    picture["message_id"],
+                    self.forum_message(forum, chat, thread, "ordinary chat"),
                 )
             )
+        self.assertEqual(self.requests.call_args_list, [])
+        self.jobs.assert_not_called()
+
+        self.forum_message(forum, chat, self.image_topic, "/settings")
+        panel = self.settings_panel(forum, group)
+        self.assertEqual(panel["message_thread_id"], self.settings_topic)
+        self.assertIn(f"https://t.me/c/101/{self.settings_topic}", old["text"])
+        self.assertEqual(
+            old["reply_markup"]["inline_keyboard"][0][0]["url"],
+            f"https://t.me/c/101/{self.settings_topic}",
+        )
+        redirects = group.settings_control["redirects"].copy()
+        self.assertEqual(redirects[panels.NEGATIVE], old["message_id"])
+        self.assertIn(redirects[panels.TAGGER], forum.ids(chat, self.tagger_topic))
+        self.forum_click(replay, "negative:show")
+        retired_tagger = {
+            **forum.messages[chat, redirects[panels.TAGGER]],
+            "reply_markup": {"inline_keyboard": [[{"callback_data": "threshold:0.7"}]]},
+        }
+        self.forum_click(retired_tagger, "threshold:0.7")
+        self.assertEqual(group.tagging_threshold(), 0.35)
         self.assertTrue(
-            all(key in forum.messages and key not in forum.deleted for key in untouched)
+            any(
+                call.args[0].endswith("/answerCallbackQuery")
+                and call.args[1]
+                .get("text", "")
+                .endswith(f"https://t.me/c/101/{self.settings_topic}")
+                for call in self.requests.call_args_list
+            )
+        )
+        saved = group.rooms_file.read_bytes()
+        restarted = self.groups[chat] = self.open_group(chat)
+        self.forum_message(forum, chat, self.settings_topic, "/settings")
+        self.assertEqual(restarted.rooms_file.read_bytes(), saved)
+        self.assertEqual(restarted.settings_control["redirects"], redirects)
+        self.assertEqual(
+            self.settings_panel(forum, restarted)["message_id"], panel["message_id"]
+        )
+        self.assertIsNone(restarted.current_panel(self.image_topic, "settings"))
+        self.assertIn(user_topic["message_id"], forum.ids(chat, self.image_topic))
+        self.assertTrue(all((chat, mid) in forum.messages for mid in history))
+        self.assertFalse(forum.deleted)
+        self.assertIsNone(other.current_panel(self.settings_topic, "settings"))
+
+    @staticmethod
+    def telegram_failure(url, description, code=400):
+        return HTTPError(
+            url,
+            code,
+            description,
+            {},
+            io.BytesIO(json.dumps({"description": description}).encode()),
         )
 
-    def test_delete_denied_removes_buttons_and_stale_callbacks_are_ignored(self):
+    def test_settings_topic_recovery_distinguishes_deleted_panel_closed_topic_and_timeout(
+        self,
+    ):
         forum = self.use_forum()
-        group = self.groups[-101]
-        chat, thread = group.chat_id, self.tagger_topic
-        self.forum_message(forum, chat, thread, "0.5")
-        old = forum.messages[chat, group.current_panel(thread, "threshold")].copy()
-        key = chat, old["message_id"]
-        forum.refuse.update({key, (chat, forum.next_id + 1)})
-        trigger = self.forum_message(forum, chat, thread, "0.6")
-        self.assertIn((chat, trigger), forum.messages)
-        self.assertEqual(forum.messages[key]["reply_markup"], {"inline_keyboard": []})
-        self.forum_click(old, "threshold:0.7")
-        self.assertEqual(group.tagging_threshold(), 0.6)
+        group = self.groups[self.chat]
+        chat, old_thread = group.chat_id, group.settings_thread()
+        self.open_page(forum, group, "main")
+        old_panel = self.settings_panel(forum, group).copy()
+        settings = group.generation_settings.copy()
+        self.assertTrue(group.save_topic_settings(self.image_topic, {"cfg": 2.5}))
+        initial_topics = group.topic_settings.copy()
+        del forum.messages[chat, old_panel["message_id"]]
+        created = []
+        state_of_thread = "closed"
 
-        latest = forum.messages[chat, group.current_panel(thread, "threshold")].copy()
-        key = chat, latest["message_id"]
-        forum.refuse.add(key)
-        forum.refuse_markup.add(key)
-        self.forum_message(forum, chat, thread, "0.55")
-        self.assertEqual(forum.messages[key]["reply_markup"], latest["reply_markup"])
-        self.forum_click(latest, "threshold:0.7")
-        self.assertEqual(group.tagging_threshold(), 0.55)
-
-        self.assertFalse(group.pending_discards)
-        retry_id = group.current_panel(thread, "threshold")
-        api_request = forum.__call__
-
-        def limited(url, fields=None, **kwargs):
-            if url.endswith("/deleteMessage"):
-                raise HTTPError(
-                    url,
-                    429,
-                    "Too Many Requests",
-                    {},
-                    io.BytesIO(b'{"parameters":{"retry_after":1}}'),
+        def request(url, fields, **kwargs):
+            method = url.rsplit("/", 1)[-1]
+            if (
+                method == "editMessageText"
+                and (chat, fields["message_id"]) not in forum.messages
+            ):
+                raise self.telegram_failure(
+                    url, "Bad Request: message to edit not found"
                 )
-            return api_request(url, fields, **kwargs)
+            if (
+                method == "sendMessage"
+                and fields.get("message_thread_id") == old_thread
+            ):
+                if state_of_thread == "closed":
+                    raise self.telegram_failure(url, "Bad Request: TOPIC_CLOSED")
+                if state_of_thread == "deleted":
+                    raise self.telegram_failure(
+                        url, "Bad Request: message thread not found"
+                    )
+                if state_of_thread == "offline":
+                    raise TimeoutError()
+            if method == "createForumTopic":
+                created.append(fields.copy())
+                return {"result": {"message_thread_id": 881}}
+            return forum(url, fields, **kwargs)
 
-        self.requests.side_effect = limited
-        delayed = self.forum_message(forum, chat, thread, "0.45")
-        self.assertIn(retry_id, group.pending_discards)
-        self.assertIn(delayed, group.pending_discards)
-        self.assertIn((chat, retry_id), forum.messages)
-        group.discard_after = 0
-        self.requests.side_effect = forum
-        self.forum_message(forum, chat, thread, "0.35")
-        self.assertTrue({(chat, retry_id), (chat, delayed)} <= forum.deleted)
-        self.assertFalse(group.pending_discards)
-        self.assertIn(key, forum.messages)
+        self.requests.side_effect = request
+        for state_of_thread in ("closed", "offline"):
+            with self.assertLogs(level="WARNING"):
+                self.forum_message(forum, chat, None, "/settings")
+            self.assertEqual(group.settings_thread(), old_thread)
+            self.assertFalse(created)
+        state_of_thread = "open"
+        self.forum_message(forum, chat, None, "/settings")
+        new_panel = self.settings_panel(forum, group)
+        self.assertNotEqual(old_panel["message_id"], new_panel["message_id"])
+        self.assertEqual(group.settings_thread(), old_thread)
+        self.assertFalse(created)
 
-        settings = self.settings_topic
-        forum.refuse.add((chat, forum.next_id + 1))
-        help_command = self.forum_message(forum, chat, settings, "/help")
-        help_answer = forum.next_id
-        self.forum_message(forum, chat, settings, "/settings")
-        self.assertIn((chat, help_answer), forum.deleted)
-        self.assertIn((chat, help_command), forum.messages)
-        forum.refuse.clear()  # The permission is back.
-        self.forum_message(forum, chat, settings, "/settings")
-        self.assertIn((chat, help_command), forum.deleted)
+        del forum.messages[chat, new_panel["message_id"]]
+        state_of_thread = "deleted"
+        self.forum_message(forum, chat, None, "/settings", user=11)
+        self.assertIsNone(group.settings_thread())
+        self.assertFalse(created)
+        self.assertIn(
+            group.tr("group_activation_denied"),
+            forum.messages[chat, forum.next_id]["text"],
+        )
+        group = self.groups[chat] = self.open_group(chat)
+        self.assertTrue(group.is_control_topic(old_thread))
+        self.forum_message(forum, chat, None, "/settings")
+        self.assertEqual(created, [{"chat_id": chat, "name": "settings"}])
+        self.assertEqual(group.settings_thread(), 881)
+        self.assertEqual(group.topic_settings, initial_topics)
+        self.assertEqual(group.topic_overrides(self.image_topic), {"cfg": 2.5})
+        self.assertEqual(group.generation_settings, settings)
+        self.assertEqual(self.open_group(chat).settings_thread(), 881)
+        self.forum_click(old_panel, "ask:Steps")
+        self.forum_message(forum, chat, old_thread, "a late replay")
+        self.jobs.assert_not_called()
+        self.assertEqual(group.settings_inputs, {})
+        self.assertTrue(
+            any(
+                "https://t.me/c/101/881" in message.get("text", "")
+                for message in forum.messages.values()
+            )
+        )
 
+    def test_recovers_applied_creation_after_restart_without_retrying_ambiguous_sends(
+        self,
+    ):
+        forum = self.use_forum()
+        first, second = self.groups.values()
+        first.rooms.pop(panels.SETTINGS)
+        first.save_rooms()
+        created = []
+        posted = []
+        definite = True
+        service = None
+        settings = first.generation_settings.copy()
+        negative = first.default_negative
+
+        def request(url, fields, **kwargs):
+            nonlocal service
+            method = url.rsplit("/", 1)[-1]
+            if method == "createForumTopic":
+                created.append(fields.copy())
+                if definite:
+                    raise self.telegram_failure(url, "Forbidden", 403)
+                thread = forum.next_id + 1
+                service = forum.add(
+                    first.chat_id,
+                    thread,
+                    is_topic_message=True,
+                    date=first.settings_control["create_started"],
+                    forum_topic_created={
+                        "name": panels.SETTINGS,
+                        "icon_color": 0x6FB9F0,
+                    },
+                )
+                raise TimeoutError()
+            if (
+                method == "sendMessage"
+                and service is not None
+                and fields.get("message_thread_id") == service["message_thread_id"]
+                and fields["text"] == first.tr("settings")
+            ):
+                self.assertEqual(
+                    self.open_group(first.chat_id).settings_thread(),
+                    service["message_id"],
+                )
+            if (
+                method == "sendMessage"
+                and fields.get("message_thread_id") == self.tagger_topic
+            ):
+                posted.append(fields.copy())
+                raise TimeoutError()
+            if (
+                method == "sendMessage"
+                and fields.get("message_thread_id") == self.negative_topic
+            ):
+                raise self.telegram_failure(url, "Forbidden", 403)
+            return forum(url, fields, **kwargs)
+
+        self.requests.side_effect = request
+        self.forum_message(forum, first.chat_id, None, "/settings")
+        self.assertFalse(first.settings_control["creating"])
+        definite = False
+        self.forum_message(forum, first.chat_id, None, "/settings")
+        self.assertTrue(first.settings_control["creating"])
+        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
+        self.forum_message(forum, first.chat_id, None, "/settings")
+        self.assertEqual(len(created), 2)
+        self.assertIsNone(first.settings_thread())
+        self.assertIn(
+            first.tr("settings_setup_uncertain"),
+            forum.messages[first.chat_id, forum.next_id]["text"],
+        )
+
+        thread = service["message_thread_id"]
+        started = first.settings_control["create_started"]
+
+        def reply(proof, *, destination=thread, user=self.admin, **fields):
+            command = forum.add(
+                first.chat_id,
+                destination,
+                sender=user,
+                text="/settings",
+                date=started + 3600,
+                reply_to_message=proof,
+                **fields,
+            )
+            self.deliver(command)
+            return command
+
+        wrong_proofs = (
+            ({**service, "date": started - 1}, {}),
+            ({**service, "date": started + 61}, {}),
+            ({**service, "from": {"id": 77, "is_bot": True}}, {}),
+            ({**service, "chat": {**service["chat"], "id": second.chat_id}}, {}),
+            ({**service, "message_thread_id": thread + 1}, {}),
+            ({**service, "message_id": thread + 1}, {}),
+            ({**service, "forum_topic_created": {"name": panels.SETTINGS}}, {}),
+            ({**service, "forum_topic_created": None}, {}),
+            ({**service, "forward_origin": {"type": "user"}}, {}),
+            (service, {"external_reply": {"origin": {"type": "user"}}}),
+            (service, {"destination": self.image_topic}),
+        )
+        pending = first.rooms_file.read_bytes()
+        for proof, options in wrong_proofs:
+            with self.subTest(proof=proof, options=options):
+                reply(proof, **options)
+                self.assertEqual(first.rooms_file.read_bytes(), pending)
+                self.assertIn(
+                    first.tr("settings_setup_uncertain"),
+                    forum.messages[first.chat_id, forum.next_id]["text"],
+                )
+
+        with patch.dict(first.topic_sessions.sessions, {thread: object()}):
+            reply(service)
+            self.assertIsNone(first.settings_thread())
+        with patch.dict(first.topic_settings, {str(thread): {"values": {"cfg": 8}}}):
+            reply(service)
+            self.assertIsNone(first.settings_thread())
+        with patch.dict(first.settings_control, {"retired": [thread]}):
+            reply(service)
+            self.assertIsNone(first.settings_thread())
+        reply(service, user=11)
+        self.assertIsNone(first.settings_thread())
+        self.assertEqual(first.rooms_file.read_bytes(), pending)
+        self.assertIn(
+            first.tr("group_activation_denied"),
+            forum.messages[first.chat_id, forum.next_id]["text"],
+        )
+        self.assertEqual(len(created), 2)
+
+        with self.assertLogs(level="WARNING"):
+            recovered = reply(service)
+        self.assertEqual(first.settings_thread(), thread)
+        self.assertEqual(self.settings_panel(forum, first)["message_thread_id"], thread)
+        self.assertFalse(first.settings_control.get("creating"))
+        self.assertEqual(first.generation_settings, settings)
+        self.assertEqual(first.default_negative, negative)
+        first = self.groups[first.chat_id] = self.open_group(first.chat_id)
+        with self.assertLogs(level="WARNING"):
+            self.deliver(recovered)
+        self.assertEqual(first.settings_thread(), thread)
+        self.assertEqual(len(created), 2)
+        posted.clear()
+
+        with self.assertLogs(level="WARNING"):
+            self.forum_message(forum, second.chat_id, None, "/settings")
+        second = self.groups[second.chat_id] = self.open_group(second.chat_id)
+        with self.assertLogs(level="WARNING"):
+            self.forum_message(forum, second.chat_id, None, "/settings")
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(
+            second.settings_control["redirects"], {panels.TAGGER: "pending"}
+        )
+        self.assertEqual(forum.ids(second.chat_id, self.negative_topic), set())
+
+    def test_general_status_cleanup_still_retries_after_disconnect(self):
+        forum = self.use_forum()
+        chat, group, api_request = self.chat, self.groups[self.chat], forum.__call__
         with patch.object(Bot, "status_view", return_value=("Online", [])):
             self.forum_message(forum, chat, None, "General chat")
             retry_id = group.current_panel(None, "status")
@@ -357,179 +584,180 @@ class GroupNegativeTest(unittest.TestCase):
             self.assertIn((chat, retry_id), forum.deleted)
             self.assertFalse(group.pending_discards)
 
-    def test_numeric_waits_survive_replacement_by_another_admin(self):
+    def test_exact_replies_survive_navigation_and_are_consumed_once(self):
         forum = self.use_forum()
-        forum.fallback = lambda url, fields, **kwargs: (
-            {"result": {"status": "administrator"}}
-            if url.endswith("/getChatMember") and fields["user_id"] == 11
-            else self.request(url, fields, **kwargs)
-        )
-        group = self.groups[-101]
-        chat, thread = group.chat_id, self.image_topic
-        self.forum_message(forum, chat, thread, "/settings")
-        old = group.current_panel(thread, "settings")
-        self.forum_click(forum.messages[chat, old], "ask:Steps")
-        prompt = next(iter(forum.ids(chat, self.settings_topic)))
-        self.forum_message(forum, chat, thread, "/settings", user=11)
-        latest = group.current_panel(thread, "settings")
-        self.assertNotEqual(old, latest)
-        self.assertIn((chat, prompt), forum.messages)
-        self.forum_click(forum.messages[chat, latest], "ask:CFG", user=11)
-        other_prompt = group.asking[11][2]
+        group, other = self.groups.values()
+        admin, member = self.admin, 11
+        self.open_page(forum, group, "main")
+        number = self.requested_prompt(forum, group, admin, "ask:Steps")
+        self.forum_click(self.settings_panel(forum, group), "menu:controls", member)
+        self.forum_click(self.settings_panel(forum, group), "menu:tagger", member)
+        photo = self.requested_prompt(forum, group, member, "group-tagger:tag")
         before = group.generation_settings.copy()
+        self.open_page(forum, other, "main")
+        other_number = self.requested_prompt(forum, other, admin, "ask:Steps")
 
-        def answer(prompt_id, value):
-            reply = forum.add(
-                chat,
-                self.settings_topic,
-                sender=self.admin,
-                text=value,
-                reply_to_message=forum.messages[chat, prompt_id].copy(),
-            )
-            updates.handle_update(
-                {"message": reply}, self.groups, self.open_group, self.api, "TestBot", 9
-            )
-            return reply["message_id"]
-
-        answer(other_prompt, "7")
+        invalid = [
+            self.send_reply(forum, group, member, number, text="37"),
+            self.send_reply(forum, other, admin, number, text="37"),
+            self.send_reply(
+                forum, group, admin, number, text="37", thread=self.image_topic
+            ),
+            self.send_reply(
+                forum,
+                group,
+                admin,
+                {**number, "from": {"id": 17, "is_bot": True}},
+                text="37",
+            ),
+            self.send_reply(forum, group, member, number, photo="wrong-prompt"),
+        ]
+        self.forum_message(forum, group.chat_id, self.settings_topic, "37")
         self.assertEqual(group.generation_settings, before)
-        self.assertEqual(group.asking[self.admin][2], prompt)
-        submitted = answer(prompt, "37")
-        self.assertEqual(group.asking[11][2], other_prompt)
-        self.assertIn((chat, other_prompt), forum.messages)
-        self.forum_message(forum, chat, thread, "/settings", user=11)
-        latest = group.current_panel(thread, "settings")
-        self.assertEqual(group.generation_settings["steps"], 37)
-        settings_panel = group.current_panel(self.settings_topic, "settings")
-        self.assertIn("37", forum.messages[chat, settings_panel]["text"])
-        self.assertTrue(
-            any(
-                "37" in button["text"]
-                for row in forum.messages[chat, latest]["reply_markup"][
-                    "inline_keyboard"
-                ]
-                for button in row
-                if button["callback_data"] == "ask:Steps"
-            )
-        )
-        self.assertNotIn((chat, submitted), forum.messages)
-        self.assertNotIn((chat, prompt), forum.messages)
-
-        self.forum_click(forum.messages[chat, latest], "ask:Steps")
-        prompt = group.asking[self.admin][2]
-        forum.refuse.add((chat, forum.next_id + 1))
-        submitted = self.forum_message(forum, chat, self.settings_topic, "38")
-        self.assertIn((chat, submitted), forum.messages)
-        self.assertIn((chat, prompt), forum.deleted)
-        self.assertEqual(group.generation_settings["steps"], 38)
-
-        for cancel in ("spoiler:on", "/settings"):
-            latest = group.current_panel(thread, "settings")
-            self.forum_click(forum.messages[chat, latest], "ask:Steps")
-            prompt = group.asking[self.admin][2]
-            if cancel.startswith("/"):
-                self.forum_message(forum, chat, thread, cancel)
-            else:
-                self.forum_click(forum.messages[chat, latest], cancel)
-            self.assertNotIn(self.admin, group.asking)
-            self.assertIn((chat, prompt), forum.deleted)
-        latest = group.current_panel(thread, "settings")
-        self.forum_click(forum.messages[chat, latest], "ask:Steps")
-        prompt = group.asking[self.admin][2]
-        self.forum_message(forum, chat, self.settings_topic, "/settings", user=11)
-        self.assertIn((chat, prompt), forum.messages)
-        self.assertIn(prompt, group.rooms[panels.SETTINGS]["messages"])
-        self.groups[chat] = self.open_group(chat)
-        self.forum_message(forum, chat, self.settings_topic, "/settings")
-        self.assertIn((chat, prompt), forum.deleted)
-
-    def test_panel_records_restart_and_save_or_send_failure(self):
-        forum = self.use_forum()
-        group = self.groups[-101]
-        chat, thread = group.chat_id, self.image_topic
-        self.forum_message(forum, chat, thread, "/settings")
-        old = group.current_panel(thread, "settings")
-        restarted = self.groups[chat] = self.open_group(chat)
-        self.forum_message(forum, chat, thread, "/settings")
-        current = restarted.current_panel(thread, "settings")
-        self.assertNotEqual(current, old)
-        self.assertEqual(forum.ids(chat, thread), {current})
-        forum.fail_send = True
-        with self.assertLogs(level="WARNING"):
-            failed_command = self.forum_message(forum, chat, thread, "/settings")
-        forum.fail_send = False
-        self.assertEqual(forum.ids(chat, thread), {current, failed_command})
-        self.forum_click(forum.messages[chat, current], "spoiler:on")
-        self.assertTrue(restarted.generation_settings["spoiler"])
-        with patch.object(Bot, "save_rooms", side_effect=OSError):
-            with self.assertLogs(level="WARNING"):
-                negative = self.forum_message(
-                    forum, chat, self.negative_topic, "unsaved negative"
-                )
-        self.assertIn((chat, negative), forum.messages)
-        with patch.object(Bot, "save_generation_settings", return_value=False):
-            threshold_input = self.forum_message(forum, chat, self.tagger_topic, "0.59")
-        self.assertIn((chat, threshold_input), forum.messages)
-
-        save = restarted.save_rooms
-
-        def fail_panel_record(*args, **kwargs):
-            if not kwargs:
-                raise PermissionError()
-            return save(*args, **kwargs)
-
-        with patch.object(restarted, "save_rooms", side_effect=fail_panel_record):
-            with self.assertLogs(level="WARNING") as warnings:
-                self.forum_message(forum, chat, self.tagger_topic, "0.58")
-        self.assertEqual(len(warnings.records), 1)
-        self.assertEqual(self.open_group(chat).tagging_threshold(), 0.58)
-        threshold = restarted.current_panel(self.tagger_topic, "threshold")
-        self.assertIn("0.58", forum.messages[chat, threshold]["text"])
-
-        def missing_topic(*args, **kwargs):
-            raise HTTPError(
-                self.api,
-                400,
-                "Bad Request",
-                {},
-                io.BytesIO(b'{"description":"Bad Request: message thread not found"}'),
-            )
-
-        with patch.object(forum, "add", side_effect=missing_topic):
-            with self.assertLogs(level="WARNING"):
-                restarted.show_settings(
-                    message=forum.messages[chat, current],
-                )
-        self.assertIsNone(restarted.current_panel(thread, "settings"))
+        self.jobs.assert_not_called()
+        self.assertFalse(forum.deleted)
         self.assertEqual(
-            restarted.current_panel(self.tagger_topic, "threshold"), threshold
+            other.settings_inputs[admin].prompt, other_number["message_id"]
         )
-        saved = json.loads(restarted.rooms_file.read_bytes())
+
+        submitted = self.send_reply(forum, group, admin, number, text="37")
+        tagged = self.send_reply(forum, group, member, photo, photo="fixture-photo")
+        self.assertEqual(group.generation_settings["steps"], 37)
+        self.jobs.assert_called_once()
+        self.assertEqual(self.jobs.call_args.args[2], ("fixture-photo", 0.35))
+        self.assertEqual(
+            self.jobs.call_args.args[0]["message_thread_id"], self.settings_topic
+        )
+        self.assertEqual(
+            forum.deleted,
+            {
+                (group.chat_id, item["message_id"])
+                for item in (submitted, tagged, number, photo)
+            },
+        )
+        saved = group.rooms_file.read_bytes()
+        for item in (submitted, tagged):
+            self.deliver(item)
+        self.jobs.assert_called_once()
+        self.assertEqual(group.rooms_file.read_bytes(), saved)
+        self.assertTrue(
+            all(
+                (item["chat"]["id"], item["message_id"]) in forum.messages
+                for item in invalid
+            )
+        )
+
+        self.open_page(forum, group, "main")
+        old = self.requested_prompt(forum, group, admin, "ask:Steps")
+        current = self.requested_prompt(forum, group, admin, "ask:Steps")
+        self.send_reply(forum, group, admin, old, text="38")
+        pending = group.settings_inputs[admin]
+        group.settings_inputs[admin] = replace(pending, expires=0)
+        self.send_reply(forum, group, admin, current, text="38")
+        self.assertEqual(group.generation_settings["steps"], 37)
+
+        current = self.requested_prompt(forum, group, admin, "ask:Steps")
+        self.admins.remove((group.chat_id, admin))
+        self.send_reply(forum, group, admin, current, text="39")
+        self.assertEqual(group.generation_settings["steps"], 37)
+        self.forum_click(self.settings_panel(forum, group), "menu:controls", member)
+        self.forum_click(self.settings_panel(forum, group), "menu:tagger", member)
+        photo = self.requested_prompt(forum, group, member, "group-tagger:tag")
+        self.send_reply(forum, group, member, photo, photo="after-demotion")
+        self.assertEqual(self.jobs.call_count, 2)
+
+        self.admins.add((group.chat_id, admin))
+        self.open_page(forum, group, "main")
+        current = self.requested_prompt(forum, group, admin, "ask:Steps")
+        restarted = self.groups[group.chat_id] = self.open_group(group.chat_id)
+        self.send_reply(forum, restarted, admin, current, text="40")
+        self.assertEqual(restarted.generation_settings["steps"], 37)
+
+    def test_settings_cleanup_and_storage_errors_leave_unrelated_messages(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        chat, thread = group.chat_id, group.settings_thread()
+        self.open_page(forum, group, "negative")
+        pending = self.requested_prompt(forum, group, self.admin, "group-negative:edit")
+        before = group.rooms_file.read_bytes()
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            reply = self.send_reply(forum, group, self.admin, pending, text="unsaved")
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertEqual(group.default_negative, "shared baseline")
+        self.assertIn((chat, reply["message_id"]), forum.messages)
+        self.assertIn(
+            group.tr("negative_save_failed"), self.settings_panel(forum, group)["text"]
+        )
+
+        self.open_page(forum, group, "main")
+        pending = self.requested_prompt(forum, group, self.admin, "ask:Steps")
+        unrelated = self.forum_message(forum, chat, thread, "leave this message")
+        forum.refuse.add((chat, forum.next_id + 1))
+        reply = self.send_reply(forum, group, self.admin, pending, text="38")
+        self.assertEqual(group.generation_settings["steps"], 38)
+        self.assertIn((chat, pending["message_id"]), forum.deleted)
+        self.assertIn((chat, reply["message_id"]), forum.messages)
+        self.assertIn((chat, unrelated), forum.messages)
+
+        saved = json.loads(group.rooms_file.read_bytes())
         saved["panel_messages"].extend(
             [[thread, "settings", "invalid"], [thread, "threshold", [True]], {}]
         )
-        restarted.rooms_file.write_text(json.dumps(saved))
-        self.assertEqual(self.open_group(chat).panel_messages, restarted.panel_messages)
+        group.rooms_file.write_text(json.dumps(saved))
+        self.assertEqual(self.open_group(chat).panel_messages, group.panel_messages)
 
-    def test_photo_in_tagger_topic_explains_missing_tagger_setup(self):
+    def test_negative_clear_and_tagger_setup_have_four_language_pages(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        group.default_negative = None
         self.tagger.unlink()
-        self.requests.reset_mock()
-
-        self.update(-101, self.tagger_topic, photo="fixture-photo")
-
-        replies = [
-            call.args[1]
-            for call in self.requests.call_args_list
-            if call.args[0].endswith("/sendMessage")
-        ]
-        self.assertEqual(
-            [reply["text"] for reply in replies],
-            [
-                "Image tagging is not set up. Run bot.py --install --tagger on the host, "
-                "or add your own tagger.local.json."
-            ],
-        )
-        self.assertEqual(replies[0]["message_thread_id"], self.tagger_topic)
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                group.language = language
+                self.forum_message(
+                    forum, group.chat_id, self.settings_topic, "/settings"
+                )
+                panel = self.settings_panel(forum, group)
+                root = panel["reply_markup"]["inline_keyboard"]
+                self.assertEqual(
+                    [[item["text"] for item in row] for row in root],
+                    [
+                        [group.tr(key)]
+                        for key in ("settings_page", "negative", "settings_tagger")
+                    ],
+                )
+                for page in ("main", "negative", "tagger"):
+                    self.forum_click(panel, f"menu:{page}")
+                    if page == "negative":
+                        self.assertIn(
+                            group.tr("settings_negative_inherited"), panel["text"]
+                        )
+                    if page == "tagger":
+                        self.assertIn(
+                            group.tr("tagger_disabled", command="bot.py --install"),
+                            panel["text"],
+                        )
+                    self.forum_click(panel, "menu:controls")
+                    self.assertEqual(panel["reply_markup"]["inline_keyboard"], root)
+                with (
+                    patch.object(state, "desktop_mode", return_value=True),
+                    patch(
+                        "app.chat.bot.settings_control.tagger_readiness",
+                        return_value="setup_desktop_tagger_workflow",
+                    ),
+                ):
+                    self.forum_click(panel, "menu:tagger")
+                    self.assertIn(
+                        group.tr("setup_desktop_tagger_workflow"), panel["text"]
+                    )
+                    self.forum_click(panel, "menu:controls")
+        self.forum_click(panel, "menu:negative")
+        prompt = self.requested_prompt(forum, group, self.admin, "group-negative:clear")
+        self.send_reply(forum, group, self.admin, prompt, text="-")
+        self.assertEqual(group.default_negative, "")
+        self.assertIn(group.tr("settings_negative_cleared"), panel["text"])
+        self.assertEqual(self.open_group(group.chat_id).default_negative, "")
+        self.update(self.chat, self.image_topic, photo="outside")
         self.jobs.assert_not_called()
 
     def test_new_and_replayed_images_use_request_group_and_topic(self):
@@ -558,11 +786,19 @@ class GroupNegativeTest(unittest.TestCase):
             self.root / "selected-second.png", pnginfo=metadata
         )
 
-        for chat_id, suffix in ((-101, "a"), (-102, "b")):
+        forum = self.use_forum()
+        for chat_id, suffix in ((self.chat, "a"), (self.other_chat, "b")):
             with self.subTest(chat_id=chat_id):
                 self.groups[chat_id].forced_prompts["positive"] = f"positive {suffix}"
                 expected = f"force {suffix}, group {suffix}"
-                self.update(chat_id, self.negative_topic, text=f"group {suffix}")
+                group = self.groups[chat_id]
+                self.open_page(forum, group, "negative")
+                prompt = self.requested_prompt(
+                    forum, group, self.admin, "group-negative:edit"
+                )
+                self.send_reply(
+                    forum, group, self.admin, prompt, text=f"group {suffix}"
+                )
                 self.update(chat_id, self.image_topic, text="a cat")
                 reply, _, workflow = self.jobs.call_args.args
                 self.assertEqual(reply["chat_id"], chat_id)
@@ -764,13 +1000,13 @@ class GroupNegativeTest(unittest.TestCase):
 
     def test_repeated_terms_are_sent_once_and_return_when_layers_are_cleared(self):
         shared = shared_prompts.SharedPrompts(self.root / "forced-prompts.local.json")
-        group = self.groups[-101]
+        group = self.groups[self.chat]
         group.shared_prompts = shared
         group.default_negative = "blurry, nsfw, (nsfw:1.2), hat, hat"
         group.forced_prompts = {"positive": "best, sharp", "negative": "Nsfw, blurry"}
         shared.save_forced_prompts({"positive": "Best"})
         typed = "sharp, cat, (best, cat), BEST, cat"
-        self.update(-101, self.image_topic, text=typed)
+        self.update(self.chat, self.image_topic, text=typed)
         workflow = self.jobs.call_args.args[2]
         text = {
             side: workflow_defaults.get_widget(
@@ -810,15 +1046,15 @@ class GroupNegativeTest(unittest.TestCase):
         Image.new("RGB", (8, 8)).save(self.root / "typed.png", pnginfo=metadata)
         shared.save_forced_prompts({"positive": "", "negative": ""})
         group.forced_prompts = {}
-        self.update(-101, self.image_topic, callback="again:typed.png")
+        self.update(self.chat, self.image_topic, callback="again:typed.png")
         replay = self.jobs.call_args.args[2]
         self.assertEqual(replay[positive]["inputs"]["text"], typed.lower())
         self.assertEqual(replay[negative]["inputs"]["text"], group.default_negative)
 
     def test_generation_settings_initialize_and_edit_per_group(self):
         first, second = self.groups.values()
-        first.initialize_generation_settings()
-        second.initialize_generation_settings()
+        forum = self.use_forum()
+        self.open_page(forum, first, "main")
         initial = second.generation_settings.copy()
         untouched = second.rooms_file.read_bytes()
         self.assertEqual(first.generation_settings, initial)
@@ -833,13 +1069,8 @@ class GroupNegativeTest(unittest.TestCase):
         ):
             self.update(first.chat_id, self.settings_topic, callback=callback)
         for name, value in (("CFG", "8.5"), ("Steps", "36"), ("batch_size", "3")):
-            self.update(
-                first.chat_id,
-                self.settings_topic,
-                callback=f"ask:{name}",
-                message_id=first.current_panel(self.settings_topic, "settings", 42),
-            )
-            self.update(first.chat_id, self.settings_topic, text=value)
+            prompt = self.requested_prompt(forum, first, self.admin, f"ask:{name}")
+            self.send_reply(forum, first, self.admin, prompt, text=value)
 
         self.update(
             first.chat_id,
@@ -946,21 +1177,29 @@ class GroupNegativeTest(unittest.TestCase):
 
     def test_tagging_uses_threshold_snapshot_from_the_request_group(self):
         first, second = self.groups.values()
-        first.initialize_generation_settings()
-        second.initialize_generation_settings()
-        self.update(first.chat_id, self.tagger_topic, callback="threshold:0.55")
-        self.update(second.chat_id, self.tagger_topic, text="0.25")
+        forum = self.use_forum()
+        self.open_page(forum, first, "tagger")
+        self.open_page(forum, second, "tagger")
+        preset = self.requested_prompt(forum, first, self.admin, "threshold:0.55")
+        self.assertEqual(first.tagging_threshold(), 0.35)
+        self.send_reply(forum, first, self.admin, preset, text="0.55")
+        prompt = self.requested_prompt(
+            forum, second, self.admin, "group-tagger:threshold"
+        )
+        self.send_reply(forum, second, self.admin, prompt, text="0.25")
         self.update(first.chat_id, self.image_topic, photo="first-image")
         first_request = self.jobs.call_args.args[2]
         self.update(second.chat_id, self.image_topic, photo="second-image")
         self.assertEqual(self.jobs.call_args.args[2], ("second-image", 0.25))
-        self.update(first.chat_id, self.tagger_topic, text="0.7")
+        preset = self.requested_prompt(forum, first, self.admin, "threshold:0.7")
+        self.send_reply(forum, first, self.admin, preset, text="0.7")
         self.assertEqual(first_request, ("first-image", 0.55))
         self.assertEqual(first.tagging_threshold(), 0.7)
         self.assertEqual(self.open_group(second.chat_id).tagging_threshold(), 0.25)
         saved = second.rooms_file.read_bytes()
+        preset = self.requested_prompt(forum, second, self.admin, "threshold:0.7")
         with patch.object(Path, "replace", side_effect=PermissionError):
-            self.update(second.chat_id, self.tagger_topic, callback="threshold:0.7")
+            self.send_reply(forum, second, self.admin, preset, text="0.7")
         self.assertEqual(second.tagging_threshold(), 0.25)
         self.assertEqual(second.rooms_file.read_bytes(), saved)
 

@@ -154,8 +154,6 @@ class Filtering:
         ):
             return
         destination = message.get("message_thread_id")
-        if action in ("on", "off", "image-on", "image-off", "edit"):
-            self.cancel_number_input(user_id)
         if action == "back":
             try:
                 self.edit(message["message_id"], *self.settings_view())

@@ -7,13 +7,11 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from tests.patches import patch_users
 from tests.test_telegram_setup import SetupCase
 from app import translations
 from app.chat import panels, private_prompts, shared_prompts, updates
 from app.chat.bot import Bot
 from app.chat.bot import panels as bot_panels
-from app.chat.bot import rooms as bot_rooms
 from app.chat.bot.rooms import group_rooms_file
 from app.chat.group_join import (
     GROUP_REQUEST_ID,
@@ -70,11 +68,7 @@ class GroupJoinTest(SetupCase):
         self.addCleanup(stack.close)
         stack.enter_context(patch.object(Bot, "open_rooms", OPEN_ROOMS))
         stack.enter_context(
-            patch_users(
-                (bot_rooms, setup_jobs),
-                "tag_workflow_configured",
-                return_value=False,
-            )
+            patch.object(setup_jobs, "tag_workflow_configured", return_value=False)
         )
         stack.enter_context(patch.object(bot_panels, "comfy_queue", return_value=None))
 
@@ -201,7 +195,7 @@ class GroupJoinTest(SetupCase):
 
     def assert_activated(self):
         self.assertTrue(self.groups[CHAT].initialized)
-        self.assertCountEqual(self.topics.values(), [panels.SETTINGS, panels.NEGATIVE])
+        self.assertCountEqual(self.topics.values(), [panels.SETTINGS])
         self.assertFalse(self.groups[CHAT].start_panel_pending)
 
     def group_recheck(self, actor=OWNER, *, data="group-join:recheck", message_id=123):

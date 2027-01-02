@@ -70,6 +70,7 @@ class FilterReadinessTest(unittest.TestCase):
                 panels.SETTINGS: {"thread": 17},
                 panels.TAGGER: {"thread": 27},
             }
+            group.panel_messages[17, "settings"] = (self.panel,)
             group.save_generation_settings(content_filter_terms=["cat"])
 
     def load(self, chat=-101):
@@ -90,7 +91,23 @@ class FilterReadinessTest(unittest.TestCase):
         thread = 17
         user = user or self.admin
         if action is None:
-            message = forum.add(group.chat_id, thread, sender=user, text=text)
+            if text == "/settings":
+                if group.current_panel(thread, "settings") == self.panel:
+                    group.panel_messages.pop((thread, "settings"))
+                # Command updates are delivered to the Bot independently of displayed cards.
+                message = {
+                    "message_id": 50,
+                    "chat": {
+                        "id": group.chat_id,
+                        "type": "supergroup",
+                        "is_forum": True,
+                    },
+                    "from": {"id": user},
+                    "message_thread_id": thread,
+                    "text": text,
+                }
+            else:
+                message = forum.add(group.chat_id, thread, sender=user, text=text)
             if reply_to:
                 message["reply_to_message"] = reply_to
             update = {"message": message}
@@ -98,6 +115,28 @@ class FilterReadinessTest(unittest.TestCase):
             panel = group.current_panel(thread, "settings")
             message = forum.messages[group.chat_id, panel]
             data = f"filter:{group.chat_id:x}:{action}"
+            if (
+                action == "menu"
+                and message["reply_markup"]["inline_keyboard"][0][0].get(
+                    "callback_data"
+                )
+                == "menu:main"
+            ):
+                updates.handle_update(
+                    {
+                        "callback_query": {
+                            "id": "settings",
+                            "from": {"id": user},
+                            "message": message,
+                            "data": "menu:main",
+                        }
+                    },
+                    {group.chat_id: group},
+                    self.load,
+                    self.api,
+                    "TestBot",
+                    9,
+                )
             self.assertIn(
                 data,
                 [
@@ -160,7 +199,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.forum_update(forum, group, action="image-on")
         self.forum_update(forum, group, text="/settings", user=11)
         current = group.current_panel(17, "settings")
-        self.assertNotEqual(panel, current)
+        self.assertEqual(panel, current)
         future.set_result(None)
         group.tick_filter_probe()
         self.assertTrue(group.filter_output_enabled())
@@ -196,7 +235,7 @@ class FilterReadinessTest(unittest.TestCase):
 
         self.forum_update(forum, group, text="/settings", user=11)
         current = group.current_panel(17, "settings")
-        self.assertNotEqual(panel, current)
+        self.assertEqual(panel, current)
         self.forum_update(forum, group, text="dog", reply_to=prompt)
         self.assertEqual(group.generation_settings["content_filter_terms"], ["dog"])
         self.assertEqual(forum.ids(self.chat, 17), {current})

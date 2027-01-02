@@ -1,14 +1,12 @@
 """Manage group settings, status, and host controls."""
 
-import html
-from http.client import HTTPException
 import logging
 import platform
 import time
 from urllib.error import HTTPError
 
 from app.chat.bot.panel_messages import NETWORK_WAIT
-from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
+from app.chat.panels import STATUS, THRESHOLDS
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import (
@@ -22,14 +20,11 @@ from app.comfy.folders import verify_desktop
 from app.comfy.models import load_workflow
 from app.comfy.process import comfy_queue, ensure_comfy, stop_comfy
 from app.comfy.tagger import get_threshold
-from app.messaging.private_menu import update_menu
-from app.messaging.telegram_api import button, force_reply, rows, target, telegram_error
+from app.messaging.telegram_api import button, rows, telegram_error
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
 from app.translations import LANGUAGES
 from app.workflow.canvas import prompt_node
-from app.workflow.prompts import tidy_prompt
-from app.workflow.settings import NUMBERS
 from app.workflow.workflow_defaults import get_widget
 
 STATUS_RECOVERY_ATTEMPTS = 3
@@ -49,109 +44,6 @@ class Panels:
             keyboard.append([button(self.tr("back"), "menu:main")])
         return self.tr("choose_language"), keyboard
 
-    def show_settings(
-        self, note="", *, message=None, authorized=False, activating=False
-    ):
-        room = (
-            SETTINGS if message is None or self.room_of(message) == SETTINGS else None
-        )
-        place = self.room_target(room) if room else target(message)
-        text, keyboard = self.settings_view()
-        return self.replace_panel(
-            "settings",
-            place,
-            {
-                "text": f"{note}\n\n{text}".strip(),
-                "reply_markup": {"inline_keyboard": keyboard},
-            },
-            room=room,
-            trigger=message if authorized else None,
-            activating=activating,
-        )
-
-    def ask(self, name, user_id, origin, problem="", *, reply_id=None):
-        _, _, _, low, high, hint = NUMBERS[name]
-        label = self.tr("batch_size") if name == "batch_size" else name
-        place = self.room_target(SETTINGS)
-        sent = self.send_room(
-            SETTINGS,
-            {
-                "text": "\n".join(
-                    filter(
-                        None,
-                        (
-                            problem,
-                            self.tr(
-                                "ask_number", name=label, low=low, high=high, hint=hint
-                            ),
-                        ),
-                    )
-                ),
-                "reply_markup": force_reply(placeholder=f"{low}–{high}"),
-            },
-            timeout=5,
-        )
-        previous = self.asking.get(user_id)
-        destination = self.rooms[SETTINGS]["thread"]
-        prompt = self.sent_panel_id(sent, destination)
-        self.asking[user_id] = name, origin, prompt, destination
-        self.remember(prompt, own=True)
-        old = ()
-        if previous and previous[3] == place.get("message_thread_id") == destination:
-            old = (previous[2],)
-            self.forget_settings_messages(*old, reply_id)
-        self.discard((reply_id,), bot_ids=old)
-
-    def cancel_number_input(self, user_id):
-        pending = self.asking.pop(user_id, None)
-        if pending and pending[3] == self.rooms[SETTINGS]["thread"]:
-            self.forget_settings_messages(pending[2])
-            self.discard(bot_ids=(pending[2],))
-
-    def handle_settings(self, text, user_id, message):
-        pending = self.asking.get(user_id)
-        if pending is None:
-            if not self.asking:
-                self.show_settings()
-            return
-        name, origin, prompt, destination = pending
-        if destination != message.get("message_thread_id"):
-            return
-        replied = (message.get("reply_to_message") or {}).get("message_id")
-        # Without a reply, Telegram names the message that started the topic.
-        if replied not in (None, destination, prompt):
-            return  # Such as another member's prompt, which can still be there.
-        _, widget, kind, low, high, _ = NUMBERS[name]
-        try:
-            value = kind(text)
-        except ValueError:
-            value = None
-        reply_id = self.setting_message_id(message, destination)
-        if value is None or not low <= value <= high:
-            self.ask(name, user_id, origin, self.tr("bad_number"), reply_id=reply_id)
-            return
-        if not self.save_generation_settings(**{widget: value}):
-            note = self.tr("settings_save_failed")
-        else:
-            label = self.tr("batch_size") if name == "batch_size" else name
-            note = self.tr("number_saved", name=label, value=value)
-        try:
-            sent = self.show_settings(note)
-        finally:
-            del self.asking[user_id]
-        if sent:
-            self.forget_settings_messages(prompt)
-            self.discard(bot_ids=(prompt,))
-        if origin != destination:
-            panel = self.current_panel(origin, "settings")
-            if panel is not None:
-                try:
-                    self.edit(panel, *self.settings_view())
-                except (OSError, HTTPException, ValueError):
-                    pass
-
-    # negative 房間
-
     def get_default_negative(self, workflow=None, *, thread_id=None):
         overrides = self.topic_overrides(thread_id)
         if "negative" in overrides:
@@ -162,64 +54,10 @@ class Panels:
             workflow = load_workflow()
         return get_widget(prompt_node(workflow, "negative"), "text")
 
-    def show_negative(
-        self, title="negative", *, menu=None, trigger=None, activating=False
-    ):
-        text = self.get_default_negative()
-        fields = {
-            "parse_mode": "HTML",
-            "text": f"{self.tr(title)} ({self.tr('copy')})\n<code>{html.escape(text) or self.tr('none')}</code>\n\n"
-            f"{self.tr('negative_edit')}",
-            "reply_markup": {
-                "inline_keyboard": [[button(self.tr("negative_show"), "negative:show")]]
-            },
-        }
-        if menu is None:
-            self.replace_panel(
-                "negative",
-                self.room_target(NEGATIVE),
-                fields,
-                room=NEGATIVE,
-                trigger=trigger,
-                activating=activating,
-            )
-        else:
-            replacement = update_menu(
-                self.api,
-                telegram_request,
-                {**target(menu), **fields},
-                menu["message_id"],
-            )
-            thread = menu.get("message_thread_id")
-            if replacement != menu["message_id"]:
-                previous = self.panel_ids(thread, "negative")
-                self.record_panel(thread, "negative", (replacement,))
-                self.discard(menus=previous)
-
-    def handle_negative(self, text, message):
-        negative = "" if text == "-" else tidy_prompt(text)
-        try:
-            self.save_rooms(default_negative=negative)
-        except OSError as error:
-            logging.warning(
-                "Could not save the default negative prompt for chat %s (%s)",
-                self.chat_id,
-                type(error).__name__,
-            )
-            self.show_negative("negative_save_failed")
-        else:
-            self.default_negative = negative
-            self.show_negative("negative_saved", trigger=message)
-
-    # wd tagger 房間
-
     def tagging_threshold(self):
         if "tag_threshold" in self.generation_settings:
             return self.generation_settings["tag_threshold"]
-        threshold = get_threshold()
-        if self.initialized:
-            self.save_generation_settings(tag_threshold=threshold)
-        return threshold
+        return get_threshold()
 
     def threshold_view(self, note="threshold"):
         current = self.tagging_threshold()
@@ -229,34 +67,6 @@ class Panels:
             for value in THRESHOLDS
         ]
         return text, rows(buttons, 3)
-
-    def show_threshold(self, *note, trigger=None, activating=False):
-        text, keyboard = self.threshold_view(*note)
-        self.replace_panel(
-            "threshold",
-            self.room_target(TAGGER),
-            {"text": text, "reply_markup": {"inline_keyboard": keyboard}},
-            room=TAGGER,
-            trigger=trigger,
-            activating=activating,
-        )
-
-    def handle_threshold(self, text, message):
-        try:
-            value = float(text)
-        except ValueError:
-            value = None
-        if value is None or not 0.05 <= value <= 1:
-            # Words are more likely to be chat than a threshold.
-            self.show_threshold(
-                "threshold_range", trigger=message if value is not None else None
-            )
-            return
-        saved = self.save_generation_settings(tag_threshold=value)
-        self.show_threshold(
-            "threshold_saved" if saved else "settings_save_failed",
-            trigger=message if saved else None,
-        )
 
     # bot status 房間
 

@@ -101,7 +101,7 @@ Known limits
 
 ## Content filter
 
-Admins open **Content filter** from the panel in the `settings` topic. Send a normal text message in that topic to refresh the panel. Start from the [sample blocklist](../app/examples/content-filter.txt), then add the terms you want to block. Tap **Show blocked terms** to see and copy the full list. Each group has its own list and tag threshold. Each job uses the rules in effect when it joined the queue.
+Send `/settings` to open the group’s Settings topic. If it was deleted, a group admin can send `/settings` in General to recreate it. If it is closed, reopen it in Telegram. Admins can open **Content filter** from the **Settings** page. Start from the [sample blocklist](../app/examples/content-filter.txt), then add the terms you want to block. Tap **Show blocked terms** to see and copy the full list. Each group has its own list and tag threshold. Each job uses the rules in effect when it joined the queue.
 
 - **Prompt filtering** checks the actual positive prompt before generation, including Telegram input, tuning input, and required terms.
 - **Generated-image review** checks the tags on each finished image. First [install image to tags](images.md#turn-images-into-text), then tap **Check WDTagger and enable image review**. The Bot enables review after its test succeeds.

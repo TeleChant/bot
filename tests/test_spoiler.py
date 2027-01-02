@@ -51,6 +51,7 @@ class SpoilerTest(unittest.TestCase):
             group = self.groups[chat] = self.open_group(chat)
             group.initialized = True
             group.rooms = {panels.SETTINGS: {"thread": SETTINGS}}
+            group.panel_messages[SETTINGS, "settings"] = (7,)
             group.save_rooms()
             group.initialize_generation_settings()
 

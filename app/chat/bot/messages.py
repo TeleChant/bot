@@ -3,19 +3,17 @@
 import logging
 from urllib.error import HTTPError
 
+from app.chat.bot.settings_control import LEGACY_PANELS
 from app.chat.group_join import start_reply
 from app.chat.jobs_topic import display_text
-from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
-from app.comfy import state
+from app.chat.panels import STATUS
 from app.comfy.api import ComfyError
 from app.comfy.jobs import submitter_id
 from app.comfy.models import checkpoints, load_workflow, selected_upscaler
-from app.comfy.desktop import DESKTOP_TAGGER
-from app.comfy.tagger import tag_workflow_configured, tagger_readiness
+from app.comfy.tagger import tag_workflow_configured
 from app.messaging.telegram_api import reply_target, target
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
-from app.paths import command as host_command
 from app.translations import LANGUAGES
 from app.workflow.diagnostics import generation_diagnostic
 from app.workflow.prompts import build_workflow
@@ -44,8 +42,6 @@ class Messages:
         )["result"]
         thread = sent.get("message_thread_id", reply.get("message_thread_id"))
         self.initial_gpu_panel = (thread, sent["message_id"])
-        if self.room_of(message) == SETTINGS:
-            self.remember(sent["message_id"])
         try:
             self.save_rooms(start_panel_pending=False)
         except OSError as error:
@@ -65,33 +61,34 @@ class Messages:
         if not (text or image):
             return
         reply = start_reply(message) if command == "/start" else reply_target(message)
-        setting_command = command in ("/settings", "/start", "/topic_settings")
-        if (
-            text
-            and not setting_command
-            and self.handle_filter_input(message, text, reply)
-        ):
+        if command == "/settings":
+            self.open_settings(message)
             return
-        if command == "/tune":
-            self.tuning.open(
-                message.get("reply_to_message") or {},
-                {} if message.get("sender_chat") else message.get("from") or {},
-                reply,
-                ("message", message["message_id"]),
-            )
-            return
-        if (
-            text
-            and not setting_command
-            and self.tuning.handle_input(message, text, reply)
-        ):
-            return
-        if command == "/start" and self.initialized:
-            if self.start_panel_pending:
-                self.send_start_panel(message)
-                return
-            if self.room_of(message) == SETTINGS:
-                self.remember(message["message_id"])
+        if command == "/start":
+            with self.settings_lock:
+                if not self.initialized:
+                    try:
+                        if not self.open_rooms(message):
+                            return
+                    except HTTPError as error:
+                        if error.code not in (400, 403):
+                            raise
+                        error.close()
+                        self.tuning.send(reply, "topic_permission")
+                        return
+                    if not self.initialize_generation_settings(
+                        activate=True, start_progress_id=start_progress_id
+                    ):
+                        self.tuning.send(reply, "settings_save_failed")
+                        return
+                    self.note_topic_name(message)
+                    self.send_start_panel(message)
+                    return
+                if self.is_control_topic(thread_id):
+                    return
+                if self.start_panel_pending:
+                    self.send_start_panel(message)
+                    return
             admin = self.is_message_admin(message)
             fields = {"text": self.tr("already_started")}
             if admin and not message.get("sender_chat"):
@@ -102,49 +99,55 @@ class Messages:
                 "started", target(message), fields, trigger=message if admin else None
             )
             return
-        room = self.room_of(message)
-        if room == SETTINGS and image:
-            self.discard((self.setting_message_id(message, thread_id),))
+        if self.is_control_topic(thread_id):
+            if thread_id == self.settings_thread():
+                if (
+                    text
+                    and not command
+                    and self.handle_filter_input(message, text, reply)
+                ):
+                    return
+                if not command:
+                    self.handle_settings_input(message, text, image, reply)
             return
-        writing_settings = (
-            not image
-            and not command
-            and (
-                room == NEGATIVE
-                or (room == TAGGER and tag_workflow_configured())
-                or (room == SETTINGS and user_id in self.asking)
+        if self.is_settings_reply(message):
+            return
+        if (
+            text
+            and command != "/topic_settings"
+            and self.handle_filter_input(message, text, reply)
+        ):
+            return
+        if command == "/tune":
+            self.tuning.open(
+                message.get("reply_to_message") or {},
+                {} if message.get("sender_chat") else sender,
+                reply,
+                ("message", message["message_id"]),
             )
-        )
-        if writing_settings and not self.is_message_admin(message):
             return
-        if room == SETTINGS:
-            self.remember(message["message_id"])
+        if (
+            text
+            and command != "/topic_settings"
+            and self.tuning.handle_input(message, text, reply)
+        ):
+            return
+        room = self.room_of(message)
         try:
             if command == "/topic_settings":
                 self.show_topic_settings(message, reply)
                 return
-            if not setting_command and self.handle_topic_input(message, text, reply):
+            if self.handle_topic_input(message, text, reply):
                 return
             if image:
                 if not tag_workflow_configured():
-                    if state.desktop_mode():
-                        key = tagger_readiness() or "setup_desktop_tagger_workflow"
-                        notice = self.tr(key, option=DESKTOP_TAGGER)
-                    else:
-                        notice = self.tr(
-                            "tagger_disabled", command=host_command("install")
-                        )
                     telegram_request(
                         self.api,
                         "sendMessage",
-                        {**reply, "text": notice},
+                        {**reply, "text": self.tagger_unavailable()},
                     )
-                elif room not in (None, TAGGER):
-                    telegram_request(
-                        self.api,
-                        "sendMessage",
-                        {**reply, "text": self.tr("image_topic")},
-                    )
+                elif room is not None:
+                    self.tuning.send(reply, "image_topic")
                 else:
                     self.queue_job(
                         reply,
@@ -153,54 +156,9 @@ class Messages:
                         owner=submitter_id(message),
                     )
             elif command:
-                fields = {"text": self.tr("help")}
-                if command == "/start" or (
-                    command == "/settings"
-                    and TAGGER not in self.rooms
-                    and tag_workflow_configured()
-                ):
-                    try:
-                        self.open_rooms()
-                    except HTTPError as error:
-                        if error.code not in (400, 403):
-                            raise
-                        telegram_request(
-                            self.api,
-                            "sendMessage",
-                            {**reply, "text": self.tr("topic_permission")},
-                        )
-                        return
-                if command == "/start":
-                    if not self.initialize_generation_settings(
-                        activate=True, start_progress_id=start_progress_id
-                    ):
-                        telegram_request(
-                            self.api,
-                            "sendMessage",
-                            {**reply, "text": self.tr("settings_save_failed")},
-                        )
-                        return
-                    self.note_topic_name(message)
-                    self.send_start_panel(message)
-                    return
-                elif command == "/settings":
-                    self.cancel_number_input(user_id)
-                    self.show_settings(
-                        message=message,
-                        authorized=room == SETTINGS or self.is_message_admin(message),
-                    )
-                    return
-                sent = telegram_request(self.api, "sendMessage", {**reply, **fields})[
-                    "result"
-                ]
-                if room == SETTINGS:
-                    self.remember(sent["message_id"], own=True)
-            elif room == SETTINGS:
-                self.handle_settings(text, user_id, message)
-            elif room == NEGATIVE:
-                self.handle_negative(text, message)
-            elif room == TAGGER and tag_workflow_configured():
-                self.handle_threshold(text, message)
+                telegram_request(
+                    self.api, "sendMessage", {**reply, "text": self.tr("help")}
+                )
             elif room == STATUS:
                 self.show_status()
             else:
@@ -280,9 +238,37 @@ class Messages:
             button.get("callback_data") == data for row in keyboard for button in row
         )
         action, _, value = data.partition(":")
+        thread = message.get("message_thread_id")
+        control = self.is_control_topic(thread)
+        if control and thread != self.settings_thread():
+            answer = {"callback_query_id": query["id"]}
+            if link := self.settings_link():
+                answer.update(
+                    text=self.tr("settings_redirect", link=link), show_alert=True
+                )
+            self.tuning.request("answerCallbackQuery", answer)
+            if (
+                present
+                and action in ("negative", "threshold")
+                and self.tuning.own_message(message)
+                and self.room_of(message) in LEGACY_PANELS
+            ):
+                with self.settings_lock:
+                    self.redirect_old_settings(message)
+            return
         if action == "cancel":
             self.handle_cancel(query, value)
             return
+        if control:
+            panel = self.current_panel(thread, "settings")
+            if (
+                panel is None
+                or self.setting_message_id(message, thread) != panel
+                or not self.tuning.own_message(message)
+                or action in ("tune", "cover", "original", "again", "again4", "hires")
+            ):
+                self.tuning.answer(query)
+                return
         if not present and action == "cover" and not message.get("photo"):
             future, progress = self.running.get(message["message_id"], (None, None))
             # A queued press can arrive with the keyboard Telegram shows now.
@@ -366,23 +352,24 @@ class Messages:
                     return
                 self.handle_power(value)
             return
-        kind = {
-            "filter": "settings",
-            "menu": "settings",
-            "ask": "settings",
-            "model": "settings",
-            "sampler": "settings",
-            "size": "settings",
-            "scale": "settings",
-            "direct": "settings",
-            "spoiler": "settings",
-            "um": "settings",
-            "negative": "negative",
-            "threshold": "threshold",
-        }.get(action)
-        if action == "lang" and value.startswith("settings:"):
-            kind = "settings"
-        if kind and not self.accepts_panel(message, kind):
+        settings_action = action in (
+            "filter",
+            "menu",
+            "ask",
+            "model",
+            "sampler",
+            "size",
+            "scale",
+            "direct",
+            "spoiler",
+            "um",
+            "group-negative",
+            "group-tagger",
+            "threshold",
+        ) or (action == "lang" and value.startswith("settings:"))
+        if settings_action and not control:
+            return
+        if control and self.handle_settings_page(query, action, value):
             return
         if action == "launch":
             self.handle_launch_profile(query, value)
@@ -406,20 +393,9 @@ class Messages:
             "direct",
             "spoiler",
             "um",
-            "threshold",
         )
         if changes_settings and not self.is_admin(query["from"].get("id")):
             return
-        if (
-            kind == "settings"
-            and self.room_of(message) == SETTINGS
-            and not self.panel_ids(message.get("message_thread_id"), "settings")
-        ):
-            self.remember(message["message_id"])
-        if (changes_settings and action != "ask") or (
-            action == "lang" and value.startswith("settings:")
-        ):
-            self.cancel_number_input(query["from"].get("id"))
         if action in ("original", "again", "again4", "hires"):
             try:
                 path = self.image_file(message, value, strict=True)
@@ -432,17 +408,7 @@ class Messages:
             else:
                 self.handle_image(action, message, path, query["from"].get("id"))
         elif action == "ask" and value in NUMBERS:
-            self.ask(value, query["from"]["id"], message.get("message_thread_id"))
-        elif action == "negative":
-            self.show_negative(menu=message)
-        elif (
-            action == "threshold" and value in THRESHOLDS and tag_workflow_configured()
-        ):
-            saved = self.save_generation_settings(tag_threshold=float(value))
-            self.edit(
-                message["message_id"],
-                *self.threshold_view("threshold" if saved else "settings_save_failed"),
-            )
+            self.request_settings_input(query["from"], value)
         elif action == "lang":
             settings = value.startswith("settings:")
             language = value.removeprefix("settings:")

@@ -69,6 +69,10 @@ def handle_update(
                 return
             group = create_group(chat_id)
         if not group.initialized:
+            if command == "/settings" and group.settings_control.get("creating"):
+                group.bot_id = bot_id
+                group.handle_message(message, command)
+                return False
             if command != "/start":
                 return
             sender = message.get("from") or {}
@@ -119,6 +123,13 @@ def handle_update(
         thread_id = message.get("message_thread_id")
         if group.is_jobs_topic(thread_id):
             return False
+        if group.initialized and (
+            command == "/settings" or group.is_control_topic(thread_id)
+        ):
+            group.handle_message(message, command)
+            return False
+        if group.initialized and group.is_settings_reply(message):
+            return False
         if group.is_unresolved_topic(thread_id):
             if command == "/topic_settings":
                 telegram_request(
@@ -127,7 +138,7 @@ def handle_update(
                     {**target(message), "text": group.tr("topic_session_unavailable")},
                 )
             return False
-        if group.initialized:  # Nothing is stored before the host approves a group.
+        if group.initialized and not group.is_control_topic(thread_id):
             group.note_topic_name(message)
         if (session := group.topic_sessions.sessions.get(thread_id)) is not None:
             if text and not command:
@@ -174,7 +185,7 @@ def handle_update(
             return False
         already_started = group.initialized and not group.start_panel_pending
         group.handle_message(message, command)
-        if group.rooms:
+        if group.rooms or group.settings_control.get("creating"):
             groups[chat_id] = group
         if command == "/start" and host_setup is not None:
             host_setup.offer_options(
@@ -195,6 +206,10 @@ def handle_update(
                 return
             group.bot_id = bot_id
             action = query.get("data", "").partition(":")[0]
+            thread_id = message.get("message_thread_id")
+            if group.is_control_topic(thread_id):
+                group.handle_callback(query)
+                return False
             if action == "launch-gpu" and host_setup is not None:
                 host_setup.handle_gpu_settings(group, query)
                 return False
@@ -206,7 +221,6 @@ def handle_update(
             ):
                 group.handle_callback(query)
                 return False
-            thread_id = message.get("message_thread_id")
             if message.get("date") == 0 and query.get("data", "").startswith("cover:"):
                 group.handle_callback(query)  # Only shows a notice.
                 return False

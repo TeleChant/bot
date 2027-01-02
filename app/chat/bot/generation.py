@@ -104,6 +104,7 @@ class Generation:
             type(thread_id) is int
             and thread_id > 1
             and not self.is_jobs_topic(thread_id)
+            and not self.is_control_topic(thread_id)
             and self.topic_sessions.available
             and thread_id not in self.topic_sessions.sessions
             and all(room["thread"] != thread_id for room in self.rooms.values())
@@ -119,6 +120,7 @@ class Generation:
             not self.topic_sessions.ready()
             and type(thread_id) is int
             and thread_id > 1
+            and not self.is_control_topic(thread_id)
             and all(room["thread"] != thread_id for room in self.rooms.values())
         )
 
@@ -263,4 +265,5 @@ class Generation:
             keyboard.append(
                 [button(self.tr("filter_title"), f"filter:{self.chat_id:x}:menu")]
             )
+            keyboard.append([button(self.tr("back"), "menu:controls")])
         return text, keyboard

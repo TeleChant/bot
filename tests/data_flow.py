@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import types
+from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,6 +36,7 @@ from app.chat import commands, private_prompts  # noqa: E402
 from app.chat.bot import Bot  # noqa: E402
 from app.chat.bot import messages as bot_messages  # noqa: E402
 from app.chat.bot import panels as bot_panels  # noqa: E402
+from app.chat.bot import settings_control as bot_settings
 from app.chat.bot import rooms as bot_rooms  # noqa: E402
 from app.comfy import comfy_launch, state  # noqa: E402
 from app.comfy import folders as comfy_folders  # noqa: E402
@@ -130,7 +132,13 @@ def press(action):
                     and data.split(":")[2].startswith(action)
                 ):
                     chat = message("", fields["chat_id"])["message"]["chat"]
-                    place = {"message_id": number, "date": 1, "chat": chat}
+                    place = {
+                        "message_id": number,
+                        "date": 1,
+                        "chat": chat,
+                        "from": {"id": BOT, "is_bot": True},
+                        "reply_markup": fields["reply_markup"],
+                    }
                     if thread := fields.get("message_thread_id"):
                         place["message_thread_id"] = thread
                     return {
@@ -206,7 +214,28 @@ def steps():
     yield message("/settings")
     group = groups[GROUP]
     assert group.initialized
-    assert group.save_generation_settings(steps=33)
+    thread = group.settings_thread()
+    panel = group.current_panel(thread, "settings")
+    assert set(group.rooms) == {"settings", "bot status"}
+    yield press("menu:main")
+    yield press("ask:Steps")
+    prompt_id = group.settings_inputs[OWNER].prompt
+    yield message(
+        "33",
+        message_id=2000,
+        message_thread_id=thread,
+        reply_to_message={
+            "chat": message("", GROUP)["message"]["chat"],
+            "message_id": prompt_id,
+            "message_thread_id": thread,
+            "from": {"id": BOT},
+            "text": shown[prompt_id]["text"],
+        },
+    )
+    assert group.generation_settings["steps"] == 33
+    yield message("/settings")
+    assert group.settings_thread() == thread
+    assert group.current_panel(thread, "settings") == panel
     group.save_topic_settings(55, {"cfg": 3.5})
     group.save_forced_prompts({"positive": "made up", "negative": ""})
     group.topic_sessions.save()
@@ -254,7 +283,7 @@ def wait_for_host():
         if route.job is not None:
             try:
                 route.job[2].exception(timeout=10)
-            except TimeoutError:
+            except FutureTimeout:
                 pass
     raise AssertionError("The host is still busy")
 
@@ -307,6 +336,8 @@ with (
             bot,
             bot_messages,
             bot_rooms,
+            bot_settings,
+            bot_panels,
             commands,
             private_prompts,
         ),
