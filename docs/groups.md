@@ -79,7 +79,7 @@ Telegram limits message deletion to 48 hours. After that window, the Bot tries t
 
 In the Bot’s private menu, the registered owner can tap **Set up shared Channel**. Confirm that all initialized groups the Bot can verify will share the Channel, then select a private Channel. If the picker only lists existing Channels, use Telegram’s **New Channel** action, set the Channel type to **Private**, then return to the Bot and select it.
 
-The Bot’s host status panel in General shows the same **Apply to join** button in each verified participating group. Eligible current members of any participating group can use it to apply.
+The Bot’s host status panel in General shows the same **Join queue channel** button in each verified participating group. Eligible current members of any participating group can use it to apply.
 
 The Channel shows the shared queue. Telegram keeps posts in posting order. Use the status and the number of jobs ahead shown on each card to follow the queue. Each entry and its original progress message show the same four-character job reference. Tap **Open progress** in the Channel to open that job’s progress message. Tap **Open shared queue** on the progress message to open that job’s exact Channel post.
 
