@@ -565,6 +565,18 @@ class JobsChannel:
                 self.remove(destination, post)
             index.record(key, None)
 
+        def update_post(key, post, fields):
+            cache_key = destination.chat_id, post
+            if displayed.get(cache_key) == fields:
+                return True
+            # Telegram may apply the edit even if its response is lost.
+            displayed.pop(cache_key, None)
+            if not self.edit(destination, post, fields):
+                drop(key, missing=True)
+                return False
+            displayed[cache_key] = fields
+            return True
+
         unavailable = JobsTopics.payload(destination.tr("jobs_channel_unavailable"))
         for key, post in tuple(index.posts.items()):
             if key in active:
@@ -578,12 +590,7 @@ class JobsChannel:
             else:
                 check_snapshot()
                 self.unlink(destination, post, pending)
-                cache_key = destination.chat_id, post
-                if displayed.get(cache_key) != unavailable:
-                    if self.edit(destination, post, unavailable):
-                        displayed[cache_key] = unavailable
-                    else:
-                        drop(key, missing=True)
+                update_post(key, post, unavailable)
         for key in desired:
             check_snapshot()
             source, ahead = entries[key]
@@ -593,12 +600,8 @@ class JobsChannel:
             if post == INTENT:
                 post = None
             fields = self.payload(destination, source, ahead)
-            if post and displayed.get((destination.chat_id, post)) != fields:
-                if self.edit(destination, post, fields):
-                    displayed[destination.chat_id, post] = fields
-                else:
-                    drop(key, missing=True)
-                    post = None
+            if post and not update_post(key, post, fields):
+                post = None
             if not post:
                 with self.changed:
                     if not self.current_source(destination, source):
@@ -609,10 +612,8 @@ class JobsChannel:
                 with self.changed:
                     if not self.current_source(destination, source):
                         continue
-                if not self.edit(destination, post, fields):
-                    drop(key, missing=True)
+                if not update_post(key, post, fields):
                     raise RetryDisplay
-                displayed[destination.chat_id, post] = fields
             with self.changed:
                 if source.link and self.current_source(destination, source):
                     link = destination, post

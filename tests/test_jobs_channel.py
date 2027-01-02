@@ -16,7 +16,7 @@ from app.chat import saved_jobs, updates
 from app.chat.bot import Bot
 from app.chat.channel_access import ChannelAccess
 from app.chat.jobs_channel import ChannelDestination, JobsChannel
-from app.chat.jobs_topic import JobsTopics, queue_reference
+from app.chat.jobs_topic import JobsTopics, QueueSource, queue_reference
 from app.comfy import state
 from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
@@ -582,6 +582,8 @@ class JobsChannelTest(unittest.TestCase):
                 next_gate.wait(15)
 
         def stall(fields):
+            if fields["chat_id"] != A:
+                return
             requests.append(fields)
             if len(requests) == 1:
                 stalled.set()
@@ -1007,6 +1009,62 @@ class JobsChannelTest(unittest.TestCase):
 
     def test_exact_pending_original_waits_in_order_in_process_and_after_restart(self):
         self.check_observed_original("pending")
+
+    def test_reversal_reconciles_confirmed_post_after_lost_edit_response(self):
+        s = self.session
+        for published in (True, False):
+            with (
+                self.subTest(published=published),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                destination = ChannelDestination(CHANNEL, bot_id=BOT, language="en")
+                channel = JobsChannel("https://telegram.test", Path(folder), s.request)
+                channel.bind(destination)
+                index = channel.index((BOT, CHANNEL))
+                source = QueueSource(A, 11, 42, uuid4().hex)
+                displayed, pending = {}, set()
+
+                def project(visible):
+                    channel.update(
+                        [(source, None)] if visible else [], live_jobs={source.key}
+                    )
+                    channel.reconcile(
+                        destination, index, channel.entries, displayed, pending
+                    )
+
+                project(True)
+                post = index.posts[source.key]
+                if not published:
+                    project(False)
+                start = len(s.channel_calls)
+
+                def accept_then_lose(method, fields):
+                    if method == "editMessageText":
+                        s.forum("https://telegram.test/editMessageText", fields)
+                        raise TimeoutError
+
+                with patch.object(s, "channel_request", accept_then_lose):
+                    with self.assertRaises(TimeoutError):
+                        project(not published)
+
+                forward = forum_message_link(A, 11, 42)
+                message = s.forum.messages[CHANNEL, post]
+                self.assertEqual(urls(message), [] if published else [forward])
+                project(published)
+                self.assertEqual(index.posts[source.key], post)
+                self.assertEqual(urls(message), [forward] if published else [])
+                self.assertEqual(
+                    channel.backlink(source),
+                    private_message_link(CHANNEL, post) if published else None,
+                )
+                project(published)
+                self.assertEqual(
+                    [
+                        (method, fields.get("message_id"))
+                        for method, fields, _ in s.channel_calls[start:]
+                    ],
+                    [("editMessageText", post), ("editMessageText", post)],
+                )
 
     def test_known_original_keeps_its_link_during_a_temporary_evidence_gap(self):
         self.check_observed_original("running", temporary_error=True)
