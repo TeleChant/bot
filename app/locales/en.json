@@ -50,7 +50,7 @@
   "jobs_channel_unavailable": "Queue entry unavailable",
   "jobs_channel_backlink": "Open shared queue · {reference}",
   "jobs_topic_invite": "Apply to join the private shared queue Channel.",
-  "jobs_topic_apply": "Apply to join",
+  "jobs_topic_apply": "Join queue channel",
   "jobs_topic_name": "Jobs",
   "jobs_topic_source": "Job from {source}",
   "jobs_topic_wait": "Jobs from other groups ahead ({count})",
