@@ -1,6 +1,6 @@
 [project]
 name = "telechant"
-version = "0.2.1b2"
+version = "0.2.1b3"
 description = "Run local ComfyUI image workflows from Telegram."
 readme = "README.md"
 license = "MIT"
