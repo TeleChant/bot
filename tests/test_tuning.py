@@ -15,7 +15,7 @@ from PIL import Image, PngImagePlugin
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
 from tests.workflows import filled_example
-from app.chat import shared_prompts, tuning, updates
+from app.chat import sdxl_consent, shared_prompts, tuning, updates
 from app.chat import covers as chat_covers
 from app.chat import photos as chat_photos
 from app.chat.bot import Bot
@@ -27,6 +27,7 @@ from app.comfy import state
 from app.comfy import tagger as comfy_tagger
 from app.host.live import width
 from app.messaging import telegram_api, topic_sessions
+from app.setup.assets import CHECKPOINT
 from app.translations import LANGUAGES
 from app.workflow import canvas as workflow_canvas
 from app.workflow import prompts as workflow_prompts
@@ -296,6 +297,50 @@ class TuningTest(unittest.TestCase):
                         self.assertLessEqual(
                             max(width(entry["text"]) for entry in row), 18
                         )
+
+    def test_sdxl_agreement_keeps_tune_draft_until_submit_is_pressed_again(self):
+        group = self.groups[self.chat]
+        group.sdxl_consent = sdxl_consent.SdxlConsent(self.root / "sdxl-consent.json")
+        source_graph = graph()
+        source_graph["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        self.write_png("source.png", source_graph)
+        source = self.source("source.png")
+        self.button(source, "tune:")
+        panel = self.panels[-1]["message_id"]
+        before = self.messages[panel].copy()
+        draft = next(iter(group.tuning.drafts.values()))
+        notice = {
+            **self.message(self.chat, self.topic, 900, self.bot_id),
+            "from": {"id": self.bot_id, "is_bot": True},
+        }
+
+        def upload(_api, _method, fields, _kind, _filename, _content, **_options):
+            self.assertEqual(fields["reply_parameters"]["message_id"], self.source_id)
+            notice["reply_markup"] = fields["reply_markup"]
+            return {"result": notice}
+
+        with patch.object(sdxl_consent, "upload", side_effect=upload) as send:
+            self.press(panel, "submit")
+            self.press(panel, "submit")
+        send.assert_called_once()
+        self.jobs.assert_not_called()
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.assertEqual(self.messages[panel], before)
+        data = notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.update(
+            callback_query={
+                "id": "agree",
+                "message": notice,
+                "from": {"id": self.alice, "is_bot": False},
+                "data": data,
+            }
+        )
+        self.assertIn({"chat_id": self.chat, "message_id": 900}, self.deletions)
+        self.assertIn(draft, group.tuning.drafts.values())
+        self.jobs.assert_not_called()
+        self.press(panel, "submit")
+        self.jobs.assert_called_once()
+        self.assertNotIn(draft, group.tuning.drafts.values())
 
     def test_two_people_tune_same_source_and_submit_independent_snapshots(self):
         self.write_png("source.png", graph(count=3))

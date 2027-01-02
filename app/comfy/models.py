@@ -10,6 +10,11 @@ from app.comfy.api import ComfyError, request_json
 from app.comfy.desktop import DesktopError, node_options, without_inactive_hires
 from app.comfy.folders import verify_desktop
 from app.workflow.canvas import TUNE_RESULT, graph_nodes
+from app.workflow.checkpoint_use import (
+    CHECKPOINT_LOADERS,
+    IMAGE_OUTPUTS,
+    uses_builtin_checkpoint,
+)
 from app.workflow.upscale import (
     apply_upscalers,
     dynamic_upscaler,
@@ -18,6 +23,7 @@ from app.workflow.upscale import (
 )
 from app.workflow.workflow_defaults import (
     CHECKPOINT_PLACEHOLDER,
+    SHIPPED_NODES,
     UPSCALER_PLACEHOLDER,
     find_node,
     get_widget,
@@ -43,6 +49,31 @@ def used_nodes(graph, name, outputs=("SaveImage",)):
             if isinstance(value, list) and value and isinstance(value[0], str):
                 pending.append(value[0])
     return [graph[key] for key in seen if graph[key]["class_type"] == name]
+
+
+def uses_builtin_checkpoint_in_custom_output(workflow):
+    """Confirm custom output classes against the running engine's catalog."""
+    if "nodes" in workflow:
+        kinds = {node["type"] for node in workflow["nodes"]}
+    else:
+        kinds = {node["class_type"] for node in workflow.values()}
+    custom = kinds - IMAGE_OUTPUTS - SHIPPED_NODES - CHECKPOINT_LOADERS
+    if not custom or not uses_builtin_checkpoint(workflow, custom):
+        return False
+    try:
+        catalog = (
+            verify_desktop().catalog()
+            if state.desktop_mode()
+            else request_json(
+                f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info", timeout=5
+            )
+        )
+        outputs = {
+            kind for kind in custom if catalog.get(kind, {}).get("output_node") is True
+        }
+    except (HTTPException, OSError, AttributeError, ValueError, DesktopError):
+        return False
+    return bool(outputs) and uses_builtin_checkpoint(workflow, outputs)
 
 
 def host_models():

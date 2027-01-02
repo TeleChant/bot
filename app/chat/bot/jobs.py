@@ -21,6 +21,7 @@ from app.chat.jobs_topic import display_text
 from app.chat.photos import send_original, send_photo
 from app.chat.progress import Progress, SubmissionCheckpointUnavailable
 from app.chat.saved_jobs import MAX_AGE, check_image, preserve_receipts, reusable
+from app.chat.sdxl_consent import CheckpointConsentRequired
 from app.comfy import state
 from app.comfy.api import ComfyError
 from app.comfy.images import add_hires, output_file, place_images
@@ -38,6 +39,7 @@ from app.comfy.models import (
     load_workflow,
     restore_hires_upscalers,
     use_current_upscalers,
+    uses_builtin_checkpoint_in_custom_output,
 )
 from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
@@ -59,6 +61,7 @@ from app.storage.output_folders import (
     write_location,
 )
 from app.workflow.canvas import HIRES_SWITCH, graph_nodes, load_graph_with_base
+from app.workflow.checkpoint_use import uses_builtin_checkpoint
 from app.workflow.content_filter import ContentFilter, normalize_term
 from app.workflow.prompts import (
     apply_group_prompts,
@@ -176,7 +179,7 @@ class Jobs:
             self.tuning.send(reply, str(error))
             return False
         spoiler = spoiler or self.spoiler_default(reply.get("message_thread_id"))
-        self.queue_image_reply(
+        return self.queue_image_reply(
             reply,
             workflow,
             job,
@@ -185,17 +188,36 @@ class Jobs:
             detail=detail,
             display_prompt=display_prompt,
         )
-        return True
 
     def queue_image_reply(
-        self, reply, workflow, job, *, spoiler=False, detail=False, **submission
+        self,
+        reply,
+        workflow,
+        job,
+        *,
+        spoiler=False,
+        detail=False,
+        owner=None,
+        before_queue=None,
+        **submission,
     ):
+        if not self.checkpoint_allowed(reply, workflow, owner):
+            return False
         preferred, _ = self.upscale_selection(reply.get("message_thread_id"))
         if preferred or dynamic_upscaler(workflow) or host_upscaler():
             job = partial(job, can_upscale=True)
         if detail:
             job = partial(job, detail=True)
-        self.queue_job(reply, job, workflow, spoiler=spoiler, **submission)
+        if before_queue is not None and not before_queue():
+            return False
+        self.queue_job(reply, job, workflow, spoiler=spoiler, owner=owner, **submission)
+        return True
+
+    def checkpoint_allowed(self, reply, workflow, owner, *, resolved=False):
+        uses_builtin = uses_builtin_checkpoint(workflow) or (
+            resolved and uses_builtin_checkpoint_in_custom_output(workflow)
+        )
+        return not uses_builtin or self.sdxl_consent.require(self, reply, owner)
 
     def queue_job(self, reply, job, argument, *, display_prompt=None, **submission):
         waiting = self.idle.pending_render()
@@ -861,12 +883,23 @@ class Jobs:
         detail=False,
         managed=False,
     ):
+        def admit(workflow, *, resolved=False):
+            if not self.checkpoint_allowed(
+                reply, workflow, getattr(progress, "owner", None), resolved=resolved
+            ):
+                raise CheckpointConsentRequired
+
         def work():
+            admit(workflow)
             start_comfy(progress)
             painting.enter_context(status.doing("detail" if detail else "paint"))
             folder = self.output_folder(reply)
             code = place_images(workflow, folder)
-            images = render(workflow, progress)
+            progress.admit_image_workflow = admit
+            try:
+                images = render(workflow, progress)
+            finally:
+                progress.admit_image_workflow = None
             if content_filter is not None:
                 if notice := self.check_output(images, content_filter, progress):
                     return notice
@@ -1166,6 +1199,8 @@ class Jobs:
             status.finished()
         except ObserveJob:
             raise
+        except CheckpointConsentRequired:
+            progress.close()
         except Cancelled:
             progress.show(self.tr("cancelled"), final=True)
         except SavedJobExpired:

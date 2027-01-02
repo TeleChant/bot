@@ -744,10 +744,16 @@ class TunePanels:
             ):
                 self.answer(query, "workflow_failed")
                 return
-            if not self.close(token, draft, submitted=True):
-                self.answer(query, "tune_stale")
-                return
-            self.answer(query)
+
+            answered = False
+
+            def close_for_queue():
+                nonlocal answered
+                closed = self.close(token, draft, submitted=True)
+                self.answer(query, None if closed else "tune_stale")
+                answered = True
+                return closed
+
             # Someone may have changed the source image since the panel was opened.
             hidden = self.group.covers.state(
                 self.group.chat_id, draft.route.source_image
@@ -756,8 +762,16 @@ class TunePanels:
                 hidden = draft.source_hidden
             spoiler = hidden or self.group.spoiler_default(draft.route.source)
             self.group.queue_image_reply(
-                reply, workflow, job, spoiler=spoiler, owner=user["id"], detail=True
+                reply,
+                workflow,
+                job,
+                spoiler=spoiler,
+                owner=user["id"] if user.get("is_bot") is not True else None,
+                detail=True,
+                before_queue=close_for_queue,
             )
+            if not answered:
+                self.answer(query)
             return
         if action == "cancel":
             self.answer(query, None if self.close(token, draft) else "tune_stale")
