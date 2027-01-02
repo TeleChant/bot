@@ -10,6 +10,7 @@ import zipfile
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import tests
@@ -266,24 +267,41 @@ class GitTest(unittest.TestCase):
         folder = package.destination(self.home)
         workspace = self.home / "ComfyUI"
         workspace.mkdir()
+        (workspace / ".git").mkdir()
+        selected = workspace / ".venv"
+        python = selected / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        executable = str(package.executable(folder))
         with (
             patch.object(engine, "version", return_value=engine.CLI_VERSION),
             patch.object(engine, "installer_output", return_value=nullcontext({})),
-            patch.object(engine.subprocess, "Popen") as install,
+            patch.object(engine, "wait_for_install") as install,
             patch.object(
-                engine.subprocess, "check_output", return_value=engine.COMFY_COMMIT
-            ) as git_command,
+                engine,
+                "run_install_command",
+                return_value=SimpleNamespace(stdout=str(selected)),
+            ),
+            patch.object(
+                engine,
+                "install_git_value",
+                side_effect=[
+                    engine.COMFY_SOURCE,
+                    engine.COMFY_COMMIT,
+                    engine.COMFY_SOURCE,
+                    engine.COMFY_COMMIT,
+                ],
+            ) as verify,
         ):
-            install.return_value.returncode = 0
             engine.install_comfy(
-                workspace, "cpu", workspace / ".venv", git=(package, self.home)
+                workspace, "cpu", selected, restore=True, git=(package, self.home)
             )
-        executable = str(package.executable(folder))
-        self.assertEqual(
-            install.call_args.kwargs["env"]["GIT_PYTHON_GIT_EXECUTABLE"], executable
-        )
-        self.assertNotIn("GIT_PYTHON_REFRESH", install.call_args.kwargs["env"])
-        self.assertEqual(git_command.call_args.args[0][0], executable)
+        self.assertEqual(install.call_count, 2)
+        environments = [call.args[2] for call in install.call_args_list]
+        environments.extend(call.args[1] for call in verify.call_args_list)
+        for env in environments:
+            self.assertEqual(env["GIT_PYTHON_GIT_EXECUTABLE"], executable)
+            self.assertNotIn("GIT_PYTHON_REFRESH", env)
         binary = Path(executable)
         binary.parent.mkdir(parents=True)
         binary.touch()

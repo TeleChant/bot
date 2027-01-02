@@ -1,11 +1,13 @@
 """Prepare TeleChant on the host. This entry point never contacts Telegram."""
 
+import errno
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
@@ -148,12 +150,35 @@ class SetupCliUnavailable(SetupError):
         )
 
 
-def file_lock(*args, **kwargs):
+@contextmanager
+def file_lock(path, *, timeout):
+    # All setup and restart callers try once. Keep the old lock file and byte
+    # range so separate Bot processes and versions still exclude one another.
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        from comfy_cli.locking import file_lock as acquire
-    except ImportError:
-        raise SetupCliUnavailable from None
-    return acquire(*args, **kwargs)
+        if hasattr(os, "fchmod"):
+            with suppress(OSError):
+                os.fchmod(fd, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if isinstance(error, BlockingIOError) or (
+                os.name == "nt" and error.errno in (errno.EACCES, errno.EAGAIN)
+            ):
+                raise TimeoutError(
+                    f"failed to acquire lock within {timeout}s"
+                ) from None
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
 def say(text):
