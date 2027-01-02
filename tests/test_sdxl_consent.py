@@ -1,16 +1,17 @@
 """Exercise image admission through real dispatch with synthetic workflows."""
 
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 from concurrent.futures import Future
 from contextlib import ExitStack
-from copy import deepcopy
 from pathlib import Path
 from queue import SimpleQueue
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from PIL import Image, PngImagePlugin
 
@@ -29,7 +30,7 @@ from app.translations import LANGUAGES
 from app.workflow.workflow_defaults import fill_models, find_node, set_widget
 from tests.fake_telegram import FakeTransport, ForumMessages
 from tests.test_tuning import graph, node
-from tests.workflows import filled_example
+from tests.workflows import add_native_checkpoint, filled_example
 
 
 class SdxlConsentTest(unittest.TestCase):
@@ -111,7 +112,11 @@ class SdxlConsentTest(unittest.TestCase):
                 fields["chat_id"],
                 fields["message_thread_id"],
                 date=1,
-                document={"file_name": filename, "file_size": len(content)},
+                document={
+                    "file_name": filename,
+                    "file_size": len(content),
+                    "file_unique_id": "fixture-license",
+                },
                 reply_to_message=self.forum.messages[
                     (fields["chat_id"], fields["reply_parameters"]["message_id"])
                 ],
@@ -178,6 +183,25 @@ class SdxlConsentTest(unittest.TestCase):
             ({**notice, "forward_origin": {"type": "user"}}, self.alice),
             ({**notice, "from": {"id": self.bob, "is_bot": True}}, self.alice),
             ({**notice, "date": 0}, self.alice),
+            ({**notice, "document": None}, self.alice),
+            (
+                {
+                    **notice,
+                    "document": {**notice["document"], "file_unique_id": "different"},
+                },
+                self.alice,
+            ),
+            ({**notice, "reply_to_message": None}, self.alice),
+            (
+                {
+                    **notice,
+                    "reply_to_message": {
+                        **original,
+                        "message_id": original["message_id"] + 1,
+                    },
+                },
+                self.alice,
+            ),
             (notice, self.bob),
         )
         for message, user in denied:
@@ -217,6 +241,77 @@ class SdxlConsentTest(unittest.TestCase):
         self.assertEqual(self.renderer.submit.call_count, 1)
         self.assertEqual(len(list(self.jobs.read())), 1)
         self.assertEqual(len(self.uploads), len(LANGUAGES) + 1)
+
+    def test_saved_agreement_retries_cleanup_only_for_the_same_requester_and_notice(
+        self,
+    ):
+        calls = []
+        persisted = []
+        send = sdxl_consent.request
+        for index, outcome in enumerate(("deleted", "already_absent", "exhausted")):
+            with self.subTest(outcome=outcome):
+                owner = self.alice + 10 + index
+                persisted.append(owner)
+                original = self.prompt(owner)
+                notice = self.uploads[-1]
+                target = (self.chat, notice["message_id"])
+                calls.clear()
+
+                def request(api, method, fields, **kwargs):
+                    if method == "deleteMessage":
+                        calls.append((fields["chat_id"], fields["message_id"]))
+                        self.assertEqual(
+                            json.loads(self.store.path.read_bytes()),
+                            {sdxl_consent.TERMS_DIGEST: persisted},
+                        )
+                        if len(calls) == 1 or outcome == "exhausted":
+                            raise TimeoutError
+                        if outcome == "already_absent":
+                            raise HTTPError(
+                                api,
+                                400,
+                                "",
+                                {},
+                                io.BytesIO(
+                                    b'{"description":"Bad Request: message to delete not found"}'
+                                ),
+                            )
+                    return send(api, method, fields, **kwargs)
+
+                with (
+                    patch.object(sdxl_consent, "request", side_effect=request),
+                    patch.object(
+                        sdxl_consent, "write_json", wraps=sdxl_consent.write_json
+                    ) as save,
+                ):
+                    self.press(notice, owner)
+                    self.assertIn(target, self.forum.messages)
+                    self.assertEqual(calls, [target])
+                    self.press(notice, self.bob)
+                    self.press(
+                        {**notice, "message_id": notice["message_id"] + 1}, owner
+                    )
+                    self.press({**notice, "message_thread_id": self.thread + 1}, owner)
+                    self.press({**notice, "forward_origin": {"type": "user"}}, owner)
+                    self.assertEqual(calls, [target])
+                    if outcome == "already_absent":
+                        del self.forum.messages[target]
+                    for _ in range(sdxl_consent.MAX_DELETE_ATTEMPTS + 1):
+                        self.press(notice, owner)
+                    save.assert_called_once()
+
+                attempts = (
+                    sdxl_consent.MAX_DELETE_ATTEMPTS if outcome == "exhausted" else 2
+                )
+                self.assertEqual(calls, [target] * attempts)
+                self.assertEqual(target in self.forum.messages, outcome == "exhausted")
+                self.assertEqual(
+                    self.answers[-1], self.groups[self.chat].tr("sdxl_notice_stale")
+                )
+                self.assertIn((self.chat, original["message_id"]), self.forum.messages)
+        self.assertEqual(len(self.uploads), 3)
+        self.renderer.submit.assert_not_called()
+        self.assertEqual(list(self.jobs.read()), [])
 
     def test_unknown_upload_requires_original_document_and_never_submits(self):
         source = graph()
@@ -268,6 +363,14 @@ class SdxlConsentTest(unittest.TestCase):
             self.press(notice)
         self.assertFalse(self.store.path.exists())
         self.press({**notice, "message_id": notice["message_id"] + 1})
+        self.press({**notice, "document": None})
+        self.press(
+            {
+                **notice,
+                "document": {**notice["document"], "file_unique_id": "different"},
+            }
+        )
+        self.press({**notice, "reply_to_message": None})
         self.assertFalse(self.store.path.exists())
         self.press(notice)
         self.press(notice)
@@ -329,6 +432,149 @@ class SdxlConsentTest(unittest.TestCase):
         self.press(image)
         self.assertEqual(self.renderer.submit.call_count, 6)
         self.assertEqual(len(list(self.jobs.read())), 6)
+        self.assertIn((self.chat, image["message_id"]), self.forum.messages)
+
+    def test_again4_resolves_once_before_any_sibling_and_keeps_original_update_id(self):
+        source = graph()
+        source["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        source["12"]["class_type"] = "CustomSave"
+        source["20"] = node("LoadImage", image="existing.png")
+        source["21"] = node("PreviewImage", images=["20", 0])
+        image = self.image_buttons(source)
+        group = self.groups[self.chat]
+
+        def resolve(update_id):
+            self.jobs.update_id = update_id
+            self.press(image, data="again4:sample.png")
+            self.assertEqual(list(self.jobs.read()), [])
+            [(future, _)] = group.tuning.checkpoint_checks.items()
+            work, argument = self.renderer.submit.call_args.args
+            future.set_result(work(argument))
+            self.jobs.update_id = update_id + 1
+            group.tuning.pump()
+            self.assertEqual(self.jobs.update_id, update_id + 1)
+
+        with (
+            patch.object(models, "request_json") as catalog,
+            patch.object(state, "desktop_mode", return_value=False),
+        ):
+            catalog.side_effect = OSError
+            resolve(401)
+            self.assertEqual(self.uploads, [])
+            self.assertTrue(
+                any(
+                    message.get("text") == group.tr("sdxl_notice_retry")
+                    for message in self.forum.messages.values()
+                )
+            )
+            self.assertEqual(list(self.jobs.read()), [])
+            catalog.side_effect = None
+            catalog.return_value = {"CustomSave": {"output_node": True}}
+            resolve(410)
+            self.assertEqual(len(self.uploads), 1)
+            self.assertEqual(list(self.jobs.read()), [])
+            self.press(self.uploads[0])
+            group.tuning.pump()
+            self.assertEqual(list(self.jobs.read()), [])
+            resolve(420)
+
+        self.assertEqual(catalog.call_count, 3)
+        self.assertEqual(self.start.call_count, 3)
+        self.assertEqual(
+            self.renderer.submit.call_count, 7
+        )  # Three probes and four jobs.
+        self.assertEqual(
+            [saved.data["update_id"] for saved in self.jobs.read()], [420] * 4
+        )
+
+    def test_again4_late_catalog_change_denies_remaining_live_siblings(self):
+        source = graph()
+        source["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        source["12"]["class_type"] = "CustomSave"
+        source["20"] = node("LoadImage", image="existing.png")
+        source["21"] = node("PreviewImage", images=["20", 0])
+        image = self.image_buttons(source)
+        group = self.groups[self.chat]
+        with (
+            patch.multiple(
+                comfy_jobs,
+                start_comfy=Mock(),
+                check_comfy_workspace=Mock(),
+                use_available_models=Mock(),
+                comfy=Mock(side_effect=comfy_jobs.Cancelled),
+            ),
+            patch.object(models, "request_json") as catalog,
+            patch.object(state, "desktop_mode", return_value=False),
+        ):
+            catalog.return_value = {"CustomSave": {"output_node": False}}
+            self.press(image, data="again4:sample.png")
+            [(future, _)] = group.tuning.checkpoint_checks.items()
+            work, argument = self.renderer.submit.call_args.args
+            future.set_result(work(argument))
+            group.tuning.pump()
+            siblings = self.renderer.submit.call_args_list[1:]
+            self.assertEqual(len(siblings), 4)
+
+            catalog.return_value = {"CustomSave": {"output_node": True}}
+            job, reply, workflow, progress = siblings[0].args
+            job(reply, workflow, progress)
+            self.assertEqual(len(self.uploads), 1)
+            self.press(self.uploads[0])
+            for sibling in siblings[1:]:
+                job, reply, workflow, progress = sibling.args
+                job(reply, workflow, progress)
+            self.assertEqual(catalog.call_count, 2)
+            comfy_jobs.comfy.assert_not_called()
+
+    def test_again4_stops_creating_siblings_when_worker_denies_during_handoff(self):
+        source = graph()
+        source["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        source["12"]["class_type"] = "CustomSave"
+        image = self.image_buttons(source)
+        group = self.groups[self.chat]
+        with (
+            patch.multiple(
+                comfy_jobs,
+                start_comfy=Mock(),
+                check_comfy_workspace=Mock(),
+                use_available_models=Mock(),
+                comfy=Mock(side_effect=comfy_jobs.Cancelled),
+            ),
+            patch.object(models, "request_json") as catalog,
+            patch.object(state, "desktop_mode", return_value=False),
+        ):
+            catalog.return_value = {"CustomSave": {"output_node": False}}
+            self.press(image, data="again4:sample.png")
+            [(future, _)] = group.tuning.checkpoint_checks.items()
+            work, argument = self.renderer.submit.call_args.args
+            future.set_result(work(argument))
+
+            def run_first_job(job, reply, workflow, progress):
+                done = Future()
+                done.set_result(job(reply, workflow, progress))
+                return done
+
+            self.renderer.submit.side_effect = run_first_job
+            catalog.return_value = {"CustomSave": {"output_node": True}}
+            group.tuning.pump()
+            self.assertEqual(self.renderer.submit.call_count, 2)
+            self.assertEqual(len(self.uploads), 1)
+            comfy_jobs.comfy.assert_not_called()
+
+    def test_again4_preflight_completion_does_not_admit_during_shutdown(self):
+        source = graph()
+        source["4"]["inputs"]["ckpt_name"] = CHECKPOINT.name
+        source["12"]["class_type"] = "CustomSave"
+        image = self.image_buttons(source)
+        group = self.groups[self.chat]
+        self.press(image, data="again4:sample.png")
+        [(future, _)] = group.tuning.checkpoint_checks.items()
+        future.set_result(False)
+        group.delivery = SimpleNamespace(ending=False, stop_requested=lambda: True)
+        group.tuning.pump()
+        self.renderer.submit.assert_called_once()
+        self.assertEqual(list(self.jobs.read()), [])
+        self.assertEqual(self.uploads, [])
         self.assertIn((self.chat, image["message_id"]), self.forum.messages)
 
     def test_unused_checkpoint_and_tagging_do_not_require_agreement(self):
@@ -509,19 +755,7 @@ class SdxlConsentTest(unittest.TestCase):
         self,
     ):
         workflow = json.loads(self.template.read_bytes())
-        loader = find_node(workflow, "CheckpointLoaderSimple")
-        set_widget(loader, "ckpt_name", "ordinary.safetensors")
-        subgraph_type = "bf77cb60-c635-41a4-860e-aac798eb7305"
-        nested_loader = deepcopy(loader)
-        set_widget(nested_loader, "ckpt_name", CHECKPOINT.name)
-        workflow["definitions"] = {
-            "subgraphs": [{"id": subgraph_type, "nodes": [nested_loader]}]
-        }
-        sampler = find_node(workflow, "KSampler")
-        slot = next(slot for slot in sampler["inputs"] if slot["name"] == "model")
-        edge = next(link for link in workflow["links"] if link[0] == slot["link"])
-        edge[1] = 901
-        workflow["nodes"].append({"id": 901, "type": subgraph_type, "inputs": []})
+        add_native_checkpoint(workflow)
         self.template.write_text(json.dumps(workflow), encoding="utf-8")
         self.prompt()
         self.assertEqual(self.uploads, [])

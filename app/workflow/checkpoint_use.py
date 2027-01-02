@@ -19,7 +19,29 @@ CHECKPOINT_LOADERS = {
 }
 
 
-def uses_builtin_checkpoint(workflow, outputs=IMAGE_OUTPUTS):
+def canvas_widget(node, name):
+    if node["type"] in ("CheckpointLoader", "unCLIPCheckpointLoader"):
+        # The full loader's first widget is its config, followed by the model.
+        values = node.get("widgets_values", ())
+        if isinstance(values, dict):
+            return values.get(name)
+        index = 1 if node["type"] == "CheckpointLoader" else 0
+        return values[index] if len(values) > index else None
+    return get_widget(node, name)
+
+
+def primitive_value(node, *, modes=(0,)):
+    if (
+        node is not None
+        and node["type"] == "PrimitiveNode"
+        and node.get("mode", 0) in modes
+    ):
+        values = node.get("widgets_values")
+        if isinstance(values, list) and values:
+            return values[0]
+
+
+def output_dependencies(workflow, outputs, *, trace_unknown_switches=True):
     canvas = "nodes" in workflow
     if canvas:
         nodes = {node["id"]: node for node in workflow["nodes"]}
@@ -35,24 +57,10 @@ def uses_builtin_checkpoint(workflow, outputs=IMAGE_OUTPUTS):
                 and (parent := source(node, slot["name"])) is not None
             }
 
-        def widget(node, name):
-            if node["type"] in ("CheckpointLoader", "unCLIPCheckpointLoader"):
-                # The full loader's first widget is its config, followed by the model.
-                values = node.get("widgets_values", ())
-                if isinstance(values, dict):
-                    return values.get(name)
-                index = 1 if node["type"] == "CheckpointLoader" else 0
-                return values[index] if len(values) > index else None
-            return get_widget(node, name)
-
-        def checkpoint(node, upstream):
-            if "ckpt_name" not in upstream:
-                return widget(node, "ckpt_name")
-            parent = nodes[upstream["ckpt_name"]]
-            if parent["type"] == "PrimitiveNode" and parent.get("mode", 0) == 0:
-                values = parent.get("widgets_values")
-                if isinstance(values, list) and values:
-                    return values[0]
+        def value(node, name, upstream):
+            if name not in upstream:
+                return canvas_widget(node, name)
+            return primitive_value(nodes[upstream[name]])
 
     else:
         nodes = workflow
@@ -65,12 +73,9 @@ def uses_builtin_checkpoint(workflow, outputs=IMAGE_OUTPUTS):
                 if (parent := reference(value)) is not None
             }
 
-        def widget(node, name):
-            return node.get("inputs", {}).get(name)
-
-        def checkpoint(node, upstream):
-            if "ckpt_name" not in upstream:
-                return widget(node, "ckpt_name")
+        def value(node, name, upstream):
+            if name not in upstream:
+                return node.get("inputs", {}).get(name)
 
     pending = [key for key, node in nodes.items() if node.get(kind) in outputs]
     seen = set()
@@ -86,17 +91,32 @@ def uses_builtin_checkpoint(workflow, outputs=IMAGE_OUTPUTS):
         try:
             upstream = inputs(node)
             if mode != 4:
-                if (
-                    node.get(kind) in CHECKPOINT_LOADERS
-                    and checkpoint(node, upstream) == CHECKPOINT.name
-                ):
-                    return True
-                if node.get(kind) == "ComfySwitchNode" and "switch" not in upstream:
-                    switch = widget(node, "switch")
+                node_type = node.get(kind)
+                selected = (
+                    value(node, "ckpt_name", upstream)
+                    if node_type in CHECKPOINT_LOADERS
+                    else None
+                )
+                if node_type == "ComfySwitchNode":
+                    switch = value(node, "switch", upstream)
                     if type(switch) is bool:
                         upstream.pop("on_false" if switch else "on_true", None)
+                    elif not trace_unknown_switches:
+                        upstream.pop("on_true", None)
+                        upstream.pop("on_false", None)
+                yield node, selected
         except (KeyError, IndexError, StopIteration, TypeError, ValueError):
             # Invalid links or widget layouts are handled by normal workflow validation.
             continue
         pending.extend(upstream.values())
-    return False
+
+
+def uses_builtin_checkpoint(
+    workflow, outputs=IMAGE_OUTPUTS, *, trace_unknown_switches=True
+):
+    return any(
+        checkpoint == CHECKPOINT.name
+        for _, checkpoint in output_dependencies(
+            workflow, outputs, trace_unknown_switches=trace_unknown_switches
+        )
+    )

@@ -11,10 +11,14 @@ from app.comfy.api import ComfyError, request_json
 from app.comfy.desktop import DesktopError, node_options, without_inactive_hires
 from app.comfy.folders import verify_desktop
 from app.comfy.process import preview_workflow
-from app.workflow.canvas import TUNE_RESULT, graph_nodes
+from app.setup.assets import CHECKPOINT
+from app.workflow.canvas import TUNE_RESULT, canvas_sources, graph_nodes
 from app.workflow.checkpoint_use import (
     CHECKPOINT_LOADERS,
     IMAGE_OUTPUTS,
+    canvas_widget,
+    output_dependencies,
+    primitive_value,
     uses_builtin_checkpoint,
 )
 from app.workflow.upscale import (
@@ -53,14 +57,20 @@ def used_nodes(graph, name, outputs=("SaveImage",)):
     return [graph[key] for key in seen if graph[key]["class_type"] == name]
 
 
-def uses_builtin_checkpoint_in_custom_output(workflow):
-    """Confirm custom output classes against the running engine's catalog."""
+def custom_checkpoint_outputs(workflow):
     if "nodes" in workflow:
         kinds = {node["type"] for node in workflow["nodes"]}
     else:
         kinds = {node["class_type"] for node in workflow.values()}
-    custom = kinds - IMAGE_OUTPUTS - SHIPPED_NODES - CHECKPOINT_LOADERS
-    if not custom or not uses_builtin_checkpoint(workflow, custom):
+    custom = (
+        kinds - IMAGE_OUTPUTS - SHIPPED_NODES - CHECKPOINT_LOADERS - {"PrimitiveNode"}
+    )
+    return {kind for kind in custom if uses_builtin_checkpoint(workflow, {kind})}
+
+
+def uses_builtin_checkpoint_in_custom_output(workflow):
+    """Confirm custom outputs, or return None if their catalog is indeterminate."""
+    if not (candidates := custom_checkpoint_outputs(workflow)):
         return False
     try:
         catalog = (
@@ -70,50 +80,201 @@ def uses_builtin_checkpoint_in_custom_output(workflow):
                 f"http://{state.COMFY_HOST}:{state.COMFY_PORT}/object_info", timeout=5
             )
         )
-        outputs = {
-            kind for kind in custom if catalog.get(kind, {}).get("output_node") is True
-        }
-    except (HTTPException, OSError, AttributeError, ValueError, DesktopError):
+    except (
+        HTTPException,
+        OSError,
+        AttributeError,
+        ValueError,
+        DesktopError,
+        ComfyError,
+    ):
+        return None
+    if not isinstance(catalog, dict):
+        return None
+    declared = [
+        entry.get("output_node") if isinstance(entry, dict) else None
+        for entry in (catalog.get(kind) for kind in candidates)
+    ]
+    if any(value is True for value in declared):
+        return True
+    if all(value is False for value in declared):
         return False
-    return bool(outputs) and uses_builtin_checkpoint(workflow, outputs)
+    return None
 
 
-def uses_builtin_checkpoint_in_native_subgraph(workflow):
-    """Check a native checkpoint subgraph using the public, non-submitting preview."""
+def native_checkpoint_subgraphs(workflow):
     definitions = workflow.get("definitions")
     if not isinstance(definitions, dict) or "nodes" not in workflow:
-        return False
+        return {}
     subgraphs = definitions.get("subgraphs")
     if not isinstance(subgraphs, list) or not subgraphs:
-        return False
+        return {}
     try:
-        definition_types = {definition["id"] for definition in subgraphs}
+        definitions = {definition["id"]: definition for definition in subgraphs}
+        definition_types = set(definitions)
         root_types = {node["type"] for node in workflow["nodes"]}
-        if not root_types & definition_types:
-            return False
         # Only expand checkpoint subgraphs and TeleChant's standard image pipeline.
-        if root_types - SHIPPED_NODES - CHECKPOINT_LOADERS - definition_types:
-            return False
+        standard = (
+            SHIPPED_NODES | IMAGE_OUTPUTS | CHECKPOINT_LOADERS | {"PrimitiveNode"}
+        )
+        if (
+            not root_types & definition_types
+            or root_types - standard - definition_types
+        ):
+            return {}
         if any(
             node["type"] not in CHECKPOINT_LOADERS | definition_types
             for definition in subgraphs
             for node in definition["nodes"]
         ):
-            return False
+            return {}
+        return definitions
+    except (KeyError, TypeError, ValueError):
+        return {}
 
+
+def native_output_sources(definition):
+    nodes = definition["nodes"]
+    if "outputs" not in definition:
+        return nodes
+    output_links = {link for slot in definition["outputs"] for link in slot["linkIds"]}
+    origin = {
+        edge["origin_id"] for edge in definition["links"] if edge["id"] in output_links
+    }
+    return [node for node in nodes if node["id"] in origin]
+
+
+def possible_native_checkpoints(definitions):
+    possible = set()
+    dependencies = {}
+    for key, definition in definitions.items():
+        try:
+            for node in native_output_sources(definition):
+                if node.get("mode", 0) in (2, 4):
+                    continue
+                if node["type"] in definitions:
+                    dependencies.setdefault(key, set()).add(node["type"])
+                elif (
+                    not any(
+                        slot["name"] == "ckpt_name" and slot.get("link") is not None
+                        for slot in node.get("inputs", ())
+                    )
+                    and canvas_widget(node, "ckpt_name") == CHECKPOINT.name
+                ):
+                    possible.add(key)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+    while related := {
+        key
+        for key, upstream in dependencies.items()
+        if key not in possible and upstream & possible
+    }:
+        possible.update(related)
+    return possible
+
+
+def native_checkpoint_input(instance, definition, source):
+    """Match a Primitive to an exported checkpoint widget on a native output path."""
+    try:
+        # Comfy CLI 1.33.0 substitutes even muted Primitives into exported inputs.
+        if (
+            not definition.get("outputs")
+            or primitive_value(source(instance, "ckpt_name"), modes=(0, 2))
+            != CHECKPOINT.name
+        ):
+            return False
+        sources = native_output_sources(definition)
+        if len(sources) != 1:
+            return False
+        (loader,) = sources
+        if loader["type"] not in CHECKPOINT_LOADERS or loader.get("mode", 0) != 0:
+            return False
+        exposed = definition["inputs"]
+        incoming = {edge["id"]: edge for edge in definition["links"]}
+        input_id = definition["inputNode"]["id"]
+        for target_slot, slot in enumerate(loader.get("inputs", ())):
+            if slot["name"] != "ckpt_name" or slot.get("type") != "COMBO":
+                continue
+            edge = incoming.get(slot.get("link"))
+            if not edge or (
+                edge["origin_id"] != input_id
+                or edge["target_id"] != loader["id"]
+                or edge["target_slot"] != target_slot
+            ):
+                continue
+            index = edge["origin_slot"]
+            if type(index) is not int or not 0 <= index < len(exposed):
+                continue
+            root_slot, public_slot = instance["inputs"][index], exposed[index]
+            if (
+                root_slot["name"] == public_slot["name"] == "ckpt_name"
+                and root_slot.get("type") == public_slot.get("type") == "COMBO"
+                and edge["id"] in public_slot["linkIds"]
+            ):
+                return True
+    except (KeyError, IndexError, StopIteration, TypeError, ValueError):
+        pass
+    return False
+
+
+def has_native_checkpoint_candidate(workflow, definitions, reachable):
+    if not reachable:
+        return False
+    possible = possible_native_checkpoints(definitions)
+    source = canvas_sources(workflow)
+    return any(
+        instance["type"] in possible
+        or native_checkpoint_input(instance, definitions[instance["type"]], source)
+        for instance in reachable
+    )
+
+
+def reachable_checkpoint_subgraphs(workflow, definitions):
+    if not definitions:
+        return []
+    return [
+        node
+        for node, _ in output_dependencies(workflow, IMAGE_OUTPUTS)
+        if node["type"] in definitions
+    ]
+
+
+def has_possible_builtin_checkpoint(workflow):
+    """Find exact candidates for further inspection without contacting ComfyUI."""
+    if uses_builtin_checkpoint(workflow) or custom_checkpoint_outputs(workflow):
+        return True
+    definitions = native_checkpoint_subgraphs(workflow)
+    return has_native_checkpoint_candidate(
+        workflow, definitions, reachable_checkpoint_subgraphs(workflow, definitions)
+    )
+
+
+def uses_builtin_checkpoint_in_native_subgraph(workflow):
+    """Inspect a supported canvas, or return None if an exact candidate cannot be inspected."""
+    if not (definitions := native_checkpoint_subgraphs(workflow)):
+        return False
+    if not (reachable := reachable_checkpoint_subgraphs(workflow, definitions)):
+        return False
+    try:
         preview_input = deepcopy(workflow)
         for node in preview_input["nodes"]:
             if node["type"] == "CLIPTextEncode":
                 set_widget(node, "text", "")
         graph = preview_workflow(preview_input)
         # Linked or custom switches can select a branch only at execution time.
-        if any(
-            type(graph[key]["inputs"].get("switch")) is not bool
-            for key in graph_nodes(graph, "ComfySwitchNode")
-        ):
-            return False
-        return uses_builtin_checkpoint(graph)
-    except (AttributeError, DesktopError, ComfyError, KeyError, TypeError, ValueError):
+        return uses_builtin_checkpoint(graph, trace_unknown_switches=False)
+    except (
+        AttributeError,
+        ComfyError,
+        DesktopError,
+        HTTPException,
+        KeyError,
+        OSError,
+        TypeError,
+        ValueError,
+    ):
+        if has_native_checkpoint_candidate(workflow, definitions, reachable):
+            return None
         return False
 
 
