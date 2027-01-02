@@ -18,6 +18,20 @@ telechant_install() (
     fi
 
     printf 'TeleChant will install uv if needed, Python 3.13, and TeleChant in %s.\n' "${TELECHANT_HOME:-$HOME/TeleChant}"
+    # Keep stdin available for the script when it is piped into sh.
+    {
+        if [ -t 3 ]; then
+            printf '%s\n' \
+                'Setup uses uv-managed Python and downloads uv from astral.sh if needed.' \
+                'The default installer comes from telechant.com. Release packages come from GitHub.' \
+                'Third-party notices are available at' \
+                'https://github.com/TeleChant/telechant-bot/blob/main/THIRD_PARTY_LICENSES.md' >&3
+            printf 'Continue with TeleChant installation? [y/N] ' >&3
+            IFS= read -r answer <&3 || exit 1
+            case "$answer" in y|Y) ;; *) exit 1 ;; esac
+        fi
+    } 2>/dev/null 3<>/dev/tty || :
+
     fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 
     tmp=$(mktemp -d) || fail "Could not create a temporary folder. Check your temporary folder permissions, then try again."
