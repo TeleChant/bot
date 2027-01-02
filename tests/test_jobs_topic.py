@@ -227,7 +227,8 @@ class JobsTopicTest(unittest.TestCase):
             wait_for(lambda: current_url(B) == initial)
             second = invite(B)["message_id"]
             self.assertNotEqual(s.topics[B], foreign["message_id"])
-            card = next(post for post in s.posts(B) if post is not invite(B))
+            wait_for(lambda: any(post["message_id"] != second for post in s.posts(B)))
+            card = next(post for post in s.posts(B) if post["message_id"] != second)
             creates = list(s.creates)
             self.topics.set_channel_invitation(changed, active_groups.values())
             wait_for(lambda: all(current_url(chat) == changed for chat in (A, B)))
