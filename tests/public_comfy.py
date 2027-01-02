@@ -9,7 +9,7 @@ from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app.comfy import state
+from app.comfy import comfy_launch, state
 from app.setup.engine import isolated_install_environment
 
 
@@ -67,6 +67,16 @@ def catalog_server(case, workspace, catalog, *, extra=None):
             calls,
         ),
         patch.dict("os.environ", env, clear=True),
+        patch.object(
+            comfy_launch,
+            "listener_process",
+            return_value=SimpleNamespace(
+                pid=123,
+                create_time=lambda: 1.0,
+                is_running=lambda: True,
+                cmdline=lambda: ["python", str(workspace / "main.py")],
+            ),
+        ),
         patch.multiple(
             state,
             COMFY_CLI=comfy,

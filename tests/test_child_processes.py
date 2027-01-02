@@ -342,6 +342,8 @@ class ChildProcessTest(unittest.TestCase):
                     [
                         str(python),
                         "-I",
+                        "-X",
+                        "utf8",
                         "-c",
                         "import sysconfig; print(sysconfig.get_path('purelib'))",
                     ],
@@ -497,7 +499,7 @@ if sys.argv[1] != '--version':
                 python.touch()
 
         def capture(command, **kwargs):
-            if command[1:3] == ["-I", "-c"]:
+            if command[1:5] == ["-I", "-X", "utf8", "-c"]:
                 return SimpleNamespace(stdout=str(prefix or selected))
             if command[3] == "config":
                 stdout = engine.COMFY_SOURCE
@@ -801,7 +803,7 @@ if sys.argv[1] != '--version':
                     )
 
             def python_find(command, **kwargs):
-                if command[1:3] == ["-I", "-c"]:
+                if command[1:5] == ["-I", "-X", "utf8", "-c"]:
                     return SimpleNamespace(stdout=str(selected))
                 if "find" in command:
                     managed = workspace / ".uv-python" / "python"
@@ -810,10 +812,12 @@ if sys.argv[1] != '--version':
                     return SimpleNamespace(stdout=str(managed))
                 return capture(command, **kwargs)
 
+            # Use Git transport so the staging objects are independent of the fixture repo.
+            source_url = source.as_uri()
             capture = engine.run_install_command
             with (
                 patch.object(engine, "COMFY_COMMIT", commit),
-                patch.object(engine, "COMFY_SOURCE", str(source)),
+                patch.object(engine, "COMFY_SOURCE", source_url),
                 patch.object(engine, "installer_output", return_value=nullcontext({})),
                 patch.object(engine, "wait_for_install", side_effect=run),
                 patch.object(engine, "run_install_command", side_effect=python_find),

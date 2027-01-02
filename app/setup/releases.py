@@ -90,18 +90,10 @@ MESSAGES = {
         "TeleChant をダウンロードしています…",
     ),
     "packages": (
-        "Installing required packages. The first run may take a few minutes…"
-        "\ncomfy-cli 1.33.0\nSource https://pypi.org/project/comfy-cli/1.33.0/"
-        "\nGPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE",
-        "正在安裝所需套件，第一次可能要幾分鐘…"
-        "\ncomfy-cli 1.33.0\n來源 https://pypi.org/project/comfy-cli/1.33.0/"
-        "\nGPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE",
-        "正在安装所需软件包，第一次可能需要几分钟…"
-        "\ncomfy-cli 1.33.0\n来源 https://pypi.org/project/comfy-cli/1.33.0/"
-        "\nGPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE",
-        "必要なパッケージをインストールしています。初回は数分かかることがあります…"
-        "\ncomfy-cli 1.33.0\n配布元 https://pypi.org/project/comfy-cli/1.33.0/"
-        "\nGPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE",
+        "Installing required packages. The first run may take a few minutes…",
+        "正在安裝所需套件，第一次可能要幾分鐘…",
+        "正在安装所需软件包，第一次可能需要几分钟…",
+        "必要なパッケージをインストールしています。初回は数分かかることがあります…",
     ),
     "checking": (
         "Checking that TeleChant can start…",

@@ -29,12 +29,7 @@ function Install-TeleChant {
 
         $destination = $env:TELECHANT_HOME
         if (!$destination) { $destination = Join-Path $env:USERPROFILE 'TeleChant' }
-        Write-Host (@(
-            "TeleChant will install uv if needed, Python 3.13, and TeleChant in $destination."
-            'comfy-cli 1.33.0'
-            'Source https://pypi.org/project/comfy-cli/1.33.0/'
-            'GPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE'
-        ) -join [Environment]::NewLine)
+        Write-Host "TeleChant will install uv if needed, Python 3.13, and TeleChant in $destination."
         $temp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $temp | Out-Null
 

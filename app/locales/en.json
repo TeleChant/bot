@@ -503,7 +503,6 @@
   "setup_restart_failed": "ComfyUI did not finish restarting. Check the bot log on the host.",
   "tagger_not_loaded": "ComfyUI has not loaded image to tags yet. Ask the Bot owner to send /start and follow the message to restart ComfyUI.",
   "install_engine": "Installing {version}",
-  "install_comfy_source": "ComfyUI v{version} · commit {commit}\nSource {source}\nGPLv3 {license}",
   "install_step_count": " ({step}/{total})",
   "install_downloading_model": "Downloading {name}",
   "install_download_model": "Download {name}",

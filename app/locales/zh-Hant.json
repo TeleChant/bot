@@ -503,7 +503,6 @@
   "setup_restart_failed": "ComfyUI 沒有完成重啟，請查看主機的 Bot 記錄。",
   "tagger_not_loaded": "ComfyUI 還沒有載入圖片轉標籤。請 Bot 主人送出 /start，照畫面重啟 ComfyUI。",
   "install_engine": "正在安裝 {version}",
-  "install_comfy_source": "ComfyUI v{version} · 提交 {commit}\n來源 {source}\nGPLv3 {license}",
   "install_step_count": "（{step}／{total}）",
   "install_downloading_model": "正在下載 {name}",
   "install_download_model": "下載 {name}",

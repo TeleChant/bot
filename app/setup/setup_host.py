@@ -679,16 +679,6 @@ def _setup(args, root, *, asset_root, preview, progress):
             if tracker is not None:
                 tracker.backend = backend
             report("setup_progress", item=f"ComfyUI v{COMFY_VERSION}")
-            say(
-                translate(
-                    system_language(),
-                    "install_comfy_source",
-                    version=COMFY_VERSION,
-                    commit=COMFY_COMMIT,
-                    source=COMFY_SOURCE,
-                    license=f"{COMFY_SOURCE}/blob/{COMFY_COMMIT}/LICENSE",
-                )
-            )
             install_comfy(
                 workspace,
                 backend,

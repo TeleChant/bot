@@ -5,9 +5,10 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.comfy import process, state
+from app.comfy import comfy_launch, process, state
+from app.comfy.api import ComfyError
 from app.comfy.comfy_launch import LaunchPlan
 from app.comfy.process import preview_workflow, public_manager_state
 from app.workflow.prompts import process_dynamic_prompt, settle_prompt
@@ -125,3 +126,47 @@ class PromptPreviewTest(unittest.TestCase):
                 )
             self.assertEqual(calls, [])
             self.assertEqual(other_calls, [])
+
+    def test_preview_requires_positive_identity_and_the_same_listener_afterwards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            main = workspace / "main.py"
+            main.touch()
+
+            def listener(created, script=main):
+                return Mock(
+                    pid=12,
+                    **{
+                        "create_time.return_value": created,
+                        "is_running.return_value": True,
+                        "cmdline.return_value": ["python", str(script)],
+                    },
+                )
+
+            def preview(*args, progress, **options):
+                progress.on_event({"type": "prompt_preview", "data": {"prompt": {}}})
+                return {"type": "envelope", "ok": True}
+
+            with (
+                patch.multiple(state, COMFY_DIR=workspace, COMFY_PORT="49271"),
+                patch.object(comfy_launch, "listener_process") as lookup,
+                patch.object(process, "comfy", side_effect=preview) as run,
+            ):
+                lookup.return_value = None
+                with self.assertRaisesRegex(ComfyError, "cli_failed"):
+                    preview_workflow({})
+                run.assert_not_called()
+
+                other = workspace / "other"
+                other.mkdir()
+                other_main = other / "main.py"
+                other_main.touch()
+                lookup.return_value = listener(5.0, other_main)
+                with self.assertRaisesRegex(ComfyError, "comfy_other_workspace"):
+                    preview_workflow({})
+                run.assert_not_called()
+
+                lookup.side_effect = [listener(5.0), listener(6.0)]
+                with self.assertRaisesRegex(ComfyError, "cli_failed"):
+                    preview_workflow({})
+                run.assert_called_once()

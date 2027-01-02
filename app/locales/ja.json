@@ -503,7 +503,6 @@
   "setup_restart_failed": "ComfyUI の再起動が完了しませんでした。ホストで Bot のログを確認してください。",
   "tagger_not_loaded": "ComfyUI がまだ画像のタグ付けを読み込んでいません。Bot のオーナーに /start を送信し、表示に従って ComfyUI を再起動するよう依頼してください。",
   "install_engine": "{version} をインストール中",
-  "install_comfy_source": "ComfyUI v{version} · コミット {commit}\n配布元 {source}\nGPLv3 {license}",
   "install_step_count": "（{step}/{total}）",
   "install_downloading_model": "{name} をダウンロード中",
   "install_download_model": "{name} のダウンロード",

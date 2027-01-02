@@ -893,7 +893,14 @@ def install_comfy(
             if not plain_directory(environment) or not python.is_file():
                 raise SetupError(f"Could not find a workspace Python at {python}.")
             prefix = run_install_command(
-                [str(python), "-I", "-c", "import sys; print(sys.prefix)"],
+                [
+                    str(python),
+                    "-I",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import sys; print(sys.prefix)",
+                ],
                 cwd=profile,
                 env=env,
                 capture_output=True,
