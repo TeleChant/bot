@@ -6,6 +6,7 @@ import stat
 import time
 import unicodedata
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import blake2s
 from http.client import HTTPException
@@ -23,6 +24,8 @@ from app.storage.files import write_json
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
+UNPUBLISHED = "unpublished"
+UNKNOWN_BINDING = object()
 INVITATION = "invitation"
 INTENT = 0
 EXHAUSTED = -1
@@ -138,10 +141,16 @@ def read_index(path, chat_id):
         if (
             not isinstance(entry, dict)
             or not JOB_ID.fullmatch(job_id)
-            or set(entry) != {*POSTS, "wait", "waiting"}
+            or set(entry) - {UNPUBLISHED} != {*POSTS, "wait", "waiting"}
             or type(entry["wait"]) is not int
             or not 0 <= entry["wait"] < MESSAGE_LIMIT
             or type(entry["waiting"]) is not bool
+        ):
+            raise ValueError
+        unpublished = entry.get(UNPUBLISHED, {})
+        if not isinstance(unpublished, dict) or any(
+            field not in POSTS or not message_id(post) or post != entry[field]
+            for field, post in unpublished.items()
         ):
             raise ValueError
         for field in POSTS:
@@ -163,7 +172,16 @@ def read_index(path, chat_id):
 class JobsTopics:
     """Track the shared renderer and reconcile each group's local Jobs topic."""
 
-    def __init__(self, api, data, request, *, channel=None):
+    def __init__(
+        self,
+        api,
+        data,
+        request,
+        *,
+        channel=None,
+        current_binding=None,
+        binding_lock=None,
+    ):
         self.api, self.data, self.request = api, data, request
         self.changed = Condition()
         self.ready = Event()
@@ -174,9 +192,10 @@ class JobsTopics:
         self.render_queue = {}
         self.channel_order = {}
         self.channel = channel
+        self.current_binding = current_binding
+        self.binding_lock = binding_lock or nullcontext
         self.channel_sources = None
         self.channel_invitation = None
-        self.invitation_repairs = set()
         self.open_requested = set()
         self.dirty = {}
         self.threads = {}
@@ -207,6 +226,12 @@ class JobsTopics:
 
     def owns_topic(self, chat_id, thread):
         return message_id(thread) and self.threads.get(chat_id) == thread
+
+    def binding_state(self):
+        return self.current_binding() if self.current_binding is not None else None
+
+    def local_display(self):
+        return self.binding_state() is None
 
     def finish_restore(self):
         with self.changed:
@@ -299,37 +324,21 @@ class JobsTopics:
             self.channel_sources = frozenset(chats)
             self.project_channel()
 
-    def set_channel_invitation(self, url, groups=(), *, retain_intents=()):
-        """Publish the confirmed application URL for the verified groups, or clear it."""
-        verified = {
-            group.chat_id: group
-            for group in groups
-            if url is not None and self.eligible(group)
-        }
-        desired = url, frozenset(verified), frozenset(retain_intents)
+    def set_channel_invitation(self, url, groups=()):
+        """Expose the confirmed application URL to the verified groups."""
+        verified = {group.chat_id: group for group in groups if self.eligible(group)}
         with self.changed:
+            for chat in verified.keys() - self.groups.keys():
+                self.mark(chat)
             self.groups.update(verified)
-            if self.channel_invitation != desired:
-                self.channel_invitation = desired
-                self.invitation_repairs.clear()
-                for chat in self.groups:
-                    self.mark(chat)
-            else:
-                for chat in verified:
-                    self.mark(chat)
+            self.channel_invitation = url, frozenset(verified)
 
     def invitation_for(self, group):
         with self.changed:
-            url, chats, _ = self.channel_invitation
+            if self.channel_invitation is None:
+                return None
+            url, chats = self.channel_invitation
             return url if group.chat_id in chats and self.eligible(group) else None
-
-    def repair_invitations(self, url, chats):
-        with self.changed:
-            if self.channel_invitation is None or self.channel_invitation[0] != url:
-                return
-            for chat in self.channel_invitation[1].intersection(chats):
-                self.invitation_repairs.add((chat, url))
-                self.mark(chat)
 
     def channel_button(self, progress):
         if self.channel is None or progress.channel_reference is None:
@@ -374,7 +383,8 @@ class JobsTopics:
         # Serialize the queue snapshot with cancellation and renderer release.
         with group.delivery.changed, self.changed:
             self.groups[chat] = group
-            self.open_requested.add(chat)
+            if self.local_display():
+                self.open_requested.add(chat)
             cards = self.cards.setdefault(chat, {})
             if job_id not in cards:
                 count = 0
@@ -572,13 +582,19 @@ class JobsTopics:
 
     def create(self, index, entry, key, method, fields):
         previous = entry.get(key)
-        entry[key] = EXHAUSTED if key == INVITATION and previous == INTENT else INTENT
+        entry[key] = INTENT
         try:
             self.persist(index)
         except OSError:
             entry[key] = previous
             raise
         try:
+            # Job sends start neutral. A binding committed during the send also
+            # prevents the caller from populating the returned message.
+            if not self.local_display():
+                entry[key] = previous
+                self.persist(index)
+                return
             response = self.call(index["chat_id"], method, fields)
         except RequestNotSent:
             entry[key] = previous
@@ -623,6 +639,8 @@ class JobsTopics:
             ):
                 return
         entry[key] = number
+        if key in POSTS:
+            entry.setdefault(UNPUBLISHED, {})[key] = number
         self.persist(index)
 
     def edit(self, chat, post, fields):
@@ -663,6 +681,17 @@ class JobsTopics:
                 or "message to delete not found" not in description
             ):
                 raise RetryDisplay(delay if error.code == 429 else 0) from None
+        self.clear_post(entry, key)
+
+    @staticmethod
+    def clear_publication(entry, key):
+        if pending := entry.get(UNPUBLISHED):
+            pending.pop(key, None)
+            if not pending:
+                del entry[UNPUBLISHED]
+
+    def clear_post(self, entry, key):
+        self.clear_publication(entry, key)
         entry[key] = None
 
     def clean_inactive(self, group, index, cards):
@@ -672,7 +701,14 @@ class JobsTopics:
             keys = () if entry["waiting"] and entry["wait"] else ("notice",)
             if job_id not in cards:
                 keys = POSTS
-            for key in keys:
+            for key in POSTS:
+                binding = self.binding_state()
+                if key not in keys and not (
+                    binding is not None
+                    and binding is not UNKNOWN_BINDING
+                    and key in entry.get(UNPUBLISHED, {})
+                ):
+                    continue
                 try:
                     self.clean(group, entry, key)
                 except RetryDisplay as error:
@@ -720,74 +756,30 @@ class JobsTopics:
             )
         return self.payload(text + "\n\n" + group.tr("jobs_topic_no_progress"))
 
-    def reconcile_invitation(self, group, index):
-        if self.channel_invitation is None or not message_id(index["thread"]):
-            return
-        url = self.invitation_for(group)
-        with self.changed:
-            repair = (group.chat_id, url) in self.invitation_repairs
-        try:
-            self.update_invitation(group, index, url, repair)
-        finally:
-            if repair:
-                with self.changed:
-                    self.invitation_repairs.discard((group.chat_id, url))
-
-    def update_invitation(self, group, index, url, repair):
+    def retire_invitation(self, group, index):
         post = index.get(INVITATION)
-        if url is None:
-            with self.changed:
-                retain = group.chat_id in self.channel_invitation[2]
-            if retain and post in NEUTRAL_INTENTS:
-                return
-            if post is not None:
-                if message_id(post):
-                    self.clean(group, index, INVITATION)
-                del index[INVITATION]
+        if message_id(post):
+            self.clean(group, index, INVITATION)
+            del index[INVITATION]
+            try:
                 self.persist(index)
-            return
-        if post == EXHAUSTED:
-            if not repair:
-                return
-            index[INVITATION] = post = INTENT
-        if post is None or post == INTENT:
-            self.create(
-                index,
-                index,
-                INVITATION,
-                "sendMessage",
-                {
-                    **self.payload(group.tr("jobs_topic_name")),
-                    "message_thread_id": index["thread"],
-                    "disable_notification": True,
-                },
-            )
-            post = index[INVITATION]
-            if post == INTENT:
-                raise RetryDisplay
-        else:
-            # A previous send may have confirmed the ID before a local write failed.
-            self.persist(index)
-        # The binding may have changed while Telegram was creating the placeholder.
-        if message_id(post) and self.invitation_for(group) == url:
-            fields = self.payload(
-                group.tr("jobs_topic_invite"),
-                [[{"text": group.tr("jobs_topic_apply"), "url": url}]],
-            )
-            if not self.edit(group.chat_id, post, fields):
-                del index[INVITATION]
-                self.persist(index)
-                raise RetryDisplay
+            except OSError:
+                index[INVITATION] = post
+                raise
 
     def reconcile(self, group, index):
         chat = group.chat_id
         with self.changed:
             cards = dict(self.cards.get(chat, {}))
+            if not self.local_display():
+                self.open_requested.discard(chat)
             requested = chat in self.open_requested
         jobs = index["jobs"]
         try:
             for job_id, card in cards.items():
                 if job_id not in jobs:
+                    if not self.local_display():
+                        continue
                     jobs[job_id] = {
                         "notice": None,
                         "card": None,
@@ -801,20 +793,12 @@ class JobsTopics:
             cleanup_failure = (
                 self.clean_inactive(group, index, cards) if jobs or requested else None
             )
+            self.retire_invitation(group, index)
             if (
-                not cards
-                and not requested
-                and (
-                    index["thread"] is not None
-                    or self.channel_invitation is None
-                    or self.invitation_for(group) is None
-                )
+                index["thread"] is None
+                and (cards or requested)
+                and self.local_display()
             ):
-                self.reconcile_invitation(group, index)
-                if cleanup_failure:
-                    raise cleanup_failure
-                return
-            if index["thread"] is None:
                 self.create(
                     index,
                     index,
@@ -825,64 +809,8 @@ class JobsTopics:
             if index["thread"] is not None:
                 with self.changed:
                     self.open_requested.discard(chat)
-            if not index["thread"]:
-                return
-            desired = []
-            for job_id in cards:
-                entry = jobs[job_id]
-                if entry["waiting"] and entry["wait"]:
-                    desired.append((job_id, "notice"))
-                desired.append((job_id, "card"))
-            for position, (job_id, key) in enumerate(desired):
-                entry, card = jobs[job_id], cards[job_id]
-                if not self.current(chat, job_id, key):
-                    continue
-                fields = (
-                    self.payload(group.tr("jobs_topic_wait", count=entry["wait"]))
-                    if key == "notice"
-                    else self.card_payload(group, card)
-                )
-                post = entry[key]
-                if post == INTENT:
-                    continue  # The neutral post may exist, but its ID cannot be recovered.
-                suffix = desired[position + 1 :]
-                later_posts = [jobs[later][field] for later, field in suffix]
-                # Message IDs give the display order even when the index keys differ.
-                out_of_order = post and any(
-                    later and later < post for later in later_posts
-                )
-                if post and not out_of_order and self.edit(chat, post, fields):
-                    continue
-                if out_of_order:
-                    self.clean(group, entry, key)
-                else:
-                    entry[key] = None
-                if post or any(later_posts):
-                    # The gap can only be appended. Remove confirmed posts after it first.
-                    for later, field in reversed(suffix):
-                        self.clean(group, jobs[later], field)
-                    self.persist(index)
-                if not self.current(chat, job_id, key):
-                    continue
-                self.create(
-                    index,
-                    entry,
-                    key,
-                    "sendMessage",
-                    {
-                        "message_thread_id": index["thread"],
-                        "text": group.tr("jobs_topic_name"),
-                        "disable_notification": True,
-                    },
-                )
-                if (
-                    entry[key]
-                    and self.current(chat, job_id, key)
-                    and not self.edit(chat, entry[key], fields)
-                ):
-                    raise RetryDisplay
-            self.persist(index)
-            self.reconcile_invitation(group, index)
+            if message_id(index["thread"]) and cards and self.local_display():
+                self.reconcile_cards(group, index, cards)
             if cleanup_failure:
                 raise cleanup_failure
         except TopicDeleted:
@@ -891,14 +819,110 @@ class JobsTopics:
             self.threads.pop(chat, None)
             for entry in jobs.values():
                 for key in POSTS:
-                    entry[key] = None
+                    self.clear_post(entry, key)
             self.persist(index)
             raise RetryDisplay from None
+
+    def reconcile_cards(self, group, index, cards):
+        chat, jobs = group.chat_id, index["jobs"]
+        desired = []
+        for job_id in cards:
+            entry = jobs[job_id]
+            if entry["waiting"] and entry["wait"]:
+                desired.append((job_id, "notice"))
+            desired.append((job_id, "card"))
+        for position, (job_id, key) in enumerate(desired):
+            if not self.local_display():
+                break
+            entry, card = jobs[job_id], cards[job_id]
+            post = entry[key]
+            if post == INTENT or not self.current(chat, job_id, key):
+                continue  # A neutral intent has no recoverable message ID.
+            fields = (
+                self.payload(group.tr("jobs_topic_wait", count=entry["wait"]))
+                if key == "notice"
+                else self.card_payload(group, card)
+            )
+            suffix = desired[position + 1 :]
+            later_posts = [jobs[later][field] for later, field in suffix]
+            # Message IDs give the display order even when the index keys differ.
+            out_of_order = post and any(later and later < post for later in later_posts)
+            if (
+                post
+                and not out_of_order
+                and self.local_display()
+                and self.publish_post(group, index, entry, key, fields)
+            ):
+                continue
+            if not self.local_display():
+                break
+            if out_of_order:
+                self.clean(group, entry, key)
+            else:
+                self.clear_post(entry, key)
+            if post or any(later_posts):
+                # The gap can only be appended. Remove confirmed posts after it first.
+                for later, field in reversed(suffix):
+                    if not self.local_display():
+                        break
+                    self.clean(group, jobs[later], field)
+                self.persist(index)
+            if not self.current(chat, job_id, key):
+                continue
+            self.create(
+                index,
+                entry,
+                key,
+                "sendMessage",
+                {
+                    "message_thread_id": index["thread"],
+                    "text": group.tr("jobs_topic_name"),
+                    "disable_notification": True,
+                },
+            )
+            if entry[key] and self.current(chat, job_id, key):
+                if not self.publish_post(group, index, entry, key, fields):
+                    raise RetryDisplay
+        self.persist(index)
+
+    def publish_post(self, group, index, entry, key, fields):
+        post = entry[key]
+        if key not in entry.get(UNPUBLISHED, {}):
+            return self.edit(group.chat_id, post, fields)
+
+        # The confirmed neutral ID and its first-publication marker must reach disk
+        # before an edit can expose any job content.
+        self.persist(index)
+        if not self.local_display():
+            raise RetryDisplay
+        edited = False
+        try:
+            edited = self.edit(group.chat_id, post, fields)
+        finally:
+            # Settle the local publication against the same lock as the binding commit.
+            # Neither Telegram edit nor cleanup holds that lock.
+            with self.binding_lock():
+                binding = self.binding_state()
+                if binding is None and edited:
+                    self.clear_publication(entry, key)
+                    try:
+                        self.persist(index)
+                    except OSError:
+                        entry.setdefault(UNPUBLISHED, {})[key] = post
+                        raise
+            if binding is not None and binding is not UNKNOWN_BINDING:
+                self.clean(group, entry, key)
+                self.persist(index)
+        return edited
 
     def current(self, chat, job_id, key):
         with self.changed:
             card = self.cards.get(chat, {}).get(job_id)
-            return card is not None and (key == "card" or card.waiting)
+            return (
+                self.local_display()
+                and card is not None
+                and (key == "card" or card.waiting)
+            )
 
 
 def deleted_topic(description):

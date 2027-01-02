@@ -11,6 +11,7 @@ from time import time
 from urllib.error import HTTPError
 
 from app.chat.jobs_channel import ChannelDestination
+from app.chat.jobs_topic import UNKNOWN_BINDING
 from app.messaging.telegram_api import telegram_error
 from app.storage.files import write_json
 from app.translations import DEFAULT_LANGUAGE
@@ -80,12 +81,36 @@ class ChannelAccess:
     @property
     def binding(self):
         """Return the immutable confirmed binding without waiting for Telegram."""
+        state = self._binding
+        return None if state is UNKNOWN_BINDING else state
+
+    @property
+    def binding_state(self):
+        """Return the local record state without conflating read failure with absence."""
         return self._binding
+
+    def retry_binding(self):
+        # A reload cannot overwrite a selection that commits while the read is pending.
+        if not self.selection.acquire(blocking=False):
+            return False
+        try:
+            if self._binding is UNKNOWN_BINDING:
+                self._binding = self.load()
+                return self._binding is not UNKNOWN_BINDING
+            return False
+        finally:
+            self.selection.release()
 
     def load(self):
         try:
-            if not stat.S_ISREG(self.record.lstat().st_mode):
-                return None
+            mode = self.record.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return UNKNOWN_BINDING
+        try:
+            if not stat.S_ISREG(mode):
+                return UNKNOWN_BINDING
             record = json.loads(self.record.read_text(encoding="utf-8"))
             if (
                 not isinstance(record, dict)
@@ -94,13 +119,13 @@ class ChannelAccess:
                 or not isinstance(record["invite_link"], str)
                 or not INVITE_URL.fullmatch(record["invite_link"])
             ):
-                return None
+                return UNKNOWN_BINDING
             destination = ChannelDestination(
                 record["chat_id"], bot_id=self.bot_id, language=record["language"]
             )
             return ChannelBinding(destination, record["invite_link"])
         except (*FAILURES, RecursionError):
-            return None
+            return UNKNOWN_BINDING
 
     def call(self, method, **fields):
         try:
@@ -238,6 +263,8 @@ class ChannelAccess:
         if not user_id(owner_id) or self.is_owner(owner_id) is not True:
             return None
         with self.selection:
+            if self._binding is UNKNOWN_BINDING:
+                return None
             try:
                 destination = ChannelDestination(chat_id, self.bot_id, language)
                 if not self._channel_ready(chat_id):

@@ -22,7 +22,7 @@ from app.chat.group_access import FILE as GROUP_ACCESS_FILE
 from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
-from app.chat.jobs_topic import JobsTopics
+from app.chat.jobs_topic import UNKNOWN_BINDING, JobsTopics
 from app.chat.jobs_channel import JobsChannel
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
@@ -597,6 +597,11 @@ def _poll_bot(
     workers.callback(acknowledge_updates)
     saved_jobs = SavedJobs(state.DATA / "jobs")
     channels = None
+
+    def current_channel():
+        if channels is not None and (binding := channels.access.binding) is not None:
+            return binding.destination
+
     channel_display = JobsChannel(
         api,
         state.DATA,
@@ -605,12 +610,18 @@ def _poll_bot(
         and channels.verify_display(destination),
         verify_retirement=lambda destination: channels is not None
         and channels.access.verify_retirement(destination),
-        current_binding=lambda: channels is not None
-        and (binding := channels.access.binding) is not None
-        and binding.destination
-        or None,
+        current_binding=current_channel,
     )
-    jobs_topics = JobsTopics(api, state.DATA, telegram_request, channel=channel_display)
+    jobs_topics = JobsTopics(
+        api,
+        state.DATA,
+        telegram_request,
+        channel=channel_display,
+        current_binding=lambda: (
+            channels.access.binding_state if channels is not None else UNKNOWN_BINDING
+        ),
+        binding_lock=lambda: channels.access.binding_change,
+    )
     workers.callback(jobs_topics.close)
 
     workers.callback(log_retained_jobs)
@@ -890,14 +901,17 @@ def _poll_bot(
                     group.tuning.prune()
             if online:
                 host_setup.tick()
-            if comfy_configured():
+            configured = comfy_configured()
+            if configured:
                 idle.check()
-            if online and comfy_configured():
+            if online and (configured or current_channel() is not None):
                 for group in groups.values():
-                    group.tuning.pump()
+                    if configured:
+                        group.tuning.pump()
                     try:
-                        group.tick_filter_probe()
-                        group.refresh_status()
+                        if configured:
+                            group.tick_filter_probe()
+                        group.refresh_status(configured=configured)
                     except (OSError, HTTPException, ValueError) as error:
                         logging.warning(
                             "Could not refresh group status (%s)",

@@ -717,7 +717,7 @@ def update_worker(root, mode):
 
     with (
         patch.object(Bot, "forget_jobs", refresh),
-        patch.object(Bot, "status_view", lambda _: ("fixture status", [])),
+        patch.object(Bot, "status_view", return_value=("fixture status", [])),
         patch("app.chat.covers.STOP_SECONDS", 0.2),
         Telegram() as transport,
     ):
