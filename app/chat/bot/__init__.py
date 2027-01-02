@@ -64,7 +64,7 @@ class Bot(
         self.discard_after = 0
         self.pending_discards = {}
         self.own_settings_messages = set()
-        self.status_text = None
+        self.status_snapshot = None
         self.image_buttons_notice = False
         self.rooms_file = group_rooms_file(chat_id)
         saved = (

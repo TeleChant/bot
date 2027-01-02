@@ -256,9 +256,10 @@ class Panels:
 
     # bot status 房間
 
-    def status_view(self):
+    def status_view(self, *, configured=True):
         desktop = state.desktop_mode()
-        queue, jobs = comfy_queue(), self.idle.pending_render()
+        queue = comfy_queue() if configured else None
+        jobs = self.idle.pending_render()
         if queue is None:
             key = (
                 "comfy_desktop_start"
@@ -290,9 +291,16 @@ class Panels:
             )
         return text, keyboard
 
+    def status_panel_view(self, thread, *, configured=True):
+        text, keyboard = self.status_view(configured=configured)
+        if thread is None and self.jobs_topics is not None:
+            if url := self.jobs_topics.invitation_for(self):
+                keyboard.append([{"text": self.tr("jobs_topic_apply"), "url": url}])
+        return text, keyboard
+
     def show_status(self, *, activating=False):
         with self.status_lock:
-            text, keyboard = self.status_view()
+            text, keyboard = self.status_panel_view(self.rooms[STATUS]["thread"])
             sent = self.replace_panel(
                 "status",
                 self.room_target(STATUS),
@@ -302,16 +310,23 @@ class Panels:
                 activating=activating,
             )
             if sent:
-                self.status_text = text
+                self.status_snapshot = sent, text, keyboard
 
-    def refresh_status(self):
+    def refresh_status(self, *, configured=True):
         """狀態有變才改寫看板，不另外發訊息。"""
         with self.status_lock:
-            panel = self.rooms.get(STATUS, {}).get("panel")
-            text, keyboard = self.status_view()
-            if panel and text != self.status_text:
+            room = self.rooms.get(STATUS)
+            if room is None:
+                return
+            thread = room["thread"]
+            panel = self.current_panel(thread, "status", room.get("panel"))
+            if not panel:
+                return
+            text, keyboard = self.status_panel_view(thread, configured=configured)
+            snapshot = panel, text, keyboard
+            if snapshot != self.status_snapshot:
                 self.edit(panel, text, keyboard)
-                self.status_text = text
+                self.status_snapshot = snapshot
 
     def launch_entry(self, prefix=""):
         return button(self.tr("launch_title"), f"{prefix}launch:{self.chat_id:x}:menu")
@@ -407,5 +422,5 @@ class Panels:
                     self.send_room(STATUS, {"text": self.tr(str(error))})
             elif pending:
                 self.send_room(STATUS, {"text": self.tr("stop_busy")})
-        self.status_text = None
+        self.status_snapshot = None
         self.refresh_status()

@@ -898,14 +898,17 @@ def _poll_bot(
                     group.tuning.prune()
             if online:
                 host_setup.tick()
-            if comfy_configured():
+            configured = comfy_configured()
+            if configured:
                 idle.check()
-            if online and comfy_configured():
+            if online and (configured or current_channel() is not None):
                 for group in groups.values():
-                    group.tuning.pump()
+                    if configured:
+                        group.tuning.pump()
                     try:
-                        group.tick_filter_probe()
-                        group.refresh_status()
+                        if configured:
+                            group.tick_filter_probe()
+                        group.refresh_status(configured=configured)
                     except (OSError, HTTPException, ValueError) as error:
                         logging.warning(
                             "Could not refresh group status (%s)",

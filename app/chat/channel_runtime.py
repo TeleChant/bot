@@ -56,9 +56,8 @@ class ChannelRuntime:
         self.offer_job = None
         self.next_offer = 0
         self.published = None
-        self.invitation_binding = self.access.binding
-        if self.invitation_binding is not None:
-            self.display.note_binding(self.invitation_binding.destination)
+        if (binding := self.access.binding) is not None:
+            self.display.note_binding(binding.destination)
         self.sources = ()
         self.failed_display = SimpleQueue()
         self.next_check = 0
@@ -75,21 +74,9 @@ class ChannelRuntime:
         self.published = binding
         self.sources = sources
         self.topics.set_channel_sources(sources)
-        current = self.access.binding
-        previous = self.invitation_binding
-        retain_intents = (
-            self.candidates()
-            if current is not None
-            and previous is not None
-            and current.destination.chat_id == previous.destination.chat_id
-            and current.invite_link == previous.invite_link
-            else ()
-        )
-        self.invitation_binding = current
         self.topics.set_channel_invitation(
             binding.invite_link if binding else None,
             (self.groups[chat] for chat in sources if chat in self.groups),
-            retain_intents=retain_intents,
         )
 
     def refresh(self):
@@ -167,7 +154,6 @@ class ChannelRuntime:
                 if binding is not None:
                     self.display.refresh()
                     if self.repair_binding is binding:
-                        self.topics.repair_invitations(binding.invite_link, sources)
                         self.display.repair(binding.destination)
                 self.repair_binding = None
 
