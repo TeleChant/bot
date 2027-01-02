@@ -228,7 +228,7 @@ def startup_issues(stage=None):
                 )
         else:
             try:
-                all_nodes = startup_node_types(workflow, catalog)
+                all_nodes = startup_node_types(workflow)
                 regular = all_nodes
                 hires = set()
                 switch = hires_node(workflow, HIRES_SWITCH)
@@ -256,7 +256,7 @@ def startup_issues(stage=None):
                         )
                         regular = set()
                     else:
-                        regular = startup_node_types(plain, catalog)
+                        regular = startup_node_types(plain)
                         hires = all_nodes - regular
                 for issue_list, missing, label in (
                     (required, regular - catalog.keys(), "Generation"),
@@ -268,7 +268,8 @@ def startup_issues(stage=None):
                             f"{label} nodes are missing: {names}. Install and enable their ComfyUI nodes, or edit the workflow."
                         )
             except (
-                ImportError,
+                ComfyError,
+                DesktopError,
                 AttributeError,
                 KeyError,
                 IndexError,
@@ -297,7 +298,7 @@ def startup_issues(stage=None):
         )
     else:
         try:
-            node_types = startup_node_types(load_workflow(state.TAG_WORKFLOW), catalog)
+            node_types = startup_node_types(load_workflow(state.TAG_WORKFLOW))
             missing = (node_types | {"WDTagger", "PreviewAny"}) - catalog.keys()
             if missing:
                 names = ", ".join(repr(name) for name in sorted(missing))
@@ -306,7 +307,8 @@ def startup_issues(stage=None):
                 )
         except (
             OSError,
-            ImportError,
+            ComfyError,
+            DesktopError,
             AttributeError,
             KeyError,
             IndexError,

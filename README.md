@@ -148,4 +148,4 @@ After a restart, the Bot resumes queued jobs and sends finished images it had ye
 - [Generating and managing images](docs/images.md) — Required prompts, custom workflows, image folders, and image to text
 - [Installation and host setup](docs/host.md) — What the installer does, models, launch profiles, backups, removal, and development
 
-Released under the [MIT license](LICENSE). ComfyUI, third-party nodes, and model weights have their own licenses.
+TeleChant’s own source is released under the [MIT license](LICENSE). See [Third-party licenses](THIRD_PARTY_LICENSES.md) for components downloaded during setup or supplied by the host owner.

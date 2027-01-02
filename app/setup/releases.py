@@ -754,9 +754,15 @@ from importlib import import_module, metadata
 
 sys.stderr.reconfigure(encoding="utf-8")
 installed = set()
+comfy_version = None
 for dist in metadata.distributions():
     name = dist.name or "unknown distribution"
-    installed.add(re.sub(r"[-_.]+", "-", name).lower())
+    key = re.sub(r"[-_.]+", "-", name).lower()
+    installed.add(key)
+    if key == "comfy-cli":
+        comfy_version = dist.version
+        if not comfy_version:
+            sys.exit("comfy-cli: missing installed version metadata")
     try:
         # Distribution.files can omit entries whose files are already missing.
         record = dist.read_text("RECORD")
@@ -787,7 +793,6 @@ for name, module in (
     ("pillow", "PIL.Image"),
     ("python-dotenv", "dotenv"),
     ("segno", "segno"),
-    ("comfy-cli", "comfy_cli"),
     ("psutil", "psutil"),
 ):
     if name in installed:
@@ -795,6 +800,7 @@ for name, module in (
             import_module(module)
         except Exception as error:
             sys.exit(f"{name}: could not import {module}: {type(error).__name__}: {error}")
+print(comfy_version or "")
 """
 
 
@@ -876,6 +882,44 @@ def build_environment(uv, directory, release, home):
             return
 
 
+def check_comfy_version(python, expected, env):
+    comfy = python.with_name("comfy.exe" if WINDOWS else "comfy")
+    if not comfy.is_file():
+        raise InstallError(
+            "comfy-cli: executable missing from the TeleChant environment"
+        )
+    with tempfile.TemporaryDirectory(prefix="telechant-cli-verify-") as directory:
+        profile = Path(directory)
+        isolated = {
+            key: value
+            for key, value in env.items()
+            if key.upper() in {"SYSTEMROOT", "WINDIR"}
+        }
+        isolated.update(
+            HOME=directory,
+            USERPROFILE=directory,
+            HOMEDRIVE=profile.drive,
+            HOMEPATH=directory[len(profile.drive) :],
+            APPDATA=str(profile / "AppData" / "Roaming"),
+            LOCALAPPDATA=str(profile / "AppData" / "Local"),
+            XDG_CONFIG_HOME=str(profile / ".config"),
+            XDG_CACHE_HOME=str(profile / ".cache"),
+            XDG_DATA_HOME=str(profile / ".local" / "share"),
+            TMPDIR=directory,
+            TEMP=directory,
+            TMP=directory,
+            DO_NOT_TRACK="1",
+            PYTHONIOENCODING="utf-8",
+        )
+        actual = run(
+            [comfy, "--no-json", "--version"], cwd=profile, env=isolated, timeout=30
+        )
+    if actual != expected:
+        raise InstallError(
+            "comfy-cli: executable version differs from the installed package"
+        )
+
+
 def check_start(directory, release, home, env):
     env = dict(env)
     env.pop("TELECHANT_VERSION", None)
@@ -885,12 +929,14 @@ def check_start(directory, release, home, env):
         env["TELECHANT_VERSION"] = release.version
         expected += MESSAGES["test"][0]
     python = directory / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
-    run(
+    comfy_version = run(
         [python, "-I", "-B", "-c", CHECK_PACKAGES],
         cwd=directory,
         env=env,
         timeout=60,
     )
+    if comfy_version:
+        check_comfy_version(python, comfy_version, env)
     actual = run(
         [python, "-B", directory / "bot.py", "--version"],
         cwd=directory,

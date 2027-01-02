@@ -1,9 +1,12 @@
 """Inspect and install the ComfyUI engine."""
 
+import ctypes
 import json
 import os
 import platform
 import re
+import shutil
+import stat
 import subprocess
 import sys
 from collections import deque
@@ -37,7 +40,7 @@ from app.setup.install_progress import (
     check_install_stop,
     install_stopping,
 )
-from app.setup.releases import find_program, program_directories, uv_environment
+from app.setup.releases import find_program, is_link, program_directories
 from app.setup.space import GIB
 from app.status import status
 from app.storage.files import SetupError
@@ -89,199 +92,6 @@ print(json.dumps({
         for folder in ("checkpoints", "upscale_models")
     },
 }))
-"""
-# Put only this CLI process's config in the scratch directory. Installing a new
-# workspace should not change an existing CLI workspace or Manager setting.
-# comfy-cli would give ComfyUI the Python of this environment, whatever its version is.
-# A Python that uv must download goes into the workspace, on the disk that was checked.
-INSTALL = r"""
-import inspect, os, shutil, stat, subprocess, sys, time
-from comfy_cli import constants, resolve_python
-config, python, folder, events = (sys.argv.pop(1) for _ in range(4))
-constants.DEFAULT_CONFIG = dict.fromkeys(constants.DEFAULT_CONFIG, config)
-def chosen_environment(workspace):
-    found = resolve_python._get_python_binary(folder)
-    if not os.path.isfile(found):
-        uv = [sys.executable, "-I", "-m", "uv"]
-        env = {**os.environ, "UV_PYTHON_INSTALL_DIR": os.path.join(workspace, ".uv-python")}
-        flags = ["--no-config", "--no-bin"]
-        if os.name == "nt":
-            flags.append("--no-registry")
-        subprocess.run([*uv, "python", "install", *flags, python], env=env, check=True)
-        interpreter = subprocess.check_output(
-            [*uv, "python", "find", "--no-config", "--no-project", "--system", "--managed-python", python],
-            env=env, encoding="utf-8",
-        ).strip()
-        if not os.path.isabs(interpreter) or not os.path.isfile(interpreter):
-            raise RuntimeError("uv did not return an absolute path to managed Python 3.13.")
-        subprocess.run(
-            [*uv, "venv", "--no-config", "--no-project",
-             "--managed-python", "--seed", "--python", interpreter, folder],
-            env=env,
-            check=True,
-        )
-    return found
-resolve_python.ensure_workspace_python = chosen_environment
-MARK = "created-by-telechant"
-def protect_clone():
-    from comfy_cli.command import install
-    clone = install.clone_comfyui
-    inspect.signature(clone).bind(url=None, repo_dir=None)
-
-    def is_link(entry):
-        return stat.S_ISLNK(entry.st_mode) or bool(
-            getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        )
-
-    def plain_directory(path):
-        entry = os.lstat(path)
-        return stat.S_ISDIR(entry.st_mode) and not is_link(entry) and not os.path.ismount(path)
-
-    def reclaim(holder, mark, part):
-        try:
-            if not plain_directory(holder):
-                return False
-            entry = os.lstat(mark)
-            if not stat.S_ISREG(entry.st_mode) or is_link(entry) or entry.st_size:
-                return False
-            if set(os.listdir(holder)) - {MARK, "repo"}:
-                return False
-            if os.path.lexists(part):
-                if not plain_directory(part):
-                    return False
-                shutil.rmtree(part, onerror=writable)
-        except OSError:
-            return False
-        return True
-
-    def writable(function, path, error):
-        if os.name != "nt" or not isinstance(error[1], PermissionError):
-            raise error[1]
-        if is_link(os.lstat(path)):
-            raise error[1]
-        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
-        function(path)
-
-    def clone_whole(url, repo_dir):
-        # Publish only a checkout that can be resumed.
-        repo_dir = os.path.abspath(repo_dir)
-        if os.path.lexists(repo_dir):
-            raise FileExistsError(repo_dir)
-        for number in range(1, 100):
-            holder = repo_dir + ".telechant-download" + (f"-{number}" if number > 1 else "")
-            mark = os.path.join(holder, MARK)
-            part = os.path.join(holder, "repo")
-            try:
-                os.mkdir(holder)
-            except FileExistsError:
-                if not reclaim(holder, mark, part):
-                    continue
-            else:
-                with open(mark, "x"):
-                    pass
-            break
-        else:
-            raise FileExistsError(holder)
-        clone(url=url, repo_dir=part)
-        if "--commit" in sys.argv:
-            commit = sys.argv[sys.argv.index("--commit") + 1]
-            executable = os.environ["GIT_PYTHON_GIT_EXECUTABLE"]
-            subprocess.run([executable, "-C", part, "checkout", commit], check=True)
-        for attempt in range(5):
-            if os.path.lexists(repo_dir):
-                raise FileExistsError(repo_dir)
-            try:
-                os.rename(part, repo_dir)
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 4:
-                    raise
-                time.sleep(0.2)
-        try:
-            os.remove(mark)
-            os.rmdir(holder)
-        except OSError:
-            pass  # The checkout has already been published.
-
-    install.clone_comfyui = clone_whole
-
-try:
-    protect_clone()
-except (ImportError, AttributeError, TypeError, ValueError):
-    pass
-
-def report_failure():
-    try:
-        print("Could not report installation steps", file=sys.stderr)
-    except (OSError, ValueError):
-        pass
-
-def instrument():
-    from comfy_cli.command import install
-    clone, ensure, dependencies = (
-        install.clone_comfyui, install.ensure_workspace_python,
-        install.pip_install_comfyui_dependencies,
-    )
-    inspect.signature(clone).bind(url=None, repo_dir=None)
-    inspect.signature(ensure).bind(None)
-    signature = inspect.signature(dependencies)
-    call = signature.bind(*([None] * 6), python=None, rocm_version=None, cuda_tag=None)
-    flags = ("skip_requirement", "skip_torch_or_directml")
-    if not all(flag in call.arguments for flag in flags):
-        raise ValueError
-    with open(events, "a", encoding="ascii"):
-        pass
-    enabled = True
-
-    def step(name, done=False):
-        nonlocal enabled
-        if enabled:
-            try:
-                with open(events, "a", encoding="ascii") as file:
-                    file.write(f"{name} {time.monotonic()} {int(done)}\n")
-            except OSError:
-                enabled = False
-                report_failure()
-        return enabled
-
-    def source(*args, **kwargs):
-        step("source")
-        result = clone(*args, **kwargs)
-        step("source", done=True)
-        return result
-
-    def python_step(*args, **kwargs):
-        step("python")
-        result = ensure(*args, **kwargs)
-        step("python", done=True)
-        return result
-
-    def packages(*args, **kwargs):
-        if not step("torch"):
-            return dependencies(*args, **kwargs)
-        call = signature.bind(*args, **kwargs)
-        skip = call.arguments["skip_requirement"]
-        call.arguments["skip_requirement"] = True
-        dependencies(*call.args, **call.kwargs)
-        step("torch", done=True)
-        step("packages")
-        call.arguments["skip_requirement"] = skip
-        call.arguments["skip_torch_or_directml"] = True
-        result = dependencies(*call.args, **call.kwargs)
-        step("packages", done=True)
-        return result
-
-    install.clone_comfyui = source
-    install.ensure_workspace_python = python_step
-    install.pip_install_comfyui_dependencies = packages
-
-if events:
-    try:
-        instrument()
-    except (ImportError, AttributeError, TypeError, ValueError, OSError):
-        report_failure()
-from comfy_cli.cmdline import app
-app()
 """
 
 
@@ -559,11 +369,11 @@ def installer_process(command, **options):
 
 
 def wait_for_install(
-    command, cwd, env, output, events, scratch, progress, warn, *, workspace=None
+    command, cwd, env, output, stage, scratch, progress, warn, *, work_folder=None
 ):
     with installer_process(command, cwd=cwd, env=env, **output) as (process, children):
         watch_installer(
-            process, events, scratch, progress, warn, children, workspace=workspace
+            process, stage, scratch, progress, warn, children, work_folder=work_folder
         )
         check_install_stop()
         if process.returncode:
@@ -646,99 +456,264 @@ def run_install_command(
 
 
 def watch_installer(
-    process, events, scratch, progress, warn, children, *, workspace=None
+    process, stage, scratch, progress, warn, children, *, work_folder=None
 ):
     tracker = status.installation
     cpu = InstallerCPU(tracker)
-    download_folders = (
-        {
-            "source": workspace.with_name(workspace.name + ".telechant-download")
-            / "repo"
-            / ".git"
-            / "objects"
-            / "pack",
-            "python": workspace / ".uv-python",
-        }
-        if tracker is not None and workspace is not None
-        else {}
-    )
-    stage = baseline = None
+    baseline = None
     work_peak = 0
-    seen = 0
     measured = -float("inf")
     interval = 2
     while True:
-        if events is not None and progress is not None:
+        now = monotonic()
+        if progress is not None and scratch is not None and now - measured >= interval:
+            measured = now
+            deadline = now + 0.2
             try:
-                lines = events.read_text(encoding="ascii").split("\n")[:-1]
-                for line in lines[seen:]:
-                    latest, *timing = line.split() if line.strip() else ("",)
-                    if latest not in ENGINE_STAGES:
-                        continue
-                    at, done = (
-                        (float(timing[0]), timing[1] == "1")
-                        if timing
-                        else (None, False)
-                    )
-                    if done:
-                        if tracker is not None and tracker.report is not None:
-                            tracker.finish_step("finished", at)
-                            tracker.save_running(monotonic())
-                        continue
-                    if latest != stage:
-                        stage, baseline, work_peak = latest, None, 0
-                        if (
-                            tracker is not None
-                            and tracker.report is not None
-                            and at is not None
-                        ):
-                            tracker.update(stage, at=at)
-                        progress(stage, None)
-                seen = len(lines)
+                size = temporary_size(scratch, deadline)
+            except FileNotFoundError:
+                size = None
             except Exception:
+                size = None
                 warn()
-            now = monotonic()
-            if stage is not None and now - measured >= interval:
-                measured = now
-                deadline = now + 0.2
+            duration = monotonic() - now
+            if duration > 0.2:
+                interval = 10
+            if size is not None and duration <= 0.2:
+                if baseline is None:
+                    baseline = size
                 try:
-                    size = temporary_size(scratch, deadline)
-                except FileNotFoundError:
-                    size = None
-                except Exception:
-                    size = None
-                    warn()
-                duration = monotonic() - now
-                if duration > 0.2:
-                    interval = 10
-                amount = None
-                if size is not None and duration <= 0.2:
-                    if baseline is None:
-                        baseline = size
-                    amount = size - baseline
-                try:
-                    progress(stage, amount)
+                    progress(stage, size - baseline)
                 except Exception:
                     warn()
-                folder = download_folders.get(stage)
-                if folder is not None and monotonic() < deadline:
-                    with suppress(OSError):
-                        size = temporary_size(folder, deadline)
-                        sampled = monotonic()
-                        if (
-                            size is not None
-                            and size > work_peak
-                            and sampled <= deadline
-                        ):
-                            work_peak = size
-                            tracker.engine_activity(sampled)
+            if (
+                tracker is not None
+                and work_folder is not None
+                and monotonic() < deadline
+            ):
+                with suppress(OSError):
+                    size = temporary_size(work_folder, deadline)
+                    sampled = monotonic()
+                    if size is not None and size > work_peak and sampled <= deadline:
+                        work_peak = size
+                        tracker.engine_activity(sampled)
         if process.returncode is not None:
             break
         check_install_stop()
         descendants = installer_children(process)
         children.update(descendants)
         cpu.observe(process, descendants)
-        poll_installer(process, monotonic() + 0.5)
+        poll_installer(process, now + 0.5)
+
+
+@contextmanager
+def install_stage(stage, progress, warn):
+    tracker = status.installation
+    if progress is not None:
+        try:
+            progress(stage, None)
+        except Exception:
+            warn()
+    yield
+    if tracker is not None and tracker.report is not None:
+        try:
+            now = monotonic()
+            tracker.finish_step("finished", now)
+            tracker.save_running(now)
+        except Exception:
+            warn()
+
+
+DOWNLOAD_MARK = "created-by-telechant"
+
+
+def plain_directory(path):
+    return not is_link(path) and path.is_dir() and not os.path.ismount(path)
+
+
+def remove_download(part):
+    # Git on Windows can leave read-only objects. Never chmod a link, junction
+    # or a hard-linked file, which can change data outside the staging checkout.
+    def writable(function, path, error):
+        entry = os.lstat(path)
+        if (
+            os.name != "nt"
+            or not isinstance(error[1], PermissionError)
+            or is_link(Path(path))
+            or (stat.S_ISREG(entry.st_mode) and entry.st_nlink > 1)
+        ):
+            raise error[1]
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+        function(path)
+
+    if not plain_directory(part):
+        raise OSError("Unexpected ComfyUI staging checkout.")
+    folders = [part]
+    device = part.stat().st_dev
+    while folders:
+        folder = folders.pop()
+        if not plain_directory(folder) or folder.stat().st_dev != device:
+            raise OSError("Unexpected directory in ComfyUI staging checkout.")
+        for entry in folder.iterdir():
+            check_install_stop()
+            if is_link(entry):
+                if not entry.is_symlink():
+                    raise OSError(
+                        "Unexpected reparse point in ComfyUI staging checkout."
+                    )
+            elif entry.is_dir():
+                folders.append(entry)
+    shutil.rmtree(part, onerror=writable)
+
+
+def download_holder(workspace):
+    for number in range(1, 100):
+        suffix = f"-{number}" if number > 1 else ""
+        holder = workspace.with_name(f"{workspace.name}.telechant-download{suffix}")
+        mark, part = holder / DOWNLOAD_MARK, holder / "repo"
+        try:
+            holder.mkdir(mode=0o700)
+        except FileExistsError:
+            try:
+                if (
+                    not plain_directory(holder)
+                    or is_link(mark)
+                    or not mark.is_file()
+                    or mark.stat().st_size
+                    or {entry.name for entry in holder.iterdir()}
+                    - {DOWNLOAD_MARK, "repo"}
+                ):
+                    continue
+                if os.path.lexists(part):
+                    remove_download(part)
+            except OSError:
+                continue
+        else:
+            mark.touch(mode=0o600, exist_ok=False)
+        return holder
+    raise FileExistsError("Could not reserve a ComfyUI staging directory.")
+
+
+def isolated_install_environment(profile, scratch):
+    source = child_environment(os.environ)
+    allowed = {
+        "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "LANG",
+        "LANGUAGE",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+    }
+    env = {
+        key: value
+        for key, value in source.items()
+        if key.upper() in allowed or key.upper().startswith("LC_")
+    }
+    env.update(
+        PATH=os.pathsep.join(map(str, program_directories())),
+        HOME=str(profile),
+        USERPROFILE=str(profile),
+        HOMEDRIVE=profile.drive,
+        HOMEPATH=str(profile)[len(profile.drive) :],
+        APPDATA=str(profile / "AppData" / "Roaming"),
+        LOCALAPPDATA=str(profile / "AppData" / "Local"),
+        XDG_CONFIG_HOME=str(profile / ".config"),
+        XDG_DATA_HOME=str(profile / ".local" / "share"),
+        XDG_STATE_HOME=str(profile / ".local" / "state"),
+        XDG_CACHE_HOME=str(profile / ".cache"),
+        UV_CACHE_DIR=str(profile / ".cache" / "uv"),
+        PIP_CONFIG_FILE=os.devnull,
+        NoDefaultCurrentDirectoryInExePath="1",
+        PYTHONNOUSERSITE="1",
+        PYTHONIOENCODING="utf-8",
+        DO_NOT_TRACK="1",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch)))
+    return env
+
+
+def install_git_value(workspace, env, *args):
+    return run_install_command(
+        [env["GIT_PYTHON_GIT_EXECUTABLE"], "-C", str(workspace), *args],
+        cwd=workspace.parent,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=True,
+    ).stdout.strip()
+
+
+def verify_install_origin(workspace, env):
+    if (
+        not plain_directory(workspace)
+        or not plain_directory(workspace / ".git")
+        or install_git_value(
+            workspace, env, "config", "--local", "--get", "remote.origin.url"
+        )
+        != COMFY_SOURCE
+    ):
+        raise SetupError(
+            "Choose a new workspace. Setup will not install over an existing directory."
+        )
+
+
+def verify_install_revision(workspace, env):
+    if install_git_value(workspace, env, "rev-parse", "HEAD") != COMFY_COMMIT:
+        raise SetupError(
+            "The installed ComfyUI checkout does not match the approved revision."
+        )
+
+
+def rename_checkout(part, workspace):
+    # POSIX rename would replace an empty directory created after our check.
+    if os.name == "nt":
+        part.rename(workspace)
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    source, target = os.fsencode(part), os.fsencode(workspace)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(source, target, 0x4)  # RENAME_EXCL
+    elif sys.platform == "linux":
+        result = libc.renameat2(
+            -100, source, -100, target, 1
+        )  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise SetupError("Cannot publish a ComfyUI checkout safely on this host.")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(workspace))
+
+
+def publish_download(part, workspace):
+    for attempt in range(5):
+        check_install_stop()
+        if os.path.lexists(workspace):
+            raise FileExistsError(workspace)
+        try:
+            rename_checkout(part, workspace)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            sleep(0.2)
 
 
 def install_comfy(
@@ -751,70 +726,220 @@ def install_comfy(
     progress=None,
     warn=None,
 ):
-    if sys.prefix == sys.base_prefix or version("comfy-cli") != CLI_VERSION:
+    comfy = Path(sys.executable).with_name("comfy.exe" if os.name == "nt" else "comfy")
+    if (
+        sys.prefix == sys.base_prefix
+        or not comfy.is_absolute()
+        or not comfy.is_file()
+        or version("comfy-cli") != CLI_VERSION
+    ):
         raise SetupError(
             "Run setup in the separate TeleChant virtual environment with the locked dependencies."
         )
-    path = os.pathsep.join(map(str, program_directories()))
-    env = uv_environment(launch_environment({**os.environ, "PATH": path}))
-    if git is not None:
-        package, home = git
-        env = package.environment(env, package.destination(home))
-    else:
-        env["GIT_PYTHON_GIT_EXECUTABLE"] = git_executable()
     warn = warn or ProgressWarning()
     with (
-        TemporaryDirectory(prefix="telechant-cli-") as config,
+        TemporaryDirectory(prefix="telechant-cli-") as directory,
         installer_output() as output,
     ):
-        scratch = Path(config) / "downloads"
-        events = Path(config) / "steps"
+        profile = Path(directory) / "profile"
+        scratch = Path(directory) / "downloads"
+        profile.mkdir()
         try:
             scratch.mkdir()
-            events.touch()
         except OSError:
             warn()
-            events = None
+            scratch = None
+        env = isolated_install_environment(profile, scratch or profile)
+        if git:
+            package, home = git
+            env = package.environment(env, package.destination(home))
         else:
-            env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(scratch)))
-        wait_for_install(
-            [
-                sys.executable,
-                "-I",
-                "-c",
-                INSTALL,
-                config,
-                ENGINE_PYTHON,
-                str(environment),
-                str(events) if events is not None else "",
-                "--skip-prompt",
-                "--workspace",
-                str(workspace),
-                "install",
-                "--url",
-                COMFY_SOURCE,
-                "--version",
-                "nightly",
-                "--commit",
-                COMFY_COMMIT,
-                "--skip-manager",
-                GPU_FLAGS[backend],
-                *(["--restore"] if restore else []),
-            ],
-            workspace.parent,
-            env,
-            output,
-            events,
-            scratch,
-            progress,
-            warn,
-            workspace=workspace,
-        )
-    if git_value(workspace, "rev-parse", "HEAD", git=git or ()) != COMFY_COMMIT:
-        raise SetupError(
-            "The installed ComfyUI checkout does not match the approved revision."
-        )
-    if git is not None:
+            env["GIT_PYTHON_GIT_EXECUTABLE"] = git_executable()
+        executable = env["GIT_PYTHON_GIT_EXECUTABLE"]
+
+        def run(command, stage, *, work_folder=None, cwd=None):
+            wait_for_install(
+                command,
+                cwd or workspace.parent,
+                env,
+                output,
+                stage,
+                scratch,
+                progress,
+                warn,
+                work_folder=work_folder,
+            )
+
+        with install_stage("source", progress, warn):
+            if restore:
+                # A partial checkout from the previous installer can still be
+                # resumed. Avoid checking out a second time once it is pinned.
+                verify_install_origin(workspace, env)
+                if (
+                    install_git_value(workspace, env, "rev-parse", "HEAD")
+                    != COMFY_COMMIT
+                ):
+                    run(
+                        [
+                            executable,
+                            "-C",
+                            str(workspace),
+                            "checkout",
+                            "--detach",
+                            COMFY_COMMIT,
+                        ],
+                        "source",
+                    )
+                    verify_install_revision(workspace, env)
+            else:
+                if os.path.lexists(workspace):
+                    raise FileExistsError(workspace)
+                workspace.parent.mkdir(parents=True, exist_ok=True)
+                holder = download_holder(workspace)
+                part = holder / "repo"
+                pack = part / ".git" / "objects" / "pack"
+                run(
+                    [
+                        executable,
+                        "clone",
+                        "--no-checkout",
+                        "--",
+                        COMFY_SOURCE,
+                        str(part),
+                    ],
+                    "source",
+                    work_folder=pack,
+                )
+                run(
+                    [executable, "-C", str(part), "checkout", "--detach", COMFY_COMMIT],
+                    "source",
+                    work_folder=pack,
+                )
+                verify_install_origin(part, env)
+                verify_install_revision(part, env)
+                publish_download(part, workspace)
+                with suppress(OSError):
+                    (holder / DOWNLOAD_MARK).unlink()
+                    holder.rmdir()
+
+        with install_stage("python", progress, warn):
+            python = environment / (
+                "Scripts/python.exe" if os.name == "nt" else "bin/python"
+            )
+            if not python.is_file():
+                managed = workspace / ".uv-python"
+                if os.path.lexists(managed) and (
+                    not plain_directory(managed)
+                    or managed.stat().st_dev != workspace.stat().st_dev
+                ):
+                    raise SetupError(
+                        f"Cannot use the managed Python directory: {managed}"
+                    )
+                if os.path.lexists(environment):
+                    raise SetupError(
+                        f"Cannot create a Python environment at {environment}."
+                    )
+                env["UV_PYTHON_INSTALL_DIR"] = str(managed)
+                uv = [sys.executable, "-I", "-m", "uv"]
+                flags = ["--no-config", "--no-bin"]
+                if os.name == "nt":
+                    flags.append("--no-registry")
+                run(
+                    [*uv, "python", "install", *flags, ENGINE_PYTHON],
+                    "python",
+                    work_folder=managed,
+                )
+                found = run_install_command(
+                    [
+                        *uv,
+                        "python",
+                        "find",
+                        "--no-config",
+                        "--no-project",
+                        "--system",
+                        "--managed-python",
+                        ENGINE_PYTHON,
+                    ],
+                    cwd=workspace.parent,
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                    encoding="utf-8",
+                )
+                interpreter = Path(found.stdout.strip())
+                if (
+                    not interpreter.is_absolute()
+                    or not interpreter.is_file()
+                    or not interpreter.resolve().is_relative_to(managed.resolve())
+                ):
+                    raise SetupError(
+                        "uv did not return an absolute path to managed Python 3.13."
+                    )
+                run(
+                    [
+                        *uv,
+                        "venv",
+                        "--no-config",
+                        "--no-project",
+                        "--managed-python",
+                        "--seed",
+                        "--python",
+                        str(interpreter),
+                        str(environment),
+                    ],
+                    "python",
+                    work_folder=managed,
+                )
+            if not plain_directory(environment) or not python.is_file():
+                raise SetupError(f"Could not find a workspace Python at {python}.")
+            prefix = run_install_command(
+                [
+                    str(python),
+                    "-I",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import sys; print(sys.prefix)",
+                ],
+                cwd=profile,
+                env=env,
+                capture_output=True,
+                check=True,
+                encoding="utf-8",
+                timeout=30,
+            ).stdout.strip()
+            if Path(prefix).resolve() != environment.resolve():
+                raise SetupError(
+                    f"Python does not use the workspace environment at {environment}."
+                )
+
+        env["VIRTUAL_ENV"] = str(environment)
+        command = [
+            str(comfy),
+            "--skip-prompt",
+            "--where",
+            "local",
+            "--workspace",
+            str(workspace),
+            "--no-json",
+            "install",
+            "--url",
+            COMFY_SOURCE,
+            "--version",
+            "nightly",
+            "--restore",
+            "--skip-manager",
+            GPU_FLAGS[backend],
+        ]
+        for stage, skip in (
+            ("torch", "--skip-requirement"),
+            ("packages", "--skip-torch-or-directml"),
+        ):
+            with install_stage(stage, progress, warn):
+                run([*command, skip], stage, cwd=profile)
+        verify_install_origin(workspace, env)
+        verify_install_revision(workspace, env)
+    if git:
         (workspace / portable_git.WORKSPACE_MARKER).touch()
     else:
         (workspace / portable_git.WORKSPACE_MARKER).unlink(missing_ok=True)

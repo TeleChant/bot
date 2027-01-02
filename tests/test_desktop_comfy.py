@@ -244,7 +244,6 @@ class DesktopTest(unittest.TestCase):
                     "select_launch",
                     "remember_process",
                     "answering_processes",
-                    "forget_background",
                 ),
             ),
         ):

@@ -9,25 +9,27 @@ import socket
 import subprocess
 import threading
 import time
-from configparser import Error as ConfigParserError
 from contextlib import suppress
 from http.client import HTTPException
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import psutil
 
-from app.comfy import state
+from app.comfy import comfy_launch, state
 from app.comfy.api import ComfyError, request_json, tagger_loaded
 from app.comfy.comfy_launch import (
     DEFAULT_PORT,
+    LOCAL_HOST,
     LaunchError,
     child_environment,
-    forget_background,
     launch_environment,
     launch_fingerprint,
     listen_addresses,
     load_profile,
     local_work_count,
+    plan_launch,
+    process_main,
     python_output_environment,
     queue_busy,
     same_workspace,
@@ -71,10 +73,18 @@ def abort_comfy_cli():
     )
 
 
-def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=None):
+def comfy(
+    *args,
+    timeout=120,
+    progress=None,
+    environment=None,
+    gpu_environment=None,
+    preview=None,
+    inspection=None,
+):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
     desktop = state.desktop_mode()
-    if desktop:
+    if desktop and not preview:
         if args[:1] != ("run",):
             raise ComfyError("comfy_desktop_start")
         check_comfy_workspace()
@@ -89,11 +99,25 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     env["PATH"] = os.pathsep.join(
         (str(Path(state.COMFY_CLI).parent), env.get("PATH", os.defpath))
     )
-    cwd = state.DIRECTORY if desktop else state.COMFY_DIR
+    workspace = preview[0] if preview else state.COMFY_DIR
+    cwd = state.DIRECTORY if desktop else workspace
     if not desktop:
         env = comfy_cli_environment(child_environment(env, workspace=cwd), state.DATA)
         if gpu_environment and not gpus.device_variables(env, platform.system()):
             env.update(gpu_environment)
+    location = ["--here"]
+    if preview or inspection is not None:
+        port = preview[1] if preview else state.COMFY_PORT
+        location = ["--where", "local"]
+        if inspection is not None:
+            workspace, port = inspection
+            location.extend(["--workspace", str(workspace)])
+        env.update(
+            COMFY_LOCAL_URL=f"http://{LOCAL_HOST}:{port}",
+            NO_PROXY=LOCAL_HOST,
+            no_proxy=LOCAL_HOST,
+            PYTHONIOENCODING="utf-8",
+        )
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -105,13 +129,14 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
         if (check_age := getattr(progress, "check_age", None)) is not None:
             check_age()
         process = subprocess.Popen(
-            [state.COMFY_CLI, "--skip-prompt", "--here", *args],
+            [state.COMFY_CLI, "--skip-prompt", *location, *args],
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
             env=env,
+            **({"encoding": "utf-8"} if preview or inspection is not None else {}),
             **group,
         )
         _cli_processes.add(process)
@@ -141,10 +166,94 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     if expired:
         logging.error("comfy CLI timed out: %s", args[:2])
         raise ComfyError("cli_timeout")
+    if preview and process.returncode != 0:
+        raise ComfyError("cli_failed")
     if not last:
         logging.error("comfy CLI returned no output (exit code %s)", process.returncode)
         raise ComfyError("cli_failed")
     return json.loads(last)
+
+
+class PromptPreview:
+    prompt = None
+
+    def check(self):
+        pass
+
+    def on_event(self, event):
+        if event.get("type") != "prompt_preview":
+            return
+        graph = event.get("data", event).get("prompt")
+        if self.prompt is not None or not isinstance(graph, dict):
+            raise ValueError("Invalid prompt preview")
+        self.prompt = graph
+
+
+def process_identity(process):
+    return process.pid, process.create_time()
+
+
+def preview_listener(workspace, port):
+    try:
+        listener = comfy_launch.listener_process(int(port))
+        if listener is not None and listener.is_running():
+            same = same_workspace(workspace, process_main(listener))
+            if same is True:
+                return process_identity(listener)
+            if same is False:
+                raise ComfyError("comfy_other_workspace")
+    except ComfyError:
+        raise
+    except (psutil.Error, OSError, ValueError, RuntimeError):
+        pass
+    raise ComfyError("cli_failed")
+
+
+def preview_workflow(workflow):
+    """Read the public conversion event without submitting or logging the graph."""
+    if state.COMFY_HOST != LOCAL_HOST:
+        raise ComfyError("cli_failed")
+    instance = verify_desktop() if state.desktop_mode() else None
+    if instance is not None:
+        workspace, port = instance.selection.workspace, str(instance.selection.port)
+        listener = None
+    else:
+        workspace, port = state.COMFY_DIR, state.COMFY_PORT
+        listener = preview_listener(workspace, port)
+    preview = PromptPreview()
+    try:
+        with TemporaryDirectory(prefix="telechant-preview-") as scratch:
+            source = Path(scratch) / "workflow.json"
+            source.write_text(json.dumps(workflow), encoding="utf-8")
+            envelope = comfy(
+                "run",
+                "--host",
+                LOCAL_HOST,
+                "--port",
+                port,
+                "--workflow",
+                str(source),
+                "--print-prompt",
+                "--json",
+                timeout=10,
+                progress=preview,
+                preview=(workspace, port),
+            )
+    except (AttributeError, OSError, TypeError, ValueError):
+        # JSON decode errors can contain pieces of the prompt.
+        raise ComfyError("cli_failed") from None
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("type") != "envelope"
+        or envelope.get("ok") is not True
+        or preview.prompt is None
+    ):
+        raise ComfyError("cli_failed")
+    if instance is not None:
+        instance.verify()
+    elif preview_listener(workspace, port) != listener:
+        raise ComfyError("cli_failed")
+    return preview.prompt
 
 
 def comfy_queue():
@@ -338,17 +447,35 @@ def stop_comfy(busy=False, *, require_idle=False):
     logging.info("Stopped ComfyUI")
 
 
+def owned_stop_targets(saved, *, expected=None):
+    if state.desktop_mode():
+        return []
+    if expected is not None and saved != active_process_record():
+        return []
+    pid = saved["pid"]
+    try:
+        targets = answering_processes(pid)
+        if not targets or targets[-1].create_time() != saved["started"]:
+            return []
+        if expected is not None and restart_observation(targets) != expected:
+            return []
+    except (psutil.Error, OSError, TypeError, ValueError):
+        return []
+    return targets
+
+
 def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
     """Stop the listening process and its launchers, then wait for their exit."""
-    if state.desktop_mode():
+    if not (targets := owned_stop_targets(saved)):
         return False
-    pid = saved["pid"]
-    targets = answering_processes(pid)
-    try:
-        if not targets or targets[-1].create_time() != saved["started"]:
-            return False
-    except psutil.Error:
-        return False
+    return stop_comfy_processes(
+        saved, targets, timeout=timeout, log_failure=log_failure
+    )
+
+
+def stop_comfy_processes(
+    saved, targets, *, timeout=10, log_failure=logging.error, require_listener=False
+):
     try:
         signalled = False
         # psutil rechecks each process's identity when sending the signal.
@@ -357,24 +484,22 @@ def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
                 target.terminate()
                 signalled = True
             except psutil.NoSuchProcess:
-                pass
+                if require_listener and not signalled:
+                    return False
         if not signalled:
             return False
         _, alive = psutil.wait_procs(targets, timeout=timeout)
         if alive or (
-            process_started(pid) == saved["started"] and answering_processes(pid)
+            process_started(saved["pid"]) == saved["started"]
+            and answering_processes(saved["pid"])
         ):
             log_failure("ComfyUI did not stop in time")
             raise ComfyError("stop_failed")
     except (psutil.Error, OSError) as error:
         log_failure("ComfyUI failed to stop (%s)", type(error).__name__)
         raise ComfyError("stop_failed") from None
-    try:
-        forget_background(pid)
-    except (OSError, ValueError, ConfigParserError) as error:
-        logging.warning(
-            "Could not clear the comfy-cli background record (%s)", type(error).__name__
-        )
+    # The public CLI discards a stale background PID when it next loads state.
+    # The current public record may also belong to a different, live workspace.
     if str(saved.get("port", DEFAULT_PORT)) == state.COMFY_PORT:
         state.COMFY_RUNNING = False
     return True
@@ -390,10 +515,169 @@ def process_started(pid):
         return None
 
 
+def public_manager_state(plan):
+    # "comfy env" probes /history even though we only need Manager settings.
+    # Keep a loopback port reserved without listening throughout the command.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            reservation.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        reservation.bind((LOCAL_HOST, 0))
+        port = reservation.getsockname()[1]
+        if str(port) == DEFAULT_PORT:
+            raise ComfyError("cli_failed")
+        result = comfy(
+            "--json",
+            "env",
+            timeout=10,
+            environment=plan.environment,
+            inspection=(plan.workspace, port),
+        )
+    if result.get("ok") is not True:
+        raise ValueError("Could not read ComfyUI Manager status")
+    data = result["data"]["workspace"]
+    mode, detected = data["manager_mode"], data["manager_detected"]
+    if (
+        not os.path.samefile(data["path"], plan.workspace)
+        or not isinstance(mode, str)
+        or not isinstance(detected, str)
+        or manager_launch_flags(mode, detected) is None
+    ):
+        raise ValueError("Unexpected ComfyUI Manager status")
+    return mode, detected
+
+
 def comfy_settings():
-    return launch_fingerprint(
-        state.COMFY_DIR, state.COMFY_PROFILE, state.COMFY_ARGS, state.COMFY_PORT
+    try:
+        plan = plan_launch(state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT)
+        profile = load_profile(state.COMFY_PROFILE)
+        manager = None if plan.environment is None else public_manager_state(plan)
+        return launch_fingerprint(plan, profile, manager)
+    except (
+        ComfyError,
+        LaunchError,
+        OSError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+MANAGER_FLAGS = {
+    "disable": (),
+    "enable-gui": ("--enable-manager",),
+    "disable-gui": ("--enable-manager", "--disable-manager-ui"),
+    "enable-legacy-gui": ("--enable-manager", "--enable-manager-legacy-ui"),
+}
+LEGACY_MANAGER_ON = ("true", "True", "1", "on")
+LEGACY_MANAGER_OFF = ("false", "False", "0", "off")
+MANAGER_OPTIONS = {flag for mode_flags in MANAGER_FLAGS.values() for flag in mode_flags}
+
+
+def manager_launch_flags(mode, detected):
+    if detected == "venv-package" and mode in MANAGER_FLAGS:
+        # Both the background wrapper and its child add these flags in 1.33.0.
+        return MANAGER_FLAGS[mode] * 2
+    if (mode, detected) in {
+        ("not-installed", "none"),
+        ("disable", "none"),
+        ("legacy", "legacy-clone"),
+        ("disable", "legacy-clone"),
+    }:
+        return ()
+    return None
+
+
+def legacy_manager_signatures(mode, detected):
+    if detected != "venv-package":
+        # An old digest cannot distinguish a missing Manager from a clone that
+        # was loaded at startup and has since been moved off disk.
+        return ()
+    toggles = (*LEGACY_MANAGER_ON, *LEGACY_MANAGER_OFF)
+    preferences = [(mode, toggle) for toggle in (None, *toggles)]
+    if mode == "enable-gui":
+        preferences.extend(
+            [(None, None), *((None, value) for value in LEGACY_MANAGER_ON)]
+        )
+    elif mode == "disable":
+        preferences.extend((None, value) for value in LEGACY_MANAGER_OFF)
+    return ([name, toggle, True] for name, toggle in preferences)
+
+
+def listener_matches_launch(saved, plan, flags, targets):
+    if targets is None:
+        targets = answering_processes(saved["pid"])
+    if not targets:
+        return False
+    listener, owner = targets[0], targets[-1]
+    if owner.pid != saved["pid"] or owner.create_time() != saved["started"]:
+        return False
+    command = listener.cmdline()
+    _, expected = plan.direct_command()
+    script_index = len(expected) - len(plan.args) - 1
+    return (
+        len(command) > script_index
+        and Path(command[0]) == plan.python
+        and command[1:script_index] == expected[1:script_index]
+        and tuple(command[script_index + 1 :]) == (*plan.args, *flags)
+        and same_workspace(plan.workspace, process_main(listener)) is True
+        and listener.is_running()
+        and owner.is_running()
     )
+
+
+def restart_settings_match(saved, *, targets=None):
+    """Check the saved launch settings and the actual argv of the owned listener."""
+    settings = saved.get("settings")
+    pid = saved.get("pid")
+    if (
+        not isinstance(settings, str)
+        or len(settings) != 64
+        or type(pid) is not int
+        or pid <= 0
+        or str(saved.get("port", state.COMFY_PORT)) != state.COMFY_PORT
+    ):
+        return False
+    try:
+        plan = plan_launch(state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT)
+        profile = load_profile(state.COMFY_PROFILE)
+        if plan.environment is None:
+            return settings == launch_fingerprint(
+                plan, profile, None
+            ) and listener_matches_launch(saved, plan, (), targets)
+
+        manager = public_manager_state(plan)
+        flags = manager_launch_flags(*manager)
+        if flags is None or "--" in plan.args:
+            return False
+        overrides = {
+            arg
+            for arg in plan.args
+            if arg.startswith("--")
+            if any(flag.startswith(arg.partition("=")[0]) for flag in MANAGER_OPTIONS)
+        }
+        if not overrides.issubset(flags):
+            return False
+        if settings != launch_fingerprint(plan, profile, manager) and (
+            overrides
+            or not any(
+                settings == launch_fingerprint(plan, profile, signature)
+                for signature in legacy_manager_signatures(*manager)
+            )
+        ):
+            return False
+        return listener_matches_launch(saved, plan, flags, targets)
+    except (
+        psutil.Error,
+        OSError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ):
+        return False
 
 
 def active_process_record():
@@ -528,15 +812,13 @@ def can_listen_again(pid):
     return True
 
 
-def restart_blocker(saved=None):
+def restart_blocker(saved=None, *, targets=None):
     """Return why the Bot leaves the running ComfyUI alone, or None."""
     if state.desktop_mode():
         return "external"
     if saved is None and (saved := own_comfy()) is None:
         return "external"
-    # Settings that worked for the last start also work for the next one.
-    settings = saved.get("settings")
-    if settings is None or settings != comfy_settings():
+    if not restart_settings_match(saved, targets=targets):
         return "changed"
     return None if can_listen_again(saved["pid"]) else "address"
 
@@ -558,6 +840,47 @@ def engine_state():
         return "unknown"
 
 
+def restart_observation(targets):
+    return tuple(map(process_identity, targets)), tuple(targets[0].cmdline())
+
+
+def owned_restart_target():
+    """Snapshot the recorded launch and the live chain that owns its listener."""
+    saved = active_process_record()
+    if saved is None or str(saved.get("port", state.COMFY_PORT)) != state.COMFY_PORT:
+        return None
+    try:
+        targets = answering_processes(saved["pid"])
+        if not targets:
+            return None
+        expected = restart_observation(targets)
+        identities, _ = expected
+        if (
+            identities[-1] == (saved["pid"], saved["started"])
+            and targets[0].is_running()
+            and targets[-1].is_running()
+        ):
+            save_process_record(saved)
+            return dict(saved), targets, expected
+    except (psutil.Error, OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def restart_readiness(*, queue_last=False):
+    loaded = tagger_loaded() if queue_last else None
+    engine_status = engine_state()
+    if engine_status != "idle":
+        return "ready" if engine_status == "off" else engine_status
+    if not queue_last:
+        loaded = tagger_loaded()
+    if loaded is None:
+        return "unknown"
+    if loaded:
+        return "ready"
+    return None
+
+
 def restart_comfy(allowed, commit):
     """Restart the Bot's own idle ComfyUI, so that it loads the image tagger.
 
@@ -568,13 +891,12 @@ def restart_comfy(allowed, commit):
     if state.desktop_mode():
         verify_desktop()
         return "external"
-    if (engine_status := engine_state()) != "idle":
-        return "ready" if engine_status == "off" else engine_status
-    if loaded := tagger_loaded():
-        return "ready"
-    if loaded is None:
-        return "unknown"
-    if blocker := restart_blocker():
+    if outcome := restart_readiness():
+        return outcome
+    if (original := owned_restart_target()) is None:
+        return "external"
+    saved, targets, expected = original
+    if blocker := restart_blocker(saved, targets=targets):
         return blocker
     try:  # The installation may have broken a package.
         select_launch(
@@ -588,18 +910,25 @@ def restart_comfy(allowed, commit):
         raise ComfyError(str(error)) from None
     if not (right := allowed()):
         return "unknown" if right is None else "denied"
-    if (saved := own_comfy()) is None:
+    if (current := owned_restart_target()) is None:
         return "external"
-    if blocker := restart_blocker(saved):
+    current_record, targets, current_identity = current
+    if current_record != saved or current_identity != expected:
+        return "external"
+    if blocker := restart_blocker(saved, targets=targets):
         return blocker
-    # Nothing slow may come between this and the stop.
-    if (engine_status := engine_state()) != "idle":
-        return "ready" if engine_status == "off" else engine_status
+    if outcome := restart_readiness():
+        return outcome
     if not commit():
         return "unknown"
     with status.doing("start"):
         logging.info("Restarting ComfyUI")
-        if not stop_owned_comfy(saved):
+        if not (targets := owned_stop_targets(saved, expected=expected)):
+            return "external"
+        # Read the queue after all other probes, then signal this verified chain.
+        if outcome := restart_readiness(queue_last=True):
+            return outcome
+        if not stop_comfy_processes(saved, targets, require_listener=True):
             return "external"
         deadline = time.monotonic() + 30
         while engine_state() != "off":  # Another one cannot use its port before that.

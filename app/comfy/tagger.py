@@ -13,7 +13,7 @@ from app.comfy.desktop import DESKTOP_TAGGER, DesktopError, tagger_available
 from app.comfy.folders import verify_desktop
 from app.comfy.jobs import run_workflow
 from app.comfy.models import load_workflow
-from app.comfy.process import start_comfy
+from app.comfy.process import preview_workflow, start_comfy
 from app.status import status
 from app.workflow.workflow_defaults import find_node, get_widget
 
@@ -68,16 +68,8 @@ def tagger_readiness():
     return None
 
 
-def startup_node_types(workflow, catalog):
-    # Use the locked CLI converter so native subgraphs, virtual widgets and
-    # bypassed nodes are treated the same way as a real submission.
-    from comfy_cli.workflow_to_api import WorkflowConversionError, convert_ui_to_api
-
-    try:
-        graph = convert_ui_to_api(workflow, catalog, report_widget_disagreements=False)
-    except WorkflowConversionError as error:
-        raise ValueError("Workflow conversion failed") from error
-    return {node["class_type"] for node in graph.values()}
+def startup_node_types(workflow):
+    return {node["class_type"] for node in preview_workflow(workflow).values()}
 
 
 def startup_model_catalog(catalog, node, field):

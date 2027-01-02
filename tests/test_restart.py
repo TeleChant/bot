@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from tests.test_setup_choice import ChoiceCase, Later
 from tests.test_telegram_setup import INSTALLED, plan
@@ -15,7 +16,7 @@ from app.chat import updates
 from app.comfy import api as comfy_api
 from app.comfy import process as comfy_process
 from app.comfy import state
-from app.comfy.comfy_launch import LaunchError
+from app.comfy.comfy_launch import LaunchError, LaunchPlan, launch_fingerprint
 from app.setup.telegram_setup import restarts
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
@@ -51,7 +52,12 @@ class World:
         if self.launch_error:
             raise LaunchError(self.launch_error)
 
-    def stop_owned(self, saved):
+    def restart_target(self):
+        if saved := self.ownership_record():
+            return saved, (), (((saved["pid"], 1.0),), ())
+        return None
+
+    def stop_owned(self, saved, targets, *, require_listener):
         self.test.assertEqual(self.state, "idle")
         self.test.assertEqual(saved, self.ownership_record())
         self.test.assertTrue(self.owned)
@@ -85,13 +91,17 @@ class RestartCase(ChoiceCase):
             patch.object(comfy_process, "tagger_loaded", self.world.tagger_loaded),
             patch.object(comfy_process, "select_launch", self.world.select_launch),
             patch.object(comfy_process, "own_comfy", self.world.ownership_record),
+            patch.object(
+                comfy_process, "owned_restart_target", self.world.restart_target
+            ),
             patch.object(comfy_process, "can_listen_again", return_value=True),
             patch.object(
                 comfy_process,
-                "comfy_settings",
-                side_effect=lambda: "changed" if self.world.changed else "saved",
+                "restart_settings_match",
+                side_effect=lambda saved, **kwargs: not self.world.changed,
             ),
-            patch.object(comfy_process, "stop_owned_comfy", self.world.stop_owned),
+            patch.object(comfy_process, "owned_stop_targets", return_value=[Mock()]),
+            patch.object(comfy_process, "stop_comfy_processes", self.world.stop_owned),
             patch.object(comfy_process, "ensure_comfy", self.world.ensure_comfy),
             patch.object(time, "sleep", lambda seconds: None),
             patch.object(restarts, "file_lock", lambda *a, **k: nullcontext()),
@@ -342,6 +352,520 @@ class EngineTest(unittest.TestCase):
                 cli.assert_not_called()
         self.record.unlink()
         self.assertFalse(comfy_process.own_comfy())
+
+    def test_manager_restart_rechecks_effective_flags_ownership_and_idle(self):
+        root = self.record.parent.resolve()
+        main = root / "main.py"
+        main.touch()
+        python = root / "venv" / "python"
+        port = "49271"
+        args = (
+            "--listen",
+            "127.0.0.1",
+            "--cpu",
+            "--disable-all-custom-nodes",
+            "--port",
+            port,
+        )
+        launch = LaunchPlan(root, python, python.parent, False, args)
+        other = root / "other"
+        other.mkdir()
+        other_main = other / "main.py"
+        other_main.touch()
+        enable = ("--enable-manager",)
+        headless = (*enable, "--disable-manager-ui")
+        legacy_gui = (*enable, "--enable-manager-legacy-ui")
+
+        with (
+            patch.multiple(
+                state, COMFY_PORT=port, COMFY_DIR=root, COMFY_ARGS=list(args)
+            ),
+            patch.object(comfy_process, "plan_launch", return_value=launch),
+            patch.object(comfy_process, "select_launch", return_value=launch),
+            patch.object(comfy_process, "load_profile", return_value="auto") as profile,
+            patch.object(comfy_process, "comfy") as cli,
+            patch.object(comfy_process, "active_process_record") as active,
+            patch.object(comfy_process, "answering_processes") as targets,
+            patch.object(
+                comfy_process, "can_listen_again", return_value=True
+            ) as address,
+            patch.object(comfy_process, "engine_state") as engine,
+            patch.object(comfy_process, "tagger_loaded") as tagger,
+            patch.object(
+                comfy_process, "stop_comfy_processes", return_value=True
+            ) as stop,
+            patch.object(comfy_process, "ensure_comfy") as start,
+        ):
+            cases = (
+                ("enable-gui", "venv-package", [None, None, True], enable),
+                ("enable-gui", "venv-package", ["enable-gui", None, True], enable),
+                ("disable-gui", "venv-package", ["disable-gui", None, True], headless),
+                (
+                    "enable-legacy-gui",
+                    "venv-package",
+                    ["enable-legacy-gui", None, True],
+                    legacy_gui,
+                ),
+                ("disable", "venv-package", ["disable", None, True], ()),
+            )
+
+            cases += (
+                ("enable-gui", "venv-package", ("enable-gui", "venv-package"), enable),
+                (
+                    "disable-gui",
+                    "venv-package",
+                    ("disable-gui", "venv-package"),
+                    headless,
+                ),
+                (
+                    "enable-legacy-gui",
+                    "venv-package",
+                    ("enable-legacy-gui", "venv-package"),
+                    legacy_gui,
+                ),
+                ("not-installed", "none", ("not-installed", "none"), ()),
+                ("disable", "none", ("disable", "none"), ()),
+                ("legacy", "legacy-clone", ("legacy", "legacy-clone"), ()),
+            )
+
+            def set_case(mode, detected, previous, manager_flags):
+                cli.return_value = {
+                    "ok": True,
+                    "data": {
+                        "workspace": {
+                            "path": str(root),
+                            "manager_mode": mode,
+                            "manager_detected": detected,
+                        }
+                    },
+                }
+                active.return_value = {
+                    "pid": 12,
+                    "started": 5.0,
+                    "port": port,
+                    "settings": launch_fingerprint(launch, "auto", previous),
+                }
+                targets.return_value = [
+                    Mock(
+                        pid=11,
+                        **{
+                            "create_time.return_value": 4.0,
+                            "cmdline.return_value": [
+                                str(python),
+                                str(main),
+                                *args,
+                                *(manager_flags * 2),
+                            ],
+                            "is_running.return_value": True,
+                        },
+                    ),
+                    Mock(
+                        pid=12,
+                        **{
+                            "create_time.return_value": 5.0,
+                            "is_running.return_value": True,
+                        },
+                    ),
+                ]
+                profile.return_value = "auto"
+                address.return_value = True
+                stop.reset_mock()
+                start.reset_mock()
+                engine.side_effect = ["idle", "idle", "idle", "off"]
+                tagger.side_effect = [False, False, False, True]
+
+            for case in cases:
+                with self.subTest(mode=case[0], detected=case[1], previous=case[2]):
+                    set_case(*case)
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, lambda: True), "ready"
+                    )
+                    stop.assert_called_once_with(
+                        active.return_value,
+                        targets.return_value,
+                        require_listener=True,
+                    )
+                    start.assert_called_once_with()
+
+            def actual_args():
+                return targets.return_value[0].cmdline.return_value
+
+            for label, alter, expected in (
+                (
+                    "changed mode",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_mode="enable-legacy-gui"
+                    ),
+                    "changed",
+                ),
+                (
+                    "unknown mode",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_mode="future"
+                    ),
+                    "changed",
+                ),
+                (
+                    "changed detection",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_detected="none"
+                    ),
+                    "changed",
+                ),
+                (
+                    "changed profile",
+                    lambda: setattr(profile, "return_value", "nvidia"),
+                    "changed",
+                ),
+                (
+                    "wrong owner PID",
+                    lambda: setattr(targets.return_value[-1], "pid", 13),
+                    "external",
+                ),
+                (
+                    "reused owner PID",
+                    lambda: setattr(
+                        targets.return_value[-1].create_time, "return_value", 6.0
+                    ),
+                    "external",
+                ),
+                (
+                    "wrong listener workspace",
+                    lambda: actual_args().__setitem__(1, str(other_main)),
+                    "changed",
+                ),
+                (
+                    "appended option",
+                    lambda: actual_args().append("--enable-manager-legacy-ui"),
+                    "changed",
+                ),
+                ("one group missing", lambda: actual_args().pop(), "changed"),
+                (
+                    "other listener",
+                    lambda: setattr(targets, "return_value", []),
+                    "external",
+                ),
+                (
+                    "address conflict",
+                    lambda: setattr(address, "return_value", False),
+                    "address",
+                ),
+                (
+                    "busy initially",
+                    lambda: setattr(engine, "side_effect", ["busy"]),
+                    "busy",
+                ),
+                (
+                    "busy before stop",
+                    lambda: setattr(engine, "side_effect", ["idle", "busy"]),
+                    "busy",
+                ),
+            ):
+                for signature in (
+                    ["disable-gui", None, True],
+                    ("disable-gui", "venv-package"),
+                ):
+                    with self.subTest(label=label, signature=signature):
+                        set_case("disable-gui", "venv-package", signature, headless)
+                        alter()
+                        self.assertEqual(
+                            comfy_process.restart_comfy(lambda: True, lambda: True),
+                            expected,
+                        )
+                        stop.assert_not_called()
+                        start.assert_not_called()
+
+            for manager in (
+                ("unknown", "unknown"),
+                ("future", "venv-package"),
+                ("enable-gui", "none"),
+                ("not-installed", "legacy-clone"),
+            ):
+                with self.subTest(manager=manager):
+                    set_case(*manager, manager, ())
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, lambda: True),
+                        "changed",
+                    )
+                    stop.assert_not_called()
+                    start.assert_not_called()
+
+    def test_removed_manager_clone_cannot_be_ruled_out_by_none_and_unchanged_argv(self):
+        root = self.record.parent.resolve()
+        port = "49271"
+        with (
+            patch.object(state, "COMFY_PORT", port),
+            patch.object(
+                comfy_process,
+                "public_manager_state",
+                return_value=("not-installed", "none"),
+            ),
+            patch.object(comfy_process, "load_profile", return_value="auto"),
+            patch.object(comfy_process, "answering_processes") as targets,
+        ):
+            for restriction in (
+                (),
+                ("--disable-all-custom-nodes", "--whitelist-custom-n", "Manager"),
+            ):
+                with self.subTest(restriction=restriction):
+                    args = ("--cpu", *restriction, "--port", port)
+                    launch = LaunchPlan(
+                        root, root / "venv/python", root / "venv", False, args
+                    )
+                    saved = {
+                        "pid": 12,
+                        "started": 5.0,
+                        "port": port,
+                        "settings": launch_fingerprint(
+                            launch, "auto", [None, None, False]
+                        ),
+                    }
+                    with patch.object(
+                        comfy_process, "plan_launch", return_value=launch
+                    ):
+                        self.assertFalse(comfy_process.restart_settings_match(saved))
+                    targets.assert_not_called()
+
+    def test_automatic_restart_keeps_initial_owner_and_listener_until_signal(self):
+        root = self.record.parent.resolve()
+        port = "49271"
+        saved = {"pid": 12, "started": 5.0, "port": port, "settings": "known"}
+        owner = Mock(pid=12, **{"create_time.return_value": 5.0})
+        child = Mock(
+            pid=11,
+            **{
+                "create_time.return_value": 4.0,
+                "cmdline.return_value": ["python", "main.py"],
+            },
+        )
+        other_owner = Mock(pid=22, **{"create_time.return_value": 7.0})
+        other_child = Mock(
+            pid=21,
+            **{
+                "create_time.return_value": 6.0,
+                "cmdline.return_value": ["python", "main.py"],
+            },
+        )
+        reused_child = Mock(
+            pid=11,
+            **{
+                "create_time.return_value": 6.0,
+                "cmdline.return_value": ["python", "main.py"],
+            },
+        )
+
+        with (
+            patch.multiple(state, COMFY_PORT=port, COMFY_DIR=root),
+            patch.object(comfy_process, "active_process_record") as record,
+            patch.object(comfy_process, "answering_processes") as chain,
+            patch.object(comfy_process, "restart_settings_match", return_value=True),
+            patch.object(comfy_process, "can_listen_again", return_value=True),
+            patch.object(comfy_process, "select_launch"),
+            patch.object(comfy_process, "load_profile", return_value="auto"),
+            patch.object(comfy_process, "engine_state", return_value="idle") as engine,
+            patch.object(comfy_process, "tagger_loaded", return_value=False) as tagger,
+            patch.object(comfy_process, "ensure_comfy") as launch,
+        ):
+
+            def swap_owner():
+                record.return_value = saved | {"pid": 22, "started": 7.0}
+                chain.return_value = [other_child, other_owner]
+
+            def swap_child():
+                chain.return_value = [reused_child, owner]
+
+            def change_flags():
+                child.cmdline.return_value.append("--cpu")
+
+            def start_work():
+                engine.return_value = "busy"
+
+            def load_tagger():
+                tagger.return_value = True
+
+            for change, after_commit, outcome in (
+                (swap_owner, False, "external"),
+                (swap_child, False, "external"),
+                (swap_owner, True, "external"),
+                (swap_child, True, "external"),
+                (change_flags, True, "external"),
+                (start_work, True, "busy"),
+                (load_tagger, True, "ready"),
+            ):
+                with self.subTest(change=change.__name__, after_commit=after_commit):
+                    record.return_value = saved.copy()
+                    chain.return_value = [child, owner]
+                    child.cmdline.return_value = ["python", "main.py"]
+                    engine.return_value = "idle"
+                    tagger.return_value = False
+
+                    def allowed():
+                        if not after_commit:
+                            change()
+                        return True
+
+                    def commit():
+                        if after_commit:
+                            change()
+                        return True
+
+                    self.assertEqual(
+                        comfy_process.restart_comfy(allowed, commit), outcome
+                    )
+                    launch.assert_not_called()
+                    for process in (
+                        owner,
+                        child,
+                        other_owner,
+                        other_child,
+                        reused_child,
+                    ):
+                        process.terminate.assert_not_called()
+
+    def test_automatic_restart_reads_queue_last_on_verified_targets(self):
+        port = "49271"
+        saved = {"pid": 12, "started": 5.0, "port": port, "settings": "known"}
+        owner = Mock(pid=12, **{"create_time.return_value": 5.0})
+        listener = Mock(pid=11, **{"create_time.return_value": 4.0})
+        targets = [listener, owner]
+
+        for event, outcome in (
+            ("job during ownership lookup", "busy"),
+            ("job during tagger lookup", "busy"),
+            ("queue 503", "unknown"),
+            ("tagger 503", "unknown"),
+            ("tagger loaded", "ready"),
+            ("listener gone", "external"),
+            ("idle", "ready"),
+        ):
+            with self.subTest(event=event):
+                committed = busy = launched = False
+                final_steps = []
+
+                def commit():
+                    nonlocal committed
+                    committed = True
+                    return True
+
+                def answering(pid):
+                    nonlocal busy
+                    if committed:
+                        final_steps.append("identity")
+                        busy = event == "job during ownership lookup"
+                    return targets
+
+                def command():
+                    if committed:
+                        final_steps.append("argv")
+                    return ["python", "main.py"]
+
+                def request(url, *, timeout):
+                    nonlocal busy
+                    if url.endswith("/queue"):
+                        if owner.terminate.called:
+                            raise ConnectionRefusedError
+                        if committed:
+                            final_steps.append("queue")
+                            if event == "queue 503":
+                                raise HTTPError(url, 503, "Unavailable", {}, None)
+                        return {
+                            "queue_running": [],
+                            "queue_pending": [[1]] if busy else [],
+                        }
+                    self.assertTrue(url.endswith("/object_info/WDTagger"), url)
+                    if committed and not launched:
+                        final_steps.append("tagger")
+                        if event == "job during tagger lookup":
+                            busy = True
+                        elif event == "tagger 503":
+                            raise HTTPError(url, 503, "Unavailable", {}, None)
+                        elif event == "tagger loaded":
+                            return {"WDTagger": {}}
+                    return {"WDTagger": {}} if launched else {}
+
+                def signal_listener():
+                    final_steps.append("signal")
+                    if event == "listener gone":
+                        raise comfy_process.psutil.NoSuchProcess(listener.pid)
+
+                def ensure_comfy():
+                    nonlocal launched
+                    launched = True
+
+                listener.cmdline.side_effect = command
+                listener.terminate.reset_mock(side_effect=True)
+                listener.terminate.side_effect = signal_listener
+                owner.terminate.reset_mock()
+                with (
+                    patch.object(state, "COMFY_PORT", port),
+                    patch.object(
+                        comfy_process, "active_process_record", return_value=saved
+                    ),
+                    patch.object(
+                        comfy_process, "answering_processes", side_effect=answering
+                    ),
+                    patch.object(comfy_process, "restart_blocker", return_value=None),
+                    patch.object(comfy_process, "select_launch"),
+                    patch.object(comfy_process, "request_json", side_effect=request),
+                    patch.object(comfy_api, "request_json", side_effect=request),
+                    patch.object(comfy_process, "process_started", return_value=None),
+                    patch.object(
+                        comfy_process.psutil, "wait_procs", return_value=(targets, [])
+                    ),
+                    patch.object(
+                        comfy_process, "ensure_comfy", side_effect=ensure_comfy
+                    ),
+                ):
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, commit), outcome
+                    )
+                self.assertEqual(
+                    final_steps[:4], ["identity", "argv", "tagger", "queue"]
+                )
+                if event in ("idle", "listener gone"):
+                    self.assertEqual(final_steps[4:], ["signal"])
+                    listener.terminate.assert_called_once_with()
+                else:
+                    self.assertEqual(final_steps[4:], [])
+                    listener.terminate.assert_not_called()
+                if event == "idle":
+                    owner.terminate.assert_called_once_with()
+                    self.assertTrue(launched)
+                else:
+                    owner.terminate.assert_not_called()
+                    self.assertFalse(launched)
+
+    def test_portable_restart_matches_its_direct_command_without_manager(self):
+        root = self.record.parent.resolve()
+        (root / "main.py").touch()
+        port = "49271"
+        python = root / "python_embeded" / "python.exe"
+        plan = LaunchPlan(
+            root, python, None, True, ("--windows-standalone-build", "--port", port)
+        )
+        _, command = plan.direct_command()
+        saved = {
+            "pid": 12,
+            "started": 5.0,
+            "port": port,
+            "settings": launch_fingerprint(plan, "auto", None),
+        }
+        listener = Mock(pid=12)
+        listener.create_time.return_value = 5.0
+        listener.cmdline.return_value = command
+        listener.is_running.return_value = True
+        with (
+            patch.object(state, "COMFY_PORT", port),
+            patch.object(comfy_process, "plan_launch", return_value=plan),
+            patch.object(comfy_process, "load_profile", return_value="auto"),
+            patch.object(comfy_process, "public_manager_state") as manager,
+            patch.object(comfy_process, "answering_processes", return_value=[listener]),
+            patch.object(comfy_process, "can_listen_again", return_value=True),
+        ):
+            self.assertIsNone(comfy_process.restart_blocker(saved))
+            command.remove("-s")
+            self.assertEqual(comfy_process.restart_blocker(saved), "changed")
+            manager.assert_not_called()
 
     def test_only_a_successful_start_is_recorded(self):
         folder = Path("/venv")

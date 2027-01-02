@@ -148,4 +148,4 @@ telechant
 - [生圖與圖片](docs/images.zh.md)：固定提示詞、自訂工作流、圖片資料夾、圖片轉文字
 - [安裝與主機](docs/host.zh.md)：安裝指令的內容、模型、啟動方案、備份、移除、開發
 
-採用 [MIT](LICENSE) 授權。ComfyUI、第三方節點與模型權重各有自己的授權。
+TeleChant 自有原始碼採用 [MIT](LICENSE) 授權。安裝時下載及由主機擁有者自行提供的元件，請見[第三方授權](THIRD_PARTY_LICENSES.md)。

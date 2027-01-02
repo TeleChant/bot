@@ -10,6 +10,7 @@ from PIL import Image, PngImagePlugin
 
 from tests.fake_telegram import FakeTransport
 from tests.patches import patch_comfy_requests
+from tests.public_comfy import catalog_server
 from app.chat import panels, updates
 from app.chat.bot import Bot
 from app.comfy import api as comfy_api
@@ -211,8 +212,6 @@ class UpscaleModelsTest(unittest.TestCase):
         self.assertEqual(json.loads(self.workflow.read_text()), self.template)
 
     def test_direct_and_selected_hires_snapshot_models_before_later_updates(self):
-        from comfy_cli.workflow_to_api import convert_ui_to_api
-
         self.set_models()
         first = self.groups[-101]
         sampling = {"cfg": 8.25, "sampler_name": "heun", "scheduler": "karras"}
@@ -239,7 +238,9 @@ class UpscaleModelsTest(unittest.TestCase):
                 "input": {"required": {"model_name": [self.available]}}
             }
         }
-        graph = convert_ui_to_api(first.generation_workflow(41), schema)
+        with catalog_server(self, self.root / "ComfyUI", schema) as calls:
+            graph = comfy_process.preview_workflow(first.generation_workflow(41))
+        self.assertEqual(calls, [("GET", "/object_info")])
         graph["108"]["inputs"]["switch"] = False
         path = self.root / "selected.png"
         meta = PngImagePlugin.PngInfo()

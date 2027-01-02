@@ -131,10 +131,54 @@ def prompt_nodes(workflow, side):
     }
 
 
+CHOICE_DELIMITER = re.compile(r"(\\+)([{}|])?|([{}|])")
+LITERAL_DELIMITER = re.compile(r"\\([{}|])")
+
+
+def process_dynamic_prompt(text):
+    """Resolve the canvas prompt syntax before a job reaches ComfyUI."""
+    text = PROMPT_COMMENT.sub("", text)
+    root = []
+    levels = [[root]]
+    start = 0
+    for match in CHOICE_DELIMITER.finditer(text):
+        slashes, escaped, bare = match.groups()
+        mark = escaped or bare
+        if mark is None:
+            continue
+        slashes = slashes or ""
+        parts = levels[-1][-1]
+        parts.append(text[start : match.start()])
+        if len(slashes) % 2 or (len(levels) == 1 and mark != "{"):
+            parts.append(match[0])
+        else:
+            parts.append(slashes)
+            if mark == "{":
+                options = [[]]
+                parts.append(options)
+                levels.append(options)
+            elif mark == "|":
+                levels[-1].append([])
+            else:
+                levels.pop()
+        start = match.end()
+    levels[-1][-1].append(text[start:])
+
+    def render(parts):
+        fragments = []
+        for item in parts:
+            if isinstance(item, str):
+                fragments.append(item)
+            else:
+                option = item[0] if len(item) == 1 else random.choice(item)
+                fragments.append(render(option))
+        return LITERAL_DELIMITER.sub(r"\1", "".join(fragments))
+
+    return render(root)
+
+
 def settle_prompt(text):
     """Return the text that is sent, and a form that always converts to it."""
-    from comfy_cli.workflow_to_api import process_dynamic_prompt
-
     sent = process_dynamic_prompt(text)
     settled = re.sub(r"([{}|])", r"\\\1", sent)
     # A chosen option can complete // or /*. A single choice keeps it from being read
