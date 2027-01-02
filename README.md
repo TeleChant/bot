@@ -90,7 +90,7 @@ Create a topic and send a description such as `a cat sitting by the window`. You
 
 Send `/settings` in General to change the language, model, and other settings. To change just one topic, send `/topic_settings` in that topic.
 
-The **Jobs** topic shows the group’s active jobs. The submitter or a group admin can cancel a job from its original progress message.
+Without a shared Channel binding, the **Jobs** topic shows the group’s active jobs. Once the Bot has saved a shared Channel binding, new queue posts appear in the Channel and participating groups use **Jobs** to apply to join. The submitter or a group admin can cancel a job from its original progress message.
 
 The shared private Channel is optional. The registered Bot owner can select **Set up shared Channel** in the Bot’s private menu, confirm that all initialized groups the Bot can verify will share it, then choose a private Channel. If the picker only lists existing Channels, use Telegram’s **New Channel** action, set the Channel type to **Private**, then return to the Bot and select it. Eligible current members of any participating group can use **Apply to join** in that group’s **Jobs** topic. Every participating group uses the same application link.
 

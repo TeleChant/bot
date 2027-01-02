@@ -597,6 +597,11 @@ def _poll_bot(
     workers.callback(acknowledge_updates)
     saved_jobs = SavedJobs(state.DATA / "jobs")
     channels = None
+
+    def current_channel():
+        if channels is not None and (binding := channels.access.binding) is not None:
+            return binding.destination
+
     channel_display = JobsChannel(
         api,
         state.DATA,
@@ -605,12 +610,15 @@ def _poll_bot(
         and channels.verify_display(destination),
         verify_retirement=lambda destination: channels is not None
         and channels.access.verify_retirement(destination),
-        current_binding=lambda: channels is not None
-        and (binding := channels.access.binding) is not None
-        and binding.destination
-        or None,
+        current_binding=current_channel,
     )
-    jobs_topics = JobsTopics(api, state.DATA, telegram_request, channel=channel_display)
+    jobs_topics = JobsTopics(
+        api,
+        state.DATA,
+        telegram_request,
+        channel=channel_display,
+        current_binding=current_channel,
+    )
     workers.callback(jobs_topics.close)
 
     workers.callback(log_retained_jobs)

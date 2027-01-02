@@ -67,13 +67,13 @@ Jobs submitted before the switch will still finish and be delivered. While chat-
 
 ## Jobs topic
 
-In an enabled forum group, the Bot creates its **Jobs** topic when the first job is queued or restored, if Telegram allows topic creation. Cards show that group’s active jobs in queue order. With a verified shared Channel configured, the Bot can also create this topic while the group is idle so members can apply. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use **Open progress** on a card to open the original progress message. The submitter or a group admin can cancel the job from that message.
+Without a shared Channel binding, the Bot creates its **Jobs** topic in an enabled forum group when the first job is queued or restored, if Telegram allows topic creation. Cards show that group’s active jobs in queue order. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Once the Bot saves a shared Channel binding, new job cards appear in the Channel and participating groups use the **Jobs** topic for the shared application link. The Bot can create the topic for that link while a verified group is idle. Use **Open progress** on a card to open the original progress message. The submitter or a group admin can cancel the job from that message.
 
 Cards preview the original prompt when it comes from a verified message the user sent directly in that group.
 
 Telegram can accept a new topic or message even if the Bot loses the response. The Bot records each create attempt before sending it. If the result is unknown, including after an interruption before the response can be saved, the Bot keeps the attempt on record and skips that create on restart. A topic with an unknown ID cannot be recognized as the Jobs topic. An unidentified topic or neutral placeholder may need manual removal. A placeholder whose ID was never saved contains only the Jobs label.
 
-Telegram limits message deletion to 48 hours. After that window, the Bot tries to replace known old cards and notices with the Jobs label and remove their buttons. If Telegram also refuses the edit, the old post may remain until a group admin removes it or permissions return and new work, a reconnect, or a restart triggers another cleanup. When a queued job is restored, the Bot uses its saved wait count. If no count was saved for that job, its notice stays absent.
+Telegram limits message deletion to 48 hours. After that window, the Bot tries to replace known old cards and notices with the Jobs label and remove their buttons. If Telegram also refuses the edit, the old post may remain until a group admin removes it or permissions return and new work, a reconnect, or a restart triggers another cleanup. In group-only mode, when a queued job is restored, the Bot uses its saved wait count. If no count was saved for that job, its notice stays absent.
 
 ### Optional shared Channel
 

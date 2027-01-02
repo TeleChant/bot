@@ -163,7 +163,7 @@ def read_index(path, chat_id):
 class JobsTopics:
     """Track the shared renderer and reconcile each group's local Jobs topic."""
 
-    def __init__(self, api, data, request, *, channel=None):
+    def __init__(self, api, data, request, *, channel=None, current_binding=None):
         self.api, self.data, self.request = api, data, request
         self.changed = Condition()
         self.ready = Event()
@@ -174,6 +174,7 @@ class JobsTopics:
         self.render_queue = {}
         self.channel_order = {}
         self.channel = channel
+        self.current_binding = current_binding
         self.channel_sources = None
         self.channel_invitation = None
         self.invitation_repairs = set()
@@ -207,6 +208,10 @@ class JobsTopics:
 
     def owns_topic(self, chat_id, thread):
         return message_id(thread) and self.threads.get(chat_id) == thread
+
+    def local_display(self):
+        # The durable binding governs group display even while verification is unavailable.
+        return self.current_binding is None or self.current_binding() is None
 
     def finish_restore(self):
         with self.changed:
@@ -320,6 +325,8 @@ class JobsTopics:
 
     def invitation_for(self, group):
         with self.changed:
+            if self.channel_invitation is None:
+                return None
             url, chats, _ = self.channel_invitation
             return url if group.chat_id in chats and self.eligible(group) else None
 
@@ -374,7 +381,8 @@ class JobsTopics:
         # Serialize the queue snapshot with cancellation and renderer release.
         with group.delivery.changed, self.changed:
             self.groups[chat] = group
-            self.open_requested.add(chat)
+            if self.local_display():
+                self.open_requested.add(chat)
             cards = self.cards.setdefault(chat, {})
             if job_id not in cards:
                 count = 0
@@ -579,6 +587,12 @@ class JobsTopics:
             entry[key] = previous
             raise
         try:
+            # Job sends start neutral. A binding committed during the send also
+            # prevents the caller from populating the returned message.
+            if key in POSTS and not self.local_display():
+                entry[key] = previous
+                self.persist(index)
+                return
             response = self.call(index["chat_id"], method, fields)
         except RequestNotSent:
             entry[key] = previous
@@ -783,11 +797,15 @@ class JobsTopics:
         chat = group.chat_id
         with self.changed:
             cards = dict(self.cards.get(chat, {}))
+            if not self.local_display():
+                self.open_requested.discard(chat)
             requested = chat in self.open_requested
         jobs = index["jobs"]
         try:
             for job_id, card in cards.items():
                 if job_id not in jobs:
+                    if not self.local_display():
+                        continue
                     jobs[job_id] = {
                         "notice": None,
                         "card": None,
@@ -801,20 +819,10 @@ class JobsTopics:
             cleanup_failure = (
                 self.clean_inactive(group, index, cards) if jobs or requested else None
             )
-            if (
-                not cards
-                and not requested
-                and (
-                    index["thread"] is not None
-                    or self.channel_invitation is None
-                    or self.invitation_for(group) is None
-                )
+            if index["thread"] is None and (
+                (self.local_display() and (cards or requested))
+                or self.invitation_for(group) is not None
             ):
-                self.reconcile_invitation(group, index)
-                if cleanup_failure:
-                    raise cleanup_failure
-                return
-            if index["thread"] is None:
                 self.create(
                     index,
                     index,
@@ -825,64 +833,10 @@ class JobsTopics:
             if index["thread"] is not None:
                 with self.changed:
                     self.open_requested.discard(chat)
-            if not index["thread"]:
-                return
-            desired = []
-            for job_id in cards:
-                entry = jobs[job_id]
-                if entry["waiting"] and entry["wait"]:
-                    desired.append((job_id, "notice"))
-                desired.append((job_id, "card"))
-            for position, (job_id, key) in enumerate(desired):
-                entry, card = jobs[job_id], cards[job_id]
-                if not self.current(chat, job_id, key):
-                    continue
-                fields = (
-                    self.payload(group.tr("jobs_topic_wait", count=entry["wait"]))
-                    if key == "notice"
-                    else self.card_payload(group, card)
-                )
-                post = entry[key]
-                if post == INTENT:
-                    continue  # The neutral post may exist, but its ID cannot be recovered.
-                suffix = desired[position + 1 :]
-                later_posts = [jobs[later][field] for later, field in suffix]
-                # Message IDs give the display order even when the index keys differ.
-                out_of_order = post and any(
-                    later and later < post for later in later_posts
-                )
-                if post and not out_of_order and self.edit(chat, post, fields):
-                    continue
-                if out_of_order:
-                    self.clean(group, entry, key)
-                else:
-                    entry[key] = None
-                if post or any(later_posts):
-                    # The gap can only be appended. Remove confirmed posts after it first.
-                    for later, field in reversed(suffix):
-                        self.clean(group, jobs[later], field)
-                    self.persist(index)
-                if not self.current(chat, job_id, key):
-                    continue
-                self.create(
-                    index,
-                    entry,
-                    key,
-                    "sendMessage",
-                    {
-                        "message_thread_id": index["thread"],
-                        "text": group.tr("jobs_topic_name"),
-                        "disable_notification": True,
-                    },
-                )
-                if (
-                    entry[key]
-                    and self.current(chat, job_id, key)
-                    and not self.edit(chat, entry[key], fields)
-                ):
-                    raise RetryDisplay
-            self.persist(index)
-            self.reconcile_invitation(group, index)
+            if message_id(index["thread"]):
+                if cards and self.local_display():
+                    self.reconcile_cards(group, index, cards)
+                self.reconcile_invitation(group, index)
             if cleanup_failure:
                 raise cleanup_failure
         except TopicDeleted:
@@ -895,10 +849,79 @@ class JobsTopics:
             self.persist(index)
             raise RetryDisplay from None
 
+    def reconcile_cards(self, group, index, cards):
+        chat, jobs = group.chat_id, index["jobs"]
+        desired = []
+        for job_id in cards:
+            entry = jobs[job_id]
+            if entry["waiting"] and entry["wait"]:
+                desired.append((job_id, "notice"))
+            desired.append((job_id, "card"))
+        for position, (job_id, key) in enumerate(desired):
+            if not self.local_display():
+                break
+            entry, card = jobs[job_id], cards[job_id]
+            post = entry[key]
+            if post == INTENT or not self.current(chat, job_id, key):
+                continue  # A neutral intent has no recoverable message ID.
+            fields = (
+                self.payload(group.tr("jobs_topic_wait", count=entry["wait"]))
+                if key == "notice"
+                else self.card_payload(group, card)
+            )
+            suffix = desired[position + 1 :]
+            later_posts = [jobs[later][field] for later, field in suffix]
+            # Message IDs give the display order even when the index keys differ.
+            out_of_order = post and any(later and later < post for later in later_posts)
+            if (
+                post
+                and not out_of_order
+                and self.local_display()
+                and self.edit(chat, post, fields)
+            ):
+                continue
+            if not self.local_display():
+                break
+            if out_of_order:
+                self.clean(group, entry, key)
+            else:
+                entry[key] = None
+            if post or any(later_posts):
+                # The gap can only be appended. Remove confirmed posts after it first.
+                for later, field in reversed(suffix):
+                    if not self.local_display():
+                        break
+                    self.clean(group, jobs[later], field)
+                self.persist(index)
+            if not self.current(chat, job_id, key):
+                continue
+            self.create(
+                index,
+                entry,
+                key,
+                "sendMessage",
+                {
+                    "message_thread_id": index["thread"],
+                    "text": group.tr("jobs_topic_name"),
+                    "disable_notification": True,
+                },
+            )
+            if (
+                entry[key]
+                and self.current(chat, job_id, key)
+                and not self.edit(chat, entry[key], fields)
+            ):
+                raise RetryDisplay
+        self.persist(index)
+
     def current(self, chat, job_id, key):
         with self.changed:
             card = self.cards.get(chat, {}).get(job_id)
-            return card is not None and (key == "card" or card.waiting)
+            return (
+                self.local_display()
+                and card is not None
+                and (key == "card" or card.waiting)
+            )
 
 
 def deleted_topic(description):

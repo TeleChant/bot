@@ -19,7 +19,7 @@ from app.chat.bot import Bot
 from app.chat.channel_access import ChannelAccess
 from app.chat.channel_runtime import ChannelRuntime
 from app.chat.commands import queue_commands
-from app.chat.jobs_topic import EXHAUSTED, JobsTopics, queue_reference, read_index
+from app.chat.jobs_topic import Card, EXHAUSTED, JobsTopics, queue_reference, read_index
 from app.comfy import state
 from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
@@ -321,17 +321,27 @@ class ChannelIntegrationTest(unittest.TestCase):
         url = session.authority.links[CHANNEL]["invite_link"]
         gate = threading.Event()
         self.addCleanup(gate.set)
-        captured = {}
         known = {}
+        reconciled = set()
         activate = session.send_prompt(B, 1, "/start")
+        reconcile = JobsTopics.reconcile
+
+        def observe(topics, group, index):
+            chat = group.chat_id
+            with topics.changed:
+                numbers = {
+                    (chat, card.progress.message_id)
+                    for card in topics.cards.get(chat, {}).values()
+                }
+            reconcile(topics, group, index)
+            reconciled.update(numbers)
 
         def ready_setup(setup, group, message, reply, **kwargs):
             # The fixture skips installation but keeps the real activation and completion hooks.
             setup.finish_activation(setup.request_of(group, message, reply))
 
         def dispatch(update, groups, *args):
-            captured.update(groups)
-            if update.get("message") is ordinary["message"]:
+            if update.get("message") is legacy[0]["message"]:
                 groups[A].renderer.submit(gate.wait, 15)
             return updates.handle_update(update, groups, *args)
 
@@ -349,6 +359,20 @@ class ChannelIntegrationTest(unittest.TestCase):
 
         def control(chat):
             return labelled(chat, translate("en", "jobs_topic_invite"))
+
+        def cancel(progress):
+            button = progress["reply_markup"]["inline_keyboard"][0][1]
+            self.assertTrue(button["callback_data"].startswith("cancel:"))
+            return session.press(progress, button["callback_data"])
+
+        def group_sends():
+            return session.creates.count(("sendMessage", A)) + session.creates.count(
+                ("sendMessage", B)
+            )
+
+        def assert_invites_only():
+            for chat in (A, B):
+                self.assertEqual(session.posts(chat), [control(chat)])
 
         def owner_entry():
             for (chat, _), post in session.forum.messages.copy().items():
@@ -390,7 +414,10 @@ class ChannelIntegrationTest(unittest.TestCase):
                 }
             )
 
+        legacy = [session.send_prompt(chat, 11, "before binding") for chat in (A, B)]
         ordinary = session.send_prompt(A, 11, "ordinary fixture")
+        without_destination = session.send_prompt(A, 11, "destination unavailable")
+        without_source = session.send_prompt(B, 12, "source unavailable")
         photo = session.forum.add(
             B,
             12,
@@ -426,6 +453,19 @@ class ChannelIntegrationTest(unittest.TestCase):
                 notice["reply_markup"]["inline_keyboard"][0][0]["url"],
                 "https://t.me/fixture_bot?start=channel-setup",
             )
+            yield [session.update(message=job["message"]) for job in legacy]
+            yield from until(
+                lambda: len(session.posts(A)) == 1
+                and len(session.posts(B)) == 2
+                and urls(session.posts(A)[0])
+                and urls(session.posts(B)[-1])
+            )
+            self.assertEqual(
+                session.texts(B)[0], translate("en", "jobs_topic_wait", count=1)
+            )
+            self.assertFalse(session.posts())
+            legacy_posts = {chat: session.posts(chat) for chat in (A, B)}
+            sends_before_binding = group_sends()
             yield [session.private(text="/start channel-setup")]
             confirmation = labelled(OWNER, translate("en", "channel_setup_confirm"))
             confirm = confirmation["reply_markup"]["inline_keyboard"][0][0][
@@ -447,6 +487,26 @@ class ChannelIntegrationTest(unittest.TestCase):
             yield from until(
                 lambda: labelled(OWNER, translate("en", "channel_setup_saved"))
             )
+            yield from until(
+                lambda: control(A)
+                and control(B)
+                and len(session.posts()) == 2
+                and all(map(urls, session.posts()))
+                and all(urls(session.progress_for(job)) for job in legacy)
+            )
+            invites = [control(chat)["message_id"] for chat in (A, B)]
+            for chat in (A, B):
+                self.assertEqual(session.posts(chat)[:-1], legacy_posts[chat])
+            self.assertEqual(group_sends(), sends_before_binding + 2)
+            yield [cancel(session.progress_for(job)) for job in legacy]
+            yield from until(
+                lambda: not session.posts()
+                and all(
+                    (chat, post["message_id"]) in session.forum.deleted
+                    for chat, posts in legacy_posts.items()
+                    for post in posts
+                )
+            )
             yield [
                 session.update(message=ordinary["message"]),
                 session.update(callback_query=replay["callback_query"]),
@@ -464,6 +524,9 @@ class ChannelIntegrationTest(unittest.TestCase):
                     )
                 )
             )
+            assert_invites_only()
+            self.assertEqual(invites, [control(chat)["message_id"] for chat in (A, B)])
+            self.assertEqual(group_sends(), sends_before_binding + 2)
             self.assertEqual([urls(control(A)), urls(control(B))], [[url], [url]])
             self.assertNotEqual(session.topics[A], unrelated["message_id"])
             self.assertIn((A, unrelated["message_id"]), session.forum.messages)
@@ -495,6 +558,13 @@ class ChannelIntegrationTest(unittest.TestCase):
                 and not control(B)
                 and not any(map(urls, progresses))
             )
+            sends = group_sends()
+            yield [session.update(message=without_destination["message"])]
+            pending = session.progress_for(without_destination)
+            yield from until(lambda: (A, pending["message_id"]) in reconciled)
+            self.assertEqual(group_sends(), sends)
+            self.assertFalse(session.posts(A) or session.posts(B))
+            yield [cancel(pending)]
             session.authority.chats[CHANNEL].pop("username")
             yield [rights(CHANNEL)]
             yield from until(
@@ -508,6 +578,13 @@ class ChannelIntegrationTest(unittest.TestCase):
             yield [rights(B)]
             yield from until(lambda: not control(B) and not urls(progresses[1]))
             self.assertEqual(urls(control(A)), [url])
+            sends = group_sends()
+            yield [session.update(message=without_source["message"])]
+            pending = session.progress_for(without_source)
+            yield from until(lambda: (B, pending["message_id"]) in reconciled)
+            self.assertEqual(group_sends(), sends)
+            self.assertFalse(session.posts(B))
+            yield [cancel(pending)]
             session.authority.members[B, BOT]["status"] = "administrator"
             yield [rights(B)]
             yield from until(lambda: control(B) and bool(urls(progresses[1])))
@@ -599,6 +676,7 @@ class ChannelIntegrationTest(unittest.TestCase):
                 [post["message_id"] for post in session.posts()], list(known.values())
             )
             self.assertEqual([urls(control(A)), urls(control(B))], [[url], [url]])
+            assert_invites_only()
             self.assertEqual(
                 sum(
                     post.get("text") == translate("en", "channel_setup_offer")
@@ -609,6 +687,7 @@ class ChannelIntegrationTest(unittest.TestCase):
             )
             yield []
             yield from until(lambda: len(session.receipts) == 2 and not session.posts())
+            assert_invites_only()
             session.stop()
             yield []
 
@@ -628,6 +707,7 @@ class ChannelIntegrationTest(unittest.TestCase):
             patch.object(state, "TAG_WORKFLOW", root / "absent-tagger.json"),
             patch.object(TelegramSetup, "begin", ready_setup),
             patch.object(Bot, "open_rooms"),
+            patch.object(JobsTopics, "reconcile", observe),
             patch("app.chat.channel_runtime.OFFER_RETRY_INTERVAL", 0.05),
             patch.object(Bot, "image_file", return_value=root / "fixture.png"),
             patch(
@@ -644,6 +724,125 @@ class ChannelIntegrationTest(unittest.TestCase):
             all("chat_join_request" in scope for scope in session.subscriptions)
         )
         self.assertEqual(session.offer_attempts, 2)
+
+    def test_replay_uses_persisted_binding_before_destination_verifies(self):
+        for bound in (True, False):
+            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                session = IntegratedSession(root)
+                write_json(root / "owner.local.json", {"owner_id": OWNER})
+                if bound:
+                    access = ChannelAccess(
+                        root,
+                        BOT,
+                        session.authority.request,
+                        lambda actor: actor == OWNER,
+                    )
+                    self.assertIsNotNone(access.bind(OWNER, CHANNEL))
+                session.authority.chats[CHANNEL]["username"] = "fixture_unavailable"
+                for chat in (A, B):
+                    session.settings(chat)
+                    progress = session.forum.add(chat, 11)
+                    session.seed(progress["message_id"], group=chat).save(
+                        progress_id=progress["message_id"]
+                    )
+                session.topics[A] = 970
+                write_json(
+                    root / f"jobs-topic.{A}.local.json",
+                    {"chat_id": A, "thread": 970, "jobs": {}},
+                )
+                gate = threading.Event()
+                session.on_render = lambda _: gate.wait(10)
+                checked = {chat: threading.Event() for chat in (A, B)}
+                reconcile = JobsTopics.reconcile
+
+                def observe(topics, group, index):
+                    reconcile(topics, group, index)
+                    checked[group.chat_id].set()
+
+                def inspect(fields):
+                    for event in checked.values():
+                        self.assertTrue(event.wait(5))
+                    self.assertFalse(session.posts())
+                    if bound:
+                        self.assertEqual(session.creates, [])
+                        self.assertFalse(session.posts(A) or session.posts(B))
+                    else:
+                        for chat in (A, B):
+                            self.assertEqual(len(session.posts(chat)), 1)
+                            self.assertTrue(urls(session.posts(chat)[0]))
+                    session.stop()
+                    gate.set()
+                    return []
+
+                session.on_poll = inspect
+                template = filled_example(root)
+                try:
+                    with (
+                        patch.object(state, "WORKFLOW", template),
+                        patch.object(
+                            state, "TAG_WORKFLOW", root / "absent-tagger.json"
+                        ),
+                        patch.object(JobsTopics, "reconcile", observe),
+                    ):
+                        session.poll()
+                finally:
+                    gate.set()
+
+    def test_send_in_flight_at_binding_stays_neutral(self):
+        for confirmed in (True, False):
+            with (
+                self.subTest(confirmed=confirmed),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                root = Path(folder)
+                session = IntegratedSession(root)
+                session.topics[A] = 970
+                access = ChannelAccess(
+                    root, BOT, session.authority.request, lambda actor: actor == OWNER
+                )
+                topics = JobsTopics(
+                    "https://telegram.test",
+                    root,
+                    session.request,
+                    current_binding=lambda: access.binding,
+                )
+                group = SimpleNamespace(
+                    chat_id=A,
+                    topic_names={},
+                    tr=lambda key, **fields: translate("en", key, **fields),
+                )
+                job_id = "a" * 32
+                progress = SimpleNamespace(
+                    thread_id=11, message_id=700, display_missing_id=None
+                )
+                topics.cards[A] = {job_id: Card(progress, "fixture text", True, 0)}
+                index = {"chat_id": A, "thread": 970, "jobs": {}}
+
+                def activate_during_send(method, fields):
+                    if method == "sendMessage":
+                        result = session.forum(
+                            "https://telegram.test/sendMessage", fields
+                        )
+                        self.assertIsNotNone(access.bind(OWNER, CHANNEL))
+                        if not confirmed:
+                            raise TimeoutError
+                        return result
+
+                session.topic_request = activate_during_send
+                if confirmed:
+                    topics.reconcile(group, index)
+                else:
+                    with self.assertRaises(TimeoutError):
+                        topics.reconcile(group, index)
+                topics.reconcile(group, index)
+                self.assertEqual(session.texts(A), ["Jobs"])
+                self.assertFalse(urls(session.posts(A)[0]))
+                topics.cards[A].clear()
+                topics.reconcile(group, index)
+                self.assertEqual(session.creates, [("sendMessage", A)])
+                self.assertEqual(session.texts(A), [] if confirmed else ["Jobs"])
+                self.assertEqual(read_index(topics.path(A), A)["jobs"], {})
 
     def test_command_menu_excludes_jobs_in_both_scopes_and_all_locales(self):
         for language in CATALOGS:
