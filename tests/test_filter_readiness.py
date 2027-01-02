@@ -199,6 +199,7 @@ class FilterReadinessTest(unittest.TestCase):
         self.forum_update(forum, group, action="back")
         self.forum_update(forum, group, action="menu")
         self.forum_update(forum, group, action="image-on")
+        busy_message = self.forum_update(forum, group, text=".", user=11)
         self.forum_update(forum, group, text="/settings", user=11)
         current = group.current_panel(17, "settings")
         self.assertEqual(panel, current)
@@ -208,7 +209,15 @@ class FilterReadinessTest(unittest.TestCase):
         self.assertIn(
             group.tr("filter_probe_ready"), forum.messages[self.chat, current]["text"]
         )
-        self.assertEqual(forum.ids(self.chat, 17), {current, *cards})
+        self.assertEqual(
+            forum.ids(self.chat, 17), {current, busy_message["message_id"], *cards}
+        )
+        refreshed = self.forum_update(
+            forum, group, text="refresh after verification", user=11
+        )
+        self.assertNotEqual(group.current_panel(17, "settings"), current)
+        self.assertIn((self.chat, refreshed["message_id"]), forum.deleted)
+        self.assertIn((self.chat, busy_message["message_id"]), forum.messages)
 
     def test_replaced_filter_panel_rejects_old_inputs_and_completed_probe(self):
         forum = ForumMessages(self.request)
@@ -260,6 +269,10 @@ class FilterReadinessTest(unittest.TestCase):
         (fresh_prompt,) = group.panel_ids(17, "filter_prompts")
         self.forum_update(forum, group, action="edit")
         newer_prompt = group.panel_ids(17, "filter_prompts")[-1]
+        pending = group.filter_inputs.copy()
+        unrelated = self.forum_update(forum, group, text="unmatched", user=11)
+        self.assertEqual(group.current_panel(17, "settings"), new_panel)
+        self.assertEqual(group.filter_inputs, pending)
         self.forum_update(
             forum,
             group,
@@ -286,6 +299,11 @@ class FilterReadinessTest(unittest.TestCase):
         fresh_probe.set_result(None)
         group.tick_filter_probe()
         self.assertTrue(self.load().filter_output_enabled())
+        self.forum_update(
+            forum, group, text="refresh after the revision changed", user=11
+        )
+        self.assertNotEqual(group.current_panel(17, "settings"), new_panel)
+        self.assertIn((self.chat, unrelated["message_id"]), forum.messages)
 
     def test_filter_errors_clear_on_next_input_success_restart_and_back(self):
         forum = ForumMessages(self.request)

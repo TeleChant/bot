@@ -78,4 +78,4 @@ telechant install --tagger
 
 **自備工作流**：取代 `data/tagger.local.json`，再重新啟動 TeleChant。[範例工作流](../app/examples/image-to-text.json)有 WDTagger 門檻的設定方式。執行中的 ComfyUI 要能使用 WDTagger 與 PreviewAny。
 
-Bot 有**刪除訊息**的權限時，會自動刪除傳到 `settings` 話題的照片和圖片檔，不會另外回覆。
+在目前的 **Settings** 話題傳送一般訊息（包括直接傳送照片或圖片檔），會刷新 Settings 首頁。Bot 儲存新面板後，會使用**刪除訊息**權限移除這則新訊息與上一個面板。回覆或轉傳的來源訊息會保留，即使來源是上一個面板。如果目前面板正在等待回覆或驗證內容過濾，面板和這則一般訊息都會保留。

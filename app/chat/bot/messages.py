@@ -65,6 +65,9 @@ class Messages:
         ):
             self.redirect_legacy_activity(message)
             return
+        if not command and self.is_control_topic(thread_id):
+            self.handle_settings_activity(message, text, image)
+            return
         if not (text or image):
             return
         reply = start_reply(message) if command == "/start" else reply_target(message)
@@ -107,15 +110,6 @@ class Messages:
             )
             return
         if self.is_control_topic(thread_id):
-            if thread_id == self.settings_thread():
-                if (
-                    text
-                    and not command
-                    and self.handle_filter_input(message, text, reply)
-                ):
-                    return
-                if not command:
-                    self.handle_settings_input(message, text, image, reply)
             return
         if self.is_settings_reply(message):
             return

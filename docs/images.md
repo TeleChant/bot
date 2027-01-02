@@ -78,4 +78,4 @@ The command reads `COMFYUI_DIR` from `.env`. If it is unset, add `--workspace /p
 
 **Use your own workflow** — Replace `data/tagger.local.json` and restart TeleChant. The [sample workflow](../app/examples/image-to-text.json) shows how to set the WDTagger threshold. The running ComfyUI must have WDTagger and PreviewAny available.
 
-With the **Delete Messages** permission, the Bot automatically deletes photos and image files sent to the `settings` topic without replying.
+An ordinary message in the current **Settings** topic, including a photo or image file sent on its own, opens a fresh Settings homepage. Once the Bot saves the new panel, it uses its **Delete Messages** permission to remove the new message and the previous panel. The source of a reply or forward is kept, even if it is the previous panel. If the current panel is waiting for a reply or verifying the content filter, it stays in place and the ordinary message is kept.

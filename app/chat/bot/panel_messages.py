@@ -161,6 +161,17 @@ class PanelMessages:
             return False
         return isinstance(result, dict) and bool(result.get("result"))
 
+    def discard_message(self, message_id, *, bot_owned=False):
+        """Delete one message and defer transient failures to normal cleanup."""
+        deleted = self.discard_request("deleteMessage", {"message_id": message_id})
+        if deleted is None:
+            self.pending_discards[message_id] = "bot" if bot_owned else "user"
+            self.trim_pending_discards()
+
+    def trim_pending_discards(self):
+        for message_id in list(self.pending_discards)[:-100]:
+            del self.pending_discards[message_id]
+
     def discard(self, ids=(), *, menus=(), bot_ids=()):
         """Use individual deletes for keyboards so failures can remove their buttons.
 
@@ -210,8 +221,7 @@ class PanelMessages:
                 self.pending_discards.update(
                     (message_id, pending[message_id]) for message_id in batch
                 )
-        for message_id in list(self.pending_discards)[:-100]:
-            del self.pending_discards[message_id]
+        self.trim_pending_discards()
         if refused and SETTINGS in self.rooms:
             room = self.rooms[SETTINGS]
             kept = dict.fromkeys((*room.get("refused", []), *sorted(refused)))
