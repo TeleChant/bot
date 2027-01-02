@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 
 from app.messaging.telegram_api import telegram_error
 from app.setup.assets import BUILTIN_MODELS
-from app.setup.engine import COMFY_VERSION
+from app.setup.engine import COMFY_COMMIT, COMFY_SOURCE, COMFY_VERSION
 from app.setup.install_progress import (
     ProgressWarning,
     STAGES,
@@ -117,6 +117,15 @@ def installation_text(start, progress, key, values):
                         size=download_size(tr, progress.downloaded),
                     )
                 lines.append(line)
+        lines.append(
+            tr(
+                "install_comfy_source",
+                version=COMFY_VERSION,
+                commit=COMFY_COMMIT,
+                source=COMFY_SOURCE,
+                license=f"{COMFY_SOURCE}/blob/{COMFY_COMMIT}/LICENSE",
+            )
+        )
     elif progress and progress.step != "model":
         lines.append(f"⏳ {step_name(tr, progress)}")
     elif not tracker:

@@ -17,7 +17,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import psutil
-from comfy_cli import constants, utils
 from PIL import Image
 
 from tests import test_releases, test_repair
@@ -85,11 +84,6 @@ class ExistingComfyTest(unittest.TestCase):
         )
         settings.start()
         self.addCleanup(settings.stop)
-        cli_config = patch.dict(
-            constants.DEFAULT_CONFIG, {utils.get_os(): str(self.root)}
-        )
-        cli_config.start()
-        self.addCleanup(cli_config.stop)
 
     @unittest.skipIf(
         os.name == "nt", "The isolated CLI fixture uses a POSIX executable."
@@ -102,12 +96,11 @@ class ExistingComfyTest(unittest.TestCase):
         python = self.workspace / ".venv/bin/python"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)
-        cli = self.root / "bin/comfy"
-        cli.parent.mkdir()
-        cli.write_text(
-            f"#!{sys.executable} -I\nfrom comfy_cli.cmdline import app\napp()\n"
-        )
-        cli.chmod(0o755)
+        cli = Path(sys.executable).with_name(state._COMFY_NAME)
+        if not cli.is_file():
+            self.skipTest("The test interpreter has no local comfy executable")
+        git_bin = self.root / "bin"
+        git_bin.mkdir()
         knowledge = self.root / "knowledge.json"
         knowledge.write_text("{}")
         with (
@@ -115,7 +108,7 @@ class ExistingComfyTest(unittest.TestCase):
                 os.environ,
                 {
                     "HOME": str(self.root),
-                    "PATH": str(cli.parent),
+                    "PATH": str(git_bin),
                     "DO_NOT_TRACK": "1",
                     "COMFY_KNOWLEDGE_FILE": str(knowledge),
                 },
@@ -197,7 +190,6 @@ class ExistingComfyTest(unittest.TestCase):
                 comfy_process, "answering_processes", return_value=[replacement]
             ),
             patch.object(psutil, "wait_procs", return_value=([replacement], [])),
-            patch.object(comfy_process, "forget_background"),
         ):
             group = self.press_stop()
         self.assertFalse(stopped.exists(), "The replacement process was stopped")

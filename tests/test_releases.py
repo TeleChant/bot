@@ -123,6 +123,32 @@ def entry(tag, **values):
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_comfy_version_uses_the_release_executable_and_a_private_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin_path = Path(directory) / ("Scripts" if os.name == "nt" else "bin")
+            bin_path.mkdir()
+            python = bin_path / ("python.exe" if os.name == "nt" else "python")
+            comfy = python.with_name("comfy.exe" if os.name == "nt" else "comfy")
+            inherited = {"HOME": directory, "PATH": "foreign", "BOT_TOKEN": "fixture"}
+            with self.assertRaisesRegex(releases.InstallError, "executable missing"):
+                releases.check_comfy_version(python, "1.33.0", inherited)
+            comfy.touch()
+            with patch.object(releases, "run", return_value="1.33.0") as run:
+                releases.check_comfy_version(python, "1.33.0", inherited)
+            self.assertEqual(run.call_args.args[0], [comfy, "--no-json", "--version"])
+            env = run.call_args.kwargs["env"]
+            self.assertNotEqual(env["HOME"], directory)
+            self.assertEqual(env["USERPROFILE"], env["HOME"])
+            self.assertNotIn("BOT_TOKEN", env)
+            self.assertNotIn("PATH", env)
+            with (
+                patch.object(releases, "run", return_value="1.0.0"),
+                self.assertRaisesRegex(
+                    releases.InstallError, "executable version differs"
+                ),
+            ):
+                releases.check_comfy_version(python, "1.33.0", inherited)
+
     def test_select_release(self):
         betas = [
             entry("v9.0.0-beta.2"),

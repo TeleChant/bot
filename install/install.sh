@@ -17,7 +17,11 @@ telechant_install() (
         fi
     fi
 
-    printf 'TeleChant will install uv if needed, Python 3.13, and TeleChant in %s.\n' "${TELECHANT_HOME:-$HOME/TeleChant}"
+    printf '%s\n' \
+        "TeleChant will install uv if needed, Python 3.13, and TeleChant in ${TELECHANT_HOME:-$HOME/TeleChant}." \
+        'comfy-cli 1.33.0' \
+        'Source https://pypi.org/project/comfy-cli/1.33.0/' \
+        'GPLv3 https://github.com/Comfy-Org/comfy-cli/blob/v1.33.0/LICENSE'
     fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 
     tmp=$(mktemp -d) || fail "Could not create a temporary folder. Check your temporary folder permissions, then try again."

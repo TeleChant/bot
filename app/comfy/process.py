@@ -9,10 +9,10 @@ import socket
 import subprocess
 import threading
 import time
-from configparser import Error as ConfigParserError
 from contextlib import suppress
 from http.client import HTTPException
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import psutil
 
@@ -20,14 +20,16 @@ from app.comfy import state
 from app.comfy.api import ComfyError, request_json, tagger_loaded
 from app.comfy.comfy_launch import (
     DEFAULT_PORT,
+    LOCAL_HOST,
     LaunchError,
     child_environment,
-    forget_background,
     launch_environment,
     launch_fingerprint,
     listen_addresses,
     load_profile,
     local_work_count,
+    plan_launch,
+    process_main,
     python_output_environment,
     queue_busy,
     same_workspace,
@@ -71,10 +73,18 @@ def abort_comfy_cli():
     )
 
 
-def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=None):
+def comfy(
+    *args,
+    timeout=120,
+    progress=None,
+    environment=None,
+    gpu_environment=None,
+    preview=False,
+    inspection=None,
+):
     """執行 comfy CLI，回傳最後一行的結果；progress 會即時收到每一行 JSON 事件。"""
     desktop = state.desktop_mode()
-    if desktop:
+    if desktop and not preview:
         if args[:1] != ("run",):
             raise ComfyError("comfy_desktop_start")
         check_comfy_workspace()
@@ -94,6 +104,21 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
         env = comfy_cli_environment(child_environment(env, workspace=cwd), state.DATA)
         if gpu_environment and not gpus.device_variables(env, platform.system()):
             env.update(gpu_environment)
+    location = ["--here"]
+    if preview or inspection is not None:
+        if preview and state.COMFY_HOST != LOCAL_HOST:
+            raise ComfyError("cli_failed")
+        port = state.COMFY_PORT
+        location = ["--where", "local"]
+        if inspection is not None:
+            workspace, port = inspection
+            location.extend(["--workspace", str(workspace)])
+        env.update(
+            COMFY_LOCAL_URL=f"http://{LOCAL_HOST}:{port}",
+            NO_PROXY=LOCAL_HOST,
+            no_proxy=LOCAL_HOST,
+            PYTHONIOENCODING="utf-8",
+        )
     group = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -105,7 +130,7 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
         if (check_age := getattr(progress, "check_age", None)) is not None:
             check_age()
         process = subprocess.Popen(
-            [state.COMFY_CLI, "--skip-prompt", "--here", *args],
+            [state.COMFY_CLI, "--skip-prompt", *location, *args],
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -141,10 +166,68 @@ def comfy(*args, timeout=120, progress=None, environment=None, gpu_environment=N
     if expired:
         logging.error("comfy CLI timed out: %s", args[:2])
         raise ComfyError("cli_timeout")
+    if preview and process.returncode != 0:
+        raise ComfyError("cli_failed")
     if not last:
         logging.error("comfy CLI returned no output (exit code %s)", process.returncode)
         raise ComfyError("cli_failed")
     return json.loads(last)
+
+
+class PromptPreview:
+    prompt = None
+
+    def check(self):
+        pass
+
+    def on_event(self, event):
+        if event.get("type") != "prompt_preview":
+            return
+        graph = event.get("data", event).get("prompt")
+        if self.prompt is not None or not isinstance(graph, dict):
+            raise ValueError("Invalid prompt preview")
+        self.prompt = graph
+
+
+def preview_workflow(workflow):
+    """Read the public conversion event without submitting or logging the graph."""
+    instance = verify_desktop() if state.desktop_mode() else None
+    if instance is None:
+        check_comfy_workspace()
+    preview = PromptPreview()
+    try:
+        with TemporaryDirectory(prefix="telechant-preview-") as scratch:
+            source = Path(scratch) / "workflow.json"
+            source.write_text(json.dumps(workflow), encoding="utf-8")
+            envelope = comfy(
+                "run",
+                "--host",
+                state.COMFY_HOST,
+                "--port",
+                state.COMFY_PORT,
+                "--workflow",
+                str(source),
+                "--print-prompt",
+                "--json",
+                timeout=10,
+                progress=preview,
+                preview=True,
+            )
+    except (AttributeError, OSError, TypeError, ValueError):
+        # JSON decode errors can contain pieces of the prompt.
+        raise ComfyError("cli_failed") from None
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("type") != "envelope"
+        or envelope.get("ok") is not True
+        or preview.prompt is None
+    ):
+        raise ComfyError("cli_failed")
+    if instance is not None:
+        instance.verify()
+    else:
+        check_comfy_workspace()
+    return preview.prompt
 
 
 def comfy_queue():
@@ -369,12 +452,8 @@ def stop_owned_comfy(saved, *, timeout=10, log_failure=logging.error):
     except (psutil.Error, OSError) as error:
         log_failure("ComfyUI failed to stop (%s)", type(error).__name__)
         raise ComfyError("stop_failed") from None
-    try:
-        forget_background(pid)
-    except (OSError, ValueError, ConfigParserError) as error:
-        logging.warning(
-            "Could not clear the comfy-cli background record (%s)", type(error).__name__
-        )
+    # The public CLI discards a stale background PID when it next loads state.
+    # The current public record may also belong to a different, live workspace.
     if str(saved.get("port", DEFAULT_PORT)) == state.COMFY_PORT:
         state.COMFY_RUNNING = False
     return True
@@ -390,10 +469,145 @@ def process_started(pid):
         return None
 
 
+def public_manager_state(plan):
+    # "comfy env" probes /history even though we only need Manager settings.
+    # Keep a loopback port reserved without listening throughout the command.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            reservation.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        reservation.bind((LOCAL_HOST, 0))
+        port = reservation.getsockname()[1]
+        if str(port) == DEFAULT_PORT:
+            raise ComfyError("cli_failed")
+        result = comfy(
+            "--json",
+            "env",
+            timeout=10,
+            environment=plan.environment,
+            inspection=(plan.workspace, port),
+        )
+    if result.get("ok") is not True:
+        raise ValueError("Could not read ComfyUI Manager status")
+    data = result["data"]["workspace"]
+    mode, detected = data["manager_mode"], data["manager_detected"]
+    if (
+        not os.path.samefile(data["path"], plan.workspace)
+        or not isinstance(mode, str)
+        or not isinstance(detected, str)
+        or not mode
+        or not detected
+    ):
+        raise ValueError("Unexpected ComfyUI Manager status")
+    return mode, detected
+
+
 def comfy_settings():
-    return launch_fingerprint(
-        state.COMFY_DIR, state.COMFY_PROFILE, state.COMFY_ARGS, state.COMFY_PORT
-    )
+    try:
+        plan = plan_launch(state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT)
+        profile = load_profile(state.COMFY_PROFILE)
+        manager = None if plan.environment is None else public_manager_state(plan)
+        return launch_fingerprint(plan, profile, manager)
+    except (
+        ComfyError,
+        LaunchError,
+        OSError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+
+
+MANAGER_FLAGS = {
+    "disable": (),
+    "enable-gui": ("--enable-manager",),
+    "disable-gui": ("--enable-manager", "--disable-manager-ui"),
+    "enable-legacy-gui": ("--enable-manager", "--enable-manager-legacy-ui"),
+}
+LEGACY_MANAGER_ON = ("true", "True", "1", "on")
+LEGACY_MANAGER_OFF = ("false", "False", "0", "off")
+MANAGER_OPTIONS = {flag for mode_flags in MANAGER_FLAGS.values() for flag in mode_flags}
+
+
+def legacy_manager_launch(mode, detected):
+    """Return the recognized old fingerprint inputs and the effective launch flags."""
+    if detected != "venv-package" or mode not in MANAGER_FLAGS:
+        # An old digest cannot distinguish a missing Manager from a clone that
+        # was loaded at startup and has since been moved off disk.
+        return (), ()
+
+    toggles = (*LEGACY_MANAGER_ON, *LEGACY_MANAGER_OFF)
+    preferences = [(mode, toggle) for toggle in (None, *toggles)]
+    if mode == "enable-gui":
+        preferences.extend(
+            [(None, None), *((None, value) for value in LEGACY_MANAGER_ON)]
+        )
+    elif mode == "disable":
+        preferences.extend((None, value) for value in LEGACY_MANAGER_OFF)
+    # In 1.33.0 the background wrapper and then the child launch both add
+    # the effective Manager options. Compare their exact order and multiplicity.
+    flags = MANAGER_FLAGS[mode] * 2
+    return ([name, toggle, True] for name, toggle in preferences), flags
+
+
+def legacy_settings_match(saved):
+    """Check an old fingerprint against public settings and its owned listener."""
+    settings = saved.get("settings")
+    pid = saved.get("pid")
+    if (
+        not isinstance(settings, str)
+        or len(settings) != 64
+        or type(pid) is not int
+        or pid <= 0
+        or str(saved.get("port", state.COMFY_PORT)) != state.COMFY_PORT
+    ):
+        return False
+    try:
+        plan = plan_launch(state.COMFY_DIR, state.COMFY_ARGS, state.COMFY_PORT)
+        options = {arg.partition("=")[0] for arg in plan.args if arg.startswith("--")}
+        if (
+            plan.environment is None
+            or "--" in options
+            or any(
+                flag.startswith(option)
+                for option in options
+                for flag in MANAGER_OPTIONS
+            )
+        ):
+            return False
+        profile = load_profile(state.COMFY_PROFILE)
+        candidates, flags = legacy_manager_launch(*public_manager_state(plan))
+        if not any(
+            settings == launch_fingerprint(plan, profile, manager)
+            for manager in candidates
+        ):
+            return False
+        targets = answering_processes(pid)
+        if not targets:
+            return False
+        listener, owner = targets[0], targets[-1]
+        if owner.pid != pid or owner.create_time() != saved["started"]:
+            return False
+        command = listener.cmdline()
+        return (
+            len(command) >= 2
+            and Path(command[0]) == plan.python
+            and tuple(command[2:]) == (*plan.args, *flags)
+            and same_workspace(plan.workspace, process_main(listener)) is True
+            and listener.is_running()
+            and owner.is_running()
+        )
+    except (
+        psutil.Error,
+        OSError,
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ):
+        return False
 
 
 def active_process_record():
@@ -536,7 +750,9 @@ def restart_blocker(saved=None):
         return "external"
     # Settings that worked for the last start also work for the next one.
     settings = saved.get("settings")
-    if settings is None or settings != comfy_settings():
+    if settings is None or (
+        settings != comfy_settings() and not legacy_settings_match(saved)
+    ):
         return "changed"
     return None if can_listen_again(saved["pid"]) else "address"
 

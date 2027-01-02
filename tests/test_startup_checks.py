@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import tests  # noqa: F401  Install the test guard.
 from tests.patches import patch_comfy_requests, patch_users
+from tests.public_comfy import catalog_server
 from app import main as bot
 from app.chat import commands
 from app.comfy import state
@@ -126,9 +127,9 @@ class StartupCheckTest(unittest.TestCase):
                 "input": {"required": {"model_name": [["actual.pth"]]}}
             },
         }
-        with patch.object(startup_checks, "request_json", return_value=catalog) as api:
+        with catalog_server(self, self.workspace, catalog) as calls:
             issues = startup_checks.startup_issues()
-        api.assert_called_once_with("http://127.0.0.1:8188/object_info", timeout=2)
+        self.assertEqual(calls, [("GET", "/object_info")] * 4)
         self.assertTrue(
             any(
                 "Required: Generation checkpoint" in issue and "custom-missing" in issue

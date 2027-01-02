@@ -81,7 +81,6 @@ class LaunchTest(unittest.TestCase):
             patch.object(subprocess, "Popen", return_value=process) as popen,
             patch.object(psutil, "Process", return_value=process),
             patch.object(psutil, "wait_procs", return_value=([process], [])),
-            patch.object(comfy_process, "forget_background"),
             patch.object(comfy_process, "answers_from", return_value=True),
             patch.object(
                 comfy_process, "answering_processes", side_effect=[[process], []]

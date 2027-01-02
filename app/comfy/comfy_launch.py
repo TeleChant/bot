@@ -9,7 +9,6 @@ import platform
 import shlex
 import subprocess
 import time
-from configparser import ConfigParser, Error as ConfigParserError
 from dataclasses import dataclass, field, replace
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -17,7 +16,7 @@ from pathlib import Path
 import psutil  # Installed by comfy-cli.
 
 from app.setup import gpus
-from app.storage.files import write_file, write_json
+from app.storage.files import write_json
 
 DEFAULT_ARGS = "--listen 127.0.0.1 --preview-method auto"
 DEFAULT_PORT = "8188"
@@ -245,27 +244,6 @@ def running_workspaces(deadline, found, workspace=None):
                 continue
     except (psutil.Error, OSError):
         pass
-
-
-def forget_background(pid):
-    """Remove a matching comfy-cli background record under its config lock."""
-    from comfy_cli import constants, utils
-    from comfy_cli.locking import file_lock
-
-    path = Path(constants.DEFAULT_CONFIG[utils.get_os()]) / "config.ini"
-    if not path.is_file():
-        return
-    # ConfigManager.load() also cleans stale PIDs. Read under the CLI lock so
-    # this change only removes the PID we stopped, even during another launch.
-    with file_lock(path.with_name("config.ini.lock")):
-        config = ConfigParser()
-        config.read(path, encoding="utf-8")
-        key = constants.CONFIG_KEY_BACKGROUND
-        background = config["DEFAULT"].get(key, "")
-        fields = background.strip("()").rsplit(",", 1)
-        if len(fields) == 2 and fields[1].strip() == str(pid):
-            del config["DEFAULT"][key]
-            write_file(path, config.write)
 
 
 @dataclass(frozen=True)
@@ -608,48 +586,17 @@ def plan_launch(workspace, args, port, *, system=None, env=None):
     return LaunchPlan(workspace, python, environment, portable, (*args, "--port", port))
 
 
-def manager_settings(plan):
-    """Return what decides which ComfyUI-Manager arguments comfy-cli adds."""
-    from comfy_cli import constants, utils
-
-    config = ConfigParser()
-    config.read(
-        Path(constants.DEFAULT_CONFIG[utils.get_os()]) / "config.ini", encoding="utf-8"
-    )
-    manager = subprocess.run(
-        [str(plan.python), "-c", "import cm_cli"],
-        cwd=plan.workspace,
-        env=launch_environment(os.environ, plan.environment),
-        capture_output=True,
-        timeout=10,
-    )
-    return [
-        config["DEFAULT"].get(constants.CONFIG_KEY_MANAGER_GUI_MODE),
-        config["DEFAULT"].get(constants.CONFIG_KEY_MANAGER_GUI_ENABLED),
-        manager.returncode == 0,
+def launch_fingerprint(plan, profile, manager):
+    """Identify the settings of a start without storing paths or arguments."""
+    settings = [
+        str(plan.workspace),
+        str(plan.python),
+        str(plan.environment),
+        plan.portable,
+        plan.args,
+        profile,
+        manager,
     ]
-
-
-def launch_fingerprint(workspace, profile, args, port):
-    """Identify the settings of a start without keeping paths or arguments.
-
-    It leaves out what an installation changes, such as packages and custom nodes.
-    """
-    try:
-        plan = plan_launch(workspace, args, port)
-        settings = [
-            str(plan.workspace),
-            str(plan.python),
-            str(plan.environment),
-            plan.portable,
-            plan.args,
-            load_profile(profile),
-            None if plan.environment is None else manager_settings(plan),
-        ]
-    except (LaunchError, ImportError, ConfigParserError, OSError):
-        return None
-    except (subprocess.SubprocessError, KeyError, ValueError):
-        return None
     return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
 

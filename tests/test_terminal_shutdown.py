@@ -138,7 +138,6 @@ if (root / "trace-stop").exists():
     main.Delivery.end_polling = trace_cleanup
 process.select_launch = lambda *args, **kwargs: SimpleNamespace(environment={}, args=(), gpu_environment={})
 process.use_comfy_folders = lambda: None
-process.forget_background = lambda pid: None
 jobs.post_comfy = lambda *args: None
 
 def queue():

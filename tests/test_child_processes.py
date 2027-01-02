@@ -12,19 +12,25 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, suppress
-from importlib.metadata import version
-from inspect import signature
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from tests.process_helpers import kill_tree, send_ctrl_c
+from tests.public_comfy import read_only_server
 from tests import guard  # noqa: F401  It is installed on import.
 from app.comfy import comfy_launch, state
 from app.comfy import process as comfy_process
 from app.paths import PROJECT
-from app.setup import engine, first_start, portable_git, releases, tagger_node
+from app.setup import (
+    engine,
+    first_start,
+    portable_git,
+    releases,
+    setup_host,
+    tagger_node,
+)
 
 ROOT = PROJECT
 
@@ -95,7 +101,6 @@ class ChildProcessTest(unittest.TestCase):
         sources = [
             (p.relative_to(app).as_posix(), p.read_bytes()) for p in app.rglob("*.py")
         ]
-        sources.append(("setup/engine.py", engine.INSTALL))
         for filename, source in sources:
             for call in ast.walk(ast.parse(source)):
                 if not isinstance(call, ast.Call):
@@ -227,295 +232,372 @@ class ChildProcessTest(unittest.TestCase):
         self.assertEqual(expired.exception.cmd, command)
         self.assertEqual(expired.exception.timeout, 0.2)
 
-    @unittest.skipIf(os.name == "nt", "The probe uses executable POSIX fixtures.")
-    def test_comfy_install_child_resolves_tools_outside_active_environments(self):
-        probe = """
-import json
-import os
-import shutil
-import subprocess
-from comfy_cli._safe_exec import resolve_binary, resolve_required_binary
+    @contextmanager
+    def local_checkout(self, root):
+        source, workspace = root / "source", root / "ComfyUI 工作"
+        source.mkdir()
+        profile = root / "fixture profile"
+        profile.mkdir()
+        env = engine.isolated_install_environment(profile, root)
+        try:
+            git = engine.git_executable()
+        except FileNotFoundError:
+            self.skipTest("Git is unavailable")
 
-git = resolve_required_binary("git")
-print(json.dumps({
-    "git": git,
-    "git_output": subprocess.check_output([git, "--version"], text=True).strip(),
-    "gitpython": os.environ["GIT_PYTHON_GIT_EXECUTABLE"],
-    "nvidia-smi": resolve_binary("nvidia-smi"),
-    "uv": shutil.which("uv"),
-}))
-"""
-        real_run = subprocess.run
-        package = portable_git.package_for("Darwin", "arm64")
-        for variable, portable in (
-            ("VIRTUAL_ENV", False),
-            ("CONDA_PREFIX", False),
-            ("CONDA_PREFIX", True),
+        def command(cwd, *args):
+            return subprocess.check_output(
+                [git, *args], cwd=cwd, env=env, text=True, stderr=subprocess.PIPE
+            ).strip()
+
+        try:
+            command(source, "init")
+        except subprocess.CalledProcessError as error:
+            if sys.platform == "darwin" and git == "/usr/bin/git":
+                self.skipTest("Apple Git is unavailable")
+            raise error
+        command(source, "config", "user.email", "fixture@example.test")
+        command(source, "config", "user.name", "Fixture")
+        (source / "main.py").write_text("pinned", encoding="ascii")
+        command(source, "add", "main.py")
+        command(source, "commit", "-m", "pinned")
+        commit = command(source, "rev-parse", "HEAD")
+        (source / "main.py").write_text("later", encoding="ascii")
+        command(source, "commit", "-am", "later")
+        yield source, workspace, profile, env, command, commit
+
+    def test_public_comfy_installs_into_selected_workspace_and_isolates_profile(self):
+        comfy = Path(sys.executable).with_name(state._COMFY_NAME)
+        if not comfy.is_file():
+            self.skipTest("The test interpreter has no local comfy executable")
+        with (
+            read_only_server(self, {"/history": {}}) as (port, _),
+            tempfile.TemporaryDirectory() as directory,
+            self.local_checkout(Path(directory).resolve()) as (
+                source,
+                workspace,
+                profile,
+                env,
+                git,
+                commit,
+            ),
         ):
-            with (
-                self.subTest(variable=variable, portable=portable),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                root = Path(directory).resolve()
-                active = root / "active"
-                working = root / "working"
-                system = root / "system"
-                for folder in (active / "bin", working, system):
-                    folder.mkdir(parents=True)
-                    for name in ("git", "uv", "nvidia-smi"):
-                        file = folder / name
-                        value = (
-                            engine.COMFY_COMMIT
-                            if folder == system
-                            else "unexpected tool"
-                        )
-                        file.write_text(f"#!/bin/sh\nprintf '%s\\n' '{value}'\n")
-                        file.chmod(0o755)
-                bundled = package.executable(package.destination(root))
-                if portable:
-                    bundled.parent.mkdir(parents=True)
-                    bundled.write_bytes((system / "git").read_bytes())
-                    bundled.chmod(0o755)
-                original_path = os.pathsep.join(
-                    ("", ".", str(active / "bin"), str(system))
+            root = workspace.parent
+            git(root, "clone", str(source), str(workspace))
+            git(workspace, "checkout", "--detach", commit)
+            git(workspace, "remote", "set-url", "origin", engine.COMFY_SOURCE)
+
+            def cli(environment, *args):
+                return subprocess.check_output(
+                    [
+                        str(comfy),
+                        "--where",
+                        "local",
+                        "--workspace",
+                        str(workspace),
+                        "--skip-prompt",
+                        *args,
+                    ],
+                    cwd=root,
+                    env={
+                        **environment,
+                        "COMFY_LOCAL_URL": f"http://127.0.0.1:{port}",
+                        "NO_PROXY": "127.0.0.1",
+                        "no_proxy": "127.0.0.1",
+                    },
+                    encoding="utf-8",
                 )
 
-                def run_probe(
-                    command,
-                    cwd,
-                    env,
-                    output,
-                    events,
-                    scratch,
-                    progress,
-                    warn,
-                    *,
-                    workspace,
-                ):
-                    self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
-                    self.assertEqual(
-                        [env[key] for key in ("TMPDIR", "TEMP", "TMP")],
-                        [str(scratch)] * 3,
-                    )
-                    self.assertEqual(scratch.parent, events.parent)
-                    self.assertEqual(
-                        env["PATH"].split(os.pathsep),
-                        (
-                            [str(bundled.parent), str(system)]
-                            if portable
-                            else [str(system)]
-                        ),
-                    )
-                    result = real_run(
-                        [*command[:3], probe],
-                        cwd=cwd,
-                        env=env,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                    found = json.loads(result.stdout)
-                    expected_git = bundled if portable else system / "git"
-                    self.assertEqual(found["git"], str(expected_git))
-                    self.assertEqual(found["gitpython"], str(expected_git))
-                    self.assertEqual(found["git_output"], engine.COMFY_COMMIT)
-                    self.assertEqual(found["nvidia-smi"], str(system / "nvidia-smi"))
-                    self.assertEqual(found["uv"], str(system / "uv"))
-                    return result
+            cli(env, "set-default", str(workspace))
+            cli(env, "manager", "enable-gui")
 
-                workspace = working / "ComfyUI"
-                workspace.mkdir()
-                with (
-                    patch.dict(
-                        os.environ,
-                        {variable: str(active), "PATH": original_path},
-                        clear=True,
-                    ),
-                    patch.object(engine, "version", return_value=engine.CLI_VERSION),
-                    patch.object(
-                        engine, "installer_output", return_value=nullcontext({})
-                    ),
-                    patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
-                    patch.object(
-                        engine, "wait_for_install", side_effect=run_probe
-                    ) as installer,
-                ):
-                    self.assertEqual(engine.git_executable(), str(system / "git"))
-                    engine.install_comfy(
-                        workspace,
-                        "cpu",
-                        workspace / ".venv",
-                        git=(package, root) if portable else None,
-                    )
-                    installer.assert_called_once()
-                    self.assertEqual(os.environ["PATH"], original_path)
-                    self.assertEqual(os.environ[variable], str(active))
+            def cli_state(environment):
+                result = json.loads(cli(environment, "--json", "env").splitlines()[-1])
+                self.assertTrue(result["ok"])
+                return result["data"]
 
-    def test_locked_comfy_cli_supports_install_steps(self):
-        from comfy_cli.command import install
+            baseline = cli_state(env)
 
-        self.assertEqual(version("comfy-cli"), engine.CLI_VERSION)
-        signature(install.clone_comfyui).bind(url=None, repo_dir=None)
-        signature(install.ensure_workspace_python).bind(None)
-        call = signature(install.pip_install_comfyui_dependencies).bind(
-            *([None] * 6), python=None, rocm_version=None, cuda_tag=None
-        )
-        self.assertIn("skip_requirement", call.arguments)
-        self.assertIn("skip_torch_or_directml", call.arguments)
-
-    def test_install_steps_fall_back_before_installing(self):
-        def dependencies(
-            repo,
-            gpu,
-            platform,
-            cuda,
-            skip_torch_or_directml,
-            skip_requirement,
-            *,
-            python,
-            rocm_version,
-            cuda_tag,
-        ):
-            return skip_torch_or_directml, skip_requirement
-
-        for missing in (
-            None,
-            "clone_comfyui",
-            "ensure_workspace_python",
-            "pip_install_comfyui_dependencies",
-            "flags",
-            "events",
-            "pip failure",
-        ):
-            with (
-                self.subTest(missing=missing),
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                root = Path(directory)
-                events = root if missing == "events" else root / "events"
-                python = root / "python"
-                python.touch()
-                pip = MagicMock(spec=dependencies, side_effect=dependencies)
-                # inspect.signature needs the real callable's positional interface.
-                pip.__signature__ = signature(dependencies)
-                if missing == "pip failure":
-                    pip.side_effect = RuntimeError("pip failed")
-                resolver = SimpleNamespace(_get_python_binary=lambda _: str(python))
-                install = SimpleNamespace(
-                    clone_comfyui=lambda url, repo_dir: Path(repo_dir).mkdir(),
-                    ensure_workspace_python=lambda _: str(python),
-                    pip_install_comfyui_dependencies=pip,
-                )
-                if missing == "flags":
-                    del pip.__signature__
-                    pip.__signature__ = signature(lambda *args, **kwargs: None)
-
-                workspace = root / "ComfyUI"
-
-                def cli():
-                    if hasattr(install, "clone_comfyui"):
-                        install.clone_comfyui(url="fixture", repo_dir=str(workspace))
-                    if hasattr(install, "ensure_workspace_python"):
-                        install.ensure_workspace_python(root)
-                    getattr(install, "pip_install_comfyui_dependencies", pip)(
-                        root,
-                        None,
-                        None,
-                        None,
-                        False,
-                        False,
-                        python=python,
-                        rocm_version=None,
-                        cuda_tag=None,
-                    )
-
-                if missing in vars(install):
-                    delattr(install, missing)
-                modules = {
-                    "comfy_cli": SimpleNamespace(
-                        constants=SimpleNamespace(DEFAULT_CONFIG={}),
-                        resolve_python=resolver,
-                    ),
-                    "comfy_cli.command": SimpleNamespace(install=install),
-                    "comfy_cli.cmdline": SimpleNamespace(app=cli),
+            def profile_files():
+                return {
+                    entry.relative_to(profile): entry.read_bytes()
+                    for entry in profile.rglob("*")
+                    if entry.is_file()
                 }
-                with (
-                    patch.dict(sys.modules, modules),
-                    patch.object(
-                        sys, "argv", ["-c", directory, "3.13", directory, str(events)]
+
+            baseline_files = profile_files()
+
+            selected = workspace / "venv"
+            foreign = root / "foreign environment"
+            subprocess.run(
+                [sys.executable, "-I", "-m", "venv", "--without-pip", str(selected)],
+                cwd=root,
+                env=env,
+                check=True,
+            )
+            python = selected / (
+                "Scripts/python.exe" if os.name == "nt" else "bin/python"
+            )
+            pip_folder = Path(
+                subprocess.check_output(
+                    [
+                        str(python),
+                        "-I",
+                        "-c",
+                        "import sysconfig; print(sysconfig.get_path('purelib'))",
+                    ],
+                    env=env,
+                    encoding="utf-8",
+                ).strip()
+            )
+            pip = pip_folder / "pip"
+            pip.mkdir()
+            (pip / "__init__.py").touch()
+            (pip / "__main__.py").write_text(
+                """
+import json, os, sys
+from pathlib import Path
+if sys.argv[1] != '--version':
+    with Path('pip-calls.jsonl').open('a', encoding='utf-8') as log:
+        print(json.dumps({
+            'args': sys.argv[1:],
+            'python': sys.executable,
+            'venv': os.environ.get('VIRTUAL_ENV'),
+            'conda': os.environ.get('CONDA_PREFIX'),
+            'profile': str(Path.home()),
+            'cache': os.environ.get('XDG_CACHE_HOME'),
+            'secret': any('fake-bot-secret' in v for v in os.environ.values()),
+        }), file=log)
+    if Path('fail-pip').exists():
+        sys.exit(7)
+""",
+                encoding="utf-8",
+            )
+            original = {
+                **env,
+                "VIRTUAL_ENV": str(foreign),
+                "CONDA_PREFIX": str(foreign),
+                "PATH": os.pathsep.join((".", str(foreign / "bin"), env["PATH"])),
+                "TELEGRAM_BOT_TOKEN": "fake-bot-secret",
+                "ALIAS": "fake-bot-secret",
+                "COMFY_CACHE_DIR": str(profile / "foreign-cache"),
+            }
+            observed = root / "pip.log"
+            stages = []
+
+            def progress(stage, amount):
+                if amount is None:
+                    stages.append(stage)
+
+            def run_with_profile_check(*args, **kwargs):
+                result = wait(*args, **kwargs)
+                scratch_home = Path(args[2]["HOME"])
+                self.assertNotEqual(scratch_home, profile)
+                self.assertEqual(
+                    cli_state(args[2])["workspace"]["manager_mode"], "disable"
+                )
+                return result
+
+            wait = engine.wait_for_install
+            version_env = engine.isolated_install_environment(
+                root / "version profile", root
+            )
+            with (
+                observed.open("wb") as log,
+                patch.dict(os.environ, original, clear=True),
+                patch.object(engine, "COMFY_COMMIT", commit),
+                patch.object(
+                    engine,
+                    "installer_output",
+                    return_value=nullcontext(
+                        {
+                            "stdout": log,
+                            "stderr": subprocess.STDOUT,
+                        }
                     ),
-                ):
-                    if missing == "pip failure":
-                        with self.assertRaisesRegex(RuntimeError, "pip failed"):
-                            exec(engine.INSTALL, {})
-                    else:
-                        exec(engine.INSTALL, {})
-                self.assertEqual(workspace.is_dir(), missing != "clone_comfyui")
-                self.assertFalse(
-                    workspace.with_name("ComfyUI.telechant-download").exists()
+                ),
+                patch.object(
+                    engine, "wait_for_install", side_effect=run_with_profile_check
+                ),
+            ):
+                self.assertEqual(
+                    subprocess.check_output(
+                        [str(comfy), "--no-json", "--version"],
+                        env=version_env,
+                        text=True,
+                    ).strip(),
+                    engine.CLI_VERSION,
+                )
+                engine.install_comfy(
+                    workspace, "cpu", selected, restore=True, progress=progress
+                )
+                calls = workspace / "pip-calls.jsonl"
+                recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual(len(recorded), 2)
+                self.assertEqual(
+                    recorded[0]["args"][:4],
+                    ["install", "torch", "torchvision", "torchaudio"],
                 )
                 self.assertEqual(
-                    [call.args[4:6] for call in pip.call_args_list],
-                    (
-                        [(False, True), (True, False)]
-                        if missing is None
-                        else (
-                            [(False, True)]
-                            if missing == "pip failure"
-                            else [(False, False)]
-                        )
-                    ),
+                    recorded[1]["args"], ["install", "-r", "requirements.txt"]
                 )
-                if missing is None:
-                    self.assertEqual(
-                        [
-                            (fields[0], fields[2])
-                            for line in events.read_text(encoding="ascii").splitlines()
-                            if (fields := line.split())
-                        ],
-                        [
-                            ("source", "0"),
-                            ("source", "1"),
-                            ("python", "0"),
-                            ("python", "1"),
-                            ("torch", "0"),
-                            ("torch", "1"),
-                            ("packages", "0"),
-                            ("packages", "1"),
-                        ],
-                    )
+                self.assertEqual(stages, ["source", "python", "torch", "packages"])
+                for item in recorded:
+                    self.assertEqual(Path(item["python"]).parent, python.parent)
+                    self.assertEqual(item["venv"], str(selected))
+                    self.assertIsNone(item["conda"])
+                    self.assertFalse(item["secret"])
+                    self.assertNotEqual(item["profile"], str(profile))
+                    self.assertEqual(Path(item["cache"]).parent, Path(item["profile"]))
+                calls.unlink()
+                (workspace / "fail-pip").touch()
+                with self.assertRaises(engine.InstallerCommandError) as error:
+                    engine.install_comfy(workspace, "cpu", selected, restore=True)
+                self.assertNotEqual(error.exception.returncode, 0)
+                self.assertEqual(error.exception.cmd[-1], "--skip-requirement")
+                self.assertEqual(len(calls.read_text().splitlines()), 1)
+            self.assertEqual(profile_files(), baseline_files)
+            public_state = cli_state(env)
+            self.assertEqual(public_state["workspace"], baseline["workspace"])
+            self.assertEqual(public_state["config"], baseline["config"])
+            self.assertFalse((profile / "foreign-cache").exists())
+            self.assertIn(
+                "Failed to install PyTorch dependencies",
+                observed.read_text(encoding="utf-8"),
+            )
+            self.assertEqual(git(workspace, "rev-parse", "HEAD"), commit)
 
-    def fake_source_install(self, workspace, clone, *args):
-        install = SimpleNamespace(clone_comfyui=clone)
+    def fake_source_install(
+        self,
+        workspace,
+        clone,
+        *,
+        stop_at=None,
+        before_publish=None,
+        observed=None,
+        prefix=None,
+    ):
+        selected = workspace / ".venv"
 
-        def cli():
-            if not workspace.exists():
-                install.clone_comfyui(url="fixture", repo_dir=str(workspace))
+        def run(command, cwd, env, output, stage, *args, **kwargs):
+            if observed is not None:
+                observed.append((command, dict(env), stage))
+            if stage == "source" and command[1] == "clone":
+                part = Path(command[-1])
+                clone(part)
+                (part / ".git").mkdir(exist_ok=True)
+            if stage == "source" and command[3] == "checkout":
+                self.assertEqual(command[-2:], ["--detach", engine.COMFY_COMMIT])
+                if stop_at == "checkout":
+                    raise KeyboardInterrupt
+            if stage == "python" and command[4] == "venv":
+                python = selected / (
+                    "Scripts/python.exe" if os.name == "nt" else "bin/python"
+                )
+                python.parent.mkdir(parents=True)
+                python.touch()
 
-        modules = {
-            "comfy_cli": SimpleNamespace(
-                constants=SimpleNamespace(DEFAULT_CONFIG={}),
-                resolve_python=SimpleNamespace(),
-            ),
-            "comfy_cli.command": SimpleNamespace(install=install),
-            "comfy_cli.cmdline": SimpleNamespace(app=cli),
-        }
+        def capture(command, **kwargs):
+            if command[1:3] == ["-I", "-c"]:
+                return SimpleNamespace(stdout=str(prefix or selected))
+            if command[3] == "config":
+                stdout = engine.COMFY_SOURCE
+            elif command[3] == "rev-parse":
+                stdout = engine.COMFY_COMMIT
+            else:
+                managed = workspace / ".uv-python" / "python"
+                managed.parent.mkdir()
+                managed.touch()
+                stdout = str(managed)
+            return SimpleNamespace(stdout=stdout)
+
+        publish = engine.rename_checkout
+
+        def rename(part, target):
+            if before_publish is not None:
+                before_publish(target)
+            if stop_at == "rename":
+                raise KeyboardInterrupt
+            publish(part, target)
+
         with (
-            patch.dict(sys.modules, modules),
-            patch.object(
-                sys,
-                "argv",
-                [
-                    "-c",
-                    str(workspace.parent),
-                    "3.13",
-                    str(workspace / ".venv"),
-                    "",
-                    *args,
-                ],
-            ),
+            patch.object(engine, "version", return_value=engine.CLI_VERSION),
+            patch.object(engine, "installer_output", return_value=nullcontext({})),
+            patch.object(engine, "git_executable", return_value=sys.executable),
+            patch.object(engine, "wait_for_install", side_effect=run),
+            patch.object(engine, "run_install_command", side_effect=capture),
+            patch.object(engine, "rename_checkout", side_effect=rename),
         ):
-            exec(engine.INSTALL, {})
+            engine.install_comfy(workspace, "cpu", selected)
+
+    def test_new_comfy_environment_uses_only_managed_python(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "ComfyUI"
+            active = root / "other environment"
+            tools = root / "tools"
+            current = os.pathsep.join((".", str(active / "bin"), str(tools)))
+
+            def clone(part):
+                part.mkdir()
+                (part / ".git").mkdir()
+
+            observed = []
+            with patch.dict(
+                os.environ,
+                {
+                    "VIRTUAL_ENV": str(active),
+                    "CONDA_PREFIX": str(active),
+                    "PATH": current,
+                    "UV_PYTHON": "python3",
+                    "PYTHONPATH": str(root),
+                },
+            ):
+                self.fake_source_install(workspace, clone, observed=observed)
+                self.assertEqual(os.environ["PATH"], current)
+                self.assertEqual(os.environ["VIRTUAL_ENV"], str(active))
+            python_steps = [
+                (cmd, env) for cmd, env, stage in observed if stage == "python"
+            ]
+            self.assertEqual(len(python_steps), 2)
+            for cmd, env in python_steps:
+                self.assertEqual(cmd[:4], [sys.executable, "-I", "-m", "uv"])
+                self.assertEqual(
+                    env["UV_PYTHON_INSTALL_DIR"], str(workspace / ".uv-python")
+                )
+                self.assertEqual(env["PATH"], str(tools))
+                for name in ("VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH", "UV_PYTHON"):
+                    self.assertNotIn(name, env)
+            self.assertEqual(python_steps[0][0][-1], "3.13")
+            self.assertEqual(
+                python_steps[1][0][-2:],
+                [
+                    str(workspace / ".uv-python" / "python"),
+                    str(workspace / ".venv"),
+                ],
+            )
+            self.assertIn("--managed-python", python_steps[1][0])
+
+    def test_install_stops_before_packages_if_python_uses_an_external_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "ComfyUI"
+            observed = []
+            with self.assertRaisesRegex(engine.SetupError, "Python does not use"):
+                self.fake_source_install(
+                    workspace,
+                    Path.mkdir,
+                    observed=observed,
+                    prefix=root / "external",
+                )
+            self.assertEqual(
+                [stage for _, _, stage in observed],
+                [
+                    "source",
+                    "source",
+                    "python",
+                    "python",
+                ],
+            )
 
     def test_clone_uses_next_name_without_touching_unverified_download_folders(self):
         for kind in (
@@ -533,8 +615,8 @@ print(json.dumps({
                 holder = root / "ComfyUI.telechant-download"
                 called = []
 
-                def clone(url, repo_dir):
-                    called.append(Path(repo_dir))
+                def clone(repo_dir):
+                    called.append(repo_dir)
                     Path(repo_dir).mkdir()
                     (Path(repo_dir) / "main.py").touch()
 
@@ -619,8 +701,8 @@ print(json.dumps({
             old.write_bytes(b"old")
             old.chmod(0o444)
 
-            def clone(url, repo_dir):
-                self.assertEqual(Path(repo_dir), part)
+            def clone(repo_dir):
+                self.assertEqual(repo_dir, part)
                 self.assertFalse(part.exists())
                 part.mkdir()
                 (part / "main.py").touch()
@@ -630,143 +712,114 @@ print(json.dumps({
             self.assertFalse(holder.exists())
 
     def test_staged_clone_can_resume_after_interruption_at_each_phase(self):
-        for phase in ("clone", "checkout", "rename", "marker"):
+        for phase in ("clone", "checkout", "rename"):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 workspace = root / "ComfyUI"
                 holder = root / "ComfyUI.telechant-download"
-                part = holder / "repo"
-                renames, removes = os.rename, os.remove
                 interrupted = True
 
-                def clone(url, repo_dir):
-                    self.assertEqual(Path(repo_dir), part)
+                def clone(part):
+                    self.assertFalse(workspace.exists())
+                    self.assertEqual(part, holder / "repo")
                     part.mkdir()
                     (part / "main.py").write_text("fixture", encoding="ascii")
                     if interrupted and phase == "clone":
                         raise KeyboardInterrupt
 
-                def checkout(command, **options):
-                    self.assertEqual(
-                        command[1:], ["-C", str(part), "checkout", "fixture"]
-                    )
-                    if interrupted and phase == "checkout":
-                        raise KeyboardInterrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    self.fake_source_install(workspace, clone, stop_at=phase)
+                self.assertTrue((holder / engine.DOWNLOAD_MARK).is_file())
+                self.assertFalse(workspace.exists())
+                interrupted = False
+                self.fake_source_install(workspace, clone)
+                self.assertEqual((workspace / "main.py").read_text(), "fixture")
+                self.assertFalse(holder.exists())
 
-                def rename(source, target):
-                    if interrupted and phase == "rename":
-                        raise KeyboardInterrupt
-                    renames(source, target)
+    def test_source_publication_preserves_target_created_after_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            workspace = root / "nested" / "ComfyUI"
 
-                def remove(path):
-                    if interrupted and phase == "marker":
-                        raise KeyboardInterrupt
-                    removes(path)
+            def clone(part):
+                part.mkdir()
+                (part / ".git").mkdir()
 
-                with (
-                    patch.dict(
-                        os.environ, {"GIT_PYTHON_GIT_EXECUTABLE": sys.executable}
-                    ),
-                    patch.object(subprocess, "run", side_effect=checkout),
-                    patch.object(os, "rename", side_effect=rename),
-                    patch.object(os, "remove", side_effect=remove),
-                ):
-                    with self.assertRaises(KeyboardInterrupt):
-                        self.fake_source_install(
-                            workspace, clone, "--commit", "fixture"
-                        )
-                    self.assertTrue((holder / "created-by-telechant").is_file())
-                    self.assertEqual(workspace.exists(), phase == "marker")
-                    interrupted = False
-                    self.fake_source_install(workspace, clone, "--commit", "fixture")
-                self.assertEqual(
-                    (workspace / "main.py").read_text(encoding="ascii"), "fixture"
-                )
-                self.assertFalse(part.exists())
+            with self.assertRaises(FileExistsError):
+                self.fake_source_install(workspace, clone, before_publish=Path.mkdir)
+            self.assertEqual(list(workspace.iterdir()), [])
+            holder = workspace.with_name("ComfyUI.telechant-download")
+            self.assertTrue((holder / engine.DOWNLOAD_MARK).exists())
 
     def test_stopped_source_download_can_clone_again_and_publish_the_pinned_commit(
         self,
     ):
-        git = next(
-            (
-                candidate
-                for folder in os.get_exec_path()
-                if Path(folder).is_absolute()
-                and (candidate := shutil.which("git", path=folder))
-                and Path(candidate).resolve()
-                not in (Path("/usr/bin/git"), Path("/bin/git"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            self.local_checkout(Path(directory).resolve()) as (
+                source,
+                workspace,
+                _,
+                env,
+                git,
+                commit,
             ),
-            None,
-        )
-        if git is None:
-            self.skipTest("A non-system Git is not available on PATH")
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            source, workspace = root / "repo", root / "ComfyUI"
-            part = root / "ComfyUI.telechant-download" / "repo"
-            source.mkdir()
-            env = {**os.environ, "GIT_PYTHON_GIT_EXECUTABLE": git}
-
-            def git_call(cwd, *args):
-                return subprocess.check_output(
-                    [git, *args], cwd=cwd, env=env, text=True
-                ).strip()
-
-            git_call(source, "init")
-            git_call(source, "config", "user.email", "fixture@example.test")
-            git_call(source, "config", "user.name", "Fixture")
-            git_call(source, "config", "commit.gpgSign", "false")
-            (source / "main.py").write_text("first\n", encoding="ascii")
-            git_call(source, "add", "main.py")
-            git_call(source, "commit", "-m", "first")
-            commit = git_call(source, "rev-parse", "HEAD")
-            (source / "main.py").write_text("second\n", encoding="ascii")
-            git_call(source, "commit", "-am", "second")
-            wrapper = r"""
-import os, sys, time
-from pathlib import Path
-from types import SimpleNamespace
-from comfy_cli.command import install
-source, workspace, hold = sys.argv[-3:]
-del sys.argv[-3:]
-clone = install.clone_comfyui
-def stage(url, repo_dir):
-    clone(url=url, repo_dir=repo_dir)
-    if hold == "hold":
-        leftover = Path(repo_dir) / "partial"
-        leftover.touch()
-        leftover.chmod(0o444)
-        Path("source-ready").touch()
-        time.sleep(60)
-install.clone_comfyui = stage
-sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
-    app=lambda: install.clone_comfyui(url=source, repo_dir=workspace)
-)
-"""
-
-            def command(mode):
-                return [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    wrapper + engine.INSTALL,
-                    str(root),
-                    "3.13",
-                    str(workspace / ".venv"),
-                    "",
-                    "--commit",
-                    commit,
-                    str(source),
-                    str(workspace),
-                    mode,
-                ]
-
+        ):
+            root = workspace.parent
+            part = root / (workspace.name + ".telechant-download") / "repo"
             ready = root / "source-ready"
-            with ThreadPoolExecutor(1) as worker:
-                job = worker.submit(
-                    engine.run_install_command, command("hold"), cwd=root, env=env
-                )
+            hold = True
+            selected = workspace / ".venv"
+            wait = engine.wait_for_install
+
+            def run(command, cwd, env, output, stage, *args, **kwargs):
+                if stage == "python":
+                    python = selected / (
+                        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+                    )
+                    if "venv" in command:
+                        python.parent.mkdir(parents=True)
+                        python.touch()
+                    return
+                if stage != "source":
+                    return
+                wait(command, cwd, env, output, stage, *args, **kwargs)
+                if hold and command[1] == "clone":
+                    wait(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-c",
+                            "from pathlib import Path; import time; Path('source-ready').touch(); time.sleep(60)",
+                        ],
+                        cwd,
+                        env,
+                        output,
+                        stage,
+                        *args,
+                        **kwargs,
+                    )
+
+            def python_find(command, **kwargs):
+                if command[1:3] == ["-I", "-c"]:
+                    return SimpleNamespace(stdout=str(selected))
+                if "find" in command:
+                    managed = workspace / ".uv-python" / "python"
+                    managed.parent.mkdir()
+                    managed.touch()
+                    return SimpleNamespace(stdout=str(managed))
+                return capture(command, **kwargs)
+
+            capture = engine.run_install_command
+            with (
+                patch.object(engine, "COMFY_COMMIT", commit),
+                patch.object(engine, "COMFY_SOURCE", str(source)),
+                patch.object(engine, "installer_output", return_value=nullcontext({})),
+                patch.object(engine, "wait_for_install", side_effect=run),
+                patch.object(engine, "run_install_command", side_effect=python_find),
+                ThreadPoolExecutor(1) as worker,
+            ):
+                job = worker.submit(engine.install_comfy, workspace, "cpu", selected)
                 try:
                     deadline = time.monotonic() + 10
                     while (
@@ -786,11 +839,48 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                             job.result(timeout=10)
                     finally:
                         engine.install_stopping.clear()
-            self.assertTrue((part / "partial").exists())
-            self.assertFalse(workspace.exists())
-            engine.run_install_command(command("resume"), cwd=root, env=env, check=True)
-            self.assertEqual(git_call(workspace, "rev-parse", "HEAD"), commit)
-            self.assertFalse(part.exists())
+                self.assertTrue((part / ".git").is_dir())
+                self.assertFalse(workspace.exists())
+                hold = False
+                engine.install_comfy(workspace, "cpu", selected)
+                self.assertEqual(git(workspace, "rev-parse", "HEAD"), commit)
+                self.assertEqual((workspace / "main.py").read_text(), "pinned")
+                self.assertFalse(part.exists())
+
+    def test_host_lock_uses_the_existing_os_lock_and_preserves_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock = Path(directory) / "telechant-host-setup.lock"
+            lock.write_bytes(b"existing")
+            code = """
+import os, sys
+with open(sys.argv[1], 'r+b') as lock:
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print('locked', flush=True)
+    sys.stdin.readline()
+"""
+            with subprocess.Popen(
+                [sys.executable, "-I", "-c", code, str(lock)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as previous:
+                try:
+                    self.assertEqual(previous.stdout.readline().strip(), "locked")
+                    with (
+                        self.assertRaises(TimeoutError),
+                        setup_host.file_lock(lock, timeout=0),
+                    ):
+                        self.fail("the previous process's lock was ignored")
+                finally:
+                    previous.stdin.close()
+            with setup_host.file_lock(lock, timeout=0):
+                pass
+            self.assertEqual(lock.read_bytes(), b"existing")
 
     def test_installer_nonzero_exit_is_still_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -804,8 +894,7 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
     def test_installer_observes_steps_and_cleans_up_on_interrupt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            events, scratch = root / "events", root / "downloads"
-            events.write_text("torch\n", encoding="ascii")
+            scratch = root / "downloads"
             scratch.mkdir()
             (scratch / "wheel").write_bytes(b"old")
             process = MagicMock(returncode=None)
@@ -818,8 +907,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 ticks += 1
                 if ticks == 1:
                     (scratch / "wheel").write_bytes(b"old+new")
-                elif ticks == 2:
-                    events.write_text("torch\npackages\n", encoding="ascii")
                 else:
                     raise KeyboardInterrupt
                 return False
@@ -834,11 +921,11 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 self.assertRaises(KeyboardInterrupt),
             ):
                 engine.wait_for_install(
-                    [], root, {}, {}, events, scratch, progress, lambda: None
+                    [], root, {}, {}, "torch", scratch, progress, lambda: None
                 )
             updates = [call.args for call in progress.call_args_list]
             self.assertIn(("torch", 4), updates)
-            self.assertEqual(updates[-1], ("packages", 0))
+            self.assertEqual(updates[-1], ("torch", 4))
             stop.assert_called_once_with(process, set())
 
     def test_install_download_activity_requires_a_new_peak(self):
@@ -846,8 +933,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            events = root / "events"
-            events.write_text("torch\n", encoding="ascii")
             tracker = install_progress.Installation()
             process = MagicMock(returncode=None)
             clock = 10
@@ -863,8 +948,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 10,
                 5,
                 1_100_000_100,
-                None,
-                20,
             ]
 
             def poll_tick(child, deadline):
@@ -875,8 +958,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     process.returncode = 0
                     return True
                 clock += 2
-                if len(observed) == 10:
-                    events.write_text("torch\npackages\n", encoding="ascii")
                 return False
 
             with (
@@ -886,8 +967,9 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 patch.object(engine, "monotonic", lambda: clock),
                 patch.object(install_progress, "monotonic", lambda: clock),
             ):
+                tracker.update("torch")
                 engine.watch_installer(
-                    process, events, root, tracker.update, tracker.warn, set()
+                    process, "torch", root, tracker.update, tracker.warn, set()
                 )
 
             self.assertEqual(
@@ -898,8 +980,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     ("torch", 1_000_000_000, 14),
                     *[("torch", 1_000_000_000, 14)] * 6,
                     ("torch", 1_100_000_000, 28),
-                    ("packages", None, 30),
-                    ("packages", 0, 30),
                 ],
             )
 
@@ -918,10 +998,9 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 / "pack"
             )
             uv = workspace / ".uv-python"
-            events, scratch = root / "events", root / "downloads"
+            scratch = root / "downloads"
             pack.mkdir(parents=True)
             scratch.mkdir()
-            events.write_text("source\n", encoding="ascii")
             tracker = install_progress.Installation()
             process = MagicMock(returncode=None)
             clock = 10
@@ -931,23 +1010,14 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 nonlocal clock
                 report = tracker.current
                 observed.append((report.step, report.downloaded, report.activity))
-                sample = len(observed)
-                if sample == 1:
-                    (pack / "tmp_pack_fixture").write_bytes(b"source")
-                elif sample == 2:
-                    events.write_text("source\npython\n", encoding="ascii")
-                elif sample == 3:
-                    uv.mkdir(parents=True)
-                    (uv / "archive").write_bytes(b"python")
-                elif sample == 4:
-                    events.write_text("source\npython\npackages\n", encoding="ascii")
-                elif sample == 5:
-                    (uv / "archive").write_bytes(b"more bytes")
+                if len(observed) % 2:
+                    folder = pack if report.step == "source" else uv
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "download").write_bytes(b"download")
                 else:
-                    process.returncode = 0
-                    return True
+                    child.returncode = 0
                 clock += 2
-                return False
+                return child.returncode is not None
 
             with (
                 patch.object(engine, "status", SimpleNamespace(installation=tracker)),
@@ -956,19 +1026,19 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                 patch.object(engine, "poll_installer", side_effect=poll_tick),
                 patch.object(engine, "monotonic", lambda: clock),
                 patch.object(install_progress, "monotonic", lambda: clock),
-                patch.object(
-                    engine, "temporary_size", wraps=engine.temporary_size
-                ) as measure,
             ):
-                engine.watch_installer(
-                    process,
-                    events,
-                    scratch,
-                    tracker.update,
-                    tracker.warn,
-                    set(),
-                    workspace=workspace,
-                )
+                for stage, folder in (("source", pack), ("python", uv)):
+                    tracker.update(stage)
+                    process.returncode = None
+                    engine.watch_installer(
+                        process,
+                        stage,
+                        scratch,
+                        tracker.update,
+                        tracker.warn,
+                        set(),
+                        work_folder=folder,
+                    )
             self.assertEqual(
                 observed,
                 [
@@ -976,23 +1046,6 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     ("source", 0, 12),
                     ("python", 0, 14),
                     ("python", 0, 16),
-                    ("packages", 0, 18),
-                    ("packages", 0, 18),
-                ],
-            )
-            self.assertEqual(
-                [entry.args for entry in measure.call_args_list],
-                [
-                    (scratch, 10.2),
-                    (pack, 10.2),
-                    (scratch, 12.2),
-                    (pack, 12.2),
-                    (scratch, 14.2),
-                    (uv, 14.2),
-                    (scratch, 16.2),
-                    (uv, 16.2),
-                    (scratch, 18.2),
-                    (scratch, 20.2),
                 ],
             )
 
@@ -1001,10 +1054,8 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            events = root / "events"
             scratch = root / "downloads"
             scratch.mkdir()
-            events.write_text("torch\n", encoding="ascii")
             workloads = {
                 "retrying": (
                     "import time\n"
@@ -1037,12 +1088,13 @@ sys.modules["comfy_cli.cmdline"] = SimpleNamespace(
                     ) as disk_usage,
                     engine.status.installing() as tracker,
                 ):
+                    tracker.update("torch")
                     engine.wait_for_install(
                         [sys.executable, "-I", "-c", workload],
                         root,
                         os.environ,
                         {},
-                        events,
+                        "torch",
                         scratch,
                         tracker.update,
                         tracker.warn,
@@ -1200,89 +1252,6 @@ main.run_bot()
     def test_cli_installer_stops_on_ctrl_c(self):
         self.check_installer_interrupt("cli")
 
-    def test_new_comfy_environment_uses_only_managed_python(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            workspace = root / "ComfyUI"
-            venv = workspace / ".venv"
-            managed = root / "managed" / "python3.13"
-            managed.parent.mkdir()
-            managed.touch()
-            resolver = SimpleNamespace(
-                _get_python_binary=lambda _: str(venv / "bin/python")
-            )
-            modules = {
-                "comfy_cli": SimpleNamespace(
-                    constants=SimpleNamespace(DEFAULT_CONFIG={"test": None}),
-                    resolve_python=resolver,
-                ),
-                "comfy_cli.command": SimpleNamespace(install=SimpleNamespace()),
-                "comfy_cli.cmdline": SimpleNamespace(
-                    app=lambda: resolver.ensure_workspace_python(workspace)
-                ),
-            }
-            observed = []
-
-            def comfy_cli(
-                command, cwd, env, output, events, scratch, progress, warn, *, workspace
-            ):
-                self.assertEqual(command[:3], [sys.executable, "-I", "-c"])
-                self.assertEqual(
-                    env["GIT_PYTHON_GIT_EXECUTABLE"], str(root / "system/git")
-                )
-                with (
-                    patch.dict(os.environ, env, clear=True),
-                    patch.object(sys, "argv", ["-c", *command[4:]]),
-                    patch.dict(sys.modules, modules),
-                    patch.object(subprocess, "run") as run,
-                    patch.object(
-                        subprocess, "check_output", return_value=str(managed)
-                    ) as find,
-                ):
-                    exec(command[3], {})
-                    observed.extend(
-                        [run.call_args_list[0], find.call_args, run.call_args_list[1]]
-                    )
-
-            with (
-                patch.dict(
-                    os.environ,
-                    {
-                        "UV_PYTHON": "python3",
-                        "UV_NO_MANAGED_PYTHON": "1",
-                        "VIRTUAL_ENV": str(root / ".venv"),
-                        "PYTHONHOME": str(root),
-                        "PYTHONPATH": str(root),
-                        "CONDA_PREFIX": str(root),
-                    },
-                ),
-                patch.object(engine, "version", return_value=engine.CLI_VERSION),
-                patch.object(engine, "installer_output", return_value=nullcontext({})),
-                patch.object(engine, "git_value", return_value=engine.COMFY_COMMIT),
-                patch.object(
-                    engine, "find_program", return_value=str(root / "system/git")
-                ),
-                patch.object(engine, "wait_for_install", side_effect=comfy_cli),
-            ):
-                engine.install_comfy(workspace, "cpu", venv)
-            for call in observed:
-                self.assertEqual(call.args[0][:4], [sys.executable, "-I", "-m", "uv"])
-                env = call.kwargs["env"]
-                self.assertEqual(
-                    env["UV_PYTHON_INSTALL_DIR"], str(workspace / ".uv-python")
-                )
-                for name in (
-                    "UV_PYTHON",
-                    "UV_NO_MANAGED_PYTHON",
-                    "VIRTUAL_ENV",
-                    "PYTHONHOME",
-                    "PYTHONPATH",
-                    "CONDA_PREFIX",
-                ):
-                    self.assertNotIn(name, env)
-            self.assertIn("--managed-python", observed[-1].args[0])
-            self.assertEqual(observed[-1].args[0][-2:], [str(managed), str(venv)])
-
     def test_tagger_installs_only_in_the_supplied_python(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1324,10 +1293,6 @@ main.run_bot()
             "    print('TELEGRAM_BOT_TOKEN' in os.environ, 'PATH' in os.environ,"
             " 'BOT_TOKEN' in os.environ, file=file)\n"
         )
-        (root / "cm_cli.py").write_text(code)
-        launch = comfy_launch.LaunchPlan(
-            root, Path(sys.executable), Path(sys.prefix), False, ()
-        )
         real = subprocess.Popen
 
         def python(command, *args, **kwargs):
@@ -1335,7 +1300,6 @@ main.run_bot()
             return real([sys.executable, "-c", code + "print('{}')"], *args, **kwargs)
 
         starts = {
-            "manager": lambda: comfy_launch.manager_settings(launch),
             "probe": lambda: comfy_launch.probe_backend(
                 Path(sys.executable), root, (), os.environ
             ),
@@ -1363,9 +1327,7 @@ main.run_bot()
                 report.unlink(missing_ok=True)
                 with (
                     self.subTest(name),
-                    patch.object(
-                        subprocess, "Popen", real if name == "manager" else python
-                    ),
+                    patch.object(subprocess, "Popen", python),
                     patch.object(engine, "find_program", return_value=sys.executable),
                 ):
                     start()

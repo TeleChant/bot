@@ -15,7 +15,7 @@ from app.chat import updates
 from app.comfy import api as comfy_api
 from app.comfy import process as comfy_process
 from app.comfy import state
-from app.comfy.comfy_launch import LaunchError
+from app.comfy.comfy_launch import LaunchError, LaunchPlan, launch_fingerprint
 from app.setup.telegram_setup import restarts
 
 READY = plan(upscaler=INSTALLED, tagger=INSTALLED)
@@ -342,6 +342,238 @@ class EngineTest(unittest.TestCase):
                 cli.assert_not_called()
         self.record.unlink()
         self.assertFalse(comfy_process.own_comfy())
+
+    def test_legacy_manager_restart_rechecks_effective_flags_ownership_and_idle(self):
+        root = self.record.parent.resolve()
+        main = root / "main.py"
+        main.touch()
+        python = root / "venv" / "python"
+        port = "49271"
+        args = (
+            "--listen",
+            "127.0.0.1",
+            "--cpu",
+            "--disable-all-custom-nodes",
+            "--port",
+            port,
+        )
+        launch = LaunchPlan(root, python, python.parent, False, args)
+        other = root / "other"
+        other.mkdir()
+        other_main = other / "main.py"
+        other_main.touch()
+        enable = ("--enable-manager",)
+        headless = (*enable, "--disable-manager-ui")
+        legacy_gui = (*enable, "--enable-manager-legacy-ui")
+
+        with (
+            patch.multiple(
+                state, COMFY_PORT=port, COMFY_DIR=root, COMFY_ARGS=list(args)
+            ),
+            patch.object(comfy_process, "plan_launch", return_value=launch),
+            patch.object(comfy_process, "select_launch", return_value=launch),
+            patch.object(comfy_process, "load_profile", return_value="auto") as profile,
+            patch.object(comfy_process, "comfy") as cli,
+            patch.object(comfy_process, "active_process_record") as active,
+            patch.object(comfy_process, "process_started", return_value=5.0) as started,
+            patch.object(comfy_process, "answering_processes") as targets,
+            patch.object(
+                comfy_process, "can_listen_again", return_value=True
+            ) as address,
+            patch.object(comfy_process, "engine_state") as engine,
+            patch.object(comfy_process, "tagger_loaded") as tagger,
+            patch.object(comfy_process, "stop_owned_comfy", return_value=True) as stop,
+            patch.object(comfy_process, "ensure_comfy") as start,
+        ):
+            cases = (
+                ("enable-gui", "venv-package", [None, None, True], enable),
+                ("enable-gui", "venv-package", ["enable-gui", None, True], enable),
+                ("disable-gui", "venv-package", ["disable-gui", None, True], headless),
+                (
+                    "enable-legacy-gui",
+                    "venv-package",
+                    ["enable-legacy-gui", None, True],
+                    legacy_gui,
+                ),
+                ("disable", "venv-package", ["disable", None, True], ()),
+            )
+
+            def set_case(mode, detected, previous, manager_flags):
+                cli.return_value = {
+                    "ok": True,
+                    "data": {
+                        "workspace": {
+                            "path": str(root),
+                            "manager_mode": mode,
+                            "manager_detected": detected,
+                        }
+                    },
+                }
+                active.return_value = {
+                    "pid": 12,
+                    "started": 5.0,
+                    "port": port,
+                    "settings": launch_fingerprint(launch, "auto", previous),
+                }
+                targets.return_value = [
+                    Mock(
+                        **{
+                            "cmdline.return_value": [
+                                str(python),
+                                str(main),
+                                *args,
+                                *(manager_flags * 2),
+                            ],
+                            "is_running.return_value": True,
+                        }
+                    ),
+                    Mock(
+                        pid=12,
+                        **{
+                            "create_time.return_value": 5.0,
+                            "is_running.return_value": True,
+                        },
+                    ),
+                ]
+                profile.return_value = "auto"
+                address.return_value = True
+                started.return_value = 5.0
+                stop.reset_mock()
+                start.reset_mock()
+                engine.side_effect = ["idle", "idle", "off"]
+                tagger.side_effect = [False, True]
+
+            for case in cases:
+                with self.subTest(mode=case[0], detected=case[1], previous=case[2]):
+                    set_case(*case)
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, lambda: True), "ready"
+                    )
+                    stop.assert_called_once_with(active.return_value)
+                    start.assert_called_once_with()
+
+            def actual_args():
+                return targets.return_value[0].cmdline.return_value
+
+            for label, alter, expected in (
+                (
+                    "changed mode",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_mode="enable-legacy-gui"
+                    ),
+                    "changed",
+                ),
+                (
+                    "unknown mode",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_mode="future"
+                    ),
+                    "changed",
+                ),
+                (
+                    "changed detection",
+                    lambda: cli.return_value["data"]["workspace"].update(
+                        manager_detected="none"
+                    ),
+                    "changed",
+                ),
+                (
+                    "changed profile",
+                    lambda: setattr(profile, "return_value", "nvidia"),
+                    "changed",
+                ),
+                (
+                    "wrong owner PID",
+                    lambda: setattr(targets.return_value[-1], "pid", 13),
+                    "changed",
+                ),
+                (
+                    "reused owner PID",
+                    lambda: setattr(started, "return_value", 6.0),
+                    "external",
+                ),
+                (
+                    "wrong listener workspace",
+                    lambda: actual_args().__setitem__(1, str(other_main)),
+                    "changed",
+                ),
+                (
+                    "appended option",
+                    lambda: actual_args().append("--enable-manager-legacy-ui"),
+                    "changed",
+                ),
+                ("one group missing", lambda: actual_args().pop(), "changed"),
+                (
+                    "other listener",
+                    lambda: setattr(targets, "return_value", []),
+                    "external",
+                ),
+                (
+                    "address conflict",
+                    lambda: setattr(address, "return_value", False),
+                    "address",
+                ),
+                (
+                    "busy initially",
+                    lambda: setattr(engine, "side_effect", ["busy"]),
+                    "busy",
+                ),
+                (
+                    "busy before stop",
+                    lambda: setattr(engine, "side_effect", ["idle", "busy"]),
+                    "busy",
+                ),
+            ):
+                with self.subTest(label=label):
+                    set_case(
+                        "disable-gui",
+                        "venv-package",
+                        ["disable-gui", None, True],
+                        headless,
+                    )
+                    alter()
+                    self.assertEqual(
+                        comfy_process.restart_comfy(lambda: True, lambda: True),
+                        expected,
+                    )
+                    stop.assert_not_called()
+                    start.assert_not_called()
+
+    def test_removed_manager_clone_cannot_be_ruled_out_by_none_and_unchanged_argv(self):
+        root = self.record.parent.resolve()
+        port = "49271"
+        with (
+            patch.object(state, "COMFY_PORT", port),
+            patch.object(
+                comfy_process,
+                "public_manager_state",
+                return_value=("not-installed", "none"),
+            ),
+            patch.object(comfy_process, "load_profile", return_value="auto"),
+            patch.object(comfy_process, "answering_processes") as targets,
+        ):
+            for restriction in (
+                (),
+                ("--disable-all-custom-nodes", "--whitelist-custom-n", "Manager"),
+            ):
+                with self.subTest(restriction=restriction):
+                    args = ("--cpu", *restriction, "--port", port)
+                    launch = LaunchPlan(
+                        root, root / "venv/python", root / "venv", False, args
+                    )
+                    saved = {
+                        "pid": 12,
+                        "started": 5.0,
+                        "port": port,
+                        "settings": launch_fingerprint(
+                            launch, "auto", [None, None, False]
+                        ),
+                    }
+                    with patch.object(
+                        comfy_process, "plan_launch", return_value=launch
+                    ):
+                        self.assertFalse(comfy_process.legacy_settings_match(saved))
+                    targets.assert_not_called()
 
     def test_only_a_successful_start_is_recorded(self):
         folder = Path("/venv")
