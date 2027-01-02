@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from app import main
-from app.chat import updates
+from app.chat import saved_jobs, updates
 from app.chat.bot import Bot
 from app.chat.channel_access import ChannelAccess
 from app.chat.jobs_channel import ChannelDestination, JobsChannel
@@ -38,7 +38,7 @@ COLLIDING_IDS = [UUID(int=0x27A), UUID(int=0x713)]
 def urls(message):
     return [
         button["url"]
-        for row in message["reply_markup"]["inline_keyboard"]
+        for row in ((message.get("reply_markup") or {}).get("inline_keyboard") or ())
         for button in row
         if "url" in button
     ]
@@ -95,6 +95,10 @@ class ChannelSession(ForumSession):
 
 
 class JobsChannelTest(unittest.TestCase):
+    def test_neutral_message_needs_no_reply_markup(self):
+        self.assertEqual(urls({"text": "Jobs"}), [])
+        self.assertEqual(urls({"text": "Jobs", "reply_markup": {}}), [])
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -383,6 +387,7 @@ class JobsChannelTest(unittest.TestCase):
             wait_for(
                 lambda: len(session.posts()) == 3 and all(map(urls, session.posts()))
             )
+            third_id = session.posts()[2]["message_id"]
             group = self.groups[A]
             number = jobs[0].data["progress_id"]
             _, progress = group.running[number]
@@ -428,17 +433,22 @@ class JobsChannelTest(unittest.TestCase):
             self.assertEqual(self.index(), prior_index)
             session.channel_request = lambda *_: None
             self.channel.refresh()
-            wait_for(
-                lambda: len(session.posts()) == 3
-                and all(map(urls, session.posts()))
-                and session.posts()[1]["message_id"] != ids[1]
-            )
+
+            def replaced():
+                posts = session.posts()
+                return (
+                    len(posts) == 3
+                    and all(map(urls, posts))
+                    and posts[-1]["message_id"] not in (*ids, third_id)
+                )
+
+            wait_for(replaced)
             fixed = [message["message_id"] for message in session.posts()]
-            self.assertEqual(fixed[0], ids[0])
+            self.assertEqual(fixed[:2], [ids[0], third_id])
             self.assertNotIn("changed-canary", session.posts()[0]["text"])
             wait_for(
                 lambda: urls(session.forum.messages[B, jobs[1].data["progress_id"]])
-                == [private_message_link(CHANNEL, fixed[1])]
+                == [private_message_link(CHANNEL, fixed[2])]
             )
             session.channel_request = stall
             self.channel.refresh()
@@ -993,6 +1003,15 @@ class JobsChannelTest(unittest.TestCase):
     def test_exact_active_original_keeps_channel_order_in_process_and_after_restart(
         self,
     ):
+        self.check_observed_original("running")
+
+    def test_exact_pending_original_waits_in_order_in_process_and_after_restart(self):
+        self.check_observed_original("pending")
+
+    def test_known_original_keeps_its_link_during_a_temporary_evidence_gap(self):
+        self.check_observed_original("running", temporary_error=True)
+
+    def check_observed_original(self, queue_state, *, temporary_error=False):
         s = self.session
         first = s.send_prompt(A, 11, "original fixture")
         later = s.send_prompt(B, 12, "later fixture")
@@ -1009,10 +1028,15 @@ class JobsChannelTest(unittest.TestCase):
             if path == f"history/{prompt}":
                 return {}
             if path == "queue":
-                return {
-                    "queue_running": [[0, prompt]] if evidence else [],
-                    "queue_pending": [],
+                if temporary_error and not evidence:
+                    raise error(503, "synthetic engine temporarily unavailable")
+                queue = {
+                    "queue_running": [[0, "another-running-id"]],
+                    "queue_pending": [[0, "another-pending-id"]],
                 }
+                if evidence:
+                    queue[f"queue_{queue_state}"].append([1, prompt])
+                return queue
             raise AssertionError(path)
 
         submit = Bot.submit_job
@@ -1028,8 +1052,14 @@ class JobsChannelTest(unittest.TestCase):
         def states():
             return [post["text"].split(" · ")[0] for post in s.posts()]
 
-        active = translate("ja", "jobs_channel_active")
         waiting = lambda count: translate("ja", "jobs_channel_waiting", count=count)
+        observed_status = (
+            waiting(0)
+            if queue_state == "pending"
+            else translate("ja", "jobs_channel_active")
+        )
+
+        unavailable = translate("ja", "jobs_channel_unavailable")
 
         def until(check):
             for _ in range(400):
@@ -1042,14 +1072,64 @@ class JobsChannelTest(unittest.TestCase):
         def initial():
             yield [first]
             yield from until(
-                lambda: states() == [active]
+                lambda: states() == [observed_status]
                 and any(
                     post.get("text") == translate("en", "job_waiting_engine")
                     for post in s.forum.messages.copy().values()
                 )
             )
             yield [later]
-            yield from until(lambda: states() == [active, waiting(1)])
+            yield from until(lambda: states() == [observed_status, waiting(1)])
+            original_post, later_post = s.posts()
+            original_id = original_post["message_id"]
+            later_id = later_post["message_id"]
+            original_source, later_source = s.progress_for(first), s.progress_for(later)
+            original_url = private_message_link(CHANNEL, original_id)
+            later_url = private_message_link(CHANNEL, later_id)
+            yield from until(
+                lambda: urls(original_source) == [original_url]
+                and urls(later_source) == [later_url]
+            )
+            initial_index = self.index()
+            initial_links = (urls(original_post), urls(later_post))
+            self.assertEqual(
+                initial_links,
+                (
+                    [forum_message_link(A, 11, original_source["message_id"])],
+                    [forum_message_link(B, 12, later_source["message_id"])],
+                ),
+            )
+            sends = sum(method == "sendMessage" for method, *_ in s.channel_calls)
+            nonlocal evidence
+            evidence = False
+            yield from until(
+                lambda: states() == [unavailable, waiting(0)]
+                and not urls(original_source)
+            )
+            self.assertEqual(
+                [post["message_id"] for post in s.posts()], [original_id, later_id]
+            )
+            self.assertEqual([urls(post) for post in s.posts()], [[], initial_links[1]])
+            self.assertEqual(urls(later_source), [later_url])
+            self.assertEqual(self.index(), initial_index)
+            if temporary_error:
+                evidence = True
+                yield from until(
+                    lambda: states() == [observed_status, waiting(1)]
+                    and urls(original_source) == [original_url]
+                )
+                self.assertEqual(
+                    [post["message_id"] for post in s.posts()], [original_id, later_id]
+                )
+                self.assertEqual(tuple(map(urls, s.posts())), initial_links)
+                self.assertEqual(urls(later_source), [later_url])
+                self.assertEqual(self.index(), initial_index)
+                self.assertEqual(
+                    sum(method == "sendMessage" for method, *_ in s.channel_calls),
+                    sends,
+                )
+                evidence = False
+                yield from until(lambda: states() == [unavailable, waiting(0)])
             self.assertIsNone(s.delivery.render_progress)
             self.assertEqual(s.renders, [original])
             try:
@@ -1066,14 +1146,18 @@ class JobsChannelTest(unittest.TestCase):
             start(topics, groups)
 
         def restart():
-            wait_for(lambda: states() == [waiting(0)])
+            nonlocal evidence
+            evidence = True
             yield []
-            yield from until(lambda: states() == [active, waiting(1)])
+            yield from until(
+                lambda: Counter(states()) == Counter([observed_status, waiting(1)])
+            )
             self.assertIsNone(s.delivery.render_progress)
             self.assertEqual(s.renders, [original])
-            nonlocal evidence
             evidence = False
-            yield from until(lambda: states() == [waiting(0)])
+            yield from until(
+                lambda: Counter(states()) == Counter([unavailable, waiting(0)])
+            )
             self.assertEqual(s.renders, [original])
             try:
                 s.stop()
@@ -1097,3 +1181,216 @@ class JobsChannelTest(unittest.TestCase):
         finally:
             gate.set()
             restored_gate.set()
+
+    def test_original_keeps_queue_position_when_evidence_returns(self):
+        session = self.session
+        gate = threading.Event()
+        original = session.seed(71, group=A, stage="running", prompt_id="original-71")
+        progress = session.forum.add(A, 11)["message_id"]
+        original.save(progress_id=progress)
+        second = session.send_prompt(B, 12, "second synthetic job")
+        third = session.send_prompt(B, 12, "third synthetic job")
+        session.on_render = lambda _seed: gate.wait(12)
+        phase = "unknown"
+
+        def engine(path, *, timeout):
+            if path == "history/original-71":
+                if phase == "terminal":
+                    return {
+                        "original-71": {
+                            "prompt": [0, "original-71"],
+                            "status": {"completed": True, "status_str": "success"},
+                            "outputs": {
+                                "3": {
+                                    "images": [
+                                        {
+                                            "type": "output",
+                                            "subfolder": "",
+                                            "filename": "completed.png",
+                                        }
+                                    ]
+                                }
+                            },
+                        }
+                    }
+                return {}
+            if path == "queue":
+                return {
+                    "queue_running": [[0, "original-71"]] if phase == "active" else [],
+                    "queue_pending": [[0, "original-71"]] if phase == "pending" else [],
+                }
+            raise AssertionError(path)
+
+        def states():
+            return [(post["text"], urls(post)) for post in session.posts()]
+
+        waiting = lambda count: translate("ja", "jobs_channel_waiting", count=count)
+
+        def status(post):
+            return post[0].split(" · ")[0]
+
+        def newer_links():
+            posts = session.posts()
+            records = {
+                item.data["progress_id"]: item
+                for item in session.store.read()
+                if item.data["reply"]["chat_id"] == B
+            }
+            links = {}
+            for post in posts[:2]:
+                number = int(urls(post)[0].split("?", 1)[0].rsplit("/", 1)[1])
+                self.assertIn(number, records)
+                self.assertEqual(urls(post), [forum_message_link(B, 12, number)])
+                backlink = private_message_link(CHANNEL, post["message_id"])
+                wait_for(lambda: urls(session.forum.messages[B, number]) == [backlink])
+                links[post["message_id"]] = (urls(post), backlink)
+            return links
+
+        def steps():
+            nonlocal phase
+            yield []
+            full_id = original.path.stem.split("-")[1]
+            wait_for(
+                lambda: self.topics.cards[A][full_id].progress.needs_recovery
+                and not session.idle.pending()
+            )
+            yield [second, third]
+            wait_for(
+                lambda: len(states()) == 2
+                and all(links for _, links in states())
+                and len(session.renders) == 1
+            )
+            self.assertEqual(status(states()[1]), waiting(1))
+            before = newer_links()
+            phase = "active"
+            yield TimeoutError("synthetic Telegram disconnect")
+            yield []
+
+            def reconnected():
+                posts = states()
+                return (
+                    len(posts) == 3
+                    and status(posts[1]) == waiting(2)
+                    and status(posts[2]) == translate("ja", "jobs_channel_active")
+                    and posts[2][1] == [forum_message_link(A, 11, progress)]
+                )
+
+            wait_for(reconnected)
+            self.assertEqual(newer_links(), before)
+            original_post = session.posts()[2]["message_id"]
+            wait_for(
+                lambda: urls(session.forum.messages[A, progress])
+                == [private_message_link(CHANNEL, original_post)]
+            )
+            self.assertEqual(self.index()["sources"][str(A)][full_id], original_post)
+            phase = "pending"
+
+            def pending():
+                posts = states()
+                return (
+                    len(posts) == 3
+                    and status(posts[1]) == waiting(2)
+                    and status(posts[2]) == waiting(0)
+                    and posts[2][1] == [forum_message_link(A, 11, progress)]
+                )
+
+            wait_for(pending)
+            self.assertEqual(session.posts()[2]["message_id"], original_post)
+            self.assertEqual(
+                urls(session.forum.messages[A, progress]),
+                [private_message_link(CHANNEL, original_post)],
+            )
+            self.assertEqual(newer_links(), before)
+            phase = "terminal"
+            wait_for(
+                lambda: [status(post) for post in states() if post[1]]
+                == [translate("ja", "jobs_channel_active"), waiting(1)]
+                and len(session.renders) == 1
+            )
+            self.assertEqual(newer_links(), before)
+            gate.set()
+            wait_for(lambda: not states() and not session.idle.pending())
+            session.stop()
+            yield []
+
+        session.image(session.output / "completed.png", 0)
+        try:
+            with (
+                patch("app.comfy.jobs.comfy_json", side_effect=engine),
+                self.wired(steps()) as run,
+            ):
+                original_poll = session.on_poll
+
+                def maybe_offline(fields):
+                    result = original_poll(fields)
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                session.on_poll = maybe_offline
+                run()
+        finally:
+            gate.set()
+
+    def test_same_saved_job_preserves_budget_if_submit_checkpoint_is_denied(self):
+        session = self.session
+        job = session.seed(73, group=A)
+        job.save(progress_id=session.forum.add(A, 11)["message_id"])
+        full_id = job.path.stem.split("-")[1]
+        attempts, submitted = [], []
+        session.on_render = submitted.append
+
+        def lose(method, fields):
+            if method == "sendMessage":
+                attempts.append(fields)
+                if len(attempts) <= 2:
+                    session.forum("https://telegram.test/sendMessage", fields)
+                    raise TimeoutError
+
+        session.channel_request = lose
+
+        def first():
+            wait_for(lambda: len(attempts) == 2)
+            self.assertEqual(self.index()["sources"][str(A)][full_id], -1)
+            yield []
+            wait_for(
+                lambda: not session.idle.pending()
+                and (A, full_id) not in self.topics.render_queue
+                and not self.channel.dirty
+            )
+            record = next(
+                item for item in session.store.read() if item.path == job.path
+            )
+            self.assertEqual(
+                (record.data["stage"], record.data["prompt_id"]), ("queued", None)
+            )
+            self.assertFalse(submitted)
+            self.assertEqual(self.index()["sources"][str(A)][full_id], -1)
+            self.assertFalse(any(map(urls, session.posts())))
+            session.stop()
+            yield []
+
+        def second():
+            yield []
+            wait_for(lambda: len(session.receipts) == 1 and not session.idle.pending())
+            wait_for(lambda: full_id not in self.index()["sources"].get(str(A), {}))
+            self.assertEqual(submitted, [73])
+            self.assertFalse(any(map(urls, session.posts())))
+            session.stop()
+            yield []
+
+        original_write = saved_jobs.write_json
+
+        def denied(path, data):
+            if path == job.path and data["stage"] == "running":
+                raise PermissionError
+            return original_write(path, data)
+
+        with (
+            patch.object(saved_jobs, "write_json", side_effect=denied),
+            self.wired(first()) as run,
+        ):
+            run()
+        with self.wired(second()) as run:
+            run()
+        self.assertEqual(len(attempts), 2)

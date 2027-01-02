@@ -283,7 +283,7 @@ class Jobs:
                 except ObserveJob:
                     observing = True
                     if progress.jobs_topic is not None:
-                        progress.jobs_topic.observe_original(progress, False)
+                        progress.jobs_topic.observe_original(progress, None)
                     return True
                 finally:
                     with self.delivery.changed:
@@ -360,7 +360,7 @@ class Jobs:
                                 # Give the original ID one observation window per drain.
                                 deadline = now + min(state.TIMEOUT, age_left)
                             deadline = min(deadline, now + age_left)
-                            active = False
+                            active = None
                             try:
                                 if now < deadline:
                                     observed_outage = drained_outage
@@ -379,7 +379,11 @@ class Jobs:
                             if progress.jobs_topic is not None:
                                 progress.jobs_topic.observe_original(
                                     progress,
-                                    active and progress.original_prompt_id == prompt_id,
+                                    (
+                                        active
+                                        if progress.original_prompt_id == prompt_id
+                                        else None
+                                    ),
                                 )
                             if active:
                                 progress.show(self.tr("job_waiting_engine"))

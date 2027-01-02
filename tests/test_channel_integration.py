@@ -705,6 +705,9 @@ class ChannelIntegrationTest(unittest.TestCase):
                 None,
             )
 
+        def channel_links():
+            return [links for post in s.posts() if (links := urls(post))]
+
         def until(check):
             for _ in range(500):
                 if check():
@@ -730,10 +733,8 @@ class ChannelIntegrationTest(unittest.TestCase):
             self.assertIsNone(invitation())
             self.assertFalse(s.posts())
             yield [s.press(owner_menu, repair)]
-            yield from until(lambda: invitation() and s.posts() and urls(s.posts()[0]))
-            self.assertEqual(
-                urls(s.posts()[0]), [forum_message_link(A, 11, progress["message_id"])]
-            )
+            expected = [[forum_message_link(A, 11, progress["message_id"])]]
+            yield from until(lambda: invitation() and channel_links() == expected)
             render_gate.set()
             yield from until(lambda: s.receipts and not s.posts())
             old = invitation()["message_id"]

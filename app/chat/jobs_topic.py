@@ -72,7 +72,7 @@ class Card:
     waiting: bool
     wait: int
     awaits_evidence: bool = False
-    original_active: bool = False
+    original_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +172,7 @@ class JobsTopics:
         self.groups = {}
         self.cards = {}
         self.render_queue = {}
+        self.channel_order = {}
         self.channel = channel
         self.channel_sources = None
         self.channel_invitation = None
@@ -231,31 +232,35 @@ class JobsTopics:
         if self.channel is None or not self.restored or self.channel_sources is None:
             return
         entries = []
-        # An unresolved original can become observable again after a reconnect.
-        live_jobs = {
-            (chat, job_id)
-            for chat, cards in self.cards.items()
-            for job_id, card in cards.items()
-            if card.awaits_evidence
-        }
+        live_jobs = set()
         ahead = 0
-        for chat, job_id in self.render_queue:
+        for key in self.channel_order:
+            chat, job_id = key
             card = self.cards.get(chat, {}).get(job_id)
             if card is not None:
-                live_jobs.add((chat, job_id))
-                if card.awaits_evidence and not card.original_active:
-                    continue
+                live_jobs.add(key)
+            if key not in self.render_queue or (
+                card is not None
+                and card.awaits_evidence
+                and card.original_state is None
+            ):
+                continue
             if (
                 chat in self.channel_sources
                 and card is not None
                 and self.eligible(self.groups[chat])
                 and (source := self.queue_source(card.progress))
             ):
-                entries.append((source, ahead if card.waiting else None))
+                waiting = (
+                    card.original_state == "pending"
+                    if card.awaits_evidence
+                    else card.waiting
+                )
+                entries.append((source, ahead if waiting else None))
             ahead += 1
         self.channel.update(entries, live_jobs=live_jobs)
 
-    def observe_original(self, progress, active):
+    def observe_original(self, progress, queue_state):
         """Project only the existing recovery observer's exact-ID evidence."""
         if self.channel is None:
             return
@@ -269,7 +274,7 @@ class JobsTopics:
             ):
                 return
             card.awaits_evidence = True
-            card.original_active = active
+            card.original_state = queue_state
             self.project_channel()
 
     def finish_observation(self, progress):
@@ -285,7 +290,7 @@ class JobsTopics:
             ):
                 return
             self.render_queue.pop(key, None)
-            card.original_active = False
+            card.original_state = None
             self.project_channel()
 
     def set_channel_sources(self, chats):
@@ -391,8 +396,10 @@ class JobsTopics:
                 self.render_queue.setdefault((chat, job_id), False)
             progress.jobs_topic = self
             if self.channel is not None:
+                # Reconnect retries keep their first admission position.
+                self.channel_order[chat, job_id] = None
                 cards[job_id].awaits_evidence = restored and not waiting
-                cards[job_id].original_active = False
+                cards[job_id].original_state = None
                 progress.channel_reference = queue_reference(job_id)
             self.mark(chat)
             self.project_channel()
@@ -433,6 +440,19 @@ class JobsTopics:
                 self.render_queue[chat, job_id] = False
             elif not retain and group.delivery.render_progress is not progress:
                 self.render_queue.pop((chat, job_id), None)
+            # A durable recovery can be absent from the renderer while its
+            # Channel intent and original admission position are still live.
+            key = chat, job_id
+            if key in self.channel_order and key not in self.render_queue:
+                saved = progress.saved
+                recovering = (
+                    progress.needs_recovery
+                    and saved is not None
+                    and saved.persisted_stage is not None
+                    and not saved.done
+                )
+                if terminal or card is None or not recovering:
+                    self.channel_order.pop(key, None)
             # A canceled renderer holder still counts until its renderer release.
             if card is None:
                 self.project_channel()

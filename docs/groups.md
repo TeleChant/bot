@@ -81,7 +81,7 @@ In the Bot’s private menu, the registered owner can tap **Set up shared Channe
 
 The **Jobs** topic in each participating group shows the same **Apply to join** link. Eligible current members of any participating group can use it to apply.
 
-The Channel shows the shared queue. Each entry and its original progress message show the same four-character job reference. Tap **Open progress** in the Channel to open that job’s progress message. Tap **Open shared queue** on the progress message to open that job’s exact Channel post.
+The Channel shows the shared queue. Telegram keeps posts in posting order. Use the status and the number of jobs ahead shown on each card to follow the queue. Each entry and its original progress message show the same four-character job reference. Tap **Open progress** in the Channel to open that job’s progress message. Tap **Open shared queue** on the progress message to open that job’s exact Channel post.
 
 If Telegram doesn’t confirm a send, a neutral placeholder may remain without a link or job details. The Bot tries one automatic replacement. If the control or entry is still missing, the registered owner can use **Repair shared queue posts** in the Bot’s private menu.
 

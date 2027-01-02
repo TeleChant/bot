@@ -565,15 +565,26 @@ class JobsChannel:
                 self.remove(destination, post)
             index.record(key, None)
 
+        unavailable = JobsTopics.payload(destination.tr("jobs_channel_unavailable"))
         for key, post in tuple(index.posts.items()):
-            if key not in active:
-                if post in NEUTRAL_INTENTS:
-                    if key not in live_jobs:
-                        check_snapshot()
-                        index.record(key, None)
-                else:
-                    drop(key)
-        for position, key in enumerate(desired):
+            if key in active:
+                continue
+            if post in NEUTRAL_INTENTS:
+                if key not in live_jobs:
+                    check_snapshot()
+                    index.record(key, None)
+            elif key not in live_jobs:
+                drop(key)
+            else:
+                check_snapshot()
+                self.unlink(destination, post, pending)
+                cache_key = destination.chat_id, post
+                if displayed.get(cache_key) != unavailable:
+                    if self.edit(destination, post, unavailable):
+                        displayed[cache_key] = unavailable
+                    else:
+                        drop(key, missing=True)
+        for key in desired:
             check_snapshot()
             source, ahead = entries[key]
             post = index.posts.get(key)
@@ -581,27 +592,14 @@ class JobsChannel:
                 continue
             if post == INTENT:
                 post = None
-            later = [
-                item
-                for item in desired[position + 1 :]
-                if message_id(index.posts.get(item))
-            ]
-            out_of_order = post and any(index.posts[item] < post for item in later)
             fields = self.payload(destination, source, ahead)
-            if post and not out_of_order:
-                if displayed.get((destination.chat_id, post)) != fields:
-                    if self.edit(destination, post, fields):
-                        displayed[destination.chat_id, post] = fields
-                    else:
-                        drop(key, missing=True)
-                        post = None
-            if out_of_order:
-                drop(key)
-                post = None
+            if post and displayed.get((destination.chat_id, post)) != fields:
+                if self.edit(destination, post, fields):
+                    displayed[destination.chat_id, post] = fields
+                else:
+                    drop(key, missing=True)
+                    post = None
             if not post:
-                # Telegram appends new posts. Rebuild only the known suffix.
-                for item in reversed(later):
-                    drop(item)
                 with self.changed:
                     if not self.current_source(destination, source):
                         continue

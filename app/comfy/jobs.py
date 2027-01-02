@@ -28,7 +28,7 @@ class Cancelled(Exception):
 
 
 def observe_history(prompt_id, deadline):
-    """Check the exact job once, returning history and whether it is still active."""
+    """Check the exact job once, returning history and its active queue state."""
     if state.desktop_mode():
         check_comfy_workspace()
     path = f"history/{job_path_id(prompt_id)}"
@@ -51,12 +51,9 @@ def observe_history(prompt_id, deadline):
     history = read_history()
     if prompt_id not in history:
         queue = read("queue")
-        if any(
-            item[1] == prompt_id
-            for key in ("queue_running", "queue_pending")
-            for item in queue[key]
-        ):
-            return None, True
+        for status in ("running", "pending"):
+            if any(item[1] == prompt_id for item in queue[f"queue_{status}"]):
+                return None, status
         # The engine can move the job to history between these requests.
         history = read_history()
     record = history.get(prompt_id)
@@ -66,8 +63,8 @@ def observe_history(prompt_id, deadline):
         and record["status"]["completed"] is True
         and record["status"]["status_str"] == "success"
     ):
-        return record, False
-    return None, False
+        return record, None
+    return None, None
 
 
 def watch_history(progress, stop, finished):
