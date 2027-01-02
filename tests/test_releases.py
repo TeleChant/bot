@@ -332,29 +332,28 @@ class BootstrapConfirmationTest(TerminalCase):
                 self.assertFalse(self.calls.exists())
                 self.assertFalse(self.installed.exists())
 
-    def deny_writing_prompt_to_controlling_terminal(self):
-        # Model the failed output open while keeping /dev/tty input on a real PTY.
+    def restrict_terminal_open(self, original, replacement):
+        # Simulate a failed open without losing the real controlling terminal.
         source = Path(self.command[-1]).read_text(encoding="utf-8")
-        original = "show_install_confirmation >/dev/tty"
         self.assertEqual(source.count(original), 1)
         restricted = self.root / "restricted-install.sh"
         restricted.write_text(
-            source.replace(original, "show_install_confirmation >/"),
+            source.replace(original, replacement),
             encoding="utf-8",
         )
         return (*self.command[:-1], str(restricted))
 
     def test_readable_terminal_with_no_write_access_respects_decline_once(self):
-        command = self.deny_writing_prompt_to_controlling_terminal()
+        command = self.restrict_terminal_open(
+            "show_install_confirmation >/dev/tty", "show_install_confirmation >/"
+        )
         self.assertEqual(self.confirm_terminal(b"n\n", command=command), 1)
         self.assertEqual(self.output.count(self.prompt), 1)
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.installed.exists())
 
-    def test_readable_terminal_without_visible_output_stops_before_installing(self):
-        shell, flag, pipeline, name, script = (
-            self.deny_writing_prompt_to_controlling_terminal()
-        )
+    def assert_terminal_failure_stops_installation(self, command, message):
+        shell, flag, pipeline, name, script = command
         self.start(
             shell,
             flag,
@@ -366,11 +365,25 @@ class BootstrapConfirmationTest(TerminalCase):
         )
         self.assertEqual(self.ended(seconds=5), 1)
         self.assertIn(
-            "Could not display the installation prompt",
+            message,
             self.calls.with_suffix(".stderr").read_text(encoding="utf-8"),
         )
         self.assertFalse(self.calls.exists())
         self.assertFalse(self.installed.exists())
+
+    def test_readable_terminal_without_visible_output_stops_before_installing(self):
+        command = self.restrict_terminal_open(
+            "show_install_confirmation >/dev/tty", "show_install_confirmation >/"
+        )
+        self.assert_terminal_failure_stops_installation(
+            command, "Could not display the installation prompt"
+        )
+
+    def test_attached_terminal_with_unreadable_input_stops_before_installing(self):
+        command = self.restrict_terminal_open("3</dev/tty", "3</dev/null/no-terminal")
+        self.assert_terminal_failure_stops_installation(
+            command, "Could not read installation confirmation"
+        )
 
     def test_no_controlling_terminal_installs_automatically(self):
         result = subprocess.run(

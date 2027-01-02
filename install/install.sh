@@ -28,7 +28,7 @@ telechant_install() (
     }
 
     # Keep stdin available for the script when it is piped into sh.
-    if ! {
+    {
         if ! show_install_confirmation >/dev/tty; then
             if [ -t 4 ]; then
                 show_install_confirmation >&4 || exit 1
@@ -41,7 +41,7 @@ telechant_install() (
         fi
         IFS= read -r answer <&3 || exit 1
         case "$answer" in y|Y) ;; *) exit 1 ;; esac
-    } 4>&2 2>/dev/null 3</dev/tty; then
+    } 4>&2 2>/dev/null 3</dev/tty || {
         # A failed open can also mean that access to an attached terminal was denied.
         if terminal=$(ps -p "$$" -o tty= 2>/dev/null); then
             case "$terminal" in
@@ -54,7 +54,7 @@ telechant_install() (
             printf 'Could not read installation confirmation from the terminal.\n' >&2
             exit 1
         fi
-    fi
+    }
 
     fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 
