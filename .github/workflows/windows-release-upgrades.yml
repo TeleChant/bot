@@ -1,0 +1,333 @@
+name: Native Windows 0.3.0 beta 1 install and five public upgrades
+on:
+  push:
+    branches: ['worker/telechant-0.3.0-beta1-upgrades-b718f49']
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TELECHANT_FIXTURE_HEAD: 'b718f49404a0fee3dac1c200588f7c1fb39631ee'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.14.0'
+      - name: Stage tools and verify the exact candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $env:TELECHANT_FIXTURE_HEAD) { throw 'Unexpected candidate' }
+          $sandbox = Join-Path $env:RUNNER_TEMP 'telechant-0.3.0-beta1-release-matrix'
+          New-Item -ItemType Directory -Path $sandbox | Out-Null
+          $check = Join-Path $sandbox 'release-upgrade-matrix.py'
+          $fixture = Join-Path $sandbox 'release-feed-fixture.py'
+          @'
+          """Prepare and verify five genuine old TeleChant installations in isolated homes."""
+
+          import argparse
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+
+          OLD = {
+              "v0.2.0-beta.1": "bcee2781cf95687ff838b777b7209d59e46dea97",
+              "v0.2.0-beta.2": "42691b6859a6c971a41cbee9f4ea4228fa15c72d",
+              "v0.2.1-beta.1": "967c9da105afe01ad3dcd793af86d5e068e30764",
+              "v0.2.1-beta.2": "6c8c960b7a9ac26b4f759b5e9ce854a1157e8997",
+              "v0.2.1-beta.3": "7bf751f2e02b17699194a939c6991152af14068e",
+          }
+          TARGET = "v0.3.0-beta.1"
+          FILES = (
+              "install/install.sh", "install/install.ps1", "app/setup/releases.py",
+              "app/setup/update.py", "pyproject.toml", "uv.lock", "bot.py",
+          )
+          LICENSE_PATH = "app/licenses/sdxl-LICENSE.md"
+          LICENSE_DIGEST = "19b6998b569b53ac1fc2158a8a3202c8699a9a4605b47075715d9c96be7fb6d0"
+          FIXTURES = {
+              ".env": b"TELECHANT_RELEASE_FIXTURE=isolated\nCOMFYUI_PORT=8468\n",
+              "data/fixture.json": b'{"case":"isolated-public-upgrade"}\n',
+              "data/rooms.-1000000009876.json": (
+                  b'{"chat_id":-1000000009876,"initialized":true,"language":"ja",'
+                  b'"generation_settings":{"steps":24},"topic_settings":{},"rooms":{}}\n'
+              ),
+          }
+          READ_SETTINGS = """
+          from pathlib import Path
+          from queue import SimpleQueue
+          import sys
+          sys.path.insert(0, sys.argv[1])
+          from app.chat.bot import Bot
+          from app.comfy import state
+          group = Bot(None, -1000000009876, None, None, SimpleQueue())
+          assert group.initialized and group.language == 'ja'
+          assert group.generation_settings['steps'] == 24
+          assert state.DATA == Path(sys.argv[2]) / 'data'
+          """
+
+
+          def sha(path):
+              with path.open("rb") as file:
+                  return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+          def version_values(tag):
+              base, beta = tag.removeprefix("v").split("-beta.")
+              return f"{base}b{beta}", f"{base} beta {beta}"
+
+
+          def application_files(tag):
+              return (*FILES, LICENSE_PATH) if tag == TARGET else FILES
+
+
+          class Matrix:
+              def __init__(self, repo, root):
+                  self.repo = repo
+                  self.root = root
+
+              def git(self, *args):
+                  return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
+
+              def archive(self, tag, commit):
+                  resolved = self.git("rev-parse", f"{commit}^{{commit}}")
+                  assert resolved == commit, (tag, resolved, commit)
+                  if tag in OLD:
+                      tag_sha = self.git("rev-parse", f"refs/tags/{tag}^{{commit}}")
+                      assert tag_sha == commit, (tag, tag_sha, commit)
+                  folder = self.root / "sources" / tag
+                  folder.mkdir(parents=True, exist_ok=True)
+                  archive = folder / "source.tar.gz"
+                  subprocess.run(
+                      ["git", "-C", str(self.repo), "archive", "--format=tar.gz",
+                       "--prefix=source/", f"--output={archive}", commit], check=True,
+                  )
+                  with tarfile.open(archive) as package:
+                      for name in application_files(tag):
+                          output = folder / name
+                          output.parent.mkdir(parents=True, exist_ok=True)
+                          with package.extractfile("source/" + name) as file:
+                              output.write_bytes(file.read())
+                  print(f"Archive {tag} {commit} SHA-256 {sha(archive)}", flush=True)
+
+              def home(self, label):
+                  return self.root / "homes" / f"{label} fixture"
+
+              def launcher(self, label):
+                  name = "telechant.cmd" if os.name == "nt" else "telechant"
+                  return self.root / "launchers" / label / name
+
+              def env(self, label, destination):
+                  env = os.environ.copy()
+                  for key in ("TELECHANT_SOURCE", "TELECHANT_VERSION", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX"):
+                      env.pop(key, None)
+                  wrapper = Path(__file__).with_name("release-feed-fixture.py").resolve(strict=True)
+                  env.update(
+                      TELECHANT_HOME=str(self.home(label)),
+                      TELECHANT_INSTALLER=str(wrapper),
+                      TELECHANT_FIXTURE_LOG=str(self.root / f"{label}.jsonl"),
+                      TELECHANT_FIXTURE_LAUNCHER=str(self.launcher(label)),
+                      TELECHANT_FIXTURE_RELEASE_TAG=destination,
+                      TELECHANT_FIXTURE_RELEASE_ARCHIVE=str(self.root / "sources" / destination / "source.tar.gz"),
+                      TELECHANT_FIXTURE_INSTALLER_SOURCE=str(self.root / "sources" / destination / "app/setup/releases.py"),
+                      DO_NOT_TRACK="1",
+                  )
+                  return env
+
+              def install(self, label, tag, shell):
+                  path = self.root / "sources" / tag / "install"
+                  command = (
+                      [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path / "install.ps1")]
+                      if os.name == "nt" else ["sh", str(path / "install.sh")]
+                  )
+                  print(f"Installing {tag} with {shell}", flush=True)
+                  subprocess.run(
+                      command,
+                      env=self.env(label, tag),
+                      cwd=self.root,
+                      start_new_session=os.name != "nt",
+                      check=True,
+                  )
+                  return self.verify(label, tag)
+
+              def verify(self, label, tag):
+                  version, display = version_values(tag)
+                  home = self.home(label)
+                  installed = home / "versions" / version
+                  marker = json.loads((installed / ".complete").read_text(encoding="utf-8"))
+                  assert (marker["version"], marker["tag"]) == (version, tag), (label, marker)
+                  assert (home / "current").read_text(encoding="ascii").strip() == version
+                  for name in application_files(tag):
+                      assert sha(installed / name) == sha(self.root / "sources" / tag / name), (tag, name)
+                  if tag == TARGET:
+                      assert sha(installed / LICENSE_PATH) == LICENSE_DIGEST
+                  actual = subprocess.check_output(
+                      [str(self.launcher(label)), "--version"], env=self.env(label, tag),
+                      cwd=self.root, text=True,
+                  ).strip()
+                  assert actual == display, (actual, display)
+                  print(f"Verified {label} via actual launcher: {display}, {tag}, {len(application_files(tag))} installed files", flush=True)
+                  return installed
+
+              def read_settings(self, label, tag, installation):
+                  interpreter = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+                  subprocess.run(
+                      [str(installation / interpreter), "-I", "-c", READ_SETTINGS,
+                       str(installation), str(self.home(label))], env=self.env(label, tag),
+                      cwd=self.root, check=True,
+                  )
+
+              def prepare(self, tags, shell):
+                  for tag in tags:
+                      self.archive(tag, OLD[tag])
+                      installed = self.install(tag, tag, shell)
+                      for relative, content in FIXTURES.items():
+                          path = self.home(tag) / relative
+                          path.parent.mkdir(exist_ok=True)
+                          with path.open("xb") as output:
+                              output.write(content)
+                      self.read_settings(tag, tag, installed)
+                      self.check_requests(tag, [("list", tag), ("download", tag)])
+
+              def run_update(self, label, installation):
+                  interpreter = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+                  env = self.env(label, TARGET)
+                  subprocess.run(
+                      [str(installation / interpreter), "-I", env["TELECHANT_INSTALLER"],
+                       "--upgrade", str(installation)], env=env, cwd=self.root, check=True,
+                  )
+
+              def check_requests(self, label, expected):
+                  requests = [json.loads(line) for line in (self.root / f"{label}.jsonl").read_text(encoding="utf-8").splitlines()]
+                  assert [(entry["event"], entry["tag"]) for entry in requests] == expected, (label, requests)
+
+              def upgrade(self, tags):
+                  for tag in tags:
+                      installed = self.verify(tag, tag)
+                      prior = {name: sha(self.home(tag) / name) for name in FIXTURES}
+                      self.read_settings(tag, tag, installed)
+                      self.run_update(tag, installed)
+                      upgraded = self.verify(tag, TARGET)
+                      self.run_update(tag, upgraded)
+                      self.verify(tag, TARGET)
+                      self.read_settings(tag, TARGET, upgraded)
+                      assert prior == {name: sha(self.home(tag) / name) for name in FIXTURES}, tag
+                      self.check_requests(tag, [("list", tag), ("download", tag), ("list", TARGET), ("download", TARGET), ("list", TARGET)])
+                      print(f"PASS {tag} updater selected the only offered tag {TARGET}, repeat and existing data verified", flush=True)
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--repo", required=True, type=Path)
+              parser.add_argument("--root", required=True, type=Path)
+              parser.add_argument("--stage", choices=("prepare", "verify-old", "upgrade", "all", "fresh", "repeat"), required=True)
+              parser.add_argument("--candidate")
+              parser.add_argument("--only", action="append", choices=tuple(OLD))
+              parser.add_argument("--shell", default="powershell" if os.name == "nt" else "sh")
+              args = parser.parse_args()
+              root = args.root.resolve()
+              assert root.name.startswith(("telechant-beta4-", "telechant-0.3.0-beta1-"))
+              root.mkdir(parents=True, exist_ok=True)
+              matrix = Matrix(args.repo.resolve(strict=True), root)
+              tags = args.only or list(OLD)
+              if args.stage in ("prepare", "all"):
+                  matrix.prepare(tags, args.shell)
+              if args.stage == "verify-old":
+                  for tag in tags:
+                      matrix.read_settings(tag, tag, matrix.verify(tag, tag))
+                      print(f"PASS old {tag} reads synthetic Japanese group with 24 steps", flush=True)
+              if args.stage in ("upgrade", "all", "fresh"):
+                  if not args.candidate:
+                      parser.error("This stage requires --candidate")
+                  matrix.archive(TARGET, args.candidate)
+              if args.stage in ("upgrade", "all"):
+                  matrix.upgrade(tags)
+              if args.stage in ("fresh", "repeat"):
+                  matrix.install("fresh", TARGET, args.shell)
+                  expected = [("list", TARGET), ("download", TARGET)]
+                  if args.stage == "repeat":
+                      expected.append(("list", TARGET))
+                  matrix.check_requests("fresh", expected)
+
+
+          if __name__ == "__main__":
+              main()
+          '@ | Set-Content -LiteralPath $check -Encoding utf8
+          @'
+          """Supply one synthetic release result to the exact installer or installed updater."""
+
+          import io
+          import json
+          import os
+          import runpy
+          import sys
+          from contextlib import contextmanager
+          from pathlib import Path
+
+
+          def use_fixture(installer, tag, archive):
+              record = Path(os.environ["TELECHANT_FIXTURE_LOG"])
+
+              def log(event):
+                  with record.open("a", encoding="utf-8") as output:
+                      print(json.dumps({"event": event, "tag": tag}), file=output)
+
+              class Feed(io.BytesIO):
+                  headers = {}
+
+              @contextmanager
+              def github(url):
+                  if url == installer["RELEASES"] + "?per_page=100&page=1":
+                      log("list")
+                      entries = [{"tag_name": tag, "draft": False, "prerelease": True}]
+                      with Feed(json.dumps(entries).encode("utf-8")) as response:
+                          yield response
+                      return
+                  if url != installer["ARCHIVES"] + "/refs/tags/" + tag:
+                      raise AssertionError(f"Unexpected request: {url}")
+                  log("download")
+                  with archive.open("rb") as response:
+                      yield response
+
+              installer.update(
+                  github=github,
+                  fixed_launcher=lambda: Path(os.environ["TELECHANT_FIXTURE_LAUNCHER"]),
+                  update_path=lambda *_args: False,
+              )
+
+
+          selected = os.environ["TELECHANT_FIXTURE_RELEASE_TAG"]
+          archive = Path(os.environ["TELECHANT_FIXTURE_RELEASE_ARCHIVE"])
+          if len(sys.argv) == 3 and sys.argv[1] == "--upgrade":
+              installed = Path(sys.argv[2]).resolve(strict=True)
+              sys.path.insert(0, str(installed))
+              from app.setup import releases, update
+
+              assert Path(update.__file__).resolve() == installed / "app/setup/update.py"
+              assert Path(releases.__file__).resolve() == installed / "app/setup/releases.py"
+              print(f"Running updater from installed {installed.name}", flush=True)
+              use_fixture(vars(releases), selected, archive)
+              raise SystemExit(update.main())
+
+          entry = runpy.run_path(os.environ["TELECHANT_FIXTURE_INSTALLER_SOURCE"])["main"]
+          use_fixture(entry.__globals__, selected, archive)
+          raise SystemExit(entry())
+          '@ | Set-Content -LiteralPath $fixture -Encoding utf8
+          @(
+            "TELECHANT_FIXTURE_MATRIX=$check"
+            "TELECHANT_FIXTURE_ROOT=$sandbox"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+      - name: Verify five installed public updaters with a 0.3.0 beta 1-only release list
+        shell: pwsh
+        run: |
+          uv run --no-project --python 3.13 $env:TELECHANT_FIXTURE_MATRIX --repo $env:GITHUB_WORKSPACE --root $env:TELECHANT_FIXTURE_ROOT --stage all --candidate $env:TELECHANT_FIXTURE_HEAD --shell pwsh
+          if ($LASTEXITCODE -ne 0) { throw 'Public updater matrix failed' }
