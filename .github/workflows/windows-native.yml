@@ -1,0 +1,232 @@
+name: Native Windows ComfyUI install and interruption
+on:
+  push:
+    branches: ['worker/telechant-beta4-native-preflight-7bf751f']
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TELECHANT_FIXTURE_HEAD: '4c89b5df57b4b20db6be2fb221670997e4f1c293'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.14.0'
+      - name: Stage exact snapshot and locked TeleChant runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $env:TELECHANT_FIXTURE_HEAD) { throw 'Unexpected candidate' }
+          $sandbox = Join-Path $env:RUNNER_TEMP 'telechant-beta4-native-Windows'
+          New-Item -ItemType Directory -Path $sandbox | Out-Null
+          $archive = Join-Path $sandbox 'candidate.tar.gz'
+          git archive --format=tar.gz "--output=$archive" $parent
+          if ($LASTEXITCODE -ne 0) { throw 'Archive failed' }
+          $snapshot = Join-Path $sandbox 'candidate'
+          New-Item -ItemType Directory -Path $snapshot | Out-Null
+          tar -xzf $archive -C $snapshot
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed' }
+          $probe = Join-Path $sandbox 'native-comfy-smoke.py'
+          @'
+          """Exercise TeleChant's native ComfyUI install and a model-free image workflow."""
+
+          import argparse
+          from contextlib import contextmanager, suppress
+          from dataclasses import replace
+          from hashlib import sha256
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import socket
+          import struct
+          import subprocess
+          import sys
+          import time
+          from unittest.mock import patch
+
+
+          def paths(root, port):
+              root = root.resolve()
+              if port == 8188 or not 1024 <= port <= 65535:
+                  raise ValueError("Use an explicit isolated port other than 8188")
+              if not root.name.startswith("telechant-beta4-"):
+                  raise ValueError("Use a task-specific native test directory")
+              workspace = root / "ComfyUI fixture"
+              home = root / "bot home"
+              profile = root / "test user"
+              temporary = root / "temp"
+              for name in (home, profile, temporary):
+                  name.mkdir(parents=True, exist_ok=True)
+              for key in ("TELEGRAM_BOT_TOKEN", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONPATH"):
+                  os.environ.pop(key, None)
+              os.environ.update(
+                  HOME=str(profile), USERPROFILE=str(profile),
+                  XDG_CONFIG_HOME=str(profile / "config"), XDG_CACHE_HOME=str(profile / "cache"),
+                  APPDATA=str(profile / "appdata"), LOCALAPPDATA=str(profile / "localappdata"),
+                  TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary),
+                  TELECHANT_HOME=str(home), COMFYUI_DIR=str(workspace), COMFYUI_PORT=str(port),
+                  COMFY_LOCAL_URL=f"http://127.0.0.1:{port}", DO_NOT_TRACK="1",
+                  COMFY_NO_TELEMETRY="1", COMFY_LAUNCH_ARGS="--cpu --listen 127.0.0.1",
+              )
+              if not (Path.cwd() / "bot.py").is_file():
+                  raise ValueError("Run from the exact TeleChant snapshot")
+              sys.path.insert(0, str(Path.cwd()))
+              return workspace, home
+
+
+          def install(root, workspace, home, stop_source):
+              from app.cli import cli
+              from app.setup import assets, engine, setup_host
+
+              weights = bytes(1024)
+              header = json.dumps({"fixture": {
+                  "dtype": "U8", "shape": [len(weights)], "data_offsets": [0, len(weights)],
+              }}).encode()
+              asset_data = struct.pack("<Q", len(header)) + header + weights
+              model = replace(assets.CHECKPOINT, size=len(asset_data), sha256=sha256(asset_data).hexdigest())
+              stopped = False
+              original = engine.installer_process
+
+              def synthetic_download(url, **_options):
+                  if url != model.url:
+                      raise AssertionError("Unexpected asset request")
+                  return io.BytesIO(asset_data)
+
+              @contextmanager
+              def interrupt(command, **options):
+                  nonlocal stopped
+                  with original(command, **options) as running:
+                      process, _ = running
+                      if stop_source and "clone" in command and not stopped:
+                          time.sleep(0.25)
+                          if process.poll() is not None:
+                              raise AssertionError("Expected a live Git clone at interruption")
+                          stopped = True
+                          engine.abort_installers()
+                          print("Interrupted the live native Git clone", flush=True)
+                      yield running
+
+              with (
+                  patch.object(setup_host, "HOST_LOCK", root / "own install lock"),
+                  patch.object(setup_host, "CHECKPOINT", model),
+                  patch.object(assets, "urlopen", side_effect=synthetic_download),
+                  patch.object(engine, "installer_process", interrupt),
+              ):
+                  try:
+                      cli(["--install", "--workspace", str(workspace), "--backend", "cpu", "--yes"])
+                  except SystemExit as error:
+                      if not stop_source or not stopped or "interrupted" not in str(error.code).lower():
+                          raise
+              if stop_source:
+                  assert stopped and not workspace.exists() and engine.install_marker(workspace).is_file()
+                  print("PASS interrupted install kept retry marker and no live checkout")
+                  return
+              assert not engine.install_marker(workspace).exists()
+              assert subprocess.check_output(
+                  ["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True
+              ).strip() == engine.COMFY_COMMIT
+              binary = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
+              assert subprocess.check_output(
+                  [str(workspace / binary), "-I", "-c", "import sys; print(sys.version_info[:2])"], text=True,
+              ).strip() == "(3, 13)"
+              assert (home / ".env").is_file()
+              assert (workspace / "models/checkpoints" / model.name).read_bytes() == asset_data
+              print(f"PASS native install, pinned ComfyUI {engine.COMFY_COMMIT}, Python 3.13 and synthetic checkpoint")
+
+
+          def smoke(root, workspace, port):
+              from app.comfy import process, state
+              from PIL import Image
+
+              assert state.COMFY_DIR.resolve() == workspace
+              state.COMFY_PORT = str(port)
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", port))
+              graph = {
+                  "1": {
+                      "class_type": "EmptyImage",
+                      "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 255},
+                  },
+                  "2": {
+                      "class_type": "SaveImage",
+                      "inputs": {"images": ["1", 0], "filename_prefix": "test-3067"},
+                  },
+              }
+              path = root / "basic-workflow.json"
+              path.write_text(json.dumps(graph), encoding="utf-8")
+              try:
+                  process.ensure_comfy()
+                  result = process.comfy(
+                      "run", "--workflow", path, "--wait", "--json", "--where", "local",
+                      "--host", "127.0.0.1", "--port", str(port), "--timeout", "60", timeout=60,
+                  )
+                  assert result["ok"], result.get("error")
+                  images = list((workspace / "output").glob("test-3067_*.png"))
+                  assert len(images) == 1, images
+                  with Image.open(images[0]) as image:
+                      assert image.size == (64, 64)
+                  print("PASS Bot launched the native engine, public comfy run saved exactly one 64×64 PNG")
+              finally:
+                  if saved := process.own_comfy():
+                      assert process.stop_owned_comfy(saved)
+                  with socket.socket() as sock, suppress(ConnectionRefusedError):
+                      sock.settimeout(3)
+                      sock.connect(("127.0.0.1", port))
+                      raise AssertionError("A process is still listening on the isolated port")
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("mode", choices=("interrupt", "install", "smoke"))
+              parser.add_argument("root", type=Path)
+              parser.add_argument("port", type=int)
+              args = parser.parse_args()
+              root = args.root.resolve()
+              workspace, home = paths(root, args.port)
+              if args.mode == "smoke":
+                  smoke(root, workspace, args.port)
+              else:
+                  install(root, workspace, home, args.mode == "interrupt")
+
+
+          if __name__ == "__main__":
+              main()
+          '@ | Set-Content -LiteralPath $probe -Encoding utf8
+          @(
+            "TELECHANT_FIXTURE_PROBE=$probe"
+            "TELECHANT_FIXTURE_ROOT=$sandbox"
+            "TELECHANT_FIXTURE_SNAPSHOT=$snapshot"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          Set-Location $snapshot
+          uv sync --locked --no-dev --python 3.13
+          if ($LASTEXITCODE -ne 0) { throw 'Locked sync failed' }
+          Write-Output "Exact snapshot $parent archive SHA-256 $((Get-FileHash -LiteralPath $archive).Hash)"
+      - name: Interrupt the native source download and preserve the retry marker
+        shell: pwsh
+        run: |
+          Set-Location $env:TELECHANT_FIXTURE_SNAPSHOT
+          $root = Join-Path $env:TELECHANT_FIXTURE_ROOT 'telechant-beta4-workspace with spaces'
+          & '.venv\Scripts\python.exe' $env:TELECHANT_FIXTURE_PROBE interrupt $root 18467
+          if ($LASTEXITCODE -ne 0) { throw 'Native interruption check failed' }
+      - name: Resume the native Windows CPU install through TeleChant
+        shell: pwsh
+        run: |
+          Set-Location $env:TELECHANT_FIXTURE_SNAPSHOT
+          $root = Join-Path $env:TELECHANT_FIXTURE_ROOT 'telechant-beta4-workspace with spaces'
+          & '.venv\Scripts\python.exe' $env:TELECHANT_FIXTURE_PROBE install $root 18467
+          if ($LASTEXITCODE -ne 0) { throw 'Native install check failed' }
+      - name: Launch the native engine, render a PNG, and stop it
+        shell: pwsh
+        run: |
+          Set-Location $env:TELECHANT_FIXTURE_SNAPSHOT
+          $root = Join-Path $env:TELECHANT_FIXTURE_ROOT 'telechant-beta4-workspace with spaces'
+          & '.venv\Scripts\python.exe' $env:TELECHANT_FIXTURE_PROBE smoke $root 18467
+          if ($LASTEXITCODE -ne 0) { throw 'Native render check failed' }
