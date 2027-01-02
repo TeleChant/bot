@@ -1372,6 +1372,12 @@ class ChannelIntegrationTest(unittest.TestCase):
 
     def test_status_panel_uses_existing_application_label_in_all_locales(self):
         url = "https://t.me/+locale_fixture"
+        labels = {
+            "en": "Join queue channel",
+            "zh-Hant": "加入共用佇列頻道",
+            "zh-Hans": "加入共享队列频道",
+            "ja": "共有キューチャンネルに参加",
+        }
         for language in CATALOGS:
             with self.subTest(language=language):
                 group = SimpleNamespace(
@@ -1387,7 +1393,7 @@ class ChannelIntegrationTest(unittest.TestCase):
                             [],
                             [
                                 {
-                                    "text": translate(language, "jobs_topic_apply"),
+                                    "text": labels[language],
                                     "url": url,
                                 }
                             ],

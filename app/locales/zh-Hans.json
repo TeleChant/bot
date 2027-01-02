@@ -50,7 +50,7 @@
   "jobs_channel_unavailable": "无法打开队列条目",
   "jobs_channel_backlink": "打开共享队列 · {reference}",
   "jobs_topic_invite": "申请加入共享队列的私人频道。",
-  "jobs_topic_apply": "申请加入",
+  "jobs_topic_apply": "加入共享队列频道",
   "jobs_topic_name": "任务队列",
   "jobs_topic_source": "来源话题：{source}",
   "jobs_topic_wait": "等待其他群组的 {count} 个任务",

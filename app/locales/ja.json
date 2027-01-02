@@ -50,7 +50,7 @@
   "jobs_channel_unavailable": "キュー項目を利用できません",
   "jobs_channel_backlink": "共有キューを開く · {reference}",
   "jobs_topic_invite": "共有キューの非公開チャンネルに参加を申請できます。",
-  "jobs_topic_apply": "参加を申請",
+  "jobs_topic_apply": "共有キューチャンネルに参加",
   "jobs_topic_name": "ジョブ",
   "jobs_topic_source": "元のトピック：{source}",
   "jobs_topic_wait": "他のグループのジョブ {count} 件を待っています",

@@ -50,7 +50,7 @@
   "jobs_channel_unavailable": "無法開啟佇列項目",
   "jobs_channel_backlink": "開啟共用佇列 · {reference}",
   "jobs_topic_invite": "申請加入共用佇列的私人頻道。",
-  "jobs_topic_apply": "申請加入",
+  "jobs_topic_apply": "加入共用佇列頻道",
   "jobs_topic_name": "工作佇列",
   "jobs_topic_source": "來源話題：{source}",
   "jobs_topic_wait": "等待其他群組的 {count} 個工作",
