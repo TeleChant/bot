@@ -30,10 +30,25 @@ def handle_update(
         )
         if separator and addressed.casefold() != username.casefold():
             return
-        if command in ("/chat", "/jobs"):
-            return
         chat_id = chat["id"]
         group = groups.get(chat_id)
+        if group is not None and chat.get("is_forum") is True:
+            group.bot_id = bot_id
+            if group.settings_control.get("creating"):
+                if "forum_topic_created" in message and group.note_settings_creation(
+                    message
+                ):
+                    return False
+                if "forum_topic_created" in (message.get("reply_to_message") or {}):
+                    group.note_settings_creation(message, in_reply=True)
+            if (
+                command in ("/chat", "/jobs")
+                and group.initialized
+                and not group.is_jobs_topic(message.get("message_thread_id"))
+            ):
+                group.redirect_legacy_activity(message)
+        if command in ("/chat", "/jobs"):
+            return
         join_start = (
             group_join is not None
             and command == "/start"
@@ -69,13 +84,6 @@ def handle_update(
                 return
             group = create_group(chat_id)
         group.bot_id = bot_id
-        if chat.get("is_forum") is True and group.settings_control.get("creating"):
-            if "forum_topic_created" in message and group.note_settings_creation(
-                message
-            ):
-                return False
-            if "forum_topic_created" in (message.get("reply_to_message") or {}):
-                group.note_settings_creation(message, in_reply=True)
         if not group.initialized:
             if command == "/settings" and group.settings_control.get("creating"):
                 group.handle_message(message, command)

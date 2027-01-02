@@ -206,16 +206,19 @@ class SettingsControl:
             )
             if thread is None:
                 return False
-            if self.settings_control.get("pending_thread") != thread:
-                try:
-                    self.save_settings_control(pending_thread=thread)
-                except OSError as error:
-                    self.settings_control["pending_thread"] = thread
-                    logging.warning(
-                        "Could not save pending Settings thread (%s)",
-                        type(error).__name__,
-                    )
+            self.remember_pending_settings_thread(thread)
             return True
+
+    def remember_pending_settings_thread(self, thread):
+        if self.settings_control.get("pending_thread") == thread:
+            return
+        try:
+            self.save_settings_control(pending_thread=thread)
+        except OSError as error:
+            self.settings_control["pending_thread"] = thread
+            logging.warning(
+                "Could not save pending Settings thread (%s)", type(error).__name__
+            )
 
     def settings_creation_reply_thread(self, message):
         original = message.get("reply_to_message") or {}
@@ -287,8 +290,8 @@ class SettingsControl:
         try:
             self.confirm_settings_topic(thread)
         except OSError:
-            # Telegram returned the exact ID before the canonical save failed.
-            self.settings_control["pending_thread"] = thread
+            # The saved creation intent still belongs to this exact Telegram ID.
+            self.remember_pending_settings_thread(thread)
             raise
         return None
 

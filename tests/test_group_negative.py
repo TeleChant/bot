@@ -419,51 +419,191 @@ class GroupNegativeTest(unittest.TestCase):
             )
         )
 
-    def test_confirmed_settings_plan_survives_failed_canonical_save(self):
+    def test_confirmed_settings_id_survives_failed_canonical_save(self):
         forum = self.use_forum()
-        group = self.groups[self.chat]
-        group.rooms.pop(panels.SETTINGS)
-        group.save_rooms()
-        thread = 2100
-        created = []
-        save = group.save_rooms
+        for chat, persistent_failure in ((self.chat, False), (self.other_chat, True)):
+            with self.subTest(persistent_failure=persistent_failure):
+                group = self.groups[chat]
+                group.rooms.pop(panels.SETTINGS)
+                group.save_rooms()
+                created = []
+                service = None
+                save = group.save_rooms
 
-        def request(url, fields, **kwargs):
-            if url.endswith("/createForumTopic"):
-                created.append(fields)
-                return {"result": {"message_thread_id": thread}}
-            return forum(url, fields, **kwargs)
+                def request(url, fields, **kwargs):
+                    nonlocal service
+                    if url.endswith("/createForumTopic"):
+                        thread = forum.next_id + 1
+                        service = forum.add(
+                            chat,
+                            thread,
+                            is_topic_message=True,
+                            date=group.settings_control["create_started"],
+                            forum_topic_created={
+                                "name": panels.SETTINGS,
+                                "icon_color": 0x6FB9F0,
+                            },
+                        )
+                        created.append(thread)
+                        return {"result": {"message_thread_id": thread}}
+                    return forum(url, fields, **kwargs)
 
-        def fail_confirmation(**kwargs):
-            if group.settings_thread() == thread:
-                raise PermissionError()
-            return save(**kwargs)
+                def fail_confirmation(**kwargs):
+                    if created and (
+                        persistent_failure or group.settings_thread() == created[0]
+                    ):
+                        raise PermissionError()
+                    return save(**kwargs)
 
-        self.requests.side_effect = request
-        with (
-            patch.object(group, "save_rooms", side_effect=fail_confirmation),
-            self.assertLogs(level="WARNING"),
+                self.requests.side_effect = request
+                with (
+                    patch.object(group, "save_rooms", side_effect=fail_confirmation),
+                    self.assertLogs(level="WARNING"),
+                ):
+                    self.forum_message(forum, chat, None, "/settings")
+                (thread,) = created
+                restarted = self.open_group(chat)
+                self.assertTrue(restarted.settings_control["creating"])
+                self.assertEqual(
+                    restarted.settings_control.get("pending_thread"),
+                    None if persistent_failure else thread,
+                )
+                self.assertIsNone(restarted.settings_thread())
+                self.assertEqual(group.settings_control["pending_thread"], thread)
+                self.assertIsNone(group.settings_thread())
+
+                if not persistent_failure:
+                    self.groups[chat] = restarted
+                self.forum_message(forum, chat, thread, "pending text", user=11)
+                self.deliver(
+                    forum.add(chat, thread, sender=11, photo=[{"file_id": "pending"}])
+                )
+                self.jobs.assert_not_called()
+                if persistent_failure:
+                    group.save_rooms()
+                    self.groups[chat] = self.open_group(chat)
+                    self.assertEqual(
+                        self.groups[chat].settings_control["pending_thread"], thread
+                    )
+                    self.assertIsNone(self.groups[chat].settings_thread())
+                self.forum_message(forum, chat, None, "/settings")
+                for sender, evidence in (
+                    (self.admin, {**service, "from": {"id": 99, "is_bot": True}}),
+                    (11, service),
+                ):
+                    self.deliver(
+                        forum.add(
+                            chat,
+                            thread,
+                            sender=sender,
+                            text="/settings",
+                            date=service["date"] + 1,
+                            reply_to_message=evidence,
+                        )
+                    )
+                    self.assertIsNone(self.groups[chat].settings_thread())
+                self.deliver(
+                    forum.add(
+                        chat,
+                        thread,
+                        sender=self.admin,
+                        text="/settings",
+                        date=service["date"] + 1,
+                        reply_to_message=service,
+                    )
+                )
+                self.assertEqual(self.open_group(chat).settings_thread(), thread)
+                self.assertEqual(created, [thread])
+
+    def test_ignored_commands_record_genuine_settings_proof(self):
+        forum = self.use_forum()
+        for chat, command, legacy in (
+            (self.chat, "/chat", self.negative_topic),
+            (self.other_chat, "/jobs@TestBot", self.tagger_topic),
         ):
-            self.forum_message(forum, self.chat, None, "/settings")
-        self.assertIsNone(group.settings_thread())
-        self.assertEqual(group.settings_control["pending_thread"], thread)
-        self.assertNotIn("pending_thread", self.open_group(self.chat).settings_control)
+            with self.subTest(command=command):
+                group = self.groups[chat]
+                self.requests.reset_mock()
+                self.forum_message(forum, chat, self.image_topic, command, user=11)
+                unknown_chat = -1000000000999
+                self.forum_message(
+                    forum, unknown_chat, self.image_topic, command, user=11
+                )
+                self.assertNotIn(unknown_chat, self.groups)
+                self.requests.assert_not_called()
+                self.forum_message(forum, chat, legacy, command, user=11)
+                link = group.settings_link()
+                redirects = [
+                    message
+                    for (group_id, _), message in forum.messages.items()
+                    if group_id == chat and link in message.get("text", "")
+                ]
+                self.assertEqual(len(redirects), 1)
+                self.groups[chat] = group = self.open_group(chat)
+                self.requests.reset_mock()
+                self.forum_message(forum, chat, legacy, command, user=11)
+                self.requests.assert_not_called()
 
-        def ordinary():
-            self.forum_message(forum, self.chat, thread, "pending text", user=11)
-            self.deliver(
-                forum.add(self.chat, thread, sender=11, photo=[{"file_id": "pending"}])
-            )
-            self.jobs.assert_not_called()
+                group.rooms.pop(panels.SETTINGS)
+                group.save_rooms()
+                service = None
 
-        ordinary()
-        group.save_rooms()
-        group = self.groups[self.chat] = self.open_group(self.chat)
-        self.assertEqual(group.settings_control["pending_thread"], thread)
-        self.assertIsNone(group.settings_thread())
-        ordinary()
-        self.forum_message(forum, self.chat, None, "/settings")
-        self.assertEqual(len(created), 1)
+                def request(url, fields, **kwargs):
+                    nonlocal service
+                    if url.endswith("/createForumTopic"):
+                        thread = forum.next_id + 1
+                        service = forum.add(
+                            chat,
+                            thread,
+                            is_topic_message=True,
+                            date=group.settings_control["create_started"],
+                            forum_topic_created={
+                                "name": panels.SETTINGS,
+                                "icon_color": 0x6FB9F0,
+                            },
+                        )
+                        raise TimeoutError()
+                    return forum(url, fields, **kwargs)
+
+                self.requests.side_effect = request
+                self.forum_message(forum, chat, None, "/settings")
+                thread = service["message_thread_id"]
+                self.groups[chat] = group = self.open_group(chat)
+                for text, proof in (
+                    (command.split("@")[0] + "@OtherBot", service),
+                    (command, {**service, "is_topic_message": False}),
+                    (command, {**service, "forward_origin": {"type": "user"}}),
+                ):
+                    self.deliver(
+                        forum.add(
+                            chat,
+                            thread,
+                            sender=11,
+                            text=text,
+                            reply_to_message=proof,
+                            date=service["date"] + 1,
+                        )
+                    )
+                    self.assertFalse(group.is_control_topic(thread))
+                self.deliver(
+                    forum.add(
+                        chat,
+                        thread,
+                        sender=11,
+                        text=command,
+                        sender_chat=service["chat"],
+                        reply_to_message=service,
+                        date=service["date"] + 1,
+                    )
+                )
+                restarted = self.groups[chat] = self.open_group(chat)
+                self.assertTrue(restarted.is_control_topic(thread))
+                self.assertIsNone(restarted.settings_thread())
+                self.forum_message(forum, chat, thread, "pending text", user=11)
+                self.deliver(
+                    forum.add(chat, thread, sender=11, photo=[{"file_id": "pending"}])
+                )
+                self.jobs.assert_not_called()
 
     def test_recovers_applied_creation_after_restart_without_retrying_ambiguous_sends(
         self,
