@@ -58,6 +58,13 @@ class Messages:
         thread_id = message.get("message_thread_id")
         if self.is_jobs_topic(thread_id):
             return
+        if (
+            command != "/settings"
+            and self.is_control_topic(thread_id)
+            and self.room_of(message) in LEGACY_PANELS
+        ):
+            self.redirect_legacy_activity(message)
+            return
         if not (text or image):
             return
         reply = start_reply(message) if command == "/start" else reply_target(message)
@@ -109,8 +116,6 @@ class Messages:
                     return
                 if not command:
                     self.handle_settings_input(message, text, image, reply)
-            elif not command:
-                self.redirect_legacy_activity(message)
             return
         if self.is_settings_reply(message):
             return

@@ -180,14 +180,20 @@ class SettingsControl:
         return thread
 
     @staticmethod
-    def direct_settings_evidence(message):
+    def direct_settings_evidence(message, *, allow_group_sender=False):
+        sender = message.get("sender_chat")
+        if "sender_chat" in message and (
+            not allow_group_sender
+            or not isinstance(sender, dict)
+            or sender.get("id") != message.get("chat", {}).get("id")
+        ):
+            return False
         return not any(
             key in message
             for key in (
                 "forward_origin",
                 "external_reply",
                 "is_automatic_forward",
-                "sender_chat",
             )
         )
 
@@ -222,7 +228,7 @@ class SettingsControl:
             or not (reply_id := self.setting_message_id(message, thread))
             or reply_id <= thread
             or message.get("is_topic_message") is False
-            or not self.direct_settings_evidence(message)
+            or not self.direct_settings_evidence(message, allow_group_sender=True)
         ):
             return
         return thread
@@ -233,7 +239,8 @@ class SettingsControl:
             return "settings_setup_uncertain"
         sender = message.get("from") or {}
         if (
-            not positive_id(sender.get("id"))
+            "sender_chat" in message
+            or not positive_id(sender.get("id"))
             or sender.get("is_bot")
             or not self.is_admin(sender["id"])
         ):
@@ -277,7 +284,12 @@ class SettingsControl:
             if isinstance(error, HTTPError):
                 error.close()
             return "settings_setup_uncertain"
-        self.confirm_settings_topic(thread)
+        try:
+            self.confirm_settings_topic(thread)
+        except OSError:
+            # Telegram returned the exact ID before the canonical save failed.
+            self.settings_control["pending_thread"] = thread
+            raise
         return None
 
     def controls_view(self):
@@ -340,8 +352,10 @@ class SettingsControl:
                 body.seek(0)
             error.activation_panel = True
             raise error from None
-        panel = self.sent_panel_id(result, thread)
-        self.panel_messages[thread, "settings"] = (panel,)
+        replacement = self.sent_panel_id(result, thread)
+        self.panel_messages[thread, "settings"] = (replacement,)
+        if replacement != panel:
+            self.forget_filter_prompts(thread)
         return True
 
     def check_settings_panel(self, thread):

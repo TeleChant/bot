@@ -253,6 +253,13 @@ class GroupNegativeTest(unittest.TestCase):
         )
         history = []
         self.requests.reset_mock()
+        self.deliver(
+            forum.add(
+                chat, self.negative_topic, sender=11, sticker={"file_id": "sticker"}
+            )
+        )
+        self.forum_message(forum, chat, self.tagger_topic, "/topic_settings", user=11)
+        self.forum_message(forum, chat, self.negative_topic, "/help", user=11)
         for thread in (self.settings_topic, self.negative_topic, self.tagger_topic):
             picture = forum.add(
                 chat, thread, photo=[{"file_id": "untouched"}], sender=8
@@ -412,6 +419,52 @@ class GroupNegativeTest(unittest.TestCase):
             )
         )
 
+    def test_confirmed_settings_plan_survives_failed_canonical_save(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        group.rooms.pop(panels.SETTINGS)
+        group.save_rooms()
+        thread = 2100
+        created = []
+        save = group.save_rooms
+
+        def request(url, fields, **kwargs):
+            if url.endswith("/createForumTopic"):
+                created.append(fields)
+                return {"result": {"message_thread_id": thread}}
+            return forum(url, fields, **kwargs)
+
+        def fail_confirmation(**kwargs):
+            if group.settings_thread() == thread:
+                raise PermissionError()
+            return save(**kwargs)
+
+        self.requests.side_effect = request
+        with (
+            patch.object(group, "save_rooms", side_effect=fail_confirmation),
+            self.assertLogs(level="WARNING"),
+        ):
+            self.forum_message(forum, self.chat, None, "/settings")
+        self.assertIsNone(group.settings_thread())
+        self.assertEqual(group.settings_control["pending_thread"], thread)
+        self.assertNotIn("pending_thread", self.open_group(self.chat).settings_control)
+
+        def ordinary():
+            self.forum_message(forum, self.chat, thread, "pending text", user=11)
+            self.deliver(
+                forum.add(self.chat, thread, sender=11, photo=[{"file_id": "pending"}])
+            )
+            self.jobs.assert_not_called()
+
+        ordinary()
+        group.save_rooms()
+        group = self.groups[self.chat] = self.open_group(self.chat)
+        self.assertEqual(group.settings_control["pending_thread"], thread)
+        self.assertIsNone(group.settings_thread())
+        ordinary()
+        self.forum_message(forum, self.chat, None, "/settings")
+        self.assertEqual(len(created), 1)
+
     def test_recovers_applied_creation_after_restart_without_retrying_ambiguous_sends(
         self,
     ):
@@ -493,12 +546,14 @@ class GroupNegativeTest(unittest.TestCase):
             date=service["date"] + 1,
             photo=[{"file_id": "first-pending-photo"}],
             reply_to_message=service.copy(),
+            sender_chat=service["chat"],
         )
         for fields in (
             {"is_topic_message": False},
             {"forward_origin": {"type": "user"}},
             {"message_id": thread},
             {"message_thread_id": thread + 1},
+            {"sender_chat": {"id": second.chat_id}},
             {"reply_to_message": {**service, "is_topic_message": False}},
         ):
             self.deliver({**message, **fields, "photo": []})
@@ -589,6 +644,8 @@ class GroupNegativeTest(unittest.TestCase):
         with patch.dict(first.settings_control, {"retired": [thread]}):
             reply(service)
             self.assertIsNone(first.settings_thread())
+        reply(service, sender_chat=service["chat"])
+        self.assertIsNone(first.settings_thread())
         reply(service, user=11)
         self.assertIsNone(first.settings_thread())
         self.assertEqual(first.rooms_file.read_bytes(), pending)
@@ -748,6 +805,58 @@ class GroupNegativeTest(unittest.TestCase):
             self.assertEqual(
                 self.open_group(group.chat_id).settings_control["prompt_refs"], current
             )
+
+    def test_filter_prompt_external_replies_stay_isolated_after_restart(self):
+        forum = self.use_forum()
+        group, other = self.groups.values()
+        self.open_page(forum, group, "main")
+        panel = self.settings_panel(forum, group)
+        scope = f"filter:{group.chat_id:x}:"
+        self.forum_click(panel, scope + "menu")
+        self.forum_click(panel, scope + "edit")
+        (prompt,) = group.panel_ids(self.settings_topic, "filter_prompts")
+        self.assertIn(prompt, dict(group.settings_control["prompt_refs"]))
+
+        self.open_page(forum, other, "main")
+        other_panel = self.settings_panel(forum, other)
+        other_scope = f"filter:{other.chat_id:x}:"
+        self.forum_click(other_panel, other_scope + "menu")
+        next_id = forum.next_id
+        forum.next_id = prompt - 1
+        self.forum_click(other_panel, other_scope + "edit")
+        forum.next_id = next_id
+        self.assertIn(prompt, dict(other.settings_control["prompt_refs"]))
+
+        def external(payload, *, source=group.chat_id, author=9):
+            self.deliver(
+                forum.add(
+                    group.chat_id,
+                    self.image_topic,
+                    sender=self.admin,
+                    external_reply={
+                        "origin": {
+                            "type": "user",
+                            "sender_user": {"id": author, "is_bot": True},
+                        },
+                        "chat": {"id": source},
+                        "message_id": prompt,
+                    },
+                    **payload,
+                )
+            )
+
+        photo = {"photo": [{"file_id": "external-filter-photo"}]}
+        for dispatch_group in (group, self.open_group(group.chat_id)):
+            self.groups[group.chat_id] = dispatch_group
+            external({"text": "filter response outside settings"})
+            external(photo)
+            self.jobs.assert_not_called()
+        external({"text": "ordinary unrelated reply"}, source=other.chat_id)
+        external(photo, author=77)
+        self.assertEqual(self.jobs.call_count, 2)
+        self.assertNotIn(
+            "content_filter_terms", self.open_group(group.chat_id).generation_settings
+        )
 
     def test_group_language_requires_admin_on_the_save_button(self):
         forum = self.use_forum()
