@@ -31,8 +31,33 @@ from app.workflow.settings import NUMBERS
 
 INPUT_LIFETIME = 300
 SETTINGS_PROMPT_REFERENCE_LIFETIME = 24 * 60 * 60
+SETTINGS_ACTIVITY_REFERENCE_LIFETIME = 24 * 60 * 60
+SETTINGS_ACTIVITY_REFERENCE_LIMIT = 100
 CREATE_PROOF_WINDOW = 60
 LEGACY_PANELS = {NEGATIVE: "negative", TAGGER: "threshold"}
+SETTINGS_MEMBER_CONTENT = (
+    "text",
+    "animation",
+    "audio",
+    "checklist",
+    "contact",
+    "dice",
+    "document",
+    "game",
+    "live_photo",
+    "location",
+    "paid_media",
+    "photo",
+    "poll",
+    "rich_message",
+    "sticker",
+    "story",
+    "venue",
+    "video",
+    "video_note",
+    "voice",
+    "widget",
+)
 
 
 def live_settings_prompt_refs(records, now):
@@ -49,6 +74,29 @@ def live_settings_prompt_refs(records, now):
         ):
             refs.setdefault(record[0], record[1])
     return [[prompt, expires] for prompt, expires in refs.items()]
+
+
+def live_settings_activity_refs(records, now):
+    if not isinstance(records, list):
+        return []
+    refs = {}
+    for record in records:
+        if (
+            isinstance(record, list)
+            and len(record) == 3
+            and all(map(positive_id, record))
+        ):
+            thread, message_id, expires = record
+            if 1 < thread < message_id and now < expires <= (
+                now + SETTINGS_ACTIVITY_REFERENCE_LIFETIME
+            ):
+                refs[thread, message_id] = expires
+    return [
+        [thread, message_id, expires]
+        for (thread, message_id), expires in list(refs.items())[
+            -SETTINGS_ACTIVITY_REFERENCE_LIMIT:
+        ]
+    ]
 
 
 def load_settings_control(saved):
@@ -80,8 +128,11 @@ def load_settings_control(saved):
             for name, thread in targets.items()
             if name in LEGACY_PANELS and positive_id(thread)
         }
-    if refs := live_settings_prompt_refs(record.get("prompt_refs"), int(time.time())):
+    now = int(time.time())
+    if refs := live_settings_prompt_refs(record.get("prompt_refs"), now):
         control["prompt_refs"] = refs
+    if refs := live_settings_activity_refs(record.get("activity_refs"), now):
+        control["activity_refs"] = refs
     return control
 
 
@@ -649,6 +700,198 @@ class SettingsControl:
             and self.current_panel(thread, "settings") == panel
         )
 
+    def settings_panel_busy(self, thread, panel):
+        if panel is None:
+            return False
+        now = time.monotonic()
+        revision = self.generation_settings.get("content_filter_revision", 0)
+        probe = self.filter_probe
+        return (
+            any(
+                pending.thread == thread
+                and pending.panel == panel
+                and pending.expires > now
+                for pending in self.settings_inputs.values()
+            )
+            or any(
+                pending.destination == thread
+                and pending.panel == panel
+                and pending.revision == revision
+                for pending in self.filter_inputs.values()
+            )
+            or (
+                probe is not None
+                and probe.destination == thread
+                and probe.panel == panel
+                and probe.revision == revision
+            )
+        )
+
+    def handle_settings_activity(self, message, text, image):
+        with self.settings_lock:
+            thread = self.settings_thread()
+            if thread is None or message.get("message_thread_id") != thread:
+                return
+            trigger = self.settings_refresh_trigger(message, thread)
+            sources = ()
+            if trigger is not None:
+                now = int(time.time())
+                if any(
+                    topic == thread and message_id == trigger and expires > now
+                    for topic, message_id, expires in self.settings_control.get(
+                        "activity_refs", ()
+                    )
+                ):
+                    return
+                sources = self.settings_refresh_sources(message)
+                self.protect_settings_refresh_sources(sources)
+            if (text or image) and self.direct_settings_evidence(message):
+                reply = reply_target(message)
+                if text and self.handle_filter_input(message, text, reply):
+                    return
+                if self.handle_settings_input(message, text, image, reply):
+                    return
+                # A direct reply to a retired or consumed prompt keeps its
+                # existing behavior. An external reference is ordinary content.
+                if self.is_settings_reply(message):
+                    return
+            if trigger is not None:
+                self.refresh_settings_panel(message, thread, trigger, sources)
+
+    def settings_refresh_trigger(self, message, thread):
+        chat = message["chat"]
+        sender = message.get("from") or {}
+        trigger = self.setting_message_id(message, thread)
+        if (
+            not self.settings_record_is_local
+            or trigger is None
+            or trigger <= thread
+            or chat.get("type") not in ("group", "supergroup")
+            or chat.get("is_forum") is not True
+            or message.get("is_topic_message") is False
+            or not positive_id(sender.get("id"))
+            or sender.get("is_bot") is not False
+            or sender["id"] == self.bot_id
+            or "sender_chat" in message
+            or message.get("is_automatic_forward")
+            or not any(message.get(field) for field in SETTINGS_MEMBER_CONTENT)
+        ):
+            return
+        if trigger != self.current_panel(thread, "settings"):
+            return trigger
+
+    def settings_activity_refs_with(self, thread, trigger):
+        now = int(time.time())
+        refs = live_settings_activity_refs(
+            self.settings_control.get("activity_refs"), now
+        )
+        refs.append([thread, trigger, now + SETTINGS_ACTIVITY_REFERENCE_LIFETIME])
+        return refs[-SETTINGS_ACTIVITY_REFERENCE_LIMIT:]
+
+    def refresh_settings_panel(self, message, thread, trigger, sources):
+        previous = self.panel_ids(thread, "settings")
+        panel = previous[0] if previous else None
+        if self.settings_panel_busy(thread, panel):
+            refs = self.settings_activity_refs_with(thread, trigger)
+            for _ in range(2):
+                try:
+                    self.save_settings_control(activity_refs=refs)
+                    return
+                except OSError as error:
+                    failure = type(error).__name__
+            # Later group saves can persist this decision. Until one does,
+            # a restart after both writes fail loses this suppression.
+            self.settings_control["activity_refs"] = refs
+            logging.warning("Could not save retained Settings activity (%s)", failure)
+            return
+
+        heading, keyboard = self.controls_view()
+        try:
+            response = telegram_request(
+                self.api,
+                "sendMessage",
+                {
+                    **self.room_target(SETTINGS),
+                    "text": heading,
+                    "reply_markup": {"inline_keyboard": keyboard},
+                },
+                timeout=5,
+            )
+            result = response["result"]
+            destination = result.get("chat") if isinstance(result, dict) else None
+            if (
+                response.get("ok", True) is not True
+                or not isinstance(destination, dict)
+                or destination.get("type", "supergroup") not in ("group", "supergroup")
+                or destination.get("is_forum") is False
+                or result.get("is_topic_message") is False
+                or (
+                    "from" in result
+                    and (
+                        not isinstance(result["from"], dict)
+                        or result["from"].get("is_bot") is not True
+                        or not self.tuning.own_message(result)
+                    )
+                )
+            ):
+                raise ValueError("Unexpected Telegram Settings message")
+            replacement = self.setting_message_id(result, thread)
+            if replacement is None or replacement <= max(trigger, panel or 0):
+                raise ValueError("Unexpected Telegram Settings message address or ID")
+        except REQUEST_ERRORS as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            logging.warning(
+                "Could not send Settings refresh (%s)", type(error).__name__
+            )
+            return
+
+        key = (thread, "settings")
+        self.panel_messages[key] = (replacement,)
+        try:
+            self.save_settings_control(
+                activity_refs=self.settings_activity_refs_with(thread, trigger)
+            )
+        except OSError as error:
+            if previous:
+                self.panel_messages[key] = previous
+            else:
+                del self.panel_messages[key]
+            logging.warning(
+                "Could not save Settings refresh (%s)", type(error).__name__
+            )
+            self.discard_message(replacement, bot_owned=True, settings_refresh=True)
+            return
+
+        if (
+            panel is not None
+            and panel not in sources
+            and not self.forwards_settings_bot(message)
+        ):
+            self.discard_message(panel, bot_owned=True, settings_refresh=True)
+        self.discard_message(trigger, settings_refresh=True)
+
+    def forwards_settings_bot(self, message):
+        origin = message.get("forward_origin") or {}
+        # Telegram omits the source message ID on forwards from a user or bot.
+        return (
+            origin.get("type") == "user"
+            and positive_id(self.bot_id)
+            and (origin.get("sender_user") or {}).get("id") == self.bot_id
+        )
+
+    def settings_refresh_sources(self, message):
+        return {
+            reference["message_id"]
+            for reference in (
+                message.get("reply_to_message") or {},
+                message.get("external_reply") or {},
+                message.get("forward_origin") or {},
+            )
+            if (reference.get("chat") or {}).get("id") == self.chat_id
+            and positive_id(reference.get("message_id"))
+        }
+
     def is_settings_reply(self, message):
         external = message.get("external_reply") or {}
         origin = external.get("origin") or {}
@@ -684,8 +927,7 @@ class SettingsControl:
         if (
             not positive_id(user_id)
             or sender.get("is_bot")
-            or message.get("sender_chat")
-            or "external_reply" in message
+            or not self.direct_settings_evidence(message)
             or thread is None
             or not self.setting_message_id(message, thread)
             or not self.setting_message_id(original, thread)
@@ -705,14 +947,14 @@ class SettingsControl:
             kind = pending.kind
             if kind == "tag":
                 if not image:
-                    return
+                    return True
             elif not text or image:
-                return
+                return True
             elif not self.is_admin(user_id):
                 if self.settings_inputs.get(user_id) is pending:
                     del self.settings_inputs[user_id]
                 self.tuning.send(reply, "topic_input_denied")
-                return
+                return True
 
             if kind in ("negative", "clear"):
                 value = "" if text == "-" else tidy_prompt(text)
@@ -721,7 +963,7 @@ class SettingsControl:
                         reply,
                         "settings_clear_reply" if kind == "clear" else "negative_edit",
                     )
-                    return
+                    return True
             elif kind != "tag":
                 _, field, parse, low, high, _ = (
                     NUMBERS[kind]
@@ -734,9 +976,9 @@ class SettingsControl:
                     value = None
                 if value is None or not low <= value <= high:
                     self.tuning.send(reply, "bad_number")
-                    return
+                    return True
                 if kind == "threshold" and not tag_workflow_configured():
-                    return
+                    return True
 
             if kind == "tag":
                 threshold = (
@@ -747,7 +989,7 @@ class SettingsControl:
                 or pending.expires <= time.monotonic()
                 or not self.settings_panel_current(thread, pending.panel)
             ):
-                return
+                return True
             del self.settings_inputs[user_id]
             panel = pending.panel
             if kind == "tag":
@@ -776,7 +1018,7 @@ class SettingsControl:
                         keyboard,
                     )
                 if not saved:
-                    return
+                    return True
             else:
                 saved = self.save_generation_settings(**{field: value})
                 if kind == "threshold":
@@ -795,8 +1037,9 @@ class SettingsControl:
                 if panel is not None:
                     self.edit(panel, text, keyboard)
                 if not saved:
-                    return
+                    return True
             self.discard((message["message_id"],), bot_ids=(pending.prompt,))
+            return True
 
     def save_group_negative(self, value):
         try:

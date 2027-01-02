@@ -81,6 +81,7 @@ class Bot(
         )
         self.rooms = saved.get("rooms", {})
         local_settings = saved.get("chat_id", chat_id) == chat_id
+        self.settings_record_is_local = local_settings
         if not local_settings:
             for room in self.rooms.values():  # These numbers belong to another group.
                 room.pop("panel", None)
