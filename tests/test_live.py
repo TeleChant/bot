@@ -308,11 +308,19 @@ class TextColumnsTest(unittest.TestCase):
             ("👍🏽", 2),
             ("🇹🇼", 2),
             ("1️⃣", 2),
+            ("✈️", 2),
         ):
             with self.subTest(cluster=cluster):
                 text = f"中あ{cluster}ABC"
                 self.assertEqual(live.shorten(text, 4 + columns), "中あ…")
                 self.assertEqual(live.shorten(text, 5 + columns), f"中あ{cluster}…")
+
+        self.assertEqual(
+            live.display_name(
+                "\x1b]0;title\x07\x1b]8;;https://example.invalid\x1b\\✈️\x1b]8;;\x1b\\"
+            ),
+            "✈️",
+        )
 
         styled = "\x1b[31me\x1b[0m\u0301中"
         self.assertEqual(live.shorten(styled, 2), "e\u0301…")
@@ -369,12 +377,12 @@ class TextColumnsTest(unittest.TestCase):
             current=(invisible, "9001"),
         )
         page.refresh_options()
-        for plain in (False, True):
-            with self.subTest(plain=plain):
+        for columns, rows, plain in ((80, 24, False), (40, 10, False), (40, 10, True)):
+            with self.subTest(columns=columns, plain=plain):
                 lines = (
-                    page.text_frame(40, 10, plain=True)
+                    page.text_frame(columns, rows, plain=True)
                     if plain
-                    else page(0, 40, 10).lines
+                    else page(0, columns, rows).lines
                 )
                 text = "\n".join(
                     live.CONTROL.sub("", part)
@@ -383,7 +391,7 @@ class TextColumnsTest(unittest.TestCase):
                 )
                 self.assertIn("ComfyUI (9000)", text)
                 self.assertEqual(text.count(r"Comfy\u200dUI (9001)"), 2)
-                self.assertTrue(all(live.extent(line) <= 40 for line in lines))
+                self.assertTrue(all(live.extent(line) <= columns for line in lines))
         self.assertEqual(
             comfy_screen.path_lines("a👍🏽b📁verylong/末", 12), ["a👍🏽b📁…/末"]
         )
@@ -447,6 +455,39 @@ class DrawingTest(TerminalCase):
         self.type(b"\n")
         self.assertEqual(self.ended(), 0)
         self.assertIn("drawing closed", self.assert_clean_history())
+
+    def test_interrupted_close_retries_signal_restoration(self):
+        self.start(
+            sys.executable,
+            "-c",
+            PROGRAM + textwrap.dedent("""
+                watched = (signal.SIGTSTP, signal.SIGQUIT)
+                before = [signal.getsignal(number) for number in watched]
+                drawing = live.Live(sys.stdout, frame).start()
+                sys.stdin.readline()
+                stop_keys = drawing.stop_keys
+
+                def interrupt_once():
+                    drawing.stop_keys = stop_keys
+                    stop_keys()
+                    raise KeyboardInterrupt
+
+                drawing.stop_keys = interrupt_once
+                try:
+                    drawing.close()
+                except KeyboardInterrupt:
+                    drawing.close()
+                else:
+                    raise AssertionError("First close was not interrupted")
+                drawing.thread.join(1)
+                assert [signal.getsignal(number) for number in watched] == before
+                print("restored signal handlers", flush=True)
+            """),
+        )
+        self.read("SECRET code")
+        self.type(b"\n")
+        self.assertEqual(self.ended(), 0, self.output)
+        self.assertIn("restored signal handlers", self.assert_clean_history())
 
     def test_ctrl_c_restores_the_terminal(self):
         self.start_drawing("")
