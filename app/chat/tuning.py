@@ -688,12 +688,22 @@ class TunePanels:
             return False
         try:
             if draft.source is not None:
-                graph, _, _ = load_graph_with_base(path)
-                return is_shipped_image(path, graph)
+                graph, base, _ = load_graph_with_base(path)
+                return is_shipped_image(path, graph) and draft.source == inspect_output(
+                    graph, base, None, self.selected_exists
+                )
             return is_shipped_workflow(load_workflow()) and is_shipped_workflow(
                 draft.template, rendered=True
             )
-        except (OSError, KeyError, IndexError, TypeError, ValueError, StopIteration):
+        except (
+            AttributeError,
+            OSError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+            StopIteration,
+        ):
             return False
 
     def callback(self, query, data, session):

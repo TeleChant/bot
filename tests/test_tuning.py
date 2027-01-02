@@ -351,6 +351,31 @@ class TuningTest(unittest.TestCase):
         self.button(source, "tune:9:0:1")
         self.assert_stock_tune_requires_agreement(source, self.panels[-1]["message_id"])
 
+    def test_replaced_stock_image_does_not_change_custom_tune_draft_origin(self):
+        fixture = Path(__file__).with_name("fixtures") / "stock-sdxl.png"
+        path = self.root / "source.png"
+        with Image.open(fixture) as image:
+            canvas = json.loads(image.info["workflow"])
+            prompt = json.loads(image.info["prompt"])
+            workflow_defaults.set_widget(
+                workflow_defaults.find_node(canvas, "KSampler"), "scheduler", "normal"
+            )
+            prompt["6"]["inputs"]["scheduler"] = "normal"
+            info = PngImagePlugin.PngInfo()
+            info.add_text("workflow", json.dumps(canvas))
+            info.add_text("prompt", json.dumps(prompt))
+            image.save(path, pnginfo=info)
+        self.button(self.source(path.name, ref=("9", 0, 1)), "tune:9:0:1")
+
+        shutil.copyfile(fixture, path)
+        with patch.object(sdxl_consent, "upload") as upload:
+            self.press(self.panels[-1]["message_id"], "submit")
+
+        upload.assert_not_called()
+        self.jobs.assert_called_once()
+        workflow = self.jobs.call_args.args[2]
+        self.assertEqual(workflow["6"]["inputs"]["scheduler"], "normal")
+
     def test_stock_defaults_sdxl_tune_preserves_draft_until_manual_retry(self):
         original = json.loads(state.WORKFLOW.read_bytes())
         workflow_defaults.fill_models(original, checkpoint=CHECKPOINT.name)
