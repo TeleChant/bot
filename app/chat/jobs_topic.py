@@ -7,18 +7,26 @@ import time
 import unicodedata
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
+from hashlib import blake2s
 from http.client import HTTPException
 from threading import Condition, Event, Thread
 from urllib.error import HTTPError
 
 from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_api import telegram_error
-from app.messaging.topic_sessions import forum_link, forum_message_link
+from app.messaging.topic_sessions import (
+    forum_link,
+    forum_message_link,
+    private_message_link,
+)
 from app.storage.files import write_json
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
+INVITATION = "invitation"
 INTENT = 0
+EXHAUSTED = -1
+NEUTRAL_INTENTS = (INTENT, EXHAUSTED)
 MESSAGE_LIMIT = 2**31
 RETRY_DELAYS = (0, 2, 10)
 ERRORS = (HTTPException, OSError, ValueError, KeyError, TypeError, CancelledError)
@@ -63,6 +71,34 @@ class Card:
     prompt: str | None
     waiting: bool
     wait: int
+    awaits_evidence: bool = False
+    original_state: str | None = None
+
+
+@dataclass(frozen=True)
+class QueueSource:
+    chat_id: int
+    thread_id: int
+    message_id: int | None
+    job_id: str
+
+    @property
+    def key(self):
+        return self.chat_id, self.job_id
+
+    @property
+    def link(self):
+        if self.thread_id == 1 and message_id(self.message_id):
+            return private_message_link(self.chat_id, self.message_id)
+        return forum_message_link(self.chat_id, self.thread_id, self.message_id)
+
+
+def queue_reference(job_id):
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    number = int.from_bytes(
+        blake2s(bytes.fromhex(job_id), digest_size=3).digest(), "big"
+    )
+    return "".join(alphabet[(number >> shift) & 31] for shift in (15, 10, 5, 0))
 
 
 def read_index(path, chat_id):
@@ -74,7 +110,7 @@ def read_index(path, chat_id):
         return {"chat_id": chat_id, "thread": None, "jobs": {}}
     if (
         not isinstance(index, dict)
-        or set(index) != {"chat_id", "thread", "jobs"}
+        or set(index) - {INVITATION} != {"chat_id", "thread", "jobs"}
         or type(index["chat_id"]) is not int
         or index["chat_id"] != chat_id
     ):
@@ -87,6 +123,17 @@ def read_index(path, chat_id):
     ):
         raise ValueError
     known = set()
+    invitation = index.get(INVITATION)
+    if invitation is not None:
+        if (
+            type(invitation) is not int
+            or not message_id(thread)
+            or invitation not in NEUTRAL_INTENTS
+            and not thread < invitation < MESSAGE_LIMIT
+        ):
+            raise ValueError
+        if invitation:
+            known.add(invitation)
     for job_id, entry in jobs.items():
         if (
             not isinstance(entry, dict)
@@ -114,9 +161,9 @@ def read_index(path, chat_id):
 
 
 class JobsTopics:
-    """Only this worker operates on Telegram messages and the display indexes."""
+    """Track the shared renderer and reconcile each group's local Jobs topic."""
 
-    def __init__(self, api, data, request):
+    def __init__(self, api, data, request, *, channel=None):
         self.api, self.data, self.request = api, data, request
         self.changed = Condition()
         self.ready = Event()
@@ -125,6 +172,11 @@ class JobsTopics:
         self.groups = {}
         self.cards = {}
         self.render_queue = {}
+        self.channel_order = {}
+        self.channel = channel
+        self.channel_sources = None
+        self.channel_invitation = None
+        self.invitation_repairs = set()
         self.open_requested = set()
         self.dirty = {}
         self.threads = {}
@@ -136,12 +188,17 @@ class JobsTopics:
         return group.initialized and bool(forum_link(group.chat_id, 1))
 
     def start(self, groups):
-        for group in groups:
-            if self.eligible(group):
-                self.groups[group.chat_id] = group
+        with self.changed:
+            for group in groups:
+                if self.eligible(group):
+                    self.groups[group.chat_id] = group
         self.worker.start()
+        if self.channel is not None:
+            self.channel.start(self.sync_channel_button)
 
     def close(self):
+        if self.channel is not None:
+            self.channel.close()
         with self.changed:
             self.stopped = True
             self.changed.notify()
@@ -156,6 +213,151 @@ class JobsTopics:
             self.restored = True
             for chat in self.groups:
                 self.mark(chat)
+            self.project_channel()
+
+    @staticmethod
+    def queue_source(progress):
+        thread, post = progress.thread_id, progress.message_id
+        if not message_id(thread):
+            return None
+        if (
+            not message_id(post)
+            or post <= thread
+            or post == progress.display_missing_id
+        ):
+            post = None
+        return QueueSource(progress.chat_id, thread, post, progress.job_id)
+
+    def project_channel(self):
+        if self.channel is None or not self.restored or self.channel_sources is None:
+            return
+        entries = []
+        live_jobs = set()
+        ahead = 0
+        for key in self.channel_order:
+            chat, job_id = key
+            card = self.cards.get(chat, {}).get(job_id)
+            if card is not None:
+                live_jobs.add(key)
+            if key not in self.render_queue or (
+                card is not None
+                and card.awaits_evidence
+                and card.original_state is None
+            ):
+                continue
+            if (
+                chat in self.channel_sources
+                and card is not None
+                and self.eligible(self.groups[chat])
+                and (source := self.queue_source(card.progress))
+            ):
+                waiting = (
+                    card.original_state == "pending"
+                    if card.awaits_evidence
+                    else card.waiting
+                )
+                entries.append((source, ahead if waiting else None))
+            ahead += 1
+        self.channel.update(entries, live_jobs=live_jobs)
+
+    def observe_original(self, progress, queue_state):
+        """Project only the existing recovery observer's exact-ID evidence."""
+        if self.channel is None:
+            return
+        key = progress.chat_id, progress.job_id
+        with self.changed:
+            card = self.cards.get(progress.chat_id, {}).get(progress.job_id)
+            if (
+                card is None
+                or card.progress is not progress
+                or key not in self.render_queue
+            ):
+                return
+            card.awaits_evidence = True
+            card.original_state = queue_state
+            self.project_channel()
+
+    def finish_observation(self, progress):
+        if self.channel is None:
+            return
+        key = progress.chat_id, progress.job_id
+        with self.changed:
+            card = self.cards.get(progress.chat_id, {}).get(progress.job_id)
+            if (
+                card is None
+                or card.progress is not progress
+                or not card.awaits_evidence
+            ):
+                return
+            self.render_queue.pop(key, None)
+            card.original_state = None
+            self.project_channel()
+
+    def set_channel_sources(self, chats):
+        """Replace the group IDs verified by owner setup and membership handling."""
+        with self.changed:
+            self.channel_sources = frozenset(chats)
+            self.project_channel()
+
+    def set_channel_invitation(self, url, groups=(), *, retain_intents=()):
+        """Publish the confirmed application URL for the verified groups, or clear it."""
+        verified = {
+            group.chat_id: group
+            for group in groups
+            if url is not None and self.eligible(group)
+        }
+        desired = url, frozenset(verified), frozenset(retain_intents)
+        with self.changed:
+            self.groups.update(verified)
+            if self.channel_invitation != desired:
+                self.channel_invitation = desired
+                self.invitation_repairs.clear()
+                for chat in self.groups:
+                    self.mark(chat)
+            else:
+                for chat in verified:
+                    self.mark(chat)
+
+    def invitation_for(self, group):
+        with self.changed:
+            url, chats, _ = self.channel_invitation
+            return url if group.chat_id in chats and self.eligible(group) else None
+
+    def repair_invitations(self, url, chats):
+        with self.changed:
+            if self.channel_invitation is None or self.channel_invitation[0] != url:
+                return
+            for chat in self.channel_invitation[1].intersection(chats):
+                self.invitation_repairs.add((chat, url))
+                self.mark(chat)
+
+    def channel_button(self, progress):
+        if self.channel is None or progress.channel_reference is None:
+            return
+        source = self.queue_source(progress)
+        if source is not None and (url := self.channel.backlink(source)):
+            return {
+                "text": progress.tr(
+                    "jobs_channel_backlink", reference=progress.channel_reference
+                ),
+                "url": url,
+            }
+
+    def channel_progress(self, source):
+        with self.changed:
+            group = self.groups.get(source.chat_id)
+            entry = group.running.get(source.message_id) if group else None
+            card = self.cards.get(source.chat_id, {}).get(source.job_id)
+            current = entry[1] if entry else None
+            progress = card.progress if card is not None else current
+            if current is not None and current is not progress:
+                return None
+            if progress is not None and self.queue_source(progress) == source:
+                return progress
+
+    def sync_channel_button(self, source):
+        progress = self.channel_progress(source)
+        return progress is None or progress.sync_channel_button(source)
 
     def mark(self, chat):
         # Keep one pending reconciliation per group, including a rate-limit delay.
@@ -179,16 +381,28 @@ class JobsTopics:
                 if waiting:
                     # Reconciliation keeps the original count from a known index entry.
                     if not restored:
-                        for ahead, _ in reversed(self.render_queue):
+                        for (ahead, _), counted in reversed(self.render_queue.items()):
+                            if not counted:
+                                continue
                             if ahead == chat:
                                 break
                             count += 1
-                    self.render_queue[chat, job_id] = None
                 cards[job_id] = Card(progress, prompt, waiting, count)
+                self.render_queue[chat, job_id] = waiting
             else:
                 cards[job_id].progress = progress
+                # A recovered job can reacquire the renderer after releasing it.
+                # Preserve the local Jobs notice semantics for later admissions.
+                self.render_queue.setdefault((chat, job_id), False)
             progress.jobs_topic = self
+            if self.channel is not None:
+                # Reconnect retries keep their first admission position.
+                self.channel_order[chat, job_id] = None
+                cards[job_id].awaits_evidence = restored and not waiting
+                cards[job_id].original_state = None
+                progress.channel_reference = queue_reference(job_id)
             self.mark(chat)
+            self.project_channel()
 
         def finished(_):
             saved = progress.saved
@@ -211,15 +425,37 @@ class JobsTopics:
             if card is not None and card.progress is progress and card.waiting:
                 card.waiting = False
                 self.mark(chat)
+                self.project_channel()
 
-    def leave(self, group, progress, *, terminal=False, retain=False):
+    def leave(self, group, progress, *, terminal=False, retain=False, observing=False):
         chat, job_id = progress.chat_id, progress.job_id
         with group.delivery.changed, self.changed:
-            if group.delivery.render_progress is not progress:
-                self.render_queue.pop((chat, job_id), None)
             cards = self.cards.get(chat, {})
             card = cards.get(job_id)
-            if card is None or card.progress is not progress:
+            if card is not None and card.progress is not progress:
+                return
+            if observing and self.channel is not None and card is not None:
+                # Keep admission order for the observer, without reserving a renderer slot
+                # or counting it in local Jobs notices.
+                self.render_queue[chat, job_id] = False
+            elif not retain and group.delivery.render_progress is not progress:
+                self.render_queue.pop((chat, job_id), None)
+            # A durable recovery can be absent from the renderer while its
+            # Channel intent and original admission position are still live.
+            key = chat, job_id
+            if key in self.channel_order and key not in self.render_queue:
+                saved = progress.saved
+                recovering = (
+                    progress.needs_recovery
+                    and saved is not None
+                    and saved.persisted_stage is not None
+                    and not saved.done
+                )
+                if terminal or card is None or not recovering:
+                    self.channel_order.pop(key, None)
+            # A canceled renderer holder still counts until its renderer release.
+            if card is None:
+                self.project_channel()
                 return
             if terminal:
                 del cards[job_id]
@@ -227,11 +463,14 @@ class JobsTopics:
             elif card.waiting and not retain:
                 card.waiting = False
                 self.mark(chat)
+            self.project_channel()
 
     def link_changed(self, progress):
         with self.changed:
-            if progress.job_id in self.cards.get(progress.chat_id, {}):
+            card = self.cards.get(progress.chat_id, {}).get(progress.job_id)
+            if card is not None and card.progress is progress:
                 self.mark(progress.chat_id)
+                self.project_channel()
 
     def source_name_changed(self, chat, thread):
         with self.changed:
@@ -246,6 +485,9 @@ class JobsTopics:
             for chat in self.groups:
                 if self.cards.get(chat) or chat in self.threads:
                     self.mark(chat)
+            if self.channel is not None:
+                self.project_channel()
+                self.channel.refresh()
 
     def path(self, chat):
         return self.data / f"jobs-topic.{chat}.local.json"
@@ -329,23 +571,24 @@ class JobsTopics:
         )["result"]
 
     def create(self, index, entry, key, method, fields):
-        entry[key] = INTENT
+        previous = entry.get(key)
+        entry[key] = EXHAUSTED if key == INVITATION and previous == INTENT else INTENT
         try:
             self.persist(index)
         except OSError:
-            entry[key] = None
+            entry[key] = previous
             raise
         try:
             response = self.call(index["chat_id"], method, fields)
         except RequestNotSent:
-            entry[key] = None
+            entry[key] = previous
             self.persist(index)
             raise
         except HTTPError as error:
             with error:
                 description, delay = telegram_error(error)
             if 400 <= error.code < 500 and error.code != 408:
-                entry[key] = None
+                entry[key] = previous
                 self.persist(index)
                 if method == "sendMessage" and deleted_topic(description):
                     raise TopicDeleted from None
@@ -365,10 +608,13 @@ class JobsTopics:
         else:
             chat = response.get("chat")
             if (
-                response.get("message_thread_id") != index["thread"]
+                not message_id(response.get("message_thread_id"))
+                or response["message_thread_id"] != index["thread"]
                 or not isinstance(chat, dict)
+                or type(chat.get("id")) is not int
                 or chat.get("id") != index["chat_id"]
                 or number <= index["thread"]
+                or number == index.get(INVITATION)
                 or any(
                     number == item[field]
                     for item in index["jobs"].values()
@@ -474,6 +720,65 @@ class JobsTopics:
             )
         return self.payload(text + "\n\n" + group.tr("jobs_topic_no_progress"))
 
+    def reconcile_invitation(self, group, index):
+        if self.channel_invitation is None or not message_id(index["thread"]):
+            return
+        url = self.invitation_for(group)
+        with self.changed:
+            repair = (group.chat_id, url) in self.invitation_repairs
+        try:
+            self.update_invitation(group, index, url, repair)
+        finally:
+            if repair:
+                with self.changed:
+                    self.invitation_repairs.discard((group.chat_id, url))
+
+    def update_invitation(self, group, index, url, repair):
+        post = index.get(INVITATION)
+        if url is None:
+            with self.changed:
+                retain = group.chat_id in self.channel_invitation[2]
+            if retain and post in NEUTRAL_INTENTS:
+                return
+            if post is not None:
+                if message_id(post):
+                    self.clean(group, index, INVITATION)
+                del index[INVITATION]
+                self.persist(index)
+            return
+        if post == EXHAUSTED:
+            if not repair:
+                return
+            index[INVITATION] = post = INTENT
+        if post is None or post == INTENT:
+            self.create(
+                index,
+                index,
+                INVITATION,
+                "sendMessage",
+                {
+                    **self.payload(group.tr("jobs_topic_name")),
+                    "message_thread_id": index["thread"],
+                    "disable_notification": True,
+                },
+            )
+            post = index[INVITATION]
+            if post == INTENT:
+                raise RetryDisplay
+        else:
+            # A previous send may have confirmed the ID before a local write failed.
+            self.persist(index)
+        # The binding may have changed while Telegram was creating the placeholder.
+        if message_id(post) and self.invitation_for(group) == url:
+            fields = self.payload(
+                group.tr("jobs_topic_invite"),
+                [[{"text": group.tr("jobs_topic_apply"), "url": url}]],
+            )
+            if not self.edit(group.chat_id, post, fields):
+                del index[INVITATION]
+                self.persist(index)
+                raise RetryDisplay
+
     def reconcile(self, group, index):
         chat = group.chat_id
         with self.changed:
@@ -493,10 +798,19 @@ class JobsTopics:
                 elif not card.waiting and jobs[job_id]["waiting"]:
                     jobs[job_id]["waiting"] = False
                     self.persist(index)
-            if not jobs and not requested:
-                return
-            cleanup_failure = self.clean_inactive(group, index, cards)
-            if not cards and not requested:
+            cleanup_failure = (
+                self.clean_inactive(group, index, cards) if jobs or requested else None
+            )
+            if (
+                not cards
+                and not requested
+                and (
+                    index["thread"] is not None
+                    or self.channel_invitation is None
+                    or self.invitation_for(group) is None
+                )
+            ):
+                self.reconcile_invitation(group, index)
                 if cleanup_failure:
                     raise cleanup_failure
                 return
@@ -568,10 +882,12 @@ class JobsTopics:
                 ):
                     raise RetryDisplay
             self.persist(index)
+            self.reconcile_invitation(group, index)
             if cleanup_failure:
                 raise cleanup_failure
         except TopicDeleted:
             index["thread"] = None
+            index.pop(INVITATION, None)
             self.threads.pop(chat, None)
             for entry in jobs.values():
                 for key in POSTS:

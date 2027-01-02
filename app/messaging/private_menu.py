@@ -170,8 +170,9 @@ class PrivateMenu:
 
     def show_keyboard(self, user_id, text, markup, closed):
         self.clean_input(user_id)
-        self.send(user_id, text, markup, temporary=True)
+        message = self.send(user_id, text, markup, temporary=True)
         self.keyboards[user_id] = closed
+        return message
 
     def clean_input(self, user_id, *, reply_id=None):
         self.temporary_view.pop(user_id, None)

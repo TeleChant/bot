@@ -42,12 +42,10 @@ from app.comfy.models import (
 from app.comfy.process import SavedJobExpired, start_comfy
 from app.comfy.tagger import describe, tag_image, tag_result
 from app.messaging.errors import RequestNotSent
-from app.messaging.limits import TELEGRAM_TEXT_LIMIT
 from app.messaging.telegram_api import (
     delivery_uncertain,
     download,
     reply_target,
-    target,
 )
 from app.messaging.telegram_api import request as telegram_request
 from app.messaging.topic_sessions import positive_id
@@ -263,6 +261,7 @@ class Jobs:
                     if not future.done():
                         future.set_result(None)
                     return
+                observing = False
                 try:
                     if progress.jobs_topic is not None:
                         progress.jobs_topic.started(progress)
@@ -282,12 +281,17 @@ class Jobs:
                     else:
                         self.delivery.add(self, reply, progress, result, future)
                 except ObserveJob:
+                    observing = True
+                    if progress.jobs_topic is not None:
+                        progress.jobs_topic.observe_original(progress, None)
                     return True
                 finally:
                     with self.delivery.changed:
                         self.delivery.finish_render(future)
                         if progress.jobs_topic is not None:
-                            progress.jobs_topic.leave(self, progress)
+                            progress.jobs_topic.leave(
+                                self, progress, observing=observing
+                            )
 
             def schedule_prepare(**options):
                 try:
@@ -356,7 +360,7 @@ class Jobs:
                                 # Give the original ID one observation window per drain.
                                 deadline = now + min(state.TIMEOUT, age_left)
                             deadline = min(deadline, now + age_left)
-                            active = False
+                            active = None
                             try:
                                 if now < deadline:
                                     observed_outage = drained_outage
@@ -372,6 +376,15 @@ class Jobs:
                                 retry_delay = min(2, retry_delay * 2 or 1)
                             else:
                                 retry_delay = 0
+                            if progress.jobs_topic is not None:
+                                progress.jobs_topic.observe_original(
+                                    progress,
+                                    (
+                                        active
+                                        if progress.original_prompt_id == prompt_id
+                                        else None
+                                    ),
+                                )
                             if active:
                                 progress.show(self.tr("job_waiting_engine"))
                             if active or retry_delay:
@@ -402,12 +415,16 @@ class Jobs:
                     if stopping():
                         stop_preparing()
                     else:
+                        if progress.jobs_topic is not None:
+                            progress.jobs_topic.finish_observation(progress)
                         schedule_prepare(recovering=True, history=history)
 
                 try:
                     self.recovery.submit(observe)
                 except RuntimeError:  # Recovery closed during shutdown.
                     progress.observing = False
+                    if progress.jobs_topic is not None and not stopping():
+                        progress.jobs_topic.finish_observation(progress)
                     stop_preparing()
 
             self.idle.track(future, prepared)
@@ -669,40 +686,6 @@ class Jobs:
             telegram_request(self.api, "answerCallbackQuery", answer, timeout=5)
         except OSError:
             pass  # The change is recorded, whether or not the press is answered.
-
-    def show_jobs(self, message):
-        scope = target(message)
-        thread = topic_number(scope.get("message_thread_id"))
-        page = ""
-        for future, progress in dict(self.running.values()).items():
-            if (
-                progress.thread_id != thread
-                or progress.cancelled
-                or progress.cancel_wanted
-            ):
-                continue
-            if progress.needs_recovery:
-                key = "job_status_recovery"
-            elif future.done():
-                continue
-            else:
-                key = (
-                    "job_status_running"
-                    if future.running() or progress.observing
-                    else "job_status_pending"
-                )
-            line = f"{progress.job_id} · {self.tr(key)}\n"
-            if len(page) + len(line) > TELEGRAM_TEXT_LIMIT:
-                telegram_request(
-                    self.api, "sendMessage", {**scope, "text": page.rstrip()}
-                )
-                page = ""
-            page += line
-        telegram_request(
-            self.api,
-            "sendMessage",
-            {**scope, "text": page.rstrip() or self.tr("jobs_empty")},
-        )
 
     def handle_cancel(self, query, job_id):
         message = query["message"]

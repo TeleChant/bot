@@ -67,13 +67,23 @@ Jobs submitted before the switch will still finish and be delivered. While chat-
 
 ## Jobs topic
 
-The first queued or restored job in an enabled forum group opens its **Jobs** topic when Telegram allows topic creation. Cards show that group’s active jobs in queue order. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use a card’s progress button to return to the original topic, or use `/jobs` in a source topic to list its active jobs.
+In an enabled forum group, the Bot creates its **Jobs** topic when the first job is queued or restored, if Telegram allows topic creation. Cards show that group’s active jobs in queue order. With a verified shared Channel configured, the Bot can also create this topic while the group is idle so members can apply. An anonymous notice before a job counts work from other groups ahead of it at the time it joined the queue. The notice disappears when its job starts rendering or leaves the render queue. Use **Open progress** on a card to open the original progress message. The submitter or a group admin can cancel the job from that message.
 
 Cards preview the original prompt when it comes from a verified message the user sent directly in that group.
 
 Telegram can accept a new topic or message even if the Bot loses the response. The Bot records each create attempt before sending it. If the result is unknown, including after an interruption before the response can be saved, the Bot keeps the attempt on record and skips that create on restart. A topic with an unknown ID cannot be recognized as the Jobs topic. An unidentified topic or neutral placeholder may need manual removal. A placeholder whose ID was never saved contains only the Jobs label.
 
 Telegram limits message deletion to 48 hours. After that window, the Bot tries to replace known old cards and notices with the Jobs label and remove their buttons. If Telegram also refuses the edit, the old post may remain until a group admin removes it or permissions return and new work, a reconnect, or a restart triggers another cleanup. When a queued job is restored, the Bot uses its saved wait count. If no count was saved for that job, its notice stays absent.
+
+### Optional shared Channel
+
+In the Bot’s private menu, the registered owner can tap **Set up shared Channel**. Confirm that all initialized groups the Bot can verify will share the Channel, then select a private Channel. If the picker only lists existing Channels, use Telegram’s **New Channel** action, set the Channel type to **Private**, then return to the Bot and select it.
+
+The **Jobs** topic in each participating group shows the same **Apply to join** link. Eligible current members of any participating group can use it to apply.
+
+The Channel shows the shared queue. Telegram keeps posts in posting order. Use the status and the number of jobs ahead shown on each card to follow the queue. Each entry and its original progress message show the same four-character job reference. Tap **Open progress** in the Channel to open that job’s progress message. Tap **Open shared queue** on the progress message to open that job’s exact Channel post.
+
+If Telegram doesn’t confirm a send, a neutral placeholder may remain without a link or job details. The Bot tries one automatic replacement. If the control or entry is still missing, the registered owner can use **Repair shared queue posts** in the Bot’s private menu.
 
 ## Spoiler mode
 

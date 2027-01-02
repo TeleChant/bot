@@ -86,11 +86,17 @@ Scan the QR code shown in your own terminal.
 
 ## Generate your first image
 
-Create a topic and send a description such as `a cat sitting by the window`. You can see the progress and cancel at any time. The image appears as a reply to your message. Use the buttons below it to generate another with **🎲 Generate 1 more**, make adjustments with **Tune**, upscale with **✨ High-res redraw**, or get the full-size image with **📎 Send original**.
+Create a topic and send a description such as `a cat sitting by the window`. You can follow the job in its progress message. The image appears as a reply to your message. Use the buttons below it to generate another with **🎲 Generate 1 more**, make adjustments with **Tune**, upscale with **✨ High-res redraw**, or get the full-size image with **📎 Send original**.
 
 Send `/settings` in General to change the language, model, and other settings. To change just one topic, send `/topic_settings` in that topic.
 
-Send `/jobs` in a topic to see its pending, running, and recovery-needed jobs. Each job has an opaque ID. The submitter or a group admin can cancel from the job’s progress message.
+The **Jobs** topic shows the group’s active jobs. The submitter or a group admin can cancel a job from its original progress message.
+
+The shared private Channel is optional. The registered Bot owner can select **Set up shared Channel** in the Bot’s private menu, confirm that all initialized groups the Bot can verify will share it, then choose a private Channel. If the picker only lists existing Channels, use Telegram’s **New Channel** action, set the Channel type to **Private**, then return to the Bot and select it. Eligible current members of any participating group can use **Apply to join** in that group’s **Jobs** topic. Every participating group uses the same application link.
+
+The Channel shows the shared queue. Telegram keeps posts in posting order. Use the status and the number of jobs ahead shown on each card to follow the queue. Each entry and its original progress message show the same four-character job reference. From the Channel entry, **Open progress** opens that job’s progress message. From the progress message, **Open shared queue** opens that job’s exact Channel post.
+
+If Telegram doesn’t confirm a send, a neutral placeholder may remain without a link or job details. The Bot tries one automatic replacement. If the control or entry is still missing, the registered owner can use **Repair shared queue posts** in the Bot’s private menu.
 
 ### Custom workflows
 

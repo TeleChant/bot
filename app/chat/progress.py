@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from app.chat.covers import JobState, cover_button
+from app.chat.jobs_topic import RetryDisplay
 from app.comfy.api import cancel_job
 from app.comfy.jobs import Cancelled
 from app.comfy.process import SavedJobExpired
@@ -64,6 +65,7 @@ class Progress:
         self.job_id = uuid4().hex
         self.message_id = None
         self.jobs_topic = None
+        self.channel_reference = None
         self.display_missing_id = None
         self.note = ""  # Stays above every later text.
         self.shown = text
@@ -90,6 +92,17 @@ class Progress:
         )
         if sent:
             self.message_id = sent["message_id"]
+            self.verify_display_route(sent)
+
+    def verify_display_route(self, message):
+        """Use the Bot message's route when Telegram returns message metadata."""
+        if isinstance(message, dict) and isinstance(chat := message.get("chat"), dict):
+            if (
+                chat.get("id") != self.chat_id
+                or message.get("message_id") != self.message_id
+                or topic_number(message.get("message_thread_id")) != self.thread_id
+            ):
+                self.display_missing_id = self.message_id
 
     def keep(self, saved):
         """Use this record to go on after a restart."""
@@ -167,7 +180,63 @@ class Progress:
         if not self.sending:
             value = self.job_id if self.message_id is not None or self.saved else ""
             row.append(button(self.tr("cancel"), f"cancel:{value}"))
-        return {"inline_keyboard": [row] if row else []}
+        rows = [row] if row else []
+        if self.jobs_topic is not None:
+            if link := self.jobs_topic.channel_button(self):
+                rows.append([link])
+        return {"inline_keyboard": rows}
+
+    def sync_channel_button(self, source):
+        """Reconcile any markup changes made while the optional request was in flight."""
+        if not self.message_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.jobs_topic.channel_progress(source) is not self:
+                return True
+            markup = self.channel_markup()
+        finally:
+            self.message_lock.release()
+
+        problem = None
+        try:
+            telegram_request(
+                self.api,
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": source.chat_id,
+                    "message_id": source.message_id,
+                    "reply_markup": markup,
+                },
+                timeout=4,
+                background=True,
+            )
+        except HTTPError as error:
+            with error:
+                description, delay = telegram_error(error)
+            problem = error.code, description, delay
+
+        if not self.message_lock.acquire(blocking=False):
+            return False
+        try:
+            if self.jobs_topic.channel_progress(source) is not self:
+                return True
+            if problem:
+                code, description, delay = problem
+                self.note_progress_error(code, description)
+                if self.display_missing_id == source.message_id:
+                    return True
+                if "message is not modified" not in description:
+                    raise RetryDisplay(delay if code == 429 else 0)
+            return self.channel_markup() == markup
+        finally:
+            self.message_lock.release()
+
+    def channel_markup(self):
+        if self.closed is None or (
+            self.needs_recovery and not (self.cancelled or self.cancel_wanted)
+        ):
+            return self.keyboard()
+        return {"inline_keyboard": []}
 
     def draw_buttons(self):
         """Show the current choice. Return False if the message is being edited."""
@@ -256,7 +325,7 @@ class Progress:
             timeout = timeout or self.edit_timeout(final)
             if self.message_id and text != self.shown and timeout is not None:
                 markup = (
-                    {}
+                    {"reply_markup": {"inline_keyboard": []}}
                     if final and not retain_controls
                     else {"reply_markup": self.keyboard()}
                 )

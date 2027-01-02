@@ -7,11 +7,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from app import main
 from app.chat import updates
 from app.chat.bot.rooms import Rooms
 from app.chat.jobs_topic import JobsTopics, display_text
 from app.chat.shared_prompts import SharedPrompts
 from app.comfy import state
+from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link
 from app.translations import CATALOGS, translate
 from app.workflow.canvas import prompt_node
@@ -143,6 +145,245 @@ class JobsTopicTest(unittest.TestCase):
 
     def index(self, chat):
         return json.loads(self.index_path(chat).read_text())
+
+    def poll_with_invitation(self, steps, url, chats, dispatch=None):
+        start = JobsTopics.start
+
+        def factory(*args, **kwargs):
+            self.topics = JobsTopics(*args)
+            return self.topics
+
+        def start_with_invitation(topics, groups):
+            groups = tuple(groups)
+            topics.set_channel_invitation(
+                url, (group for group in groups if group.chat_id in chats)
+            )
+            start(topics, groups)
+
+        with (
+            patch.object(main, "JobsTopics", factory),
+            patch.object(main.ChannelRuntime, "tick", lambda self: None),
+            patch.object(JobsTopics, "start", start_with_invitation),
+        ):
+            self.poll(steps, dispatch)
+
+    def test_shared_invitation_uses_known_topic_and_waits_for_new_groups_first_job(
+        self,
+    ):
+        s = self.session
+        initial, changed = (
+            "https://t.me/+initial_fixture",
+            "https://t.me/+changed_fixture",
+        )
+        s.topics[A] = 970
+        self.index_path(A).write_text(
+            json.dumps({"chat_id": A, "thread": 970, "jobs": {}})
+        )
+        foreign = s.forum.add(
+            B,
+            None,
+            sender=7,
+            forum_topic_created={"name": translate("en", "jobs_topic_name")},
+        )
+        unrelated = s.forum.add(B, foreign["message_id"], sender=7, text="unrelated")
+        release = threading.Event()
+        active_groups = {}
+        prompt = s.send_prompt(B, 11, "first after activation")
+        settings = self.root / f"rooms.{B}.json"
+        settings.write_text(json.dumps({"initialized": False, "language": "ja"}))
+
+        def dispatch(update, groups, *args):
+            if update is prompt:
+                groups[B].initialized = True
+                active_groups.update(groups)
+                self.topics.set_channel_invitation(initial, (groups[A], groups[B]))
+                groups[B].renderer.submit(release.wait, 15)
+            return updates.handle_update(update, groups, *args)
+
+        def invite(chat):
+            return next(
+                (
+                    post
+                    for post in s.posts(chat)
+                    if post["text"]
+                    in (
+                        translate("en", "jobs_topic_invite"),
+                        translate("ja", "jobs_topic_invite"),
+                    )
+                ),
+                None,
+            )
+
+        def current_url(chat):
+            post = invite(chat)
+            return post and post["reply_markup"]["inline_keyboard"][0][0]["url"]
+
+        def steps():
+            wait_for(lambda: current_url(A) == initial)
+            first = invite(A)["message_id"]
+            self.assertEqual(s.creates, [("sendMessage", A)])
+            self.assertNotIn(B, s.topics)
+            yield [prompt]
+            wait_for(lambda: current_url(B) == initial)
+            second = invite(B)["message_id"]
+            self.assertNotEqual(s.topics[B], foreign["message_id"])
+            wait_for(lambda: any(post["message_id"] != second for post in s.posts(B)))
+            card = next(post for post in s.posts(B) if post["message_id"] != second)
+            creates = list(s.creates)
+            self.topics.set_channel_invitation(changed, active_groups.values())
+            wait_for(lambda: all(current_url(chat) == changed for chat in (A, B)))
+            self.assertEqual(s.creates, creates)
+            self.assertEqual(
+                [invite(A)["message_id"], invite(B)["message_id"]], [first, second]
+            )
+            self.assertEqual(
+                invite(B)["reply_markup"]["inline_keyboard"],
+                [
+                    [
+                        {
+                            "text": translate("ja", "jobs_topic_apply"),
+                            "url": changed,
+                        }
+                    ]
+                ],
+            )
+            self.assertTrue(invite(B)["link_preview_options"]["is_disabled"])
+            s.forum.messages.pop((A, first))
+            self.topics.set_channel_invitation(changed, active_groups.values())
+            wait_for(lambda: current_url(A) == changed)
+            self.assertNotEqual(invite(A)["message_id"], first)
+            self.topics.set_channel_invitation(changed, [active_groups[A]])
+            wait_for(lambda: invite(B) is None)
+            self.assertIn((B, card["message_id"]), s.forum.messages)
+            self.assertEqual(len(s.posts(A)), 1)
+            self.topics.set_channel_invitation(None)
+            wait_for(lambda: not s.posts(A) and "invitation" not in self.index(A))
+            release.set()
+            wait_for(lambda: len(s.receipts) == 1 and not s.posts(B))
+            self.assertEqual(
+                s.forum.messages[B, unrelated["message_id"]]["text"], "unrelated"
+            )
+            self.assertEqual(s.forum.messages[B, foreign["message_id"]], foreign)
+
+        try:
+            self.poll_with_invitation(steps(), initial, {A, B}, dispatch)
+        finally:
+            release.set()
+
+    def test_uncertain_invitation_survives_restart_and_slow_setup_keeps_delivery_live(
+        self,
+    ):
+        s = self.session
+        url = "https://t.me/+synthetic_invite"
+        s.topics[A] = 970
+        self.index_path(A).write_text(
+            json.dumps({"chat_id": A, "thread": 970, "jobs": {}})
+        )
+        prompt = s.send_prompt(B, 12, "deliver without topic creation")
+        attempted, release, denied, resumed = (threading.Event() for _ in range(4))
+
+        def telegram(method, fields):
+            if method == "sendMessage" and fields["chat_id"] == A:
+                s.forum("https://telegram.test/sendMessage", fields)
+                attempted.set()
+                release.wait(15)
+                raise TimeoutError
+            if method == "createForumTopic" and fields["chat_id"] == B:
+                denied.set()
+                raise error(403, "not enough rights to manage topics")
+
+        def initial():
+            self.assertTrue(attempted.wait(5))
+            yield [prompt]
+            wait_for(lambda: len(s.receipts) == 1)
+            self.assertFalse(release.is_set())
+            release.set()
+            self.assertTrue(denied.wait(5))
+            self.assertIn(self.index(A)["invitation"], (0, -1))
+            self.assertNotIn(B, s.topics)
+            s.stop()
+            yield []
+
+        def restored():
+            wait_for(lambda: self.index(A)["invitation"] == -1)
+            wait_for(lambda: s.creates.count(("sendMessage", A)) == 2)
+            s.stop()
+            yield []
+
+        def exhausted():
+            self.assertTrue(resumed.wait(5))
+            self.assertEqual(s.creates.count(("sendMessage", A)), 2)
+            self.assertEqual(self.index(A)["invitation"], -1)
+            self.assertEqual(s.texts(A), [translate("en", "jobs_topic_name")] * 2)
+            self.assertEqual(
+                s.posts(A)[0].get("reply_markup", {"inline_keyboard": []}),
+                {
+                    "inline_keyboard": [],
+                },
+            )
+            s.stop()
+            yield []
+
+        reconcile = JobsTopics.reconcile_invitation
+
+        def observe(worker, group, index):
+            reconcile(worker, group, index)
+            if group.chat_id == A:
+                resumed.set()
+
+        s.topic_request = telegram
+        try:
+            self.poll_with_invitation(initial(), url, {A, B})
+            with patch.object(JobsTopics, "reconcile_invitation", observe):
+                self.poll_with_invitation(
+                    restored(), "https://t.me/+rotated_fixture", {A, B}
+                )
+                resumed.clear()
+                self.poll_with_invitation(exhausted(), url, {A, B})
+        finally:
+            release.set()
+
+    def test_verified_idle_group_creates_topic_and_recovers_saved_invitation(self):
+        s = self.session
+        url = "https://t.me/+idle_fixture"
+        edit_attempted = threading.Event()
+        foreign = s.forum.add(A, None, sender=7, forum_topic_created={"name": "Jobs"})
+
+        def lose_then_confirm(method, fields):
+            if method == "sendMessage" and not any(s.posts(A)):
+                if s.creates.count(("sendMessage", A)) == 1:
+                    raise RequestNotSent
+                if s.creates.count(("sendMessage", A)) == 2:
+                    raise TimeoutError
+            if method == "editMessageText":
+                edit_attempted.set()
+                raise TimeoutError
+
+        def stop_before_edit():
+            self.assertTrue(edit_attempted.wait(6))
+            self.assertNotEqual(s.topics[A], foreign["message_id"])
+            self.assertNotIn(B, s.topics)
+            self.assertEqual(s.creates.count(("sendMessage", A)), 3)
+            self.assertEqual(s.posts(A)[0]["message_id"], self.index(A)["invitation"])
+            s.stop()
+            yield []
+
+        def recover():
+            wait_for(
+                lambda: s.posts(A)[0]["text"] == translate("en", "jobs_topic_invite")
+            )
+            self.assertEqual(s.creates.count(("sendMessage", A)), 3)
+            self.assertEqual(s.posts(A)[0]["message_id"], self.index(A)["invitation"])
+            self.assertIn((A, foreign["message_id"]), s.forum.messages)
+            self.assertFalse(s.renders)
+            s.stop()
+            yield []
+
+        s.topic_request = lose_then_confirm
+        with patch("app.chat.jobs_topic.RETRY_DELAYS", (0, 0.03, 0.03)):
+            self.poll_with_invitation(stop_before_edit(), url, {A})
+        s.topic_request = lambda *_: None
+        self.poll_with_invitation(recover(), url, {A})
 
     def cancel_update(self, update):
         s = self.session
@@ -1000,7 +1241,6 @@ class JobsTopicTest(unittest.TestCase):
             "forwarded-foreign-canary",
             forward_origin={"type": "channel", "chat": {"id": B}},
         )
-        jobs = s.send_prompt(A, 12, "/jobs")
         started, release, returned, render_gate = (threading.Event() for _ in range(4))
 
         def stall(action, _):
@@ -1024,21 +1264,15 @@ class JobsTopicTest(unittest.TestCase):
             self.assertIn("group-forced-canary", s.generated[0][0])
             self.assertIn("host-shared-canary", s.generated[0][0])
             self.assertIn("default-negative-canary", s.generated[0][1])
-            yield [jobs]
             record = next(
                 record
                 for record in s.store.read()
                 if record.data["update_id"] == foreign["update_id"]
             )
-            job_id = record.path.stem.split("-", 1)[1]
-            self.assertTrue(
-                any(
-                    chat == A
-                    and post.get("message_thread_id") == 12
-                    and post["from"]["is_bot"]
-                    and post["text"] == f"{job_id} · Pending"
-                    for (chat, _), post in s.forum.messages.copy().items()
-                )
+            original = s.progress_for(foreign)
+            self.assertEqual(
+                original["reply_markup"]["inline_keyboard"][0][-1]["callback_data"],
+                "cancel:",
             )
             self.assertFalse(returned.is_set())
             release.set()

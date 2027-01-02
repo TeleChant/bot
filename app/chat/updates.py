@@ -30,7 +30,7 @@ def handle_update(
         )
         if separator and addressed.casefold() != username.casefold():
             return
-        if command == "/chat":
+        if command in ("/chat", "/jobs"):
             return
         chat_id = chat["id"]
         group = groups.get(chat_id)
@@ -116,9 +116,6 @@ def handle_update(
                     group_join.group_result(sender, result, manual=True, group=group)
                     return
         group.bot_id = bot_id
-        if command == "/jobs":
-            group.show_jobs(message)
-            return False
         thread_id = message.get("message_thread_id")
         if group.is_jobs_topic(thread_id):
             return False

@@ -102,19 +102,6 @@ def opaque(job):
     return job.path.stem.split("-")[1]
 
 
-def jobs_message(number, chat=GROUP, topic=11):
-    return {
-        "update_id": number,
-        "message": {
-            "message_id": number,
-            "message_thread_id": topic,
-            "chat": {"id": chat, "type": "supergroup", "is_forum": True},
-            "from": {"id": 7},
-            "text": "/jobs@fixture_bot",
-        },
-    }
-
-
 class JobRecoveryTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -393,7 +380,7 @@ class JobRecoveryTest(unittest.TestCase):
             nonlocal healthy_polls
             offset = fields["offset"]
             if not offset:
-                return [jobs_message(1)]
+                return [{"update_id": 1}]
             self.assertLess(time.monotonic(), session.deadline)
             if offset == 2:
                 if not session.idle.pending():
@@ -507,7 +494,7 @@ class JobRecoveryTest(unittest.TestCase):
         def updates(fields):
             nonlocal disconnected, healthy_polls
             if not fields["offset"]:
-                return [jobs_message(1)]
+                return [{"update_id": 1}]
             if not disconnected:
                 self.assertTrue(preparing.wait(5))
                 disconnected = self.reconnect = True
@@ -621,7 +608,7 @@ class JobRecoveryTest(unittest.TestCase):
     def test_missing_initial_record_does_not_block_render(self):
         session = self.session
         session.on_poll = lambda fields: (
-            [jobs_message(1)] if not fields["offset"] else session.finish(fields)
+            [{"update_id": 1}] if not fields["offset"] else session.finish(fields)
         )
 
         def dispatch(_update, groups, *_args):
@@ -722,7 +709,7 @@ class JobRecoveryTest(unittest.TestCase):
         def first_poll(fields):
             nonlocal disconnected
             if not fields["offset"]:
-                return [jobs_message(1)]
+                return [{"update_id": 1}]
             if self.reject_upload == 32 and not disconnected:
                 disconnected = self.reconnect = True
             if (
@@ -784,13 +771,14 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertIsNotNone(partial.result().images[0].message_id)
         self.assertIsNone(partial.result().images[1].message_id)
         self.assertEqual(self.accepted.count((32, OTHER, 11)), 1)
-        initial_list = self.messages("sendMessage")[0]["text"]
-        for job in (waiting, missing, no_id, wrong_history):
-            self.assertIn(opaque(job), initial_list)
-        for excluded in (other_chat, other_topic):
-            self.assertNotIn(opaque(excluded), initial_list)
-        for excluded in ("prompt", ".png", "original-pending", "-101"):
-            self.assertNotIn(excluded, initial_list)
+        for number, job in (
+            (34, missing),
+            (35, no_id),
+            (36, other_topic),
+            (37, other_chat),
+            (38, wrong_history),
+        ):
+            self.assertEqual(self.recovery_cancel(number), f"cancel:{opaque(job)}")
         self.assertTrue(
             any(
                 fields["message_id"] == 131
