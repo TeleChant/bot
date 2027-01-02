@@ -448,10 +448,20 @@ class DrawingTest(TerminalCase):
         self.start(
             sys.executable,
             "-c",
-            PROGRAM
-            + 'drawing = live.Live(sys.stdout, frame, "PLAIN TEXT\\n").start()\n'
-            + "sys.stdin.readline()\n"
-            + textwrap.dedent(code),
+            PROGRAM + textwrap.dedent("""
+                import threading
+
+                started = threading.Event()
+
+                def ready_frame(seconds, columns, rows):
+                    started.wait()
+                    return frame(seconds, columns, rows)
+
+                drawing = live.Live(sys.stdout, ready_frame, "PLAIN TEXT\\n").start()
+                # The parent sends input as soon as it sees the first frame.
+                started.set()
+                sys.stdin.readline()
+            """) + textwrap.dedent(code),
         )
         self.read("SECRET code")
 
