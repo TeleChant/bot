@@ -252,7 +252,7 @@ class LauncherTest(unittest.TestCase):
     def test_version_and_startup_notice(self):
         result = self.launch("--version", mode="no-settings")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "0.2.0 beta 3\n")
+        self.assertEqual(result.stdout, "0.2.1 beta 1\n")
         result = self.launch("--version", version="release-fixture", mode="no-settings")
         self.assertEqual(result.stdout, "release-fixture\n")
         self.assertEqual(list(self.root.iterdir()), [])
