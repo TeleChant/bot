@@ -5,17 +5,19 @@ from concurrent.futures import CancelledError
 from functools import partial
 from http.client import HTTPException
 from queue import Empty, SimpleQueue
-from time import monotonic
+from time import monotonic, time
 from urllib.error import HTTPError
 
 from app.chat.channel_access import ChannelAccess
 from app.chat.channel_selector import ChannelSelector, notification_button
 from app.messaging.errors import RequestNotSent
-from app.storage.files import atomic_new
+from app.messaging.telegram_api import telegram_error
+from app.storage.files import atomic_new, write_json
 from app.translations import translate
 
 REFRESH_INTERVAL = 30
 OFFER_RETRY_INTERVAL = 5
+MAX_OFFER_RATE_LIMITS = 3
 
 
 class ChannelRuntime:
@@ -74,9 +76,13 @@ class ChannelRuntime:
         self.sources = sources
         self.topics.set_channel_sources(sources)
         current = self.access.binding
+        previous = self.invitation_binding
         retain_intents = (
             self.candidates()
-            if current is not None and current is self.invitation_binding
+            if current is not None
+            and previous is not None
+            and current.destination.chat_id == previous.destination.chat_id
+            and current.invite_link == previous.invite_link
             else ()
         )
         self.invitation_binding = current
@@ -115,7 +121,17 @@ class ChannelRuntime:
 
     def tick(self):
         if self.offer_job is not None and self.offer_job.done():
+            finished = self.offer_job
             self.offer_job = None
+            try:
+                retry_after = finished.result()
+            except (OSError, CancelledError):
+                retry_after = None
+            self.next_offer = monotonic() + (
+                OFFER_RETRY_INTERVAL
+                if retry_after is None
+                else max(0, retry_after - time())
+            )
         if (
             self.offer_job is None
             and monotonic() >= self.next_offer
@@ -174,12 +190,17 @@ class ChannelRuntime:
             self.check is not None
             or self.selector.job is not None
             or not self.failed_display.empty()
-            or self.pending_offer.is_file()
         ):
             return 1
-        if self.access.binding is None:
-            return 25
-        return min(25, max(0, int(self.next_check - monotonic()) + 1))
+        if self.offer_job is not None:
+            return 1
+        now = monotonic()
+        timeout = 25
+        if self.pending_offer.is_file():
+            timeout = min(timeout, max(0, self.next_offer - now + 1))
+        if self.access.binding is not None:
+            timeout = min(timeout, max(0, self.next_check - now + 1))
+        return int(timeout)
 
     def handle_update(self, update):
         if "chat_join_request" in update:
@@ -226,10 +247,16 @@ class ChannelRuntime:
 
     def send_offer(self):
         try:
-            owner, language = json.loads(self.pending_offer.read_text(encoding="utf-8"))
+            pending = json.loads(self.pending_offer.read_text(encoding="utf-8"))
+            owner, language = pending[:2]
             if not self.registration.is_owner(owner):
                 self.pending_offer.unlink(missing_ok=True)
                 return
+            deadline, rate_limits = pending[2:] if len(pending) == 4 else (0, 0)
+            if rate_limits >= MAX_OFFER_RATE_LIMITS:
+                return float("inf")
+            if deadline > time():
+                return deadline
             atomic_new(self.offer_record, lambda file: file.write(b"offered\n"))
         except FileExistsError:
             self.pending_offer.unlink(missing_ok=True)
@@ -256,7 +283,20 @@ class ChannelRuntime:
             self.offer_record.unlink(missing_ok=True)
             return
         except HTTPError as error:
-            error.close()
+            with error:
+                _, delay = telegram_error(error)
+            if error.code == 429:
+                deadline = time() + max(delay, 1)
+                try:
+                    write_json(
+                        self.pending_offer,
+                        [owner, language, deadline, rate_limits + 1],
+                    )
+                    self.offer_record.unlink(missing_ok=True)
+                except OSError:
+                    # Keep the deduplication marker if the retry could not be recorded.
+                    return
+                return deadline
         except (HTTPException, OSError):
             pass
         self.pending_offer.unlink(missing_ok=True)

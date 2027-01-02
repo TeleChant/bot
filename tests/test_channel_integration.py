@@ -1,5 +1,6 @@
 """Exercise the Channel feature through the normal poll and dispatcher with fake Telegram."""
 
+import io
 import json
 import tempfile
 import threading
@@ -9,6 +10,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from queue import SimpleQueue
 from types import SimpleNamespace
+from urllib.error import HTTPError
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -17,7 +19,7 @@ from app.chat.bot import Bot
 from app.chat.channel_access import ChannelAccess
 from app.chat.channel_runtime import ChannelRuntime
 from app.chat.commands import queue_commands
-from app.chat.jobs_topic import queue_reference
+from app.chat.jobs_topic import EXHAUSTED, JobsTopics, queue_reference, read_index
 from app.comfy import state
 from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
@@ -129,6 +131,125 @@ class IntegratedSession(ChannelSession):
 
 
 class ChannelIntegrationTest(unittest.TestCase):
+    def test_rate_limited_offer_waits_until_saved_deadline_across_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            now = 100
+            attempts = []
+
+            def request(api, method, fields, **_):
+                self.assertEqual(method, "sendMessage")
+                attempts.append(now)
+                if len(attempts) == 1:
+                    raise HTTPError(
+                        api,
+                        429,
+                        "Too Many Requests",
+                        {},
+                        io.BytesIO(
+                            b'{"description":"Too Many Requests","parameters":{"retry_after":17}}'
+                        ),
+                    )
+                return {"result": {"message_id": 123}}
+
+            def submit(work, *args):
+                future = Future()
+                future.set_result(work(*args))
+                return future
+
+            def runtime():
+                return ChannelRuntime(
+                    "https://telegram.test",
+                    Path(folder),
+                    request,
+                    {"id": BOT, "username": "fixture_bot"},
+                    {},
+                    SimpleNamespace(
+                        owner=OWNER,
+                        is_owner=lambda actor: actor == OWNER,
+                        languages=SimpleNamespace(selected=lambda _: "en"),
+                    ),
+                    Mock(),
+                    Mock(),
+                    Mock(),
+                    SimpleNamespace(submit=submit),
+                )
+
+            with (
+                patch("app.chat.channel_runtime.time", side_effect=lambda: now),
+                patch("app.chat.channel_runtime.monotonic", side_effect=lambda: now),
+            ):
+                initial = runtime()
+                initial.tick()
+                self.assertEqual(attempts, [])
+                initial.offer()
+                initial.tick()
+                self.assertTrue(initial.pending_offer.exists())
+                self.assertFalse(initial.offer_record.exists())
+                now = 110
+                restarted = runtime()
+                restarted.tick()
+                restarted.tick()
+                now = 116
+                restarted.tick()
+                self.assertEqual(attempts, [100])
+                now = 117
+                restarted.tick()
+                self.assertEqual(attempts, [100, 117])
+                self.assertFalse(restarted.pending_offer.exists())
+                runtime().tick()
+                self.assertEqual(attempts, [100, 117])
+
+    def test_reselection_of_same_invitation_keeps_exhausted_intent_through_refresh(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = IntegratedSession(root)
+            session.topics[A] = 51
+            group = SimpleNamespace(chat_id=A, initialized=True, tr=lambda key: key)
+            topics = JobsTopics("https://telegram.test", root, session.request)
+            runtime = ChannelRuntime(
+                "https://telegram.test",
+                root,
+                session.request,
+                {"id": BOT, "username": "fixture_bot"},
+                {A: group},
+                SimpleNamespace(is_owner=lambda actor: actor == OWNER),
+                Mock(),
+                topics,
+                Mock(),
+                Mock(),
+            )
+            runtime.access.request = session.authority.request
+            old = runtime.access.bind(OWNER, CHANNEL, language="en")
+            runtime.publish(old, (A,))
+            index = {"chat_id": A, "thread": 51, "jobs": {}}
+
+            def lose_response(method, payload):
+                if method == "sendMessage":
+                    session.forum("https://telegram.test/sendMessage", payload)
+                    raise TimeoutError
+
+            session.topic_request = lose_response
+            for _ in range(2):
+                with self.assertRaises(TimeoutError):
+                    topics.reconcile_invitation(group, index)
+            self.assertEqual(index["invitation"], EXHAUSTED)
+            new = runtime.access.bind(OWNER, CHANNEL, language="ja")
+            self.assertIsNot(old, new)
+            self.assertEqual(old.invite_link, new.invite_link)
+            runtime.publish(None)
+            topics.reconcile_invitation(group, index)
+            self.assertEqual(read_index(topics.path(A), A)["invitation"], EXHAUSTED)
+
+            restarted = JobsTopics("https://telegram.test", root, session.request)
+            runtime.topics = restarted
+            runtime.publish(new, (A,))
+            saved = read_index(restarted.path(A), A)
+            restarted.reconcile_invitation(group, saved)
+            self.assertEqual(saved["invitation"], EXHAUSTED)
+            self.assertEqual(len(session.posts(A)), 2)
+
     def test_offer_pending_only_from_activation_and_definite_failure_retries_on_restart(
         self,
     ):
@@ -402,7 +523,7 @@ class ChannelIntegrationTest(unittest.TestCase):
                     method == "editChatInviteLink"
                     and fields["invite_link"] == retired_url
                 ):
-                    raise error(400, "invite link was revoked")
+                    raise error(400, "Bad Request: INVITE_HASH_INVALID")
 
             session.authority.links[CHANNEL] = link(url)
             session.authority.before = revoked

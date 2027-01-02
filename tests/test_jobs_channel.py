@@ -111,7 +111,7 @@ class JobsChannelTest(unittest.TestCase):
         )
 
     @contextmanager
-    def wired(self, steps, dispatch=None, *, access=None):
+    def wired(self, steps, dispatch=None, *, access=None, sources=(A, B)):
         session = self.session
         script = iter(steps)
         self.channel = JobsChannel(
@@ -128,7 +128,8 @@ class JobsChannelTest(unittest.TestCase):
 
         def factory(*args, **kwargs):
             topics = JobsTopics(*args, channel=self.channel)
-            topics.set_channel_sources({A, B})
+            self.topics = topics
+            topics.set_channel_sources(sources)
             return topics
 
         def on_poll(fields):
@@ -916,3 +917,183 @@ class JobsChannelTest(unittest.TestCase):
         finally:
             release.set()
             worker.close()
+
+    def test_unverified_queued_source_keeps_exhausted_budget_until_cancellation(self):
+        s = self.session
+        first = s.send_prompt(A, 11, "queued source")
+        later = s.send_prompt(B, 12, "eligible source")
+        gate, reconciled = threading.Event(), threading.Event()
+        attempts = 0
+        record = None
+
+        def lose_first_two(method, fields):
+            nonlocal attempts
+            if method == "sendMessage":
+                attempts += 1
+                if attempts <= 2:
+                    s.forum("https://telegram.test/sendMessage", fields)
+                    raise TimeoutError
+
+        def hold(event, groups):
+            if event is first:
+                groups[A].renderer.submit(gate.wait, 10)
+
+        def initial():
+            nonlocal record
+            yield [first]
+            (record,) = s.store.read()
+            key = record.path.stem.partition("-")[2]
+            wait_for(
+                lambda: attempts >= 2 and self.index()["sources"][str(A)][key] == -1
+            )
+            self.topics.set_channel_sources({B})
+            yield [later]
+            wait_for(lambda: any(urls(post) for post in s.posts()))
+            self.assertEqual(self.index()["sources"][str(A)][key], -1)
+            self.assertEqual(attempts, 3)
+            try:
+                s.stop()
+            finally:
+                gate.set()
+            yield []
+
+        reconcile = JobsChannel.reconcile
+
+        def observe(display, destination, index, entries, *args):
+            reconcile(display, destination, index, entries, *args)
+            if any(key[0] == A for key in entries):
+                reconciled.set()
+
+        def restart():
+            key = record.path.stem.partition("-")[2]
+            self.topics.set_channel_sources({A, B})
+            self.assertTrue(reconciled.wait(5))
+            self.assertEqual(attempts, 3)
+            self.assertEqual(self.index()["sources"][str(A)][key], -1)
+            self.topics.set_channel_sources({B})
+            message = s.forum.messages[A, record.data["progress_id"]]
+            yield [self.callback(message, f"cancel:{key}")]
+            wait_for(lambda: str(A) not in self.index()["sources"])
+            wait_for(lambda: len(s.receipts) == 1)
+            self.assertEqual(s.renders, [later["message"]["message_id"]])
+            self.assertEqual(attempts, 3)
+
+        s.channel_request = lose_first_two
+        try:
+            with self.wired(initial(), hold) as run:
+                run()
+            with (
+                patch.object(JobsChannel, "reconcile", observe),
+                self.wired(restart(), sources=(B,)) as run,
+            ):
+                run()
+        finally:
+            gate.set()
+
+    def test_exact_active_original_keeps_channel_order_in_process_and_after_restart(
+        self,
+    ):
+        s = self.session
+        first = s.send_prompt(A, 11, "original fixture")
+        later = s.send_prompt(B, 12, "later fixture")
+        original = first["message"]["message_id"]
+        prompt = f"prompt-{original}"
+        gate, restored_gate = threading.Event(), threading.Event()
+        evidence = True
+
+        def interrupt(seed):
+            if seed == original:
+                raise TimeoutError("fixture stream interrupted after submission")
+
+        def engine(path, *, timeout):
+            if path == f"history/{prompt}":
+                return {}
+            if path == "queue":
+                return {
+                    "queue_running": [[0, prompt]] if evidence else [],
+                    "queue_pending": [],
+                }
+            raise AssertionError(path)
+
+        submit = Bot.submit_job
+
+        def hold_after_original(group, reply, job, argument, progress, **options):
+            submit(group, reply, job, argument, progress, **options)
+            if (
+                reply["reply_parameters"]["message_id"] == original
+                and not progress.restored
+            ):
+                group.renderer.submit(gate.wait, 15)
+
+        def states():
+            return [post["text"].split(" · ")[0] for post in s.posts()]
+
+        active = translate("ja", "jobs_channel_active")
+        waiting = lambda count: translate("ja", "jobs_channel_waiting", count=count)
+
+        def until(check):
+            for _ in range(400):
+                if check():
+                    return
+                time.sleep(0.02)
+                yield []
+            self.fail(f"Recovery projection did not converge: {states()}, {s.renders}")
+
+        def initial():
+            yield [first]
+            yield from until(
+                lambda: states() == [active]
+                and any(
+                    post.get("text") == translate("en", "job_waiting_engine")
+                    for post in s.forum.messages.copy().values()
+                )
+            )
+            yield [later]
+            yield from until(lambda: states() == [active, waiting(1)])
+            self.assertIsNone(s.delivery.render_progress)
+            self.assertEqual(s.renders, [original])
+            try:
+                s.stop()
+            finally:
+                gate.set()
+            yield []
+
+        start = JobsTopics.start
+
+        def hold_restored_renderer(topics, groups):
+            groups = tuple(groups)
+            groups[0].renderer.submit(restored_gate.wait, 15)
+            start(topics, groups)
+
+        def restart():
+            wait_for(lambda: states() == [waiting(0)])
+            yield []
+            yield from until(lambda: states() == [active, waiting(1)])
+            self.assertIsNone(s.delivery.render_progress)
+            self.assertEqual(s.renders, [original])
+            nonlocal evidence
+            evidence = False
+            yield from until(lambda: states() == [waiting(0)])
+            self.assertEqual(s.renders, [original])
+            try:
+                s.stop()
+            finally:
+                restored_gate.set()
+            yield []
+
+        s.on_render = interrupt
+        try:
+            with patch("app.comfy.jobs.comfy_json", side_effect=engine):
+                with (
+                    patch.object(Bot, "submit_job", hold_after_original),
+                    self.wired(initial()) as run,
+                ):
+                    run()
+                with (
+                    patch.object(JobsTopics, "start", hold_restored_renderer),
+                    self.wired(restart()) as run,
+                ):
+                    run()
+        finally:
+            gate.set()
+            restored_gate.set()

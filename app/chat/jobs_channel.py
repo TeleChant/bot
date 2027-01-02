@@ -142,6 +142,7 @@ class JobsChannel:
         self.index_locks = {}
         self.repair_destination = None
         self.entries = {}
+        self.live_jobs = frozenset()
         self.links = {}
         self.restored = False
         self.dirty = self.verify = self.stopped = False
@@ -263,15 +264,19 @@ class JobsChannel:
                         continue
             self.retirement_wake.wait(5)
 
-    def update(self, entries):
+    def update(self, entries, *, live_jobs=None):
         """Accept only ordered, verified source identifiers and queue positions."""
         desired = {source.key: (source, ahead) for source, ahead in entries}
+        live = frozenset(desired if live_jobs is None else live_jobs)
         with self.changed:
-            if not self.restored or tuple(desired.items()) != tuple(
-                self.entries.items()
+            if (
+                not self.restored
+                or live != self.live_jobs
+                or tuple(desired.items()) != tuple(self.entries.items())
             ):
                 self.restored = True
                 self.entries = desired
+                self.live_jobs = live
                 self.dirty = True
                 self.changed.notify()
 
@@ -538,6 +543,8 @@ class JobsChannel:
     def reconcile(self, destination, index, entries, displayed, pending):
         desired = [key for key in entries if key[0] != destination.chat_id]
         active = set(desired)
+        with self.changed:
+            live_jobs = self.live_jobs
 
         def check_snapshot():
             with self.changed:
@@ -561,8 +568,9 @@ class JobsChannel:
         for key, post in tuple(index.posts.items()):
             if key not in active:
                 if post in NEUTRAL_INTENTS:
-                    check_snapshot()
-                    index.record(key, None)
+                    if key not in live_jobs:
+                        check_snapshot()
+                        index.record(key, None)
                 else:
                     drop(key)
         for position, key in enumerate(desired):

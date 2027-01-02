@@ -168,6 +168,8 @@ class ChannelAccess:
             reason = reason or str(error.reason).casefold()
             if error.code == 400 and reason.removeprefix("bad request: ") in (
                 "invite_hash_expired",
+                "invite_hash_invalid",
+                "invite link is invalid",
                 "invite link is expired",
                 "invite link expired",
                 "invite link has expired",

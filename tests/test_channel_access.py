@@ -259,6 +259,17 @@ class ChannelAccessTest(unittest.TestCase):
         self.assertEqual(self.service().binding, replacement)
         self.assertEqual(self.access.decide(old_request, [A, B]), "ignored")
 
+    def test_explicit_invalid_invite_text_allows_owner_reselection(self):
+        self.bind()
+
+        def invalid(method, fields):
+            if method == "editChatInviteLink":
+                raise error(400, "Bad Request: invite link is invalid")
+
+        self.telegram.before = invalid
+        self.telegram.links[CHANNEL] = link("https://t.me/+invalid_replacement")
+        self.assertEqual(self.bind().invite_link, "https://t.me/+invalid_replacement")
+
     def test_membership_in_either_group_and_definite_denial(self):
         self.bind()
         variants = (

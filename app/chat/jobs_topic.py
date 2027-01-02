@@ -71,6 +71,8 @@ class Card:
     prompt: str | None
     waiting: bool
     wait: int
+    awaits_evidence: bool = False
+    original_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,17 +231,62 @@ class JobsTopics:
         if self.channel is None or not self.restored or self.channel_sources is None:
             return
         entries = []
-        for ahead, (chat, job_id) in enumerate(self.render_queue):
-            if chat not in self.channel_sources:
-                continue
+        # An unresolved original can become observable again after a reconnect.
+        live_jobs = {
+            (chat, job_id)
+            for chat, cards in self.cards.items()
+            for job_id, card in cards.items()
+            if card.awaits_evidence
+        }
+        ahead = 0
+        for chat, job_id in self.render_queue:
             card = self.cards.get(chat, {}).get(job_id)
+            if card is not None:
+                live_jobs.add((chat, job_id))
+                if card.awaits_evidence and not card.original_active:
+                    continue
             if (
-                card is not None
+                chat in self.channel_sources
+                and card is not None
                 and self.eligible(self.groups[chat])
                 and (source := self.queue_source(card.progress))
             ):
                 entries.append((source, ahead if card.waiting else None))
-        self.channel.update(entries)
+            ahead += 1
+        self.channel.update(entries, live_jobs=live_jobs)
+
+    def observe_original(self, progress, active):
+        """Project only the existing recovery observer's exact-ID evidence."""
+        if self.channel is None:
+            return
+        key = progress.chat_id, progress.job_id
+        with self.changed:
+            card = self.cards.get(progress.chat_id, {}).get(progress.job_id)
+            if (
+                card is None
+                or card.progress is not progress
+                or key not in self.render_queue
+            ):
+                return
+            card.awaits_evidence = True
+            card.original_active = active
+            self.project_channel()
+
+    def finish_observation(self, progress):
+        if self.channel is None:
+            return
+        key = progress.chat_id, progress.job_id
+        with self.changed:
+            card = self.cards.get(progress.chat_id, {}).get(progress.job_id)
+            if (
+                card is None
+                or card.progress is not progress
+                or not card.awaits_evidence
+            ):
+                return
+            self.render_queue.pop(key, None)
+            card.original_active = False
+            self.project_channel()
 
     def set_channel_sources(self, chats):
         """Replace the group IDs verified by owner setup and membership handling."""
@@ -344,6 +391,8 @@ class JobsTopics:
                 self.render_queue.setdefault((chat, job_id), False)
             progress.jobs_topic = self
             if self.channel is not None:
+                cards[job_id].awaits_evidence = restored and not waiting
+                cards[job_id].original_active = False
                 progress.channel_reference = queue_reference(job_id)
             self.mark(chat)
             self.project_channel()
@@ -371,14 +420,18 @@ class JobsTopics:
                 self.mark(chat)
                 self.project_channel()
 
-    def leave(self, group, progress, *, terminal=False, retain=False):
+    def leave(self, group, progress, *, terminal=False, retain=False, observing=False):
         chat, job_id = progress.chat_id, progress.job_id
         with group.delivery.changed, self.changed:
             cards = self.cards.get(chat, {})
             card = cards.get(job_id)
             if card is not None and card.progress is not progress:
                 return
-            if not retain and group.delivery.render_progress is not progress:
+            if observing and self.channel is not None and card is not None:
+                # Keep admission order for the observer, without reserving a renderer slot
+                # or counting it in local Jobs notices.
+                self.render_queue[chat, job_id] = False
+            elif not retain and group.delivery.render_progress is not progress:
                 self.render_queue.pop((chat, job_id), None)
             # A canceled renderer holder still counts until its renderer release.
             if card is None:

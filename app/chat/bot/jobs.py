@@ -261,6 +261,7 @@ class Jobs:
                     if not future.done():
                         future.set_result(None)
                     return
+                observing = False
                 try:
                     if progress.jobs_topic is not None:
                         progress.jobs_topic.started(progress)
@@ -280,12 +281,17 @@ class Jobs:
                     else:
                         self.delivery.add(self, reply, progress, result, future)
                 except ObserveJob:
+                    observing = True
+                    if progress.jobs_topic is not None:
+                        progress.jobs_topic.observe_original(progress, False)
                     return True
                 finally:
                     with self.delivery.changed:
                         self.delivery.finish_render(future)
                         if progress.jobs_topic is not None:
-                            progress.jobs_topic.leave(self, progress)
+                            progress.jobs_topic.leave(
+                                self, progress, observing=observing
+                            )
 
             def schedule_prepare(**options):
                 try:
@@ -370,6 +376,11 @@ class Jobs:
                                 retry_delay = min(2, retry_delay * 2 or 1)
                             else:
                                 retry_delay = 0
+                            if progress.jobs_topic is not None:
+                                progress.jobs_topic.observe_original(
+                                    progress,
+                                    active and progress.original_prompt_id == prompt_id,
+                                )
                             if active:
                                 progress.show(self.tr("job_waiting_engine"))
                             if active or retry_delay:
@@ -400,12 +411,16 @@ class Jobs:
                     if stopping():
                         stop_preparing()
                     else:
+                        if progress.jobs_topic is not None:
+                            progress.jobs_topic.finish_observation(progress)
                         schedule_prepare(recovering=True, history=history)
 
                 try:
                     self.recovery.submit(observe)
                 except RuntimeError:  # Recovery closed during shutdown.
                     progress.observing = False
+                    if progress.jobs_topic is not None and not stopping():
+                        progress.jobs_topic.finish_observation(progress)
                     stop_preparing()
 
             self.idle.track(future, prepared)
