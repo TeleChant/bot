@@ -14,6 +14,7 @@ PANEL_KINDS = ("status", "settings", "negative", "threshold", "started")
 NETWORK_WAIT = 30
 RECORD_KINDS = (*PANEL_KINDS, "filter_terms", "filter_prompts")
 REQUEST_ERRORS = (HTTPException, OSError, KeyError, TypeError, ValueError)
+SETTINGS_REFRESH_DISCARD_PREFIX = "settings_refresh:"
 
 
 def is_filter_error(kind):
@@ -161,12 +162,21 @@ class PanelMessages:
             return False
         return isinstance(result, dict) and bool(result.get("result"))
 
-    def discard_message(self, message_id, *, bot_owned=False):
+    def discard_message(self, message_id, *, bot_owned=False, settings_refresh=False):
         """Delete one message and defer transient failures to normal cleanup."""
         deleted = self.discard_request("deleteMessage", {"message_id": message_id})
         if deleted is None:
-            self.pending_discards[message_id] = "bot" if bot_owned else "user"
+            kind = "bot" if bot_owned else "user"
+            if settings_refresh:
+                kind = SETTINGS_REFRESH_DISCARD_PREFIX + kind
+            self.pending_discards.setdefault(message_id, kind)
             self.trim_pending_discards()
+
+    def protect_settings_refresh_sources(self, source_ids):
+        for message_id in source_ids:
+            kind = self.pending_discards.get(message_id, "")
+            if kind.startswith(SETTINGS_REFRESH_DISCARD_PREFIX):
+                del self.pending_discards[message_id]
 
     def trim_pending_discards(self):
         for message_id in list(self.pending_discards)[:-100]:
@@ -192,19 +202,25 @@ class PanelMessages:
                 refused.add(message_id)
             if deleted is not True:
                 self.clear_panel_buttons(message_id)
+        # An explicit cleanup request still applies if it overlaps a refresh retry.
         for message_id in ids:
             if positive_id(message_id):
-                pending.setdefault(message_id, "user")
+                kind = pending.get(message_id, "user")
+                pending[message_id] = kind.removeprefix(SETTINGS_REFRESH_DISCARD_PREFIX)
         for message_id in bot_ids:
             if positive_id(message_id):
-                pending.setdefault(message_id, "bot")
+                kind = pending.get(message_id, "bot")
+                pending[message_id] = kind.removeprefix(SETTINGS_REFRESH_DISCARD_PREFIX)
         messages = list(pending)
         for offset in range(0, len(messages), 100):
             batch = messages[offset : offset + 100]
             deleted = self.discard_request("deleteMessages", {"message_ids": batch})
             if deleted is False:
                 owned = [
-                    message_id for message_id in batch if pending[message_id] != "user"
+                    message_id
+                    for message_id in batch
+                    if pending[message_id].removeprefix(SETTINGS_REFRESH_DISCARD_PREFIX)
+                    != "user"
                 ]
                 if owned and owned != batch:
                     deleted = self.discard_request(

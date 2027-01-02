@@ -287,9 +287,9 @@ class GroupNegativeTest(unittest.TestCase):
 
             group = self.groups[chat] = self.open_group(chat)
             self.assertEqual(group.current_panel(thread, "settings"), latest)
-            before_replay = json.loads(group.rooms_file.read_bytes())
+            before_replay = group.rooms_file.read_bytes()
             self.deliver(photo)
-            replayed = group.current_panel(thread, "settings")
+            self.deliver(text)
         finally:
             self.requests.side_effect = forum
         self.assertEqual(
@@ -301,24 +301,153 @@ class GroupNegativeTest(unittest.TestCase):
                 "sendMessage",
                 middle,
                 photo["message_id"],
-                "sendMessage",
-                latest,
-                photo["message_id"],
             ],
         )
         self.assertEqual(
-            forum.ids(chat, thread), {opening, historical["message_id"], replayed}
+            forum.ids(chat, thread), {opening, historical["message_id"], latest}
         )
-        after_replay = json.loads(group.rooms_file.read_bytes())
+        self.assertEqual(group.current_panel(thread, "settings"), latest)
+        self.assertEqual(group.rooms_file.read_bytes(), before_replay)
         self.assertEqual(
-            after_replay.pop("panel_messages"), [[thread, "settings", [replayed]]]
+            [
+                (topic, message_id)
+                for topic, message_id, _ in group.settings_control["activity_refs"]
+            ],
+            [(thread, text["message_id"]), (thread, photo["message_id"])],
         )
-        del before_replay["panel_messages"]
-        self.assertEqual(after_replay, before_replay)
         self.forum_click(self.settings_panel(forum, group), "menu:main", 11)
-        self.assertEqual(
-            forum.messages[chat, replayed]["text"], group.settings_view()[0]
+        self.assertEqual(forum.messages[chat, latest]["text"], group.settings_view()[0])
+
+    def test_settings_activity_preserved_while_busy_stays_visible_after_restart(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        chat, thread = group.chat_id, group.settings_thread()
+        self.open_page(forum, group, "main")
+        prompt = self.requested_prompt(forum, group, self.admin, "ask:Steps")
+        panel = group.current_panel(thread, "settings")
+        retained = forum.add(
+            chat, thread, sender=11, text="keep this during the prompt"
         )
+        retained_id = retained["message_id"]
+        replace_file = Path.replace
+        attempts = []
+
+        def replace_once_recovered(path, target):
+            attempts.append(target)
+            if len(attempts) == 1:
+                raise PermissionError
+            return replace_file(path, target)
+
+        self.requests.reset_mock()
+        with patch.object(Path, "replace", replace_once_recovered):
+            self.deliver(retained)
+        self.assertEqual(attempts, [group.rooms_file, group.rooms_file])
+        self.requests.assert_not_called()
+        self.assertEqual(forum.deleted, set())
+        saved = group.rooms_file.read_bytes()
+
+        group = self.groups[chat] = self.open_group(chat)
+        self.assertFalse(group.settings_inputs)
+        self.deliver(retained)
+        self.requests.assert_not_called()
+        self.assertEqual(group.current_panel(thread, "settings"), panel)
+        self.assertEqual(group.rooms_file.read_bytes(), saved)
+        self.assertIn((chat, retained_id), forum.messages)
+        self.assertIn((chat, prompt["message_id"]), forum.messages)
+
+    def test_failed_busy_activity_save_suppresses_replay_and_recovers_on_group_save(
+        self,
+    ):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        chat, thread = group.chat_id, group.settings_thread()
+        self.open_page(forum, group, "main")
+        prompt = self.requested_prompt(forum, group, self.admin, "ask:Steps")
+        retained = forum.add(chat, thread, sender=11, text="visible on write failure")
+        before = group.rooms_file.read_bytes()
+        with (
+            patch.object(Path, "replace", side_effect=PermissionError) as replace_file,
+            self.assertLogs(level="WARNING"),
+        ):
+            self.deliver(retained)
+        self.assertEqual(replace_file.call_count, 2)
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertFalse(forum.deleted)
+        group.settings_inputs.clear()
+        self.requests.reset_mock()
+        self.deliver(retained)
+        self.requests.assert_not_called()
+
+        self.forum_message(forum, chat, thread, "/settings")
+        self.groups[chat] = self.open_group(chat)
+        self.requests.reset_mock()
+        self.deliver(retained)
+        self.requests.assert_not_called()
+        self.assertIn((chat, retained["message_id"]), forum.messages)
+        self.assertIn((chat, prompt["message_id"]), forum.messages)
+
+    def test_settings_activity_references_are_bounded_and_expire(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        chat, thread = group.chat_id, group.settings_thread()
+        now = 10000
+        message = forum.add(chat, thread, sender=11, text="expired reference")
+        saved = json.loads(group.rooms_file.read_bytes())
+        saved["settings_control"] = {
+            "activity_refs": [
+                [thread, message_id, now + 1] for message_id in range(100, 205)
+            ]
+            + [[thread, message["message_id"], now], [thread, 500, True], [thread, 501]]
+        }
+        group.rooms_file.write_text(json.dumps(saved), encoding="utf-8")
+        with patch(
+            "app.chat.bot.settings_control.time.time", return_value=now
+        ) as clock:
+            group = self.groups[chat] = self.open_group(chat)
+            refs = group.settings_control["activity_refs"]
+            self.assertEqual([ref[1] for ref in refs], list(range(105, 205)))
+            clock.return_value = now + 1
+            self.deliver(message)
+            self.assertIn((chat, message["message_id"]), forum.deleted)
+            restarted = self.open_group(chat)
+            refs = restarted.settings_control["activity_refs"]
+            self.assertEqual(
+                [ref[:2] for ref in refs], [[thread, message["message_id"]]]
+            )
+
+    def test_settings_activity_respects_saved_group_ownership(self):
+        forum = self.use_forum()
+        chat, thread = self.chat, self.settings_topic
+        group = self.groups[chat]
+        for owner in (self.other_chat, chat, None):
+            with self.subTest(owner=owner):
+                old_panel = forum.add(chat, thread, text="synthetic earlier panel")
+                saved = {
+                    "rooms": {panels.SETTINGS: {"thread": thread}},
+                    "panel_messages": [[thread, "settings", [old_panel["message_id"]]]],
+                    "initialized": True,
+                    "default_negative": "synthetic saved default",
+                }
+                if owner is not None:
+                    saved["chat_id"] = owner
+                group.rooms_file.write_text(json.dumps(saved), encoding="utf-8")
+                before = group.rooms_file.read_bytes()
+                group = self.groups[chat] = self.open_group(chat)
+
+                message = forum.add(chat, thread, sender=11, text="ordinary activity")
+                self.requests.reset_mock()
+                self.deliver(message)
+                if owner == self.other_chat:
+                    self.requests.assert_not_called()
+                    self.assertEqual(group.rooms_file.read_bytes(), before)
+                    self.assertIn((chat, message["message_id"]), forum.messages)
+                    self.assertIn((chat, old_panel["message_id"]), forum.messages)
+                else:
+                    self.assertIn((chat, message["message_id"]), forum.deleted)
+                    self.assertIn((chat, old_panel["message_id"]), forum.deleted)
+                    self.assertGreater(
+                        group.current_panel(thread, "settings"), message["message_id"]
+                    )
 
     def test_manual_forward_and_external_reply_refresh_existing_topic_without_panel(
         self,
@@ -366,6 +495,12 @@ class GroupNegativeTest(unittest.TestCase):
         self.deliver(forwarded_panel)
         self.assertIn((chat, panel["message_id"]), forum.messages)
         self.assertIn((chat, forwarded_panel["message_id"]), forum.deleted)
+        current = group.current_panel(thread, "settings")
+        group = self.groups[chat] = self.open_group(chat)
+        self.requests.reset_mock()
+        self.deliver(forwarded_panel)
+        self.requests.assert_not_called()
+        self.assertEqual(group.current_panel(thread, "settings"), current)
         self.jobs.assert_not_called()
 
     def test_settings_refresh_ignores_nonmember_service_and_commands(self):
@@ -458,6 +593,42 @@ class GroupNegativeTest(unittest.TestCase):
         self.assertEqual(group.rooms_file.read_bytes(), before)
         self.assertFalse(group.pending_discards)
 
+        first_replacement = forum.next_id
+
+        def disconnected(url, fields, **kwargs):
+            if url.endswith("/deleteMessage"):
+                raise TimeoutError()
+            return forum(url, fields, **kwargs)
+
+        with patch(
+            "app.chat.bot.panel_messages.time.monotonic", return_value=100
+        ) as clock:
+            self.requests.side_effect = disconnected
+            with (
+                patch.object(Path, "replace", side_effect=PermissionError),
+                self.assertLogs(level="WARNING"),
+            ):
+                self.deliver(trigger)
+            replacement = forum.next_id
+            self.assertEqual(forum.ids(chat, thread), expected | {replacement})
+            self.assertEqual(set(group.pending_discards), {replacement})
+
+            self.requests.side_effect = forum
+            clock.return_value = group.discard_after
+            group.retry_discards()
+        self.assertEqual(forum.ids(chat, thread), expected)
+        self.assertEqual(
+            forum.deleted, {(chat, first_replacement), (chat, replacement)}
+        )
+        self.assertEqual(group.current_panel(thread, "settings"), panel)
+        self.assertEqual(group.rooms_file.read_bytes(), before)
+        self.assertNotIn("activity_refs", group.settings_control)
+
+        self.deliver(trigger)
+        self.assertIn((chat, trigger["message_id"]), forum.deleted)
+        self.assertIn((chat, panel), forum.deleted)
+        self.assertEqual(group.current_panel(thread, "settings"), forum.next_id)
+
     def test_settings_refresh_retries_only_its_retired_panel_and_trigger(self):
         forum = self.use_forum()
         group = self.groups[self.chat]
@@ -481,7 +652,7 @@ class GroupNegativeTest(unittest.TestCase):
             self.deliver(trigger)
             current = group.current_panel(thread, "settings")
             self.assertGreater(current, trigger_id)
-            self.assertEqual(group.pending_discards, {panel: "bot", trigger_id: "user"})
+            self.assertEqual(set(group.pending_discards), {panel, trigger_id})
             self.assertFalse(forum.deleted)
 
             self.requests.side_effect = forum
@@ -491,6 +662,129 @@ class GroupNegativeTest(unittest.TestCase):
             group.retry_discards()
         self.assertEqual(forum.deleted, {(chat, panel), (chat, trigger_id)})
         self.assertEqual(forum.ids(chat, thread), {opening, unrelated, current})
+        self.assertFalse(group.pending_discards)
+
+    def test_settings_reference_protects_only_refresh_sources_during_backoff(self):
+        forum = self.use_forum()
+        group, other = self.groups.values()
+        chat, thread = group.chat_id, group.settings_thread()
+        for field, source_type in (
+            ("reply_to_message", "input"),
+            ("external_reply", "panel"),
+            ("forward_origin", "panel"),
+            ("external_reply", "foreign"),
+            ("forward_origin", "idless"),
+            ("reply_to_message", "unrelated"),
+            ("reply_to_message", "other_topic"),
+        ):
+            with self.subTest(field=field, source=source_type):
+                self.forum_message(forum, chat, thread, "/settings")
+                forum.deleted.clear()
+                panel = self.settings_panel(forum, group)
+                trigger = forum.add(chat, thread, sender=11, text="first input")
+                unrelated = forum.add(chat, thread, text="other Settings cleanup")
+                panel_id, trigger_id = panel["message_id"], trigger["message_id"]
+                unrelated_id = unrelated["message_id"]
+                next_id = forum.next_id
+                forum.next_id = (trigger_id if source_type == "input" else panel_id) - 1
+                other_message = forum.add(other.chat_id, thread, text="other group")
+                forum.next_id = next_id
+                other_id = other_message["message_id"]
+
+                def disconnected(url, fields, **kwargs):
+                    if url.endswith(("/deleteMessage", "/deleteMessages")):
+                        raise TimeoutError()
+                    return forum(url, fields, **kwargs)
+
+                with patch(
+                    "app.chat.bot.panel_messages.time.monotonic",
+                    return_value=max(group.discard_after, other.discard_after) + 1,
+                ) as clock:
+                    self.requests.side_effect = disconnected
+                    self.deliver(trigger)
+                    current = group.current_panel(thread, "settings")
+                    group.discard(bot_ids=(unrelated_id,))
+                    other.discard(bot_ids=(other_id,))
+                    self.assertEqual(
+                        set(group.pending_discards),
+                        {panel_id, trigger_id, unrelated_id},
+                    )
+                    if source_type in ("input", "other_topic"):
+                        source = trigger
+                    elif source_type == "unrelated":
+                        source = unrelated
+                    elif source_type == "foreign":
+                        source = {**panel, "chat": other_message["chat"]}
+                    elif source_type == "idless":
+                        source = {"type": "user", "sender_user": panel["from"]}
+                    elif field == "forward_origin":
+                        source = {**panel, "type": "channel"}
+                    else:
+                        source = panel
+                    destination = (
+                        self.image_topic if source_type == "other_topic" else thread
+                    )
+                    message = forum.add(
+                        chat,
+                        destination,
+                        sender=12,
+                        text="reference",
+                        **{field: source},
+                    )
+                    if source_type == "other_topic":
+                        with patch.object(group, "generate_from_message"):
+                            self.deliver(message)
+                    else:
+                        self.deliver(message)
+                    new_id = message["message_id"]
+                    self.assertIn((chat, new_id), forum.messages)
+                    self.assertFalse(forum.deleted)
+                    self.assertEqual(set(other.pending_discards), {other_id})
+
+                    self.requests.side_effect = forum
+                    clock.return_value = max(group.discard_after, other.discard_after)
+                    group.retry_discards()
+                    other.retry_discards()
+
+                expected = {panel_id, trigger_id, unrelated_id}
+                if source_type in ("input", "panel"):
+                    expected.remove(source["message_id"])
+                    self.assertIn((chat, source["message_id"]), forum.messages)
+                if source_type != "other_topic":
+                    expected.add(new_id)
+                    self.assertIn((chat, new_id), forum.deleted)
+                if source_type not in ("idless", "other_topic"):
+                    expected.add(current)
+                self.assertEqual(
+                    forum.deleted,
+                    {(chat, message_id) for message_id in expected}
+                    | {(other.chat_id, other_id)},
+                )
+                self.assertFalse(group.pending_discards)
+                self.assertFalse(other.pending_discards)
+
+    def test_settings_refresh_retry_falls_back_to_bot_owned_messages(self):
+        forum = self.use_forum()
+        group = self.groups[self.chat]
+        chat, thread = group.chat_id, group.settings_thread()
+        self.forum_message(forum, chat, thread, "/settings")
+        panel = group.current_panel(thread, "settings")
+        with patch(
+            "app.chat.bot.panel_messages.time.monotonic", return_value=100
+        ) as clock:
+            group.discard_after = 130
+            trigger = self.forum_message(forum, chat, thread, ".", user=11)
+            forum.refuse.add((chat, trigger))
+            self.requests.reset_mock()
+            clock.return_value = group.discard_after
+            group.retry_discards()
+
+        self.assertEqual(
+            [call.args[1]["message_ids"] for call in self.requests.call_args_list],
+            [[panel, trigger], [panel]],
+        )
+        self.assertEqual(forum.deleted, {(chat, panel)})
+        self.assertIn((chat, trigger), forum.messages)
         self.assertFalse(group.pending_discards)
 
     def test_repeated_settings_preserve_history_and_redirect_known_old_panels(self):

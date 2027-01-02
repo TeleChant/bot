@@ -2,7 +2,6 @@
 
 import json
 import threading
-from collections import deque
 
 from app.chat.bot.filtering import Filtering
 from app.chat.bot.generation import Generation
@@ -82,6 +81,7 @@ class Bot(
         )
         self.rooms = saved.get("rooms", {})
         local_settings = saved.get("chat_id", chat_id) == chat_id
+        self.settings_record_is_local = local_settings
         if not local_settings:
             for room in self.rooms.values():  # These numbers belong to another group.
                 room.pop("panel", None)
@@ -93,7 +93,6 @@ class Bot(
                 del room["refused"]
         self.panel_messages = load_panel_messages(saved, chat_id)
         self.settings_control = load_settings_control(saved) if local_settings else {}
-        self.settings_refresh_seen = deque(maxlen=100)
         self.chat_only_topics = set(saved.get("chat_only_topics", []))
         self.forced_prompts = saved.get("forced_prompts", {})
         self.default_negative = saved.get("default_negative")
