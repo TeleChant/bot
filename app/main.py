@@ -22,7 +22,7 @@ from app.chat.group_access import FILE as GROUP_ACCESS_FILE
 from app.chat.group_access import GroupAccess
 from app.chat.delivery import Delivery
 from app.chat.group_join import GroupJoin, join_link
-from app.chat.jobs_topic import JobsTopics
+from app.chat.jobs_topic import UNKNOWN_BINDING, JobsTopics
 from app.chat.jobs_channel import JobsChannel
 from app.chat.private_prompts import PrivatePromptSettings
 from app.chat.saved_jobs import SavedJob, SavedJobs, restore_job
@@ -617,7 +617,10 @@ def _poll_bot(
         state.DATA,
         telegram_request,
         channel=channel_display,
-        current_binding=current_channel,
+        current_binding=lambda: (
+            channels.access.binding_state if channels is not None else UNKNOWN_BINDING
+        ),
+        binding_lock=lambda: channels.access.binding_change,
     )
     workers.callback(jobs_topics.close)
 

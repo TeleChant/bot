@@ -5,7 +5,9 @@ from http.client import HTTPException
 import logging
 import platform
 import time
+from urllib.error import HTTPError
 
+from app.chat.bot.panel_messages import NETWORK_WAIT
 from app.chat.panels import NEGATIVE, SETTINGS, STATUS, TAGGER, THRESHOLDS
 from app.comfy import state
 from app.comfy.api import ComfyError
@@ -21,7 +23,7 @@ from app.comfy.models import load_workflow
 from app.comfy.process import comfy_queue, ensure_comfy, stop_comfy
 from app.comfy.tagger import get_threshold
 from app.messaging.private_menu import update_menu
-from app.messaging.telegram_api import button, force_reply, rows, target
+from app.messaging.telegram_api import button, force_reply, rows, target, telegram_error
 from app.messaging.telegram_api import request as telegram_request
 from app.status import status
 from app.translations import LANGUAGES
@@ -29,6 +31,8 @@ from app.workflow.canvas import prompt_node
 from app.workflow.prompts import tidy_prompt
 from app.workflow.settings import NUMBERS
 from app.workflow.workflow_defaults import get_widget
+
+STATUS_RECOVERY_ATTEMPTS = 3
 
 
 class Panels:
@@ -298,33 +302,109 @@ class Panels:
                 keyboard.append([{"text": self.tr("jobs_topic_apply"), "url": url}])
         return text, keyboard
 
-    def show_status(self, *, activating=False):
+    def show_status(self, *, activating=False, configured=True):
         with self.status_lock:
-            text, keyboard = self.status_panel_view(self.rooms[STATUS]["thread"])
+            room = self.rooms[STATUS]
+            thread = room["thread"]
+            text, keyboard = self.status_view(configured=configured)
+            panel = self.current_panel(thread, "status", room.get("panel"))
+            if (
+                thread is None
+                and panel
+                and panel != self.status_missing
+                and self.jobs_topics is not None
+                and not self.jobs_topics.local_display()
+            ):
+                # Clear the old invitation while its ID is still tracked.
+                if (
+                    not self.edit_general_status(panel, text, keyboard)
+                    and self.status_missing != panel
+                ):
+                    return
             sent = self.replace_panel(
                 "status",
                 self.room_target(STATUS),
                 {"text": text, "reply_markup": {"inline_keyboard": keyboard}},
                 room=STATUS,
-                legacy=self.rooms[STATUS].get("panel"),
+                legacy=room.get("panel"),
                 activating=activating,
             )
             if sent:
+                self.status_missing = None
+                self.status_recover_after = 0
+                self.status_recovery_attempts = 0
+                self.status_probe_view = None
                 self.status_snapshot = sent, text, keyboard
+            return sent
+
+    def edit_general_status(self, panel, text, keyboard):
+        self.status_snapshot = None
+        try:
+            response = telegram_request(
+                self.api,
+                "editMessageText",
+                {
+                    "chat_id": self.chat_id,
+                    "message_id": panel,
+                    "text": text,
+                    "reply_markup": {"inline_keyboard": keyboard},
+                },
+                timeout=5,
+            )
+            if not isinstance(response, dict) or not response.get("result"):
+                return False
+        except HTTPError as error:
+            with error:
+                description, _ = telegram_error(error)
+            if error.code in (400, 404) and "message to edit not found" in description:
+                self.status_missing = panel
+                return False
+            if error.code != 400 or "message is not modified" not in description:
+                raise
+        self.status_snapshot = panel, text, keyboard
+        return True
 
     def refresh_status(self, *, configured=True):
-        """狀態有變才改寫看板，不另外發訊息。"""
         with self.status_lock:
             room = self.rooms.get(STATUS)
             if room is None:
                 return
             thread = room["thread"]
             panel = self.current_panel(thread, "status", room.get("panel"))
-            if not panel:
-                return
+            verified = (
+                thread is None
+                and self.jobs_topics is not None
+                and self.jobs_topics.invitation_for(self)
+            )
+            now = time.monotonic()
+            if not panel or (thread is None and panel == self.status_missing):
+                if (
+                    not verified
+                    or self.status_recovery_attempts >= STATUS_RECOVERY_ATTEMPTS
+                    or now < self.status_recover_after
+                ):
+                    return
+                self.status_recovery_attempts += 1
+                self.status_recover_after = now + NETWORK_WAIT
+                panel = self.show_status(configured=configured)
+                if not panel:
+                    return
             text, keyboard = self.status_panel_view(thread, configured=configured)
             snapshot = panel, text, keyboard
-            if snapshot != self.status_snapshot:
+            unchanged = snapshot == self.status_snapshot
+            probing = verified and (unchanged or snapshot == self.status_probe_view)
+            if probing and now < self.status_revalidate_after:
+                return
+            if unchanged and not probing:
+                return
+            if thread is None:
+                # An uncertain periodic probe retries on the same cadence. A changed
+                # view, including a revoked invitation, can still be applied immediately.
+                self.status_probe_view = snapshot if probing else None
+                self.status_revalidate_after = now + NETWORK_WAIT
+                if self.edit_general_status(panel, text, keyboard):
+                    self.status_probe_view = None
+            else:
                 self.edit(panel, text, keyboard)
                 self.status_snapshot = snapshot
 

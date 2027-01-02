@@ -20,7 +20,13 @@ from app.chat.channel_access import ChannelAccess
 from app.chat.channel_runtime import ChannelRuntime
 from app.chat.commands import queue_commands
 from app.chat.panels import STATUS
-from app.chat.jobs_topic import Card, JobsTopics, queue_reference, read_index
+from app.chat.jobs_topic import (
+    Card,
+    JobsTopics,
+    RetryDisplay,
+    queue_reference,
+    read_index,
+)
 from app.comfy import state
 from app.messaging.errors import RequestNotSent
 from app.messaging.topic_sessions import forum_message_link, private_message_link
@@ -784,8 +790,9 @@ class ChannelIntegrationTest(unittest.TestCase):
         self.assertEqual(session.offer_attempts, 2)
 
     def test_replay_uses_persisted_binding_before_destination_verifies(self):
-        for bound in (True, False):
-            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as folder:
+        for mode in ("bound", "absent", "unreadable"):
+            bound = mode != "absent"
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 session = IntegratedSession(root)
                 write_json(root / "owner.local.json", {"owner_id": OWNER})
@@ -797,7 +804,22 @@ class ChannelIntegrationTest(unittest.TestCase):
                         lambda actor: actor == OWNER,
                     )
                     self.assertIsNotNone(access.bind(OWNER, CHANNEL))
-                session.authority.chats[CHANNEL]["username"] = "fixture_unavailable"
+                if mode == "bound":
+                    session.authority.chats[CHANNEL]["username"] = "fixture_unavailable"
+                read = Path.read_text
+                failed_reads = []
+                readable = threading.Event()
+
+                def read_binding(path, *args, **kwargs):
+                    if (
+                        mode == "unreadable"
+                        and path.name == f"channel-binding.{BOT}.local.json"
+                        and not readable.is_set()
+                    ):
+                        failed_reads.append(path)
+                        raise PermissionError("fixture binding temporarily unreadable")
+                    return read(path, *args, **kwargs)
+
                 for chat in (A, B):
                     session.settings(chat)
                     progress = session.forum.add(chat, 11)
@@ -809,7 +831,14 @@ class ChannelIntegrationTest(unittest.TestCase):
                     root / f"jobs-topic.{A}.local.json",
                     {"chat_id": A, "thread": 970, "jobs": {}},
                 )
+                prompt = session.send_prompt(A, 11, "queue after binding recovery")
                 gate = threading.Event()
+
+                def dispatch(update, groups, *args):
+                    if update is prompt:
+                        groups[A].renderer.submit(gate.wait, 10)
+                    return updates.handle_update(update, groups, *args)
+
                 session.on_render = lambda _: gate.wait(10)
                 checked = {chat: threading.Event() for chat in (A, B)}
                 reconcile = JobsTopics.reconcile
@@ -818,7 +847,7 @@ class ChannelIntegrationTest(unittest.TestCase):
                     reconcile(topics, group, index)
                     checked[group.chat_id].set()
 
-                def inspect(fields):
+                def steps():
                     for event in checked.values():
                         self.assertTrue(event.wait(5))
                     self.assertFalse(session.posts())
@@ -829,11 +858,41 @@ class ChannelIntegrationTest(unittest.TestCase):
                         for chat in (A, B):
                             self.assertEqual(len(session.posts(chat)), 1)
                             self.assertTrue(urls(session.posts(chat)[0]))
+                    if mode == "unreadable":
+                        for _ in range(200):
+                            self.assertEqual(session.creates, [])
+                            self.assertFalse(
+                                session.posts(A) or session.posts(B) or session.posts()
+                            )
+                            if len(failed_reads) >= 3:
+                                break
+                            time.sleep(0.01)
+                            yield []
+                        self.assertGreaterEqual(len(failed_reads), 3)
+                        readable.set()
+                        yield [prompt]
+                        progress = session.progress_for(prompt)
+                        expected = forum_message_link(A, 11, progress["message_id"])
+                        for _ in range(500):
+                            if any(
+                                urls(post) == [expected] for post in session.posts()
+                            ):
+                                break
+                            time.sleep(0.01)
+                            yield []
+                        self.assertIn(
+                            [expected], [urls(post) for post in session.posts()]
+                        )
+                        self.assertFalse(session.posts(A) or session.posts(B))
+                        self.assertTrue(
+                            all(chat == CHANNEL for _, chat in session.creates)
+                        )
                     session.stop()
                     gate.set()
-                    return []
+                    yield []
 
-                session.on_poll = inspect
+                script = steps()
+                session.on_poll = lambda fields: next(script, [])
                 template = filled_example(root)
                 try:
                     with (
@@ -842,8 +901,10 @@ class ChannelIntegrationTest(unittest.TestCase):
                             state, "TAG_WORKFLOW", root / "absent-tagger.json"
                         ),
                         patch.object(JobsTopics, "reconcile", observe),
+                        patch.object(Path, "read_text", read_binding),
+                        patch("app.chat.channel_runtime.REFRESH_INTERVAL", 0.05),
                     ):
-                        session.poll()
+                        session.poll(dispatch=dispatch)
                 finally:
                     gate.set()
 
@@ -918,6 +979,377 @@ class ChannelIntegrationTest(unittest.TestCase):
                     ["Jobs"] if binding_during == "unknown send" else [],
                 )
                 self.assertEqual(read_index(topics.path(A), A)["jobs"], {})
+
+    def test_retried_first_publication_is_retired_after_restart(self):
+        for field, rate_limited in (
+            ("card", False),
+            ("card", True),
+            ("notice", False),
+            ("notice", True),
+        ):
+            with (
+                self.subTest(field=field, rate_limited=rate_limited),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                root = Path(folder)
+                session = IntegratedSession(root)
+                session.topics[A] = 970
+                access = ChannelAccess(
+                    root, BOT, session.authority.request, lambda actor: actor == OWNER
+                )
+                group = SimpleNamespace(
+                    chat_id=A,
+                    topic_names={},
+                    tr=lambda key, **fields: translate("en", key, **fields),
+                )
+
+                def worker(access):
+                    topics = JobsTopics(
+                        "https://telegram.test",
+                        root,
+                        session.request,
+                        current_binding=lambda: access.binding_state,
+                    )
+                    progress = SimpleNamespace(
+                        thread_id=11, message_id=700, display_missing_id=None
+                    )
+                    topics.cards[A] = {
+                        "b" * 32: Card(progress, "older fixture", True, 0),
+                        "a"
+                        * 32: Card(
+                            progress, "new fixture", True, int(field == "notice")
+                        ),
+                    }
+                    return topics
+
+                old = session.forum.add(A, 970, text="older fixture")["message_id"]
+                unknown = session.forum.add(A, 970, sender=7, text="unrelated")[
+                    "message_id"
+                ]
+                topics = worker(access)
+                index = {
+                    "chat_id": A,
+                    "thread": 970,
+                    "jobs": {
+                        "b"
+                        * 32: {"card": old, "notice": None, "wait": 0, "waiting": True},
+                    },
+                }
+                attempts = []
+
+                def lose_edit(method, fields):
+                    post = fields.get("message_id")
+                    if method == "editMessageText" and post != old:
+                        attempts.append(post)
+                        if rate_limited and len(attempts) == 1:
+                            raise error(429, "fixture rate limit")
+                        self.assertIsNotNone(access.bind(OWNER, CHANNEL))
+                        return session.forum(
+                            "https://telegram.test/editMessageText", fields
+                        )
+                    if method == "deleteMessage":
+                        raise error(503, "fixture delete failure")
+
+                session.topic_request = lose_edit
+                edits = 2 if rate_limited else 1
+                for _ in range(edits):
+                    with self.assertRaises(RetryDisplay):
+                        topics.reconcile(group, index)
+                self.assertEqual(attempts, [attempts[0]] * edits)
+                persisted = read_index(topics.path(A), A)
+                self.assertEqual(
+                    persisted["jobs"]["a" * 32]["unpublished"], {field: attempts[0]}
+                )
+                session.topic_request = lambda *_: None
+                restarted = worker(
+                    ChannelAccess(
+                        root,
+                        BOT,
+                        session.authority.request,
+                        lambda actor: actor == OWNER,
+                    )
+                )
+                restarted.reconcile(group, persisted)
+                self.assertEqual(session.forum.deleted, {(A, attempts[0])})
+                self.assertNotIn(
+                    "unpublished", read_index(topics.path(A), A)["jobs"]["a" * 32]
+                )
+                restarted.cards[A].clear()
+                restarted.reconcile(group, persisted)
+                self.assertEqual(session.forum.deleted, {(A, attempts[0]), (A, old)})
+                self.assertEqual(session.forum.ids(A, 970), {unknown})
+
+    def test_confirmed_neutral_id_must_be_saved_before_first_edit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = IntegratedSession(root)
+            session.topics[A] = 970
+            topics = JobsTopics("https://telegram.test", root, session.request)
+            group = SimpleNamespace(
+                chat_id=A,
+                topic_names={},
+                tr=lambda key, **fields: translate("en", key, **fields),
+            )
+            job_id = "a" * 32
+            progress = SimpleNamespace(
+                thread_id=11, message_id=700, display_missing_id=None
+            )
+            topics.cards[A] = {job_id: Card(progress, "fixture text", True, 0)}
+            index = {"chat_id": A, "thread": 970, "jobs": {}}
+            persist = topics.persist
+
+            def fail_after_send(saved):
+                if saved["jobs"][job_id].get("unpublished"):
+                    raise PermissionError("fixture index cannot save yet")
+                persist(saved)
+
+            with patch.object(topics, "persist", side_effect=fail_after_send):
+                with self.assertRaises(PermissionError):
+                    topics.reconcile(group, index)
+            self.assertEqual(session.texts(A), ["Jobs"])
+            self.assertEqual(read_index(topics.path(A), A)["jobs"][job_id]["card"], 0)
+            topics.reconcile(group, index)
+            self.assertTrue(urls(session.posts(A)[0]))
+            self.assertEqual(session.creates, [("sendMessage", A)])
+            self.assertNotIn(
+                "unpublished", read_index(topics.path(A), A)["jobs"][job_id]
+            )
+
+    def test_binding_committed_after_topic_intent_skips_creation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = IntegratedSession(root)
+            access = ChannelAccess(
+                root, BOT, session.authority.request, lambda actor: actor == OWNER
+            )
+            topics = JobsTopics(
+                "https://telegram.test",
+                root,
+                session.request,
+                current_binding=lambda: access.binding_state,
+            )
+            index = {"chat_id": A, "thread": None, "jobs": {}}
+            persist = topics.persist
+
+            def bind_after_intent(saved):
+                persist(saved)
+                if saved["thread"] == 0:
+                    self.assertIsNotNone(access.bind(OWNER, CHANNEL))
+
+            with patch.object(topics, "persist", side_effect=bind_after_intent):
+                topics.create(
+                    index, index, "thread", "createForumTopic", {"name": "Jobs"}
+                )
+            self.assertEqual(session.creates, [])
+            self.assertIsNone(read_index(topics.path(A), A)["thread"])
+
+    def test_general_invitation_recovers_from_uncertain_edits_and_replacements(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            session = IntegratedSession(root)
+            panels = {chat: self.seed_status(session, chat) for chat in (A, B)}
+            ids = {chat: post["message_id"] for chat, post in panels.items()}
+            calls = []
+            lose = set()
+            unchanged = set()
+            now = 100
+            old = "https://t.me/+old_fixture"
+            new = "https://t.me/+rotated_fixture"
+
+            def request(api, method, fields, timeout, **kwargs):
+                chat = fields.get("chat_id")
+                if method in ("sendMessage", "editMessageText"):
+                    calls.append((method, chat, fields.get("message_id")))
+                if method == "sendMessage":
+                    self.assertFalse(urls(fields))
+                response = session.request(
+                    api, method, fields, timeout=timeout, **kwargs
+                )
+                if (chat, method) in lose:
+                    lose.remove((chat, method))
+                    raise TimeoutError("fixture accepted with a lost response")
+                if (chat, method) in unchanged:
+                    unchanged.remove((chat, method))
+                    raise error(400, "Bad Request: message is not modified")
+                return response
+
+            with (
+                patch.object(state, "ROOMS_FILE", root / "rooms.json"),
+                patch(
+                    "app.messaging.telegram_api._active_transport",
+                    SimpleNamespace(request=request),
+                ),
+                patch("app.chat.bot.panels.comfy_queue", return_value=False),
+                patch("app.chat.bot.panels.time.monotonic", side_effect=lambda: now),
+                patch.object(state, "desktop_mode", return_value=False),
+            ):
+                groups = {
+                    chat: Bot(
+                        "https://telegram.test",
+                        chat,
+                        session.idle,
+                        Mock(),
+                        SimpleQueue(),
+                    )
+                    for chat in (A, B)
+                }
+                topics = JobsTopics(
+                    "https://telegram.test",
+                    root,
+                    session.request,
+                    current_binding=lambda: object(),
+                )
+                for group in groups.values():
+                    group.jobs_topics = topics
+
+                def links(chat):
+                    return [
+                        (number, url)
+                        for (cid, number), message in session.forum.messages.items()
+                        if chat == cid
+                        for url in urls(message)
+                    ]
+
+                def desired(url, *chats):
+                    topics.set_channel_invitation(url, (groups[chat] for chat in chats))
+
+                group = groups[A]
+                group.refresh_status()
+                desired(old, A, B)
+                groups[B].refresh_status()
+                lose.add((A, "editMessageText"))
+                with self.assertRaises(TimeoutError):
+                    group.refresh_status()
+                self.assertEqual(links(A), [(ids[A], old)])
+                desired(old, B)
+                group.refresh_status()
+                self.assertEqual(links(A), [])
+                self.assertEqual(links(B), [(ids[B], old)])
+                desired(old, A, B)
+                group.refresh_status()
+                desired(old, B)
+                lose.add((A, "editMessageText"))
+                with self.assertRaises(TimeoutError):
+                    group.refresh_status()
+                desired(old, A, B)
+                group.refresh_status()
+                self.assertEqual(links(A), [(ids[A], old)])
+                unchanged.add((A, "editMessageText"))
+                group.status_snapshot = None
+                group.refresh_status()
+                before = len(calls)
+                group.refresh_status()
+                self.assertEqual(len(calls), before)
+
+                desired(new, A, B)
+                lose.add((A, "editMessageText"))
+                with self.assertRaises(TimeoutError):
+                    group.refresh_status()
+                self.assertEqual(links(A), [(ids[A], new)])
+                desired(old, A, B)
+                group.refresh_status()
+                self.assertEqual(links(A), [(ids[A], old)])
+                self.assertEqual(links(B), [(ids[B], old)])
+
+                lose.add((A, "sendMessage"))
+                group.show_status()
+                desired(new, A, B)
+                group.refresh_status()
+                self.assertEqual(links(A), [(ids[A], new)])
+                groups[B].refresh_status()
+                self.assertEqual(links(B), [(ids[B], new)])
+
+                # A known deletion must trigger recovery, with no invite on a send.
+                session.forum.messages.pop((A, ids[A]))
+                desired(old, A, B)
+                group.refresh_status()
+                persisted = (root / f"rooms.{A}.json").read_text()
+                with patch.object(group, "save_rooms", side_effect=PermissionError):
+                    group.refresh_status()
+                self.assertEqual(links(A), [])
+                self.assertEqual((root / f"rooms.{A}.json").read_text(), persisted)
+                self.assertEqual(group.current_panel(None, "status"), ids[A])
+                before = len(calls)
+                group.refresh_status()
+                self.assertEqual(len(calls), before)
+                now += 31
+                lose.add((A, "sendMessage"))
+                group.refresh_status()
+                self.assertEqual(links(A), [])
+                before = len(calls)
+                group.refresh_status()
+                self.assertEqual(len(calls), before)
+                now += 31
+                group.refresh_status()
+
+                replacement = group.current_panel(None, "status")
+                self.assertNotEqual(replacement, ids[A])
+                self.assertEqual(links(A), [(replacement, old)])
+                saved = json.loads((root / f"rooms.{A}.json").read_text())
+                self.assertIn([None, "status", [replacement]], saved["panel_messages"])
+                self.assertEqual(links(B), [(ids[B], new)])
+                keyboard = session.forum.messages[A, replacement]["reply_markup"][
+                    "inline_keyboard"
+                ]
+                self.assertEqual(
+                    [
+                        [button.get("callback_data") for button in row]
+                        for row in keyboard[:-1]
+                    ],
+                    [["power:on", "power:off"], ["power:refresh"]],
+                )
+                self.assertNotIn(
+                    "message_thread_id", session.forum.messages[A, replacement]
+                )
+                session.forum.messages.pop((B, ids[B]))
+                groups[B].record_panel(None, "status", ())
+                groups[B].refresh_status()
+                second = groups[B].current_panel(None, "status")
+                self.assertNotIn(second, (None, ids[B]))
+                self.assertEqual(links(B), [(second, old)])
+                self.assertEqual(links(A), [(replacement, old)])
+
+                # Only a verified General panel is periodically checked when unchanged.
+                desired(old, A)
+                groups[B].refresh_status()
+                self.assertEqual(links(B), [])
+                now += 31
+                lose.add((A, "editMessageText"))
+                with self.assertRaises(TimeoutError):
+                    group.refresh_status()
+                before = len(calls)
+                group.refresh_status()
+                groups[B].refresh_status()
+                self.assertEqual(len(calls), before)
+
+                # Deletion leaves the desired text, keyboard and URL unchanged.
+                session.forum.messages.pop((A, replacement))
+                now += 31
+                group.refresh_status()
+                self.assertEqual(calls[before:], [("editMessageText", A, replacement)])
+                before = len(calls)
+                for _ in range(3):
+                    lose.add((A, "sendMessage"))
+                    group.refresh_status()
+                    self.assertNotIn((A, "sendMessage"), lose)
+                    group.refresh_status()
+                    self.assertEqual(links(A), [])
+                    now += 31
+                for _ in range(4):
+                    group.refresh_status()
+                    now += 31
+                self.assertEqual(calls[before:], [("sendMessage", A, None)] * 3)
+                self.assertEqual(group.current_panel(None, "status"), replacement)
+
+                message = session.send_prompt(A, None, "host status")["message"]
+                group.handle_message(message, None)
+                self.assertEqual(links(A), [])
+                manual = group.current_panel(None, "status")
+                self.assertNotIn(manual, (None, replacement))
+                group.refresh_status()
+                self.assertEqual(links(A), [(manual, old)])
+                saved = json.loads((root / f"rooms.{A}.json").read_text())
+                self.assertIn([None, "status", [manual]], saved["panel_messages"])
 
     def test_command_menu_excludes_jobs_in_both_scopes_and_all_locales(self):
         for language in CATALOGS:

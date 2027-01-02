@@ -6,6 +6,7 @@ import stat
 import time
 import unicodedata
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import blake2s
 from http.client import HTTPException
@@ -23,6 +24,8 @@ from app.storage.files import write_json
 
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 POSTS = ("notice", "card")
+UNPUBLISHED = "unpublished"
+UNKNOWN_BINDING = object()
 INVITATION = "invitation"
 INTENT = 0
 EXHAUSTED = -1
@@ -138,10 +141,16 @@ def read_index(path, chat_id):
         if (
             not isinstance(entry, dict)
             or not JOB_ID.fullmatch(job_id)
-            or set(entry) != {*POSTS, "wait", "waiting"}
+            or set(entry) - {UNPUBLISHED} != {*POSTS, "wait", "waiting"}
             or type(entry["wait"]) is not int
             or not 0 <= entry["wait"] < MESSAGE_LIMIT
             or type(entry["waiting"]) is not bool
+        ):
+            raise ValueError
+        unpublished = entry.get(UNPUBLISHED, {})
+        if not isinstance(unpublished, dict) or any(
+            field not in POSTS or not message_id(post) or post != entry[field]
+            for field, post in unpublished.items()
         ):
             raise ValueError
         for field in POSTS:
@@ -163,7 +172,16 @@ def read_index(path, chat_id):
 class JobsTopics:
     """Track the shared renderer and reconcile each group's local Jobs topic."""
 
-    def __init__(self, api, data, request, *, channel=None, current_binding=None):
+    def __init__(
+        self,
+        api,
+        data,
+        request,
+        *,
+        channel=None,
+        current_binding=None,
+        binding_lock=None,
+    ):
         self.api, self.data, self.request = api, data, request
         self.changed = Condition()
         self.ready = Event()
@@ -175,9 +193,9 @@ class JobsTopics:
         self.channel_order = {}
         self.channel = channel
         self.current_binding = current_binding
+        self.binding_lock = binding_lock or nullcontext
         self.channel_sources = None
         self.channel_invitation = None
-        self.retiring_posts = {}
         self.open_requested = set()
         self.dirty = {}
         self.threads = {}
@@ -209,9 +227,11 @@ class JobsTopics:
     def owns_topic(self, chat_id, thread):
         return message_id(thread) and self.threads.get(chat_id) == thread
 
+    def binding_state(self):
+        return self.current_binding() if self.current_binding is not None else None
+
     def local_display(self):
-        # The durable binding governs group display even while verification is unavailable.
-        return self.current_binding is None or self.current_binding() is None
+        return self.binding_state() is None
 
     def finish_restore(self):
         with self.changed:
@@ -571,7 +591,7 @@ class JobsTopics:
         try:
             # Job sends start neutral. A binding committed during the send also
             # prevents the caller from populating the returned message.
-            if key in POSTS and not self.local_display():
+            if not self.local_display():
                 entry[key] = previous
                 self.persist(index)
                 return
@@ -619,6 +639,8 @@ class JobsTopics:
             ):
                 return
         entry[key] = number
+        if key in POSTS:
+            entry.setdefault(UNPUBLISHED, {})[key] = number
         self.persist(index)
 
     def edit(self, chat, post, fields):
@@ -659,23 +681,36 @@ class JobsTopics:
                 or "message to delete not found" not in description
             ):
                 raise RetryDisplay(delay if error.code == 429 else 0) from None
+        self.clear_post(entry, key)
+
+    @staticmethod
+    def clear_publication(entry, key):
+        if pending := entry.get(UNPUBLISHED):
+            pending.pop(key, None)
+            if not pending:
+                del entry[UNPUBLISHED]
+
+    def clear_post(self, entry, key):
+        self.clear_publication(entry, key)
         entry[key] = None
 
     def clean_inactive(self, group, index, cards):
         jobs = index["jobs"]
         failure = None
-        retiring = self.retiring_posts.get(group.chat_id, set())
         for job_id, entry in tuple(jobs.items()):
             keys = () if entry["waiting"] and entry["wait"] else ("notice",)
             if job_id not in cards:
                 keys = POSTS
             for key in POSTS:
-                post = entry[key]
-                if key not in keys and post not in retiring:
+                binding = self.binding_state()
+                if key not in keys and not (
+                    binding is not None
+                    and binding is not UNKNOWN_BINDING
+                    and key in entry.get(UNPUBLISHED, {})
+                ):
                     continue
                 try:
                     self.clean(group, entry, key)
-                    retiring.discard(post)
                 except RetryDisplay as error:
                     if error.delay:
                         raise
@@ -684,8 +719,6 @@ class JobsTopics:
                     failure = error
             if job_id not in cards and not any(entry[key] for key in POSTS):
                 del jobs[job_id]
-        if not retiring:
-            self.retiring_posts.pop(group.chat_id, None)
         self.persist(index)
         return failure
 
@@ -784,10 +817,9 @@ class JobsTopics:
             index["thread"] = None
             index.pop(INVITATION, None)
             self.threads.pop(chat, None)
-            self.retiring_posts.pop(chat, None)
             for entry in jobs.values():
                 for key in POSTS:
-                    entry[key] = None
+                    self.clear_post(entry, key)
             self.persist(index)
             raise RetryDisplay from None
 
@@ -819,7 +851,7 @@ class JobsTopics:
                 post
                 and not out_of_order
                 and self.local_display()
-                and self.edit(chat, post, fields)
+                and self.publish_post(group, index, entry, key, fields)
             ):
                 continue
             if not self.local_display():
@@ -827,7 +859,7 @@ class JobsTopics:
             if out_of_order:
                 self.clean(group, entry, key)
             else:
-                entry[key] = None
+                self.clear_post(entry, key)
             if post or any(later_posts):
                 # The gap can only be appended. Remove confirmed posts after it first.
                 for later, field in reversed(suffix):
@@ -848,19 +880,40 @@ class JobsTopics:
                     "disable_notification": True,
                 },
             )
-            if (post := entry[key]) and self.current(chat, job_id, key):
-                try:
-                    if not self.edit(chat, post, fields):
-                        raise RetryDisplay
-                finally:
-                    if not self.local_display():
-                        # Only the first content edit can publish a new card as binding commits.
-                        try:
-                            self.clean(group, entry, key)
-                        except (RetryDisplay, *ERRORS):
-                            self.retiring_posts.setdefault(chat, set()).add(post)
-                            raise
+            if entry[key] and self.current(chat, job_id, key):
+                if not self.publish_post(group, index, entry, key, fields):
+                    raise RetryDisplay
         self.persist(index)
+
+    def publish_post(self, group, index, entry, key, fields):
+        post = entry[key]
+        if key not in entry.get(UNPUBLISHED, {}):
+            return self.edit(group.chat_id, post, fields)
+
+        # The confirmed neutral ID and its first-publication marker must reach disk
+        # before an edit can expose any job content.
+        self.persist(index)
+        if not self.local_display():
+            raise RetryDisplay
+        edited = False
+        try:
+            edited = self.edit(group.chat_id, post, fields)
+        finally:
+            # Settle the local publication against the same lock as the binding commit.
+            # Neither Telegram edit nor cleanup holds that lock.
+            with self.binding_lock():
+                binding = self.binding_state()
+                if binding is None and edited:
+                    self.clear_publication(entry, key)
+                    try:
+                        self.persist(index)
+                    except OSError:
+                        entry.setdefault(UNPUBLISHED, {})[key] = post
+                        raise
+            if binding is not None and binding is not UNKNOWN_BINDING:
+                self.clean(group, entry, key)
+                self.persist(index)
+        return edited
 
     def current(self, chat, job_id, key):
         with self.changed:

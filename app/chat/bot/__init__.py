@@ -65,6 +65,11 @@ class Bot(
         self.pending_discards = {}
         self.own_settings_messages = set()
         self.status_snapshot = None
+        self.status_missing = None
+        self.status_recover_after = 0
+        self.status_recovery_attempts = 0
+        self.status_revalidate_after = 0
+        self.status_probe_view = None
         self.image_buttons_notice = False
         self.rooms_file = group_rooms_file(chat_id)
         saved = (

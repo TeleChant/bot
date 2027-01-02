@@ -303,11 +303,34 @@ class PanelMessages:
         if not old and thread == destination and positive_id(legacy):
             old = (legacy,)
         old = tuple(message_id for message_id in old if message_id not in sent)
-        if kind == "status":
+        if kind == "status" and thread is None:
+            # An application URL may only be added after this exact ID is on disk.
+            status_room = self.rooms[STATUS]
+            previous_panel = status_room.get("panel")
+            previous_ids = self.panel_ids(thread, kind)
+            status_room["panel"] = sent[0]
+            self.panel_messages[thread, kind] = tuple(sent)
+            try:
+                self.save_rooms()
+            except OSError:
+                if previous_panel is None:
+                    status_room.pop("panel", None)
+                else:
+                    status_room["panel"] = previous_panel
+                if previous_ids:
+                    self.panel_messages[thread, kind] = previous_ids
+                else:
+                    del self.panel_messages[thread, kind]
+                if activating:
+                    raise
+                self.discard(bot_ids=sent)
+                return
+        elif kind == "status":
             self.rooms[STATUS]["panel"] = sent[0]
         if room == SETTINGS and self.rooms[SETTINGS].get("messages"):
             self.clear_settings(replaced=(*old, *ids), current=sent)
-        self.record_panel(thread, kind, (*sent, *retain))
+        if kind != "status" or thread is not None:
+            self.record_panel(thread, kind, (*sent, *retain))
         if kind == "started":
             self.initial_gpu_panel = None
         if kind in PANEL_KINDS:

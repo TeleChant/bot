@@ -124,6 +124,26 @@ class ChannelAccessTest(unittest.TestCase):
             **extra,
         }
 
+    def test_retry_proves_absence_before_owner_can_make_first_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            telegram = FakeTelegram()
+            with patch.object(Path, "lstat", side_effect=PermissionError):
+                access = ChannelAccess(
+                    root, BOT, telegram.request, lambda actor: actor == OWNER
+                )
+                self.assertFalse(access.retry_binding())
+                self.assertIsNone(access.bind(OWNER, CHANNEL))
+                self.assertEqual(telegram.calls, [])
+            self.assertTrue(access.retry_binding())
+            self.assertIsNone(access.binding)
+            self.assertIsNone(access.bind(APPLICANT, CHANNEL))
+            self.assertEqual(telegram.calls, [])
+            binding = access.bind(OWNER, CHANNEL)
+            self.assertIsNotNone(binding)
+            self.assertFalse(access.retry_binding())
+            self.assertIs(access.binding, binding)
+
     def test_owner_binds_private_channel_and_reuses_confirmed_link_after_restart(self):
         self.assertIsNone(self.access.bind(OWNER + 1, CHANNEL))
         self.assertEqual(self.telegram.calls, [])

@@ -10,6 +10,7 @@ from urllib.error import HTTPError
 
 from app.chat.channel_access import ChannelAccess
 from app.chat.channel_selector import ChannelSelector, notification_button
+from app.chat.jobs_topic import UNKNOWN_BINDING
 from app.messaging.errors import RequestNotSent
 from app.messaging.telegram_api import telegram_error
 from app.storage.files import atomic_new, write_json
@@ -63,6 +64,7 @@ class ChannelRuntime:
         self.next_check = 0
         self.revision = 0
         self.check = None
+        self.binding_read = None
         self.repair_binding = None
 
     def candidates(self):
@@ -130,6 +132,7 @@ class ChannelRuntime:
             self.display.note_binding(binding.destination)
             if binding is not self.published:
                 self.publish(None)
+            self.topics.refresh()
             self.refresh()
         while True:
             try:
@@ -157,8 +160,29 @@ class ChannelRuntime:
                         self.display.repair(binding.destination)
                 self.repair_binding = None
 
-        if self.check is None and monotonic() >= self.next_check:
-            binding = self.access.binding
+        if self.binding_read is not None and self.binding_read.done():
+            finished, self.binding_read = self.binding_read, None
+            try:
+                recovered = finished.result()
+            except CancelledError:
+                recovered = False
+            if recovered:
+                if (binding := self.access.binding) is not None:
+                    self.display.note_binding(binding.destination)
+                self.topics.refresh()
+                self.refresh()
+
+        if (
+            self.check is None
+            and self.binding_read is None
+            and monotonic() >= self.next_check
+        ):
+            state = self.access.binding_state
+            if state is UNKNOWN_BINDING:
+                self.binding_read = self.executor.submit(self.access.retry_binding)
+                self.next_check = monotonic() + REFRESH_INTERVAL
+                return
+            binding = state
             if binding is None:
                 self.publish(None)
                 self.next_check = monotonic() + REFRESH_INTERVAL
@@ -174,6 +198,7 @@ class ChannelRuntime:
     def poll_timeout(self):
         if (
             self.check is not None
+            or self.binding_read is not None
             or self.selector.job is not None
             or not self.failed_display.empty()
         ):
@@ -184,7 +209,7 @@ class ChannelRuntime:
         timeout = 25
         if self.pending_offer.is_file():
             timeout = min(timeout, max(0, self.next_offer - now + 1))
-        if self.access.binding is not None:
+        if self.access.binding_state is not None:
             timeout = min(timeout, max(0, self.next_check - now + 1))
         return int(timeout)
 
