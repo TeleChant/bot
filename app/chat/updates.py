@@ -68,9 +68,16 @@ def handle_update(
             if command != "/start":
                 return
             group = create_group(chat_id)
+        group.bot_id = bot_id
+        if chat.get("is_forum") is True and group.settings_control.get("creating"):
+            if "forum_topic_created" in message and group.note_settings_creation(
+                message
+            ):
+                return False
+            if "forum_topic_created" in (message.get("reply_to_message") or {}):
+                group.note_settings_creation(message, in_reply=True)
         if not group.initialized:
             if command == "/settings" and group.settings_control.get("creating"):
-                group.bot_id = bot_id
                 group.handle_message(message, command)
                 return False
             if command != "/start":
@@ -119,7 +126,6 @@ def handle_update(
                 if result.status != "ready":
                     group_join.group_result(sender, result, manual=True, group=group)
                     return
-        group.bot_id = bot_id
         thread_id = message.get("message_thread_id")
         if group.is_jobs_topic(thread_id):
             return False

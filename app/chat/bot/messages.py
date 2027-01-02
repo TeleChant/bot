@@ -109,6 +109,8 @@ class Messages:
                     return
                 if not command:
                     self.handle_settings_input(message, text, image, reply)
+            elif not command:
+                self.redirect_legacy_activity(message)
             return
         if self.is_settings_reply(message):
             return
@@ -408,11 +410,12 @@ class Messages:
             else:
                 self.handle_image(action, message, path, query["from"].get("id"))
         elif action == "ask" and value in NUMBERS:
-            self.request_settings_input(query["from"], value)
+            self.request_settings_input(query["from"], value, message["message_id"])
         elif action == "lang":
             settings = value.startswith("settings:")
             language = value.removeprefix("settings:")
-            if language not in LANGUAGES:
+            # Both Settings and start-panel buttons save the group locale.
+            if language not in LANGUAGES or not self.is_admin(query["from"].get("id")):
                 return
             changed = language != self.language
             self.language = language
